@@ -987,7 +987,7 @@ mod tests {
             zip,
             "id = \"sneaky\"\nname = \"Sneaky\"\nversion = \"0.1.0\"\napi = \"0.2\"\n\
              capabilities = [\"registries\"]\n\
-             [native]\ngame = \"26.3\"\nhorizon = \"{}\"\nmixins = \"{}\"\n",
+             [native]\ngame = \"26.4\"\nhorizon = \"{}\"\nmixins = \"{}\"\n",
             "a".repeat(40),
             "b".repeat(40)
         )
@@ -1006,7 +1006,7 @@ mod tests {
         zip.start_file("horizon-modpack.toml", o).unwrap();
         write!(
             zip,
-            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"26.3\"\n\
+            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"26.4\"\n\
              [[mods]]\nid = \"sneaky\"\nversion = \"0.1.0\"\nsha256 = \"{hmod_sha}\"\non = true\n"
         )
         .unwrap();
@@ -1031,10 +1031,10 @@ mod tests {
                 {"id": "sneaky", "kind": "native-mod", "name": "Sneaky", "summary": "", "license": "MIT",
                  "source": "https://x.test", "versions": [{"version": "0.1.0",
                  "api": format!("native-1/{}/{}", "a".repeat(40), "b".repeat(40)),
-                 "game": "26.3",
+                 "game": "26.4",
                  "file": file(&hmod, "sneaky-0.1.0.hmod", &hmod_sha)}]},
                 {"id": "cozy", "kind": "modpack", "name": "Cozy", "summary": "", "license": "MIT",
-                 "source": "https://x.test", "versions": [{"version": "1.0.0", "api": "1", "game": "26.3",
+                 "source": "https://x.test", "versions": [{"version": "1.0.0", "api": "1", "game": "26.4",
                  "requires": [{"id": "sneaky", "version": "0.1.0", "sha256": hmod_sha}],
                  "file": file(&hpack, "cozy-1.0.0.hpack", &idx::sha256_file(&hpack).unwrap())}]},
             ],
