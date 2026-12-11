@@ -67,9 +67,12 @@ impl GeneratorData {
         let default_block = match settings_json.get("default_block") {
             Some(value) if !value.is_null() => state(&codec, value)?,
             _ => {
-                let name = match settings_json["material_rule"].as_str() {
-                    Some("minecraft:nether") => "minecraft:netherrack",
-                    Some("minecraft:end") => "minecraft:end_stone",
+                let material = settings_json["material_rule"].as_str();
+                let name = match material
+                    .map_or("", |name| name.strip_prefix("minecraft:").unwrap_or(name))
+                {
+                    "nether" => "minecraft:netherrack",
+                    "end" => "minecraft:end_stone",
                     _ => "minecraft:stone",
                 };
                 registry

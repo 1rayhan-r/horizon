@@ -25,7 +25,7 @@ use horizon_core::geometry::Vec3;
 use std::io::{Read, Write};
 
 /// The layout of the file. A build reads only its own.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 const MAGIC: &[u8; 8] = b"HZACWIN\0";
 

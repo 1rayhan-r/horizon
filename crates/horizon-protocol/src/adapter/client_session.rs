@@ -330,7 +330,10 @@ impl ClientSession {
                 let mut r = Reader::new(payload);
                 let container = r.varint()?;
                 let slot = r.i16()?;
-                if container == self.brewing.load(Ordering::Acquire) && slot >= 2 {
+                if container == self.brewing.load(Ordering::Acquire)
+                    && slot >= 2
+                    && self.version.at_most(ServerVersion::V26_2)
+                {
                     return Ok(false);
                 }
             }
@@ -2413,6 +2416,11 @@ mod tests {
         assert!(open(&old, 5, BREWING_STAND_MENU).is_some());
         assert!(data(&old, 5, 1).is_some());
         assert_eq!(data(&old, 5, 3), None);
+        // A 26.3 client has all four slots: the totals go to it.
+        let new = ClientSession::new(ServerVersion::V26_3);
+        new.writing.store(to_u8(State::Play), Ordering::Release);
+        assert!(open(&new, 6, BREWING_STAND_MENU).is_some());
+        assert!(data(&new, 6, 3).is_some());
     }
 
     #[test]
