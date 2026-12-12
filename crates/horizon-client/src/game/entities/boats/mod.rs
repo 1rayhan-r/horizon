@@ -27,6 +27,7 @@ use horizon_client::{
     mesher::Vertex,
     mobs::anim::Poses,
     motion::{BubbleColumn, RiddenBoat, bubble_column_at},
+    projectiles::ProjectileKind,
 };
 use horizon_core::{
     geometry::{Aabb, ShapeOp, Vec3, VoxelShape, trig},
@@ -1290,6 +1291,67 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
+    /// `BoatItem.use` after its raycast: PASS when the player's eye is
+    /// inside a pickable entity's box grown by its pick radius (0 for most
+    /// entities, 1 for an `AbstractHurtingProjectile`), so no boat is placed
+    /// or used up. The acting player themself is never a candidate (vanilla
+    /// queries the entities other than the player).
+    fn eye_inside_pickable(&self) -> bool {
+        let Some([x, y, z]) = self.eye_position() else {
+            return false;
+        };
+        let eye = Vec3::new(x, y, z);
+        if self
+            .mobs
+            .iter()
+            .filter(|m| m.alive())
+            .any(|m| m.bounds().contains(eye))
+        {
+            return true;
+        }
+        if self
+            .pickable_object_targets()
+            .iter()
+            .any(|(_, b)| b.contains(eye))
+        {
+            return true;
+        }
+        if self.special_targets().iter().any(|(_, b)| b.contains(eye)) {
+            return true;
+        }
+        if let Some(host) = self.lan.as_ref()
+            && host
+                .hub
+                .guests
+                .iter()
+                .filter(|g| {
+                    Some(g.conn) != self.lan_acting
+                        && host.hub.here(g)
+                        && g.loaded
+                        && !g.dead
+                        && !g.spectator()
+                })
+                .any(|g| g.bounds().contains(eye))
+        {
+            return true;
+        }
+        self.creatures
+            .projectiles
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    ProjectileKind::SmallFireball
+                        | ProjectileKind::LargeFireball { .. }
+                        | ProjectileKind::DragonFireball
+                        | ProjectileKind::WitherSkull { .. }
+                        | ProjectileKind::WindCharge
+                        | ProjectileKind::BreezeWindCharge
+                        | ProjectileKind::ShulkerBullet { .. }
+                )
+            })
+            .any(|p| crate::game::deflect::pick_box(p).contains(eye))
+    }
     /// The boat `BoatItem.use` would place for `stack` (its SUCCESS), or
     /// None when it aims at nothing (PASS) or the spot is taken (FAIL).
     pub(super) fn boat_to_place(&self, stack: &ItemStack) -> Option<Boat> {
@@ -1298,6 +1360,9 @@ impl Game<'_> {
             return None;
         }
         let hit = self.boat_item_hit()?;
+        if self.eye_inside_pickable() {
+            return None;
+        }
         let mut boat = Boat::new(
             self.next_entity + 1,
             Arc::from(wood),
@@ -1863,6 +1928,51 @@ mod tests {
             assert_eq!(b.velocity.y, 0.0, "and the collision zeroes it");
             // The source at y=201 has air above: 201 + 8/9.
             assert_eq!(game.water_level_above(&b), 201.0 + 8.0 / 9.0);
+        });
+    }
+
+    /// `BoatItem.use` after its raycast hit: an eye inside a pickable entity
+    /// (here a pig standing at the player's head) PASSes, so no boat is
+    /// placed, while a clear eye aiming at the same spot places.
+    #[test]
+    #[ignore = "daily"]
+    fn a_boat_aimed_from_inside_a_mob_is_not_placed() {
+        use horizon_client::motion::PlayerMotion;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in 6..=11 {
+                for z in 6..=14 {
+                    game.world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 8.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 30.0;
+            let stack = ItemStack::new("minecraft:oak_boat", 1);
+            assert!(game.boat_to_place(&stack).is_some(), "a clear eye places");
+            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs.push(horizon_client::mobs::Mob::new(
+                72,
+                kind,
+                Vec3::new(8.5, 65.0, 8.5),
+                0.0,
+            ));
+            assert!(game.eye_inside_pickable(), "the eye is inside the pig");
+            assert!(
+                game.boat_to_place(&stack).is_none(),
+                "eye inside a pickable entity: PASS"
+            );
+            assert!(!game.place_boat(&stack), "nothing placed or consumed");
+            assert!(game.boats.is_empty());
         });
     }
 

@@ -1729,7 +1729,7 @@ impl Game<'_> {
         }
     }
     /// Targets for projectiles: dragon parts and crystals.
-    pub(super) fn special_targets(&self) -> Vec<(u32, Aabb)> {
+    pub(in crate::game) fn special_targets(&self) -> Vec<(u32, Aabb)> {
         let mut out = Vec::new();
         if let Some(d) = self.dragon.as_ref().filter(|d| d.alive()) {
             for i in 0..8 {

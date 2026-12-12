@@ -553,9 +553,16 @@ impl Game<'_> {
             let name = self.acting_player_name().to_owned();
             let (hand, mut cancel) = (self.hand, false);
             self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
-            if has_ammo && !cancel {
-                self.start_using_item();
+            if cancel {
+                return Ok(true);
             }
+            if !has_ammo {
+                // `BowItem.use` FAIL: the click ends here (the other hand gets
+                // no turn) but no use starts and nothing is consumed.
+                self.use_failed = true;
+                return Ok(true);
+            }
+            self.start_using_item();
             return Ok(true);
         }
         // Block foods attempt placement before starting consumption.

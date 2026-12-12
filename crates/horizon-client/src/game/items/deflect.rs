@@ -67,7 +67,7 @@ pub(super) fn attackable(p: &Projectile) -> bool {
 /// shulker bullet 0.3125, a wind charge's 0.15 below its feet) grown by the pick
 /// radius, which only `AbstractHurtingProjectile` has (`getPickRadius`: 1; a
 /// shulker bullet's is 0).
-fn pick_box(p: &Projectile) -> Aabb {
+pub(in crate::game) fn pick_box(p: &Projectile) -> Aabb {
     let radius = pick_radius(p);
     p.bounds().inflate(Vec3::new(radius, radius, radius))
 }
