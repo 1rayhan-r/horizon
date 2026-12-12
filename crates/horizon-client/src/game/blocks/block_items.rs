@@ -363,19 +363,17 @@ impl Game<'_> {
         );
     }
 
-    pub(super) fn apply_item_block_state(
-        &mut self,
-        pos: [i32; 3],
-        state: BlockStateId,
-        stack: &ItemStack,
-    ) -> Result<BlockStateId> {
+    /// `BlockItemStateProperties.updateState`: `state` with the stack's
+    /// `minecraft:block_state` properties the block has set on it, or `state`
+    /// itself when the stack carries none (or none it can take).
+    pub(super) fn item_block_state(&self, state: BlockStateId, stack: &ItemStack) -> BlockStateId {
         let Some(Tag::Compound(saved)) =
             stack.data().and_then(|d| d.other("minecraft:block_state"))
         else {
-            return Ok(state);
+            return state;
         };
         let Some(current) = self.pack.assets.registry.state(state) else {
-            return Ok(state);
+            return state;
         };
         // Only the properties the block has.
         let props: Vec<(String, String)> = saved
@@ -388,12 +386,24 @@ impl Game<'_> {
             .collect();
         let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (&**k, &**v)).collect();
         match self.with_props(state, &props) {
-            Some(new) if !props.is_empty() && new != state => {
-                // `level.setBlock(pos, modifiedState, 2)`: no neighbour pass.
-                self.level_set_with_flags(pos, new, flags::UPDATE_CLIENTS)?;
-                Ok(new)
-            }
-            _ => Ok(state),
+            Some(new) if !props.is_empty() => new,
+            _ => state,
+        }
+    }
+
+    pub(super) fn apply_item_block_state(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        stack: &ItemStack,
+    ) -> Result<BlockStateId> {
+        let new = self.item_block_state(state, stack);
+        if new != state {
+            // `level.setBlock(pos, modifiedState, 2)`: no neighbour pass.
+            self.level_set_with_flags(pos, new, flags::UPDATE_CLIENTS)?;
+            Ok(new)
+        } else {
+            Ok(state)
         }
     }
 
