@@ -129,10 +129,8 @@ pub fn main() -> Result<()> {
                             can_harm_player: &(),
                             border: None,
                         };
-                        let targets: Vec<_> = members
-                            .iter()
-                            .map(|m| (Who::Mob(m.id), m.bounds))
-                            .collect();
+                        let targets: Vec<_> =
+                            members.iter().map(|m| (Who::Mob(m.id), m.bounds)).collect();
                         // With a tree, hand the ticker the owner's same-root
                         // members (`Entity.getRootVehicle` over the fixture's
                         // mount links, cycle-safe) the way the game's
@@ -146,10 +144,7 @@ pub fn main() -> Result<()> {
                                         break id;
                                     }
                                     seen.push(id);
-                                    match members
-                                        .iter()
-                                        .find(|m| m.id == id)
-                                        .and_then(|m| m.mount)
+                                    match members.iter().find(|m| m.id == id).and_then(|m| m.mount)
                                     {
                                         Some(mount) => id = mount,
                                         None => break id,
@@ -161,11 +156,10 @@ pub fn main() -> Result<()> {
                                 .iter()
                                 .filter(|m| root(m.id) == owner_root)
                                 .collect();
-                            let owner_who: Vec<Who> =
-                                tree.iter().map(|m| Who::Mob(m.id)).collect();
-                            let owner_boxes: Vec<Aabb> =
-                                tree.iter().map(|m| m.bounds).collect();
-                            arrows::tick_tree(&mut arrow, &view, &targets, &owner_who, &owner_boxes).1
+                            let owner_who: Vec<Who> = tree.iter().map(|m| Who::Mob(m.id)).collect();
+                            let owner_boxes: Vec<Aabb> = tree.iter().map(|m| m.bounds).collect();
+                            arrows::tick_tree(&mut arrow, &view, &targets, &owner_who, &owner_boxes)
+                                .1
                         } else {
                             arrows::tick(&mut arrow, &view, &targets).1
                         };
