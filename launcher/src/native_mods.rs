@@ -2071,6 +2071,7 @@ fn judge_all(
         let verdict = fit::judge_with_game_loader(
             project,
             sdk.commit(),
+            &sdk.index.build.game,
             &mut || {
                 if surface.is_none() {
                     surface = Some(std::rc::Rc::new(sdk_cache::surface(sdk, base)?));

@@ -190,7 +190,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
                     published,
                     notes: notes.as_deref().unwrap_or(""),
                     asset: flag(rest, "--name")?.unwrap_or(name),
-                    game: flag(rest, "--game")?.unwrap_or("26.3"),
+                    game: flag(rest, "--game")?.unwrap_or("26.4"),
                     signature: signature.as_deref(),
                 },
                 path,

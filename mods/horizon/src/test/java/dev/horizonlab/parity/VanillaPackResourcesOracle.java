@@ -61,6 +61,9 @@ public final class VanillaPackResourcesOracle {
         var repository = new PackRepository(new FolderRepositorySource(
             Path.of(root.get(2).getAsString()), PackType.CLIENT_RESOURCES, PackSource.DEFAULT, new DirectoryValidator(path -> true)));
         repository.reload();
+        var data = new PackRepository(new FolderRepositorySource(
+            Path.of(root.get(2).getAsString()), PackType.SERVER_DATA, PackSource.DEFAULT, new DirectoryValidator(path -> true)));
+        data.reload();
         for (int i = 3; i < root.size(); i++) {
             repository.getPack(root.get(i).getAsString()).open().forEach(packs::add);
         }
@@ -85,6 +88,8 @@ public final class VanillaPackResourcesOracle {
             String[] q = line.split(" ", 2);
             out.append(line).append(" =>");
             switch (q[0]) {
+                case "compat" -> out.append(' ').append(repository.getPack(q[1]).getCompatibility().name());
+                case "data_compat" -> out.append(' ').append(data.getPack(q[1]).getCompatibility().name());
                 case "file" -> {
                     Optional<Resource> resource = manager.getResource(Identifier.parse(q[1]));
                     if (resource.isEmpty()) {

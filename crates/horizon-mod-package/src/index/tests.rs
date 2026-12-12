@@ -574,3 +574,34 @@ fn shader_packs_pass_the_game_s_own_check() {
     assert_eq!(Kind::Shader.extension(), Some("hshader"));
     assert!(open(&Kind::Shader).is_ok());
 }
+
+#[test]
+fn previous_game_candidates_are_limited_to_the_26_4_transition() {
+    let index = sample();
+    let mut project = index.project("coords_hud").unwrap().clone();
+    project.versions[0].game = "26.3".into();
+    for kind in [
+        Kind::Mod,
+        Kind::NativeMod,
+        Kind::ShaderPack,
+        Kind::ResourcePack,
+        Kind::DataPack,
+    ] {
+        project.kind = kind;
+        assert!(
+            index.installable(&project, "26.4").is_some(),
+            "{:?}",
+            project.kind
+        );
+        assert!(index.installable(&project, "26.5").is_none());
+    }
+    project.kind = Kind::Modpack;
+    assert!(index.installable(&project, "26.4").is_none());
+    project.kind = Kind::Mod;
+    project.versions[0].api = "0.1".into();
+    assert!(index.installable(&project, "26.4").is_none());
+    let mut shader = glow_for(&index, &["0.1"]);
+    shader.versions[0].game = "26.3".into();
+    assert!(index.installable_for(&shader, "26.4", &["0.2"]).is_none());
+    assert!(index.installable_for(&shader, "26.4", &["0.1"]).is_some());
+}

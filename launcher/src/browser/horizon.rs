@@ -430,7 +430,7 @@ pub fn trust_and_capabilities(
         lines.push(
             tr("Native code: it is built into the game and runs with full access to your computer. Its source was reviewed before it was listed").to_string(),
         );
-        if let Some(v) = p.versions.iter().find(|v| v.game == GAME) {
+        if let Some(v) = p.versions.iter().find(|v| v.targets(&p.kind, GAME)) {
             let pin = v.api.split('/').nth(1).unwrap_or_default();
             lines.push(
                 instance
@@ -500,7 +500,19 @@ fn installable<'a>(index: &Index, p: &'a index::Project) -> Option<&'a index::Ve
 }
 
 fn blocked(index: &Index, p: &index::Project) -> Option<Blocked> {
-    let for_game: Vec<&index::Version> = p.versions.iter().filter(|v| v.game == GAME).collect();
+    let for_game: Vec<&index::Version> = p
+        .versions
+        .iter()
+        .filter(|v| v.targets(&p.kind, GAME))
+        .collect();
+    if for_game.is_empty()
+        && p.kind == index::Kind::Mod
+        && p.versions
+            .iter()
+            .any(|v| index::previous_game(&v.game, GAME))
+    {
+        return Some(Blocked::EarlierSystem);
+    }
     if for_game.is_empty() || installable(index, p).is_some() {
         return None;
     }
@@ -572,6 +584,15 @@ fn version_of(index: &Index, p: &index::Project, v: &index::Version) -> Version 
             .revoked(&p.id, &v.file.sha256)
             .map(|r| format!("taken down: {}", r.reason))
             .or_else(|| unsupported_capabilities(&v.capabilities))
+            .or_else(|| {
+                (index::previous_game(&v.game, GAME)
+                    && !v.targets(&p.kind, GAME)
+                    && p.kind == index::Kind::Mod)
+                    .then(|| {
+                        tr("Made for Horizon's earlier mod system: it can't be installed yet.")
+                            .to_string()
+                    })
+            })
             .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api))),
     }
 }
@@ -656,7 +677,7 @@ fn search(index: &Index, query: &Query) -> Vec<Project> {
                 .all(|c| p.categories.contains(c))
                 && query.filters.tags.iter().all(|t| p.tags.contains(t))
         })
-        .filter(|p| query.everything || p.versions.iter().any(|v| v.game == GAME))
+        .filter(|p| query.everything || p.versions.iter().any(|v| v.targets(&p.kind, GAME)))
         .collect();
     let day = |p: &index::Project, newest: bool| {
         let days = p.versions.iter().map(|v| v.published.as_str());
@@ -978,7 +999,7 @@ fn fetch_datapack_from(
 /// and, for a shader pack, is for a shader API line the installed game serves.
 fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version, String> {
     let (mut taken_down, mut other_api, mut earlier) = (None, None, None);
-    for v in p.versions.iter().filter(|v| v.game == GAME) {
+    for v in p.versions.iter().filter(|v| v.targets(&p.kind, GAME)) {
         if let Some(r) = index.revoked(&p.id, &v.file.sha256) {
             taken_down.get_or_insert(r);
         } else if let Some(why) = unsupported_capabilities(&v.capabilities) {
@@ -1193,6 +1214,9 @@ fn install_version_guarded(
     if needs_other_shader_api(p, v) {
         return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
     }
+    if !v.targets(&p.kind, GAME) {
+        return Err(format!("{} has no version for {GAME} to install.", p.name));
+    }
     let native = p.kind == index::Kind::NativeMod;
     let relative = match native {
         true => format!("{}/{}.hmod", crate::native_mods::INSTALLED, p.id),
@@ -1272,6 +1296,16 @@ fn install_version_guarded(
         }
     });
     let trust = checked?;
+    if p.kind == index::Kind::Mod && v.game != GAME {
+        let package = horizon_platform::mod_package::Package::read(&path)?;
+        if !package.manifest.internals.is_empty() {
+            return Err(trf(
+                "{mod} uses game internals and needs an update for Minecraft {game}.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string());
+        }
+    }
     let settings = if let (Kind::Mod, Some(on)) = (project.kind, guard(&path)?) {
         Some(java::settings(home, &[&p.id], on.then_some(&p.id))?)
     } else {
