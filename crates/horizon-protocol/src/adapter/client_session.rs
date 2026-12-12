@@ -1454,14 +1454,30 @@ fn update_recipes(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(w.data)
 }
 
+/// Before 26.4 the fluid registry also had `flowing_water` (1) and `flowing_lava` (3) right before `water` (2)
+/// and `lava` (4), and vanilla's `#water` and `#lava` named both forms. 26.4 has one entry per fluid, so a
+/// tag naming water or lava names its flowing form too for the older client, whose fluid checks read the tag.
+fn with_flowing_fluid(id: i32) -> impl Iterator<Item = i32> {
+    matches!(id, 2 | 4)
+        .then(|| id - 1)
+        .into_iter()
+        .chain(std::iter::once(id))
+}
+
 /// The registry ids in a pinned clientbound packet, renumbered for the older client.
 fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent> {
     use packet_ids::play::clientbound as cb;
     let tags = |registries: &mut [configuration::RegistryTags]| {
         for registry in registries {
             let remap = ids.by_registry(&registry.registry);
+            let fluid = registry.registry == "minecraft:fluid";
             for tag in &mut registry.tags {
-                tag.ids = tag.ids.iter().filter_map(|&id| remap.down(id)).collect();
+                let down = tag.ids.iter().filter_map(|&id| remap.down(id));
+                tag.ids = if fluid {
+                    down.flat_map(with_flowing_fluid).collect()
+                } else {
+                    down.collect()
+                };
             }
         }
     };
@@ -1955,6 +1971,42 @@ mod tests {
         assert!(ServerVersion::V1_21_8.shows_item(75));
         assert!(!ServerVersion::V1_21_8.shows_item(84));
         assert!(ServerVersion::Current.shows_item(84));
+    }
+
+    /// 26.4's water (1) and lava (2) reach 26.3 as water (2) and lava (4) with their flowing forms (1, 3), which
+    /// 26.3's `#water` and `#lava` hold; empty (0) stays alone.
+    #[test]
+    fn an_older_client_gets_the_flowing_fluids_in_the_water_and_lava_tags() {
+        let s = ClientSession::new(ServerVersion::V26_3);
+        s.writing
+            .store(to_u8(State::Configuration), Ordering::Release);
+        let tag = |name: &str, ids: Vec<i32>| configuration::TagEntry {
+            name: name.into(),
+            ids,
+        };
+        let tags = configuration::Clientbound::UpdateTags(configuration::UpdateTags {
+            registries: vec![configuration::RegistryTags {
+                registry: "minecraft:fluid".into(),
+                tags: vec![
+                    tag("minecraft:water", vec![1]),
+                    tag("minecraft:lava", vec![2]),
+                    tag("horizon:test", vec![0, 1]),
+                ],
+            }],
+        })
+        .encode();
+        let sent = s.clientbound(&tags).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        let configuration::Clientbound::UpdateTags(t) = configuration::Clientbound::decode(
+            packet_ids::configuration::clientbound::UPDATE_TAGS,
+            r.rest(),
+        )
+        .unwrap() else {
+            panic!("not update_tags");
+        };
+        let ids: Vec<Vec<i32>> = t.registries[0].tags.iter().map(|t| t.ids.clone()).collect();
+        assert_eq!(ids, vec![vec![1, 2], vec![3, 4], vec![0, 1, 2]]);
     }
 
     /// A tag ingredient of the "craftable" filter that holds no item the client has (the session saw the item tags
