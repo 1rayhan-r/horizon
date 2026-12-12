@@ -817,7 +817,7 @@ fn load_combat() -> bool {
         Err(e) => {
             log(
                 "ERROR",
-                &format!("server.toml: {e}; fights keep 26.3's rules"),
+                &format!("server.toml: {e}; fights keep vanilla rules"),
             );
             false
         }
@@ -1645,7 +1645,6 @@ impl Drop for Finished {
         self.0.finished.store(true, Ordering::Release);
     }
 }
-
 
 /// `BanIpCommands.banIp`'s `commands.banip.info`: the count of affected players and
 /// `EntitySelector.joinNames` of them (their `Player.getDisplayName`, a gray ", " between

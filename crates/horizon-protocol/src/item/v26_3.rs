@@ -35,6 +35,17 @@ fn bridge(kind: i32, r: &mut Reader, w: &mut Writer, up: bool) -> Option<Result<
         {
             jukebox(r, w, up)
         }
+        component::BLOCK_TRANSFORMER => r.varint().and_then(|id| {
+            let registry = "minecraft:block_transformer";
+            let mapped = if up {
+                ids::synced_up(registry, id)
+            } else {
+                ids::synced_down(registry, id)
+                    .ok_or_else(|| Error::new("block transformer absent from target registry"))?
+            };
+            w.varint(mapped);
+            Ok(())
+        }),
         component::BREAK_SOUND => sound(r, w),
         component::REPAIRABLE => item_set(r, w),
         component::MOB_VISIBILITY => entity_set(r, w).and_then(|()| {
@@ -393,10 +404,12 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
         let up = ids::reading_older();
         for _ in 0..exact_count {
             if up {
-                if let Some((kind, _, value)) = super::read_added(r.varint()?, r)? {
+                if let Some((kind, value, _)) = super::read_added(r.varint()?, r)? {
                     let mut component = Writer::new();
                     component.varint(kind);
-                    component.bytes(&value);
+                    // Typed values may still have the older wire layout in the input slice.
+                    let _pinned = ids::pinned();
+                    value.write(kind, &mut component);
                     exact.push(component.data);
                 }
             } else {
@@ -432,11 +445,15 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
             let predicate_type = r.bool()?;
             predicate.bool(predicate_type);
             let raw = r.varint()?;
-            predicate.varint(if predicate_type {
+            let mapped = if predicate_type {
                 raw
             } else {
                 ids::component(raw)
-            });
+            };
+            if mapped < 0 {
+                return Err(Error::new("unmapped partial predicate component"));
+            }
+            predicate.varint(mapped);
             predicate.nbt(&r.nbt()?);
         }
         predicates.push(predicate.data);
@@ -743,6 +760,23 @@ mod tests {
         expected.varint(0);
         expected.varint(0);
         assert_eq!(w.data, expected.data);
+    }
+
+    #[test]
+    fn an_exact_tooltip_matcher_gains_the_pinned_split_flag() {
+        let old = bytes("010000000112000000");
+        let (_, pinned) = normalise(component::CAN_BREAK, &old);
+        assert_eq!(pinned, bytes("01000000011201000000"));
+        let _down = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), ids::Way::Down);
+        assert_eq!(write(component::CAN_BREAK, &pinned).unwrap().unwrap(), old);
+    }
+
+    #[test]
+    fn a_partial_dispense_behavior_matcher_cannot_be_sent_to_26_3() {
+        let _down = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), ids::Way::Down);
+        // One predicate, no exact matchers, component 45 with an empty compound.
+        let pinned = bytes("010000000001002d0a00");
+        assert!(write(component::CAN_BREAK, &pinned).unwrap().is_err());
     }
 
     #[test]

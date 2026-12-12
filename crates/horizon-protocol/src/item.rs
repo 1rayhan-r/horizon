@@ -1351,7 +1351,7 @@ fn raw_for_client(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     {
         return Ok(write_legacy_container(bytes).ok());
     }
-    if let Some(bytes) = v1_21_5::write(kind, bytes) {
+    if let Some(bytes) = v1_21_5::write(kind, bytes)? {
         return Ok(Some(bytes));
     }
     v26_3::write(kind, bytes).transpose()

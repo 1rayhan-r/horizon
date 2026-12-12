@@ -203,6 +203,13 @@ impl DensitySampler for UpscaleSampler {
         if volume.steps() == [1; 3] {
             return self.sample_block_volume(context, output, volume);
         }
+        if context.sparse {
+            // LOD queries may span thousands of blocks between adjacent samples.
+            return visit(volume, |index, position| {
+                output[index] = self.sample_value(context, position)?;
+                Ok(())
+            });
+        }
         let dense = DensityVolume::new(
             std::array::from_fn(|i| {
                 (volume.sizes()[i] as i32 - 1)
@@ -423,6 +430,21 @@ mod tests {
             let gradient = |value: i32| value.clamp(0, 4) as f32 * 0.25;
             Ok((gradient(x) + gradient(y)) + gradient(z))
         }
+    }
+
+    #[test]
+    fn sparse_upscale_samples_only_the_requested_lattice() {
+        let axis = UpscaleAxis {
+            mode: UpscaleMode::NearestNeighbor,
+            cell_size: 2,
+        };
+        let sampler = UpscaleSampler::new(Arc::new(Ramp), [axis; 3]).unwrap();
+        let volume = DensityVolume::new([2; 3], [1; 3], [65536; 3]).unwrap();
+        let mut values = [0.0; 8];
+        sampler
+            .sample_volume(&mut SamplerContext::sparse(), &mut values, volume)
+            .unwrap();
+        assert_eq!(values, [0.0, 1.0, 1.0, 2.0, 1.0, 2.0, 2.0, 3.0]);
     }
 
     fn hash_bits(values: impl IntoIterator<Item = f32>) -> u64 {

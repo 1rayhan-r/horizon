@@ -3168,6 +3168,41 @@ mod tests {
         s
     }
 
+    #[test]
+    fn transformer_components_follow_the_filtered_26_3_registry() {
+        use crate::item::{Component, Slot, Stack, component};
+        let s = with_registries(
+            ServerVersion::V26_3,
+            &[(
+                "minecraft:block_transformer",
+                &["minecraft:axe", "minecraft:honeycomb", "minecraft:shovel"],
+            )],
+        );
+        let maps = s.synced.lock().unwrap().clone();
+        let table = ServerVersion::V26_3.ids().unwrap();
+        let send = |id| {
+            let _down = ids::renumbering(table, Way::Down);
+            let _maps = ids::synced(maps.clone());
+            let mut stack = Stack::new(1, 1);
+            stack
+                .added
+                .push((component::BLOCK_TRANSFORMER, Component::Raw(vec![id])));
+            let mut w = Writer::new();
+            Slot::write(&Some(stack), &mut w);
+            w.data
+        };
+        assert_eq!(send(1), [1, 1, 0, 0]);
+        let shovel = send(2);
+        assert_eq!(shovel, [1, 1, 1, 0, 43, 1]);
+        let _up = ids::renumbering(table, Way::Up);
+        let _maps = ids::synced_reading(maps);
+        let stack = Slot::read(&mut Reader::new(&shovel)).unwrap().unwrap();
+        assert_eq!(
+            stack.component(component::BLOCK_TRANSFORMER),
+            Some(&Component::Raw(vec![2]))
+        );
+    }
+
     /// The cat and frog variants of 26.3's registries are numbered by file name. 1.20.5 to 1.21.4 have both
     /// registries built in (no registry_data is sent, they are in the release's `ABSENT`) and number them in
     /// `CatVariants` / `FrogVariants` order: the vanilla `registries.json` reports of 1.20.6, 1.21.1, 1.21.3 and 1.21.4

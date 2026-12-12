@@ -11,16 +11,16 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn write(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if kind == component::BLOCKS_ATTACKS
         && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.blocks_attacks_bypass_is_tag)
     {
-        return super::skip::blocks_attacks_bypass(bytes, false).ok();
+        return super::skip::blocks_attacks_bypass(bytes, false).map(Some);
     }
     if matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_6) {
-        rewrite(kind, &mut Reader::new(bytes), false).ok().flatten()
+        rewrite(kind, &mut Reader::new(bytes), false)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -190,6 +190,20 @@ mod tests {
             Reader::new(&out.data).varint().unwrap(),
             ids::sound_event(known) + 1
         );
+    }
+
+    #[test]
+    fn an_unavailable_equip_sound_drops_the_component_from_the_wire() {
+        let _down = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Down);
+        let mut stack = Stack::new(1, 1);
+        // Chest, present sound holder 261 + 1, no asset, overlay or entity set.
+        stack.added.push((
+            component::EQUIPPABLE,
+            Component::Raw(bytes("04018602000000010101000000")),
+        ));
+        let mut w = Writer::new();
+        Slot::write(&Some(stack), &mut w);
+        assert_eq!(w.data, [1, 1, 0, 0]);
     }
 
     fn bytes(hex: &str) -> Vec<u8> {
