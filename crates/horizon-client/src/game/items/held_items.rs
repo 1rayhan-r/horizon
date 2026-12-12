@@ -121,12 +121,16 @@ impl Game<'_> {
                 .get(&stack.item)
                 .map_or(64, |item| item.max_stack)
         };
+        // `ItemStack.isDamaged`: damageable from the stack's own
+        // components, with wear on it.
+        let damaged = stack.damage > 0 && crate::stations::is_damageable(self.res.items(), &stack);
         let before = stack.count;
         let left = inventory_add(
             &mut self.inventory,
             &mut self.offhand,
             self.selected,
             max,
+            damaged,
             &mut stack,
         );
         if stack.count < before {

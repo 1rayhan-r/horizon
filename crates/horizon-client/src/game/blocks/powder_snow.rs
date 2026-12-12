@@ -172,8 +172,14 @@ mod tests {
         for creative in [false, true] {
             let (mut inventory, mut offhand) = (room_for_three(), None);
             let mut arrows = ItemStack::new("minecraft:arrow", 5);
-            let left =
-                super::super::inventory_add(&mut inventory, &mut offhand, 0, 64, &mut arrows);
+            let left = super::super::inventory_add(
+                &mut inventory,
+                &mut offhand,
+                0,
+                64,
+                false,
+                &mut arrows,
+            );
             let rest = left.then(|| arrows.clone());
             assert_eq!(inventory[0].as_ref().map(|s| s.count), Some(64));
             let added = super::added(&mut arrows, rest, creative);

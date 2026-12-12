@@ -2206,12 +2206,15 @@ fn place_whole_in_empty(inventory: &mut [Option<ItemStack>], max: u32, stack: &I
 /// (`getSlotWithRemainingSpace`: the selected slot, the off hand, then the
 /// hotbar and the main inventory), then into empty slots of the inventory
 /// (`getFreeSlot`, never the off hand). What does not fit stays in `stack`;
-/// true when some of it is left.
+/// true when some of it is left. A damaged stack (`damaged`:
+/// `ItemStack.isDamaged`) never merges, not even onto an equally damaged
+/// stack: the whole of it goes into the first free slot, as the menu path.
 fn inventory_add(
     inventory: &mut [Option<ItemStack>],
     offhand: &mut Option<ItemStack>,
     selected: usize,
     max: u32,
+    damaged: bool,
     stack: &mut ItemStack,
 ) -> bool {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
@@ -2221,6 +2224,14 @@ fn inventory_add(
         if !place_whole_in_empty(inventory, max, stack) {
             return true;
         }
+        stack.count = 0;
+        return false;
+    }
+    if damaged {
+        let Some(slot) = inventory.iter().take(36).position(Option::is_none) else {
+            return true;
+        };
+        inventory[slot] = Some(stack.clone());
         stack.count = 0;
         return false;
     }
@@ -2279,6 +2290,7 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
             &mut source
         ));
         assert_eq!(source.count, 65);
@@ -2292,6 +2304,7 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
             &mut source
         ));
         assert_eq!(source.count, 4);
@@ -2304,6 +2317,7 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
             &mut source
         ));
         assert_eq!(inventory[0].as_ref().unwrap().count, 60);
@@ -2325,12 +2339,55 @@ mod inventory_add_tests {
                 &mut offhand,
                 0,
                 64,
+                false,
                 &mut stack
             ));
             assert!(inventory.iter().all(Option::is_none));
             assert!(offhand.is_none());
             assert_eq!(stack.count, count);
         }
+    }
+
+    #[test]
+    fn inventory_add_damaged_stack_never_merges_and_goes_whole_to_a_free_slot() {
+        // A damageable item stacking past one (a datapack item): vanilla's
+        // damaged branch keeps the incoming stack out of the equally
+        // damaged stack in slot 0 and puts all of it in the first free slot.
+        let damaged = |count| {
+            let mut stack = ItemStack::new("minecraft:iron_sword", count);
+            stack.damage = 5;
+            stack
+        };
+        let mut inventory = [const { None }; 36];
+        let mut offhand = None;
+        inventory[0] = Some(damaged(2));
+        let mut incoming = damaged(3);
+        assert!(!inventory_add(
+            &mut inventory,
+            &mut offhand,
+            0,
+            16,
+            true,
+            &mut incoming
+        ));
+        assert_eq!(incoming.count, 0);
+        assert_eq!(inventory[0].as_ref().unwrap().count, 2);
+        assert_eq!(inventory[1].as_ref().unwrap().count, 3);
+        assert_eq!(inventory[1].as_ref().unwrap().damage, 5);
+        assert!(offhand.is_none());
+
+        // No free slot: nothing moves and the whole stack is left.
+        inventory.fill(Some(damaged(2)));
+        let mut incoming = damaged(3);
+        assert!(inventory_add(
+            &mut inventory,
+            &mut offhand,
+            0,
+            16,
+            true,
+            &mut incoming
+        ));
+        assert_eq!(incoming.count, 3);
     }
 }
 
