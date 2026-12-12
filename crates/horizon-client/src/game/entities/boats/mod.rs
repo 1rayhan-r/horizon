@@ -1301,10 +1301,14 @@ impl Game<'_> {
             return false;
         };
         let eye = Vec3::new(x, y, z);
+        // `EntitySelector.CAN_BE_PICKED` is `isPickable`: a living entity is
+        // pickable while `!isRemoved`, dead or dying included (the crosshair
+        // pick's rule in `mob_hit_within`), and a player in spectator mode is
+        // skipped (`NO_SPECTATORS`).
         if self
             .mobs
             .iter()
-            .filter(|m| m.alive())
+            .filter(|m| !m.removed && !m.extra.spectator)
             .any(|m| m.bounds().contains(eye))
         {
             return true;
@@ -1345,6 +1349,24 @@ impl Game<'_> {
         {
             return true;
         }
+        // A leash knot held in `others` is a pickable `BlockAttachedEntity`
+        // too: 0.375 by 0.5 at its position (the fence knot's dimensions in
+        // `mobs::leash::knot_state`).
+        if self
+            .others
+            .iter()
+            .filter(|o| o.kind == "minecraft:leash_knot")
+            .any(|o| {
+                let p = o.position;
+                Aabb::new(
+                    Vec3::new(p.x - 0.1875, p.y, p.z - 0.1875),
+                    Vec3::new(p.x + 0.1875, p.y + 0.5, p.z + 0.1875),
+                )
+                .contains(eye)
+            })
+        {
+            return true;
+        }
         if let Some(host) = self.lan.as_ref()
             && host
                 .hub
@@ -1357,6 +1379,19 @@ impl Game<'_> {
                         && !g.spectator()
                 })
                 .any(|g| g.bounds().contains(eye))
+        {
+            return true;
+        }
+        // During a guest turn the outer bodies (the host's saved body, guest
+        // ancestors) are not in the hub list above: they live in
+        // `lan_building_boxes`, which already omits the actor and players in
+        // other dimensions.
+        if self.lan_acting.is_some()
+            && self
+                .lan_building_boxes
+                .boxes(self.dim)
+                .iter()
+                .any(|(lo, hi)| tuple_box((*lo, *hi)))
         {
             return true;
         }
@@ -2004,6 +2039,14 @@ mod tests {
             );
             assert!(!game.place_boat(&stack), "nothing placed or consumed");
             assert!(game.boats.is_empty());
+            // A dying mob is still pickable (`!isRemoved`, not alive): health
+            // 0 keeps the PASS. A spectator player mob does not block.
+            game.mobs.last_mut().unwrap().health = 0.0;
+            assert!(game.eye_inside_pickable(), "a dying pig is still pickable");
+            assert!(game.boat_to_place(&stack).is_none());
+            game.mobs.last_mut().unwrap().extra.spectator = true;
+            assert!(!game.eye_inside_pickable(), "a spectator does not block");
+            assert!(game.boat_to_place(&stack).is_some());
             // Pickable projectiles only: a wind charge at the eye PASSes, a
             // wither skull (not pickable in vanilla) there does not, and a
             // shulker bullet PASSes from its 1-block pick shell around its box.
@@ -2060,6 +2103,23 @@ mod tests {
                 custom_name: None,
             });
             assert!(game.eye_inside_pickable(), "inside the cushion");
+            assert!(game.boat_to_place(&stack).is_none());
+            // A leash knot (`BlockAttachedEntity`) at the eye PASSes too.
+            game.cushions.clear();
+            game.others.push(crate::game::commands::OtherEntity {
+                attachment_lifetime: Default::default(),
+                join: Default::default(),
+                id: 91,
+                kind: "minecraft:leash_knot".into(),
+                position: Vec3::new(8.5, 65.5, 8.5),
+                yaw: 0.0,
+                pitch: 0.0,
+                item_transformation: None,
+                interaction: None,
+                knot_check: Some(0),
+                eye: None,
+            });
+            assert!(game.eye_inside_pickable(), "inside the leash knot");
             assert!(game.boat_to_place(&stack).is_none());
         });
     }

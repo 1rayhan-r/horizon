@@ -554,6 +554,9 @@ impl Game<'_> {
             let (hand, mut cancel) = (self.hand, false);
             self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
             if cancel {
+                // `ArrowNockEvent` cancelled: fail the use, as the hook's
+                // contract promises, not a consuming success.
+                self.use_failed = true;
                 return Ok(true);
             }
             if !has_ammo {

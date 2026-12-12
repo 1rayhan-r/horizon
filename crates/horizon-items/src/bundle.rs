@@ -122,6 +122,14 @@ fn contents_weight(items: &Items, inside: &[ItemStack]) -> Weight {
 /// `BundleContents.computeContentWeight` returns an error when its fraction
 /// arithmetic exceeds Java's integer bounds. The weight may exceed one.
 pub(crate) fn valid_contents_weight(items: &Items, inside: &[ItemStack]) -> bool {
+    checked_contents_weight(items, inside).is_some()
+}
+
+/// The contents weight with every intermediate kept inside Java's integer
+/// bounds, or `None` once a step leaves them (deeply nested bundles with
+/// large counts multiply past `i32` long before the unchecked `i128`
+/// arithmetic would wrap or panic).
+fn checked_contents_weight(items: &Items, inside: &[ItemStack]) -> Option<Weight> {
     fn checked(weight: Weight) -> Option<Weight> {
         (i32::try_from(weight.n).is_ok() && i32::try_from(weight.d).is_ok()).then_some(weight)
     }
@@ -136,7 +144,14 @@ pub(crate) fn valid_contents_weight(items: &Items, inside: &[ItemStack]) -> bool
             checked(total.add(weight))
         })
     }
-    weigh(items, inside).is_some()
+    weigh(items, inside)
+}
+
+/// The contents weight, saturating to a full bundle for overweight contents
+/// vanilla would reject: display and capacity reads stay in range instead
+/// of running the unchecked arithmetic on them.
+fn contents_weight_or_full(items: &Items, inside: &[ItemStack]) -> Weight {
+    checked_contents_weight(items, inside).unwrap_or(Weight::ONE)
 }
 
 /// `BundleItem.onDestroyed` (`ItemStack.onDestroyed` for a bundle): the stack
@@ -174,7 +189,7 @@ impl Contents {
     /// A component collection may belong to any item, including an item with
     /// no previous bundle_contents component. Reuse the same weight model.
     pub fn from_items(items: &Items, inside: Vec<ItemStack>) -> Self {
-        let weight = contents_weight(items, &inside);
+        let weight = contents_weight_or_full(items, &inside);
         Self {
             items: inside,
             weight,
@@ -189,7 +204,7 @@ impl Contents {
         let mut contents = Self::from_stack(items, stack)?;
         // `BundleContents.Mutable` materializes each saved `ItemStackTemplate`.
         if crate::item_data::clean_stacks(&mut contents.items, &items.component_defaults) {
-            contents.weight = contents_weight(items, &contents.items);
+            contents.weight = contents_weight_or_full(items, &contents.items);
         }
         Some(contents)
     }
@@ -199,7 +214,7 @@ impl Contents {
             return None;
         }
         let inside = contents_of(items, stack)?.to_vec();
-        let weight = contents_weight(items, &inside);
+        let weight = contents_weight_or_full(items, &inside);
         let selected = stack.data().map_or(-1, |d| d.bundle_selected.0);
         Some(Self {
             items: inside,
@@ -552,6 +567,22 @@ mod tooltip_tests {
         // Something that is not a bundle has no component.
         let dirt = ItemStack::new("minecraft:dirt", 1);
         assert!(tooltip_layout(&items, &dirt, 0.0, 0.0, 96.0, 2).is_none());
+    }
+    /// Deeply nested bundles with large counts multiply past Java's integer
+    /// bounds: the weight saturates to a full bundle instead of overflowing
+    /// the unchecked fraction arithmetic.
+    #[test]
+    fn deeply_nested_overweight_contents_saturate_to_full() {
+        let Some(items) = items() else { return };
+        let mut inner = ItemStack::new("minecraft:stone", 64);
+        for _ in 0..20 {
+            let mut bundle = ItemStack::new("minecraft:bundle", 99);
+            bundle.data_mut().bundle_contents = vec![inner];
+            inner = bundle;
+        }
+        let contents = Contents::from_items(&items, vec![inner]);
+        assert!(contents.is_full());
+        assert_eq!(contents.weight_fraction(), 1.0);
     }
     /// `getEmptyBundleBackgroundHeight`: the description's wrapped height (9 a
     /// line) plus the bar's 13 and the tooltip's 8, not a fixed two lines.

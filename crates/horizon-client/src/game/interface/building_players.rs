@@ -67,7 +67,7 @@ impl BuildingPlayers {
         }
     }
 
-    pub(super) fn boxes(&self, dimension: Dim) -> Vec<([f64; 3], [f64; 3])> {
+    pub(in crate::game) fn boxes(&self, dimension: Dim) -> Vec<([f64; 3], [f64; 3])> {
         // Hub conns are unique, so only the ancestors can already hold one.
         let hub =
             self.hub.iter().map(Cell::get).filter(|p| {
