@@ -385,10 +385,13 @@ impl Game<'_> {
             // Projectile.tick: whether it has left its owner's root-vehicle
             // tree, before it moves (`checkLeftOwner`); until then none of
             // the tree can be hit (`Projectile.canHitEntity`).
-            let owner = self.rocket_owner(&r);
-            let (ridden, _, boxes) = self.thrown_ridden(owner, &targets);
+            let mut ridden = Vec::new();
             if !r.left_owner {
-                r.left_owner = super::potions::thrown_left_owner(&boxes, r.position, r.velocity);
+                let owner = self.rocket_owner(&r);
+                let (who, _, boxes) = self.thrown_ridden(owner, &targets);
+                r.left_owner =
+                    super::potions::thrown_left_owner(&boxes, r.position, r.velocity);
+                ridden = who;
             }
             // Entity.baseTick (updateFluidInteraction): water resets the fall,
             // entering it after the first tick splashes, currents push it; lava

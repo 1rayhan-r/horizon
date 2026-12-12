@@ -2542,6 +2542,39 @@ mod tests {
         (p, result)
     }
 
+    /// `Projectile.isOutsideOwnerCollisionRange` in the non-arrow paths
+    /// (`tick_inner`, `tick_bullet`): the owner is left only once the box
+    /// swept by this tick's motion, grown by 1, clears the owner's box —
+    /// a position already outside it (the old point test) is not enough.
+    #[test]
+    fn a_thrown_or_bullet_projectile_leaves_its_owner_by_the_swept_box() {
+        let owner = Who::Mob(7);
+        let near = Aabb::new(Vec3::new(4.0, 59.0, 0.0), Vec3::new(4.6, 61.0, 1.0));
+        let clear = Aabb::new(Vec3::new(5.0, 59.0, 0.0), Vec3::new(5.6, 61.0, 1.0));
+        let shot = |kind: ProjectileKind| {
+            let mut p = Projectile::new(kind, Vec3::new(0.5, 60.0, 0.5), Some(owner));
+            p.velocity = Vec3::new(3.0, 0.0, 0.0);
+            p
+        };
+        for kind in [
+            ProjectileKind::Snowball,
+            ProjectileKind::ShulkerBullet {
+                target: None,
+                dir: None,
+                steps: 0,
+                delta: [0.0; 3],
+                seed: 0,
+            },
+        ] {
+            let mut p = shot(kind.clone());
+            p.tick(&Empty(vec![(owner, near)]));
+            assert!(!p.left_owner, "{kind:?}: the sweep reaches the owner box");
+            let mut p = shot(kind.clone());
+            p.tick(&Empty(vec![(owner, clear)]));
+            assert!(p.left_owner, "{kind:?}: the sweep clears the owner box");
+        }
+    }
+
     #[test]
     fn control_a_dragon_fireball_stops_at_its_owner_and_flies_on() {
         let (p, (keep, hit)) = dragon_fireball_through(Who::Mob(7));

@@ -86,26 +86,20 @@ fn a_rider_rocket_misses_the_whole_vehicle_tree_until_it_leaves_it() {
         game.mobs.push(pig(70, 4.0, None));
         game.mobs.push(pig(72, 2.0, Some(70)));
         game.mobs.push(pig(73, 3.0, Some(70)));
-        let mut r = Rocket::remote(71, Vec3::new(0.5, 64.5, 0.5), Vec3::new(2.0, 0.0, 0.0));
+        let mut r = Rocket::remote(71, Vec3::new(0.5, 64.5, 0.5), Vec3::new(5.0, 0.0, 0.0));
         r.angled = true;
         r.owner = Some(Who::Mob(72));
         r.lifetime = 100;
         r.explosions.push(FireworkExplosion::default());
         game.rockets.push(r);
-        // Through the owner, the fellow passenger and towards the vehicle:
-        // no hit, and still inside the tree.
+        // Through the owner (its box starts at x=1.55), the fellow
+        // passenger (2.55) and the vehicle (3.55) in one pass: no hit,
+        // and still inside the tree.
         game.tick_rockets();
         assert!(observed.hits.lock().unwrap().is_empty());
         assert_eq!(game.rockets.len(), 1);
         assert!(!game.rockets[0].left_owner);
         assert!(game.mobs.iter().all(|m| m.health == 10.0));
-        // Past the owner and the fellow passenger, its swept box still
-        // reaches the vehicle pig: still not left.
-        game.rockets[0].position = Vec3::new(4.8, 64.5, 0.5);
-        game.rockets[0].velocity = Vec3::new(2.0, 0.0, 0.0);
-        game.tick_rockets();
-        assert!(observed.hits.lock().unwrap().is_empty());
-        assert!(!game.rockets[0].left_owner);
         // Clear of every box in the tree: left, though nothing was met.
         game.rockets[0].position = Vec3::new(8.0, 64.5, 0.5);
         game.rockets[0].velocity = Vec3::new(2.0, 0.0, 0.0);

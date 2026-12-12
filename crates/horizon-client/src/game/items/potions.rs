@@ -1858,6 +1858,10 @@ impl Game<'_> {
         let Some(owner) = owner else {
             return (Vec::new(), None, Vec::new());
         };
+        // One pass over the mobs: each mob's mount, so resolving a mob's
+        // root below is a hash lookup, not a rescan of the list.
+        let mount_of: std::collections::HashMap<u32, Option<u32>> =
+            self.mobs.iter().map(|m| (m.id, m.extra.mount)).collect();
         let vehicle_of = |who: Who| match who {
             Who::Player => self.riding,
             Who::Mob(id) => match self
@@ -1866,22 +1870,26 @@ impl Game<'_> {
                 .and_then(|h| h.hub.guests.find_entity(id as i32, |_| true))
             {
                 Some(g) => g.vehicle,
-                None => self
-                    .mobs
-                    .iter()
-                    .find(|m| m.id == id)
-                    .and_then(|m| m.extra.mount),
+                // A mob's mount is its own; a non-living vehicle among the
+                // links (a boat a mob rides, itself ridden) keeps its
+                // riders in the passenger graph instead, so the slots are
+                // followed for those.
+                None => match mount_of.get(&id) {
+                    Some(mount) => *mount,
+                    None => self.passenger_vehicle(id),
+                },
             },
         };
-        // `Entity.getRootVehicle`: follow the stack up, bounded like a stack
-        // of riders (a broken loop stops at the bound).
+        // `Entity.getRootVehicle`: follow the stack up until it stops or
+        // repeats (a broken loop stops where it repeats).
         let root_of = |who: Who| {
             let mut root = who;
-            for _ in 0..16 {
-                match vehicle_of(root) {
-                    Some(v) => root = Who::Mob(v),
-                    None => break,
+            let mut seen = std::collections::HashSet::new();
+            while let Some(v) = vehicle_of(root) {
+                if !seen.insert(v) {
+                    break;
                 }
+                root = Who::Mob(v);
             }
             root
         };
@@ -1889,12 +1897,14 @@ impl Game<'_> {
         let vehicle = vehicle_of(owner);
         let mut who = vec![owner];
         let mut boxes = Vec::new();
+        let mut boxed: Vec<Who> = Vec::new();
         for (w, b) in players {
             if root_of(*w) == owner_root {
                 if !who.contains(w) {
                     who.push(*w);
                 }
                 boxes.push(*b);
+                boxed.push(*w);
             }
         }
         // The vehicles between the owner and the root (a boat or cart among
@@ -1902,30 +1912,46 @@ impl Game<'_> {
         // any mob in the tree the targets did not carry (a mount the potion
         // targets never list).
         let mut on_chain = vehicle;
-        for _ in 0..16 {
-            let Some(v) = on_chain else { break };
+        let mut seen_chain = std::collections::HashSet::new();
+        while let Some(v) = on_chain {
+            if !seen_chain.insert(v) {
+                break;
+            }
             let member = Who::Mob(v);
             if !who.contains(&member) {
                 who.push(member);
             }
-            if let Some((_, b)) = players.iter().find(|(w, _)| *w == member) {
-                if !boxes.contains(b) {
-                    boxes.push(*b);
-                }
+            let chain_box = if let Some((_, b)) = players.iter().find(|(w, _)| *w == member) {
+                Some(*b)
             } else if let Some(m) = self.mobs.iter().find(|m| m.id == v) {
-                boxes.push(m.bounds());
+                Some(m.bounds())
             } else if let Some(b) = self.boats.iter().find(|b| b.id == v) {
-                boxes.push(b.bounds());
+                Some(b.bounds())
             } else if let Some(c) = self.carts.iter().find(|c| c.id == v) {
-                boxes.push(c.bounds());
+                Some(c.bounds())
+            } else {
+                None
+            };
+            if let Some(b) = chain_box
+                && !boxed.contains(&member)
+            {
+                boxes.push(b);
+                boxed.push(member);
             }
             on_chain = vehicle_of(member);
         }
         for m in self.mobs.iter().filter(|m| m.alive()) {
             let member = Who::Mob(m.id);
-            if !who.contains(&member) && root_of(member) == owner_root {
-                who.push(member);
-                boxes.push(m.bounds());
+            if root_of(member) == owner_root {
+                if !who.contains(&member) {
+                    who.push(member);
+                }
+                // The owner is seeded in `who` above, so its own box is
+                // pushed here whenever the targets did not carry it.
+                if !boxed.contains(&member) {
+                    boxed.push(member);
+                    boxes.push(m.bounds());
+                }
             }
         }
         (who, vehicle, boxes)
