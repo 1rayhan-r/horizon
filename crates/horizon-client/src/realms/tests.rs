@@ -676,6 +676,85 @@ fn a_save_in_flight_at_close_refreshes_the_list_when_it_lands() {
     );
 }
 
+/// A finished member job on the players tab (op/deop/uninvite) is no
+/// `stateChanged`: closing keeps the list standing. The worlds tab's
+/// slot switch (`member_job` there) is one, and closing resets.
+#[test]
+fn member_actions_alone_do_not_reset_the_list() {
+    let configure = |tab, member_job| SubScreen::Configure {
+        server: server(7, None),
+        tab,
+        subscription: None,
+        subscription_job: None,
+        detail: None,
+        detail_job: None,
+        deleting: None,
+        member_job,
+        settings: None,
+        players_scroll: crate::ui::Scroll::default(),
+        tier: None,
+        tier_job: None,
+        regions: None,
+        regions_job: None,
+        saving: None,
+        error: None,
+        job: None,
+    };
+    let done = || Arc::new(Mutex::new(Some(Ok(()))));
+
+    let mut screen = listed(vec![server(7, None)]);
+    screen.subscreen = configure(ConfigureTab::Players, Some(done()));
+    screen.poll();
+    assert!(
+        !screen.configure_changed,
+        "op/uninvite never call stateChanged"
+    );
+    screen.back_to_list();
+    assert_eq!(screen.selected, Some(0));
+    assert!(matches!(screen.state, FetchState::Loaded(_)));
+
+    let mut screen = listed(vec![server(7, None)]);
+    screen.subscreen = configure(ConfigureTab::Worlds, Some(done()));
+    screen.poll();
+    assert!(
+        screen.configure_changed,
+        "switchToFullSlot calls stateChanged"
+    );
+    screen.back_to_list();
+    assert_eq!(screen.selected, None);
+}
+
+/// `templateSelectionCallback` calls `stateChanged()`: a finished
+/// minigame switch marks the screen changed, so closing resets the list
+/// (its name/type are the template's now, not the list copy's).
+#[test]
+fn a_minigame_switch_marks_the_configure_screen_changed() {
+    let mut screen = listed(vec![server(7, None)]);
+    screen.subscreen = SubScreen::TemplateList {
+        server: server(7, None),
+        slot: 1,
+        kind: ResetKind::Reset,
+        creation: None,
+        group: None,
+        templates: Vec::new(),
+        selected: None,
+        scroll: crate::ui::Scroll::default(),
+        job: None,
+        select: Some(RunningTask {
+            job: Arc::new(Mutex::new(Some(Ok(())))),
+            title: Arc::new(Mutex::new(String::new())),
+            abort: Arc::new(AtomicBool::new(false)),
+        }),
+        icons: std::cell::RefCell::new(Vec::new()),
+        error: None,
+    };
+    screen.poll();
+    assert!(screen.configure_changed);
+    assert!(matches!(&screen.subscreen, SubScreen::Configure { .. }));
+    screen.back_to_list();
+    assert_eq!(screen.selected, None, "close resets the list at once");
+}
+
 #[test]
 fn join_realm_button_navigates_to_join_code_screen() {
     let mut screen = listed(vec![]);

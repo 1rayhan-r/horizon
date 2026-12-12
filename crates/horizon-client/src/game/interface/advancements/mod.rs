@@ -1062,10 +1062,10 @@ impl Game<'_> {
         });
         // `Entity.getKnownMovement`: a mount a player controls (saddled,
         // with its stick held where one steers) takes its controller's
-        // movement; one nobody controls — unridden, or ridden without its
-        // stick/saddle — falls back to its own velocity, as does a mount
-        // whose controller's movement this client cannot source. A mob
-        // that is itself a passenger keeps no movement view here.
+        // movement; one nobody controls — unridden, or ridden without
+        // control — takes its own velocity (`getDeltaMovement`), as does
+        // a mount whose controller's movement this client cannot source.
+        // A mob that is itself a passenger keeps no movement view here.
         let own_movement = || adv::MovementView {
             per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
             fall_distance: m.fall_distance,
@@ -1081,7 +1081,7 @@ impl Game<'_> {
                     fall_distance: m.fall_distance,
                 },
             ))
-        } else if m.extra.mount.is_none() {
+        } else if m.extra.mount.is_none() && !m.removed {
             Some(own_movement())
         } else {
             None

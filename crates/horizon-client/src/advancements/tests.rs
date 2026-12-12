@@ -1879,6 +1879,8 @@ mod movement_model_tests {
             kind: "minecraft:player".into(),
             input: InputView {
                 forward: true,
+                left: true,
+                jump: true,
                 sprint: true,
                 ..Default::default()
             },
@@ -1888,8 +1890,8 @@ mod movement_model_tests {
         for input in [
             json!({"forward": true}),
             json!({"backward": false}),
-            json!({"left": false, "right": false}),
-            json!({"jump": false}),
+            json!({"left": true, "right": false}),
+            json!({"jump": true}),
             json!({"sneak": false}),
             json!({"sprint": true}),
             json!({}),
@@ -1902,42 +1904,11 @@ mod movement_model_tests {
         for input in [
             json!({"forward": false}),
             json!({"backward": true}),
-            json!({"jump": true}),
-            json!({"sneak": true}),
-            json!({"sprint": false}),
-        ] {
-            assert!(
-                !entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
-                "{input}"
-            );
-        }
-
-        // Held left and jump read on their own fields: a left/right swap
-        // in the flag construction fails these.
-        let view = EntityView {
-            kind: "minecraft:player".into(),
-            input: InputView {
-                left: true,
-                jump: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        for input in [
-            json!({"left": true}),
-            json!({"right": false}),
-            json!({"jump": true}),
-            json!({"left": true, "right": false, "jump": true}),
-        ] {
-            assert!(
-                entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
-                "{input}"
-            );
-        }
-        for input in [
             json!({"left": false}),
             json!({"right": true}),
             json!({"jump": false}),
+            json!({"sneak": true}),
+            json!({"sprint": false}),
         ] {
             assert!(
                 !entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),

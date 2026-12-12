@@ -2305,6 +2305,7 @@ impl Screen {
             }
             SubScreen::Configure {
                 server,
+                tab,
                 subscription,
                 subscription_job,
                 detail,
@@ -2382,10 +2383,16 @@ impl Screen {
                     *member_job = None;
                     match result {
                         // `updateOps`: the list reads again with the new operators.
-                        // No `stateChanged`: op/deop and uninvite never call it in
-                        // vanilla (only a slot switch does, at `switchToFullSlot`).
                         Ok(()) => {
                             refetch_detail = true;
+                            // Only the worlds tab's slot switch is a
+                            // `stateChanged` (`RealmsWorldsTab.
+                            // switchToFullSlot`); the players tab's
+                            // op/uninvite never call it. (The switch also
+                            // marks it at click time, in `Popup::SwitchSlot`.)
+                            if *tab == ConfigureTab::Worlds {
+                                state_changed = true;
+                            }
                         }
                         Err(e) => *error = Some(e.text()),
                     }
@@ -2673,7 +2680,16 @@ impl Screen {
                     *select = None;
                     match result {
                         // `SwitchMinigameTask`: the configuration screen again.
-                        Ok(()) => back_to_worlds = Some(server.clone()),
+                        // `templateSelectionCallback` already called
+                        // `stateChanged()` for the switch.
+                        Ok(()) => {
+                            back_to_worlds = Some(server.clone());
+                            // Only on the minigame list (`group: None`); a
+                            // reset-template completion is no `stateChanged`.
+                            if group.is_none() {
+                                state_changed = true;
+                            }
+                        }
                         Err(e) => task_error = Some(e.text()),
                     }
                 }
