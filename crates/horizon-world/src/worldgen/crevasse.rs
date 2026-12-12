@@ -205,6 +205,7 @@ impl CrevasseFeature {
         world: &mut W,
         center: [i32; 3],
         search_range: i32,
+        budget: &mut usize,
     ) -> TreeResult<Option<Surface>, W::Error> {
         let mut y = center[1].wrapping_add(search_range / 2);
         let mut above_empty = self.is_air(read(world, [center[0], y.wrapping_add(1), center[2]])?);
@@ -213,6 +214,7 @@ impl CrevasseFeature {
             .map_err(FeatureExecutionError::Query)?
             .max(y.wrapping_sub(search_range));
         while y >= min_y {
+            spend(budget)?;
             let position = [center[0], y, center[2]];
             let state = read(world, position)?;
             if self.carvable_blocks.test(world, position).map_err(query)? && above_empty {
@@ -295,6 +297,7 @@ impl CrevasseFeature {
         branch_length: i32,
         carve_depth: i32,
         mut yaw: f32,
+        budget: &mut usize,
     ) -> TreeResult<(), W::Error> {
         let mut cursor_x = f64::from(origin[0]);
         let mut cursor_z = f64::from(origin[2]);
@@ -315,6 +318,7 @@ impl CrevasseFeature {
                 world,
                 [block_x, previous_surface_y, block_z],
                 self.cursor_surface_search_range,
+                budget,
             )?
             else {
                 continue;
@@ -342,6 +346,7 @@ impl CrevasseFeature {
                         world,
                         [x, surface.pos[1], z],
                         self.column_surface_search_range,
+                        budget,
                     )?
                     else {
                         continue;
@@ -351,6 +356,7 @@ impl CrevasseFeature {
                     while depth < max_depth
                         && self.carvable_blocks.test(world, test_pos).map_err(query)?
                     {
+                        spend(budget)?;
                         depth += 1;
                         test_pos[1] = test_pos[1].wrapping_sub(1);
                     }
@@ -475,6 +481,7 @@ impl CrevasseFeature {
         let yaw = random.next_float() * (std::f64::consts::PI * 2.0) as f32;
         let fill_depth = self.fill_depth.sample(random)?;
         let mut columns = Columns::new();
+        let mut budget = WORK_LIMIT;
         for direction in 0..2 {
             self.append_branch_columns(
                 &mut columns,
@@ -484,6 +491,7 @@ impl CrevasseFeature {
                 branch_length,
                 carve_depth,
                 yaw + direction as f32 * std::f64::consts::PI as f32,
+                &mut budget,
             )?;
         }
         self.remove_disconnected_columns(&mut columns, origin);
@@ -495,5 +503,114 @@ impl CrevasseFeature {
             self.carve_column(world, random, &columns, column, fill_level)?;
         }
         Ok(true)
+    }
+}
+
+/// Surface and depth search steps one crevasse may take. Vanilla's ice crevasse (search ranges 8, length 16,
+/// width 4, depth up to 10) takes a few thousand; a data pack's search range up to `i32::MAX` would take
+/// billions, so placement stops with a work-limit error instead. Searches that finish within it keep their
+/// results and random draws.
+const WORK_LIMIT: usize = 1 << 20;
+
+fn spend<E>(budget: &mut usize) -> TreeResult<(), E> {
+    *budget = budget
+        .checked_sub(1)
+        .ok_or(FeatureExecutionError::WorkLimit)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        heightmap::HeightmapType,
+        worldgen::{anchor::WorldGenerationContext, state_provider::StateProviderBindings},
+    };
+    use horizon_core::{nbt::Tag, random::LegacyRandom};
+
+    /// Air everywhere above y -64: with nothing carvable every surface search runs its whole range.
+    struct OpenAir;
+    impl PlacementContext for OpenAir {
+        fn generation(&self) -> WorldGenerationContext {
+            WorldGenerationContext::new(-64, 384, 8)
+        }
+        fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(-64)
+        }
+        fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
+            panic!("a crevasse reads no heightmap")
+        }
+    }
+    impl FeatureWorld for OpenAir {
+        type Error = std::convert::Infallible;
+        fn block(&mut self, _: [i32; 3]) -> Result<BlockStateId, Self::Error> {
+            Ok(BlockStateId(0))
+        }
+        fn set_block(&mut self, _: [i32; 3], _: BlockStateId, _: i32) -> Result<bool, Self::Error> {
+            panic!("nothing is carvable")
+        }
+    }
+
+    fn registry() -> BlockRegistry {
+        let names = ["minecraft:air", "minecraft:stone"];
+        BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(
+                    names
+                        .iter()
+                        .map(|name| Tag::compound([("id", Tag::String((*name).into()))]))
+                        .collect(),
+                ),
+            ),
+            (
+                "defaults",
+                Tag::Compound(
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(id, name)| ((*name).into(), Tag::Int(id as i32)))
+                        .collect(),
+                ),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    /// A data pack's crevasse may search 100,000,000 blocks for each surface (50 million steps down from y 64,
+    /// 16 times over); placement stops at the shared work limit instead. Vanilla's range of 8 finishes as before.
+    #[test]
+    fn a_crevasse_with_a_huge_surface_search_stops_at_the_work_limit() {
+        let registry = registry();
+        let providers =
+            StateProviderBindings::new(&registry, BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let stone =
+            BlockStateProvider::from_json(r#"{"id":"minecraft:stone"}"#, &providers).unwrap();
+        let crevasse = |range: i32| CrevasseFeature {
+            max_width: 4,
+            max_length: 16,
+            min_footprint: 1,
+            cursor_surface_search_range: range,
+            column_surface_search_range: 8,
+            twistiness: 0.0,
+            tapering: 0.0,
+            turn_factor: 0.0,
+            carve_depth: IntProvider::Constant(1),
+            fill_depth: IntProvider::Constant(1),
+            surface_block: stone.clone(),
+            fill_block: stone.clone(),
+            carvable_blocks: BlockPredicate::Not(Box::new(BlockPredicate::True)),
+            acceptable_barrier: BlockPredicate::True,
+            air: [BlockStateId(0); 3],
+            defaults: block_defaults(&registry),
+        };
+        let place =
+            |range: i32| crevasse(range).place(&mut OpenAir, &mut LegacyRandom::new(5), [0, 64, 0]);
+        assert!(matches!(place(8), Ok(false)));
+        assert!(matches!(
+            place(100_000_000),
+            Err(FeatureExecutionError::WorkLimit)
+        ));
     }
 }
