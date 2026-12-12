@@ -2,7 +2,7 @@
 //! (sections with their paletted containers, block entities and the sky and
 //! block DataLayers) and the section block-change batches.
 use crate::{
-    chunk::{BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, LevelShape, Light, Section},
+    chunk::{Chunk, ColumnLayout, LevelShape, Light, Section},
     containers::{BlockEntity, ModBlockEntity},
     fast_hash::{FxHashMap, FxHashSet},
     mobs::spawner::{SpawnDataExt, SpawnerExt},
@@ -2620,7 +2620,7 @@ fn write_light(lights: &[(usize, SectionLight)], sky: bool, w: &mut Writer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::{MIN_Y, SECTIONS};
+    use crate::chunk::{BLOCK_BIOME_STRATEGY, MIN_Y, SECTIONS};
     use horizon_core::nbt::JavaString;
     use horizon_protocol::packets::play;
 
@@ -3098,8 +3098,10 @@ mod tests {
             &names,
             &[names[1].clone(), names[0].clone()],
         );
-        let mut section = Section::default();
-        section.biomes = horizon_core::paletted::PalettedContainer::new(BLOCK_BIOME_STRATEGY, 0);
+        let mut section = Section {
+            biomes: horizon_core::paletted::PalettedContainer::new(BLOCK_BIOME_STRATEGY, 0),
+            ..Section::default()
+        };
         assert_eq!(
             encoder.coder.biomes(&section),
             Paletted {

@@ -5575,10 +5575,8 @@ fn npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather() 
             spawn: play::SpawnInfo {
                 dimension_type: 1,
                 dimension: "minecraft:the_nether".into(),
-                seed: 123,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
