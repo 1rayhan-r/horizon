@@ -1293,9 +1293,9 @@ impl Game<'_> {
     }
     /// `BoatItem.use` after its raycast: PASS when the player's eye is
     /// inside a pickable entity's box grown by its pick radius (0 for most
-    /// entities, 1 for an `AbstractHurtingProjectile`), so no boat is placed
-    /// or used up. The acting player themself is never a candidate (vanilla
-    /// queries the entities other than the player).
+    /// entities, 1 for a pickable projectile), so no boat is placed or used
+    /// up. The acting player themself is never a candidate (vanilla queries
+    /// the entities other than the player).
     fn eye_inside_pickable(&self) -> bool {
         let Some([x, y, z]) = self.eye_position() else {
             return false;
@@ -1319,6 +1319,32 @@ impl Game<'_> {
         if self.special_targets().iter().any(|(_, b)| b.contains(eye)) {
             return true;
         }
+        // Paintings and cushions are `BlockAttachedEntity`s (pickable), their
+        // boxes as ([f64; 3], [f64; 3]) pairs.
+        let tuple_box = |(lo, hi): ([f64; 3], [f64; 3])| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+            .contains(eye)
+        };
+        if self.paintings.iter().any(|p| tuple_box(p.bounds()))
+            || self.cushions.iter().any(|c| tuple_box(c.bounds()))
+        {
+            return true;
+        }
+        // `FallingBlockEntity.isPickable` and `Interaction.isPickable`.
+        if self.falling.iter().any(|f| f.bounds().contains(eye)) {
+            return true;
+        }
+        if self
+            .others
+            .iter()
+            .filter_map(|o| o.interaction.as_ref().map(|s| s.bounds(o.position)))
+            .any(|b| b.contains(eye))
+        {
+            return true;
+        }
         if let Some(host) = self.lan.as_ref()
             && host
                 .hub
@@ -1328,23 +1354,23 @@ impl Game<'_> {
                     Some(g.conn) != self.lan_acting
                         && host.hub.here(g)
                         && g.loaded
-                        && !g.dead
                         && !g.spectator()
                 })
                 .any(|g| g.bounds().contains(eye))
         {
             return true;
         }
+        // Pickable projectiles only: the `#minecraft:redirectable_projectile`
+        // kinds and the shulker bullet (unconditionally pickable), each with
+        // a pick radius of 1. Small fireballs, dragon fireballs and wither
+        // skulls are not pickable in vanilla and are excluded.
         self.creatures
             .projectiles
             .iter()
             .filter(|p| {
                 matches!(
                     p.kind,
-                    ProjectileKind::SmallFireball
-                        | ProjectileKind::LargeFireball { .. }
-                        | ProjectileKind::DragonFireball
-                        | ProjectileKind::WitherSkull { .. }
+                    ProjectileKind::LargeFireball { .. }
                         | ProjectileKind::WindCharge
                         | ProjectileKind::BreezeWindCharge
                         | ProjectileKind::ShulkerBullet { .. }
@@ -1973,6 +1999,63 @@ mod tests {
             );
             assert!(!game.place_boat(&stack), "nothing placed or consumed");
             assert!(game.boats.is_empty());
+            // Pickable projectiles only: a wind charge at the eye PASSes, a
+            // wither skull (not pickable in vanilla) there does not, and a
+            // shulker bullet PASSes from its 1-block pick shell around its box.
+            use horizon_client::projectiles::{Projectile, ProjectileKind};
+            game.mobs.retain(|m| m.id != 72);
+            assert!(game.boat_to_place(&stack).is_some(), "the pig is gone");
+            let at_eye = Vec3::new(8.5, 65.62, 8.5);
+            game.creatures.projectiles.push(Projectile::new(
+                ProjectileKind::WindCharge,
+                at_eye,
+                None,
+            ));
+            assert!(game.eye_inside_pickable(), "inside the wind charge's shell");
+            assert!(game.boat_to_place(&stack).is_none());
+            game.creatures.projectiles.clear();
+            game.creatures.projectiles.push(Projectile::new(
+                ProjectileKind::WitherSkull { dangerous: false },
+                at_eye,
+                None,
+            ));
+            assert!(
+                !game.eye_inside_pickable(),
+                "a wither skull is not pickable"
+            );
+            assert!(game.boat_to_place(&stack).is_some());
+            game.creatures.projectiles.clear();
+            game.creatures.projectiles.push(Projectile::new(
+                ProjectileKind::ShulkerBullet {
+                    target: None,
+                    dir: None,
+                    steps: 0,
+                    delta: [0.0; 3],
+                    seed: 0,
+                },
+                Vec3::new(8.5, 64.9, 8.5),
+                None,
+            ));
+            assert!(
+                game.eye_inside_pickable(),
+                "the eye is in the shulker bullet's pick shell, outside its box"
+            );
+            assert!(game.boat_to_place(&stack).is_none());
+            game.creatures.projectiles.clear();
+            // A cushion (`BlockAttachedEntity`) at the eye PASSes too.
+            game.cushions.push(horizon_client::entities::Cushion {
+                attachment_lifetime: Default::default(),
+                join: Default::default(),
+                id: 90,
+                position: Vec3::new(8.5, 65.5, 8.5),
+                pos: [8, 65, 8],
+                yaw: 0.0,
+                color: 0,
+                check_interval: 0,
+                custom_name: None,
+            });
+            assert!(game.eye_inside_pickable(), "inside the cushion");
+            assert!(game.boat_to_place(&stack).is_none());
         });
     }
 
