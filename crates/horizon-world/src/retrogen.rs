@@ -9,6 +9,8 @@ use {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BelowZeroRetrogen {
     target: ChunkStatus,
+    rerun: Vec<ChunkStatus>,
+    below_zero: bool,
     missing_bedrock: Vec<u64>,
 }
 impl BelowZeroRetrogen {
@@ -21,6 +23,8 @@ impl BelowZeroRetrogen {
         }
         Ok(Self {
             target,
+            rerun: ChunkStatus::ALL[1..=target.index()].to_vec(),
+            below_zero: true,
             missing_bedrock,
         })
     }
@@ -49,10 +53,29 @@ impl BelowZeroRetrogen {
             .get("missing_bedrock")
             .and_then(long_stream)
             .unwrap_or_default();
-        Self::new(target, words)
+        let Some(Tag::List(stages)) = tag.get("statuses_to_rerun") else {
+            return Err(invalid("missing retrogen statuses_to_rerun"));
+        };
+        let mut data = Self::new(target, words)?;
+        data.rerun = stages
+            .iter()
+            .map(ChunkStatus::from_nbt)
+            .collect::<io::Result<_>>()?;
+        data.below_zero =
+            matches!(tag.get("has_below_zero_retrogen"), Some(Tag::Byte(v)) if *v != 0);
+        Ok(data)
     }
     pub fn to_nbt(&self) -> Tag {
-        let mut fields = vec![("target_status", self.target.to_nbt())];
+        let mut fields = vec![
+            ("target_status", self.target.to_nbt()),
+            (
+                "statuses_to_rerun",
+                Tag::List(self.rerun.iter().map(|s| s.to_nbt()).collect()),
+            ),
+        ];
+        if self.below_zero {
+            fields.push(("has_below_zero_retrogen", Tag::Byte(1)));
+        }
         if self.has_bedrock_holes() {
             fields.push((
                 "missing_bedrock",

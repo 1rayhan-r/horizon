@@ -39,6 +39,8 @@ fn candidates_precede_old_columns_and_errors_short_circuit() {
         "minecraft:lush_caves",
         "minecraft:dripstone_caves",
         "minecraft:deep_dark",
+        "minecraft:sulfur_caves",
+        "minecraft:ice_caves",
     ] {
         let mut resolver = RetrogenBiomeResolver::new(true, |_| Ok::<_, ()>(name));
         assert_eq!(
@@ -114,4 +116,23 @@ fn upgrade_fill_preserves_columns_and_section_atomicity() {
     for section in 4..8 {
         assert_eq!(chunk.section(section), original.section(section));
     }
+}
+
+#[test]
+fn retrogen_round_trips_the_requested_generation_stages_and_bedrock_mask() {
+    use horizon_core::nbt::Tag;
+    use horizon_world::retrogen::BelowZeroRetrogen;
+    let tag = Tag::compound([
+        ("target_status", Tag::String("minecraft:full".into())),
+        (
+            "statuses_to_rerun",
+            Tag::List(vec![
+                Tag::String("minecraft:biomes".into()),
+                Tag::String("minecraft:light".into()),
+            ]),
+        ),
+        ("has_below_zero_retrogen", Tag::Byte(1)),
+        ("missing_bedrock", Tag::LongArray(vec![42])),
+    ]);
+    assert_eq!(BelowZeroRetrogen::from_nbt(&tag).unwrap().to_nbt(), tag);
 }
