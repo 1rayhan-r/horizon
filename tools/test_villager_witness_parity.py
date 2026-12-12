@@ -60,7 +60,7 @@ def main(argv=None):
     executed = {}
     for package, group, count in [
         ('horizon-client-lib', 'mobs::villager_brain::reputation_witness_tests', 1),
-        ('horizon-client', 'game::villagers::witness_tests', 1),
+        ('horizon-client', 'game::villagers::witness_tests', 2),
     ]:
         if package not in artifacts:
             source = (lab.ROOT / 'crates/horizon-client/src' / ('client_lib.rs' if package == 'horizon-client-lib' else 'lib.rs')).resolve()

@@ -211,7 +211,11 @@ impl Game<'_> {
         }
     }
     /// `Villager.getTradingPlayer`'s UUID: the host while its merchant
-    /// screen is open on `id`, else the guest trading with it.
+    /// screen is open on `id`, else the guest trading with it. Vanilla
+    /// holds one trading player per merchant; Horizon can hold the host
+    /// screen and a guest screen on the same mob at once, and then the
+    /// host wins here, so a guest killer's refresh waits for the next
+    /// refresh of that screen.
     fn villager_trading_player_uuid(&self, id: u32) -> Option<[i32; 4]> {
         if self
             .station
