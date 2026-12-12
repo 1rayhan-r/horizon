@@ -24,6 +24,10 @@ Entities: a player-sized box in the way that takes the arrow's damage (the
 arrow is spent with its hit sound) or refuses it (a raised shield: the arrow
 turns back, and drops its pickup when left almost still), struck squarely or
 grazed within ProjectileUtil's margin, crits drawing from the arrow's random.
+Owner tree: a shooter riding a vehicle with fellow and nested passengers —
+the arrow passes the whole same-root tree unhit until its swept box clears
+it, hits unrelated and other-tree entities on the way, and hits the tree
+again after leaving and turning back (`leftOwner` is recorded per tick).
 No rain.
 """
 import json
@@ -211,6 +215,43 @@ def corpus():
                 # tenth of its speed, is left almost still and stops.
                 ops = [op('pickup', pickup), target(25.5, 25.5, takes)] + ticks(6)
                 yield arrow((25.199, 4.5, 25.5), (speed, 0, 0), ops)
+    # The owner's root-vehicle tree (Projectile.canHitEntity / checkLeftOwner):
+    # a shooter riding a vehicle with a fellow passenger (and one riding the
+    # fellow) — the arrow refuses the whole same-root tree until its swept,
+    # inflated box clears every tree box, hits an unrelated entity on the way
+    # whichever side it comes from, and can hit the tree again once it has
+    # left and turned back. Members are (id, feet position, mount id); all
+    # take the damage, at chest height on the way past.
+    def tree(members, owner):
+        return op('tree', owner=owner, members=[
+            dict(id=i, position=vec(p), takes=True, mount=m) for i, p, m in members])
+    def lane(x, mount): return (x, 4, 25.5), mount
+    # Straight through: fellow and nested passenger ahead are passed without a
+    # hit (the owner's own box is clear long before the sweep clears theirs).
+    yield arrow((20.5, 5, 25.5), (1.5, .25, 0),
+                [tree([(30, *lane(28.5, None)), (31, *lane(24.5, 30)), (32, *lane(26.5, 30)), (34, *lane(30.5, 32))], 31)] + ticks(14))
+    # A bystander of another root between owner and fellow is hit on the way,
+    # while the sweep still touches the fellow and the vehicle ahead.
+    yield arrow((20.5, 5, 25.5), (1.5, .25, 0),
+                [tree([(30, *lane(29.5, None)), (31, *lane(24.5, 30)), (33, *lane(26.5, None)), (32, *lane(28.5, 30))], 31)] + ticks(10))
+    # The same lane, but the bystander refuses the damage and turns the arrow back.
+    yield arrow((20.5, 5, 25.5), (1.5, .25, 0),
+                [op('tree', owner=31, members=[
+                    dict(id=i, position=vec(p), takes=i != 33, mount=m)
+                    for i, p, m in [(30, *lane(29.5, None)), (31, *lane(24.5, 30)), (33, *lane(26.5, None)), (32, *lane(28.5, 30))]])] + ticks(10))
+    # Past the whole tree it has left: turned back, it now hits the tree
+    # (the nested passenger first, from behind).
+    yield arrow((20.5, 5, 25.5), (1.5, .25, 0),
+                [tree([(30, *lane(27.5, None)), (31, *lane(24.5, 30)), (32, *lane(26.5, 30)), (34, *lane(29.5, 32))], 31)]
+                + ticks(9) + [op('velocity', value=vec((-1.5, .2, 0)))] + ticks(7))
+    # From the other side: through the tree without a hit, back into the owner.
+    yield arrow((34.5, 5, 25.5), (-1.5, .25, 0),
+                [tree([(30, *lane(27.5, None)), (31, *lane(24.5, 30)), (32, *lane(26.5, 30)), (34, *lane(29.5, 32))], 31)]
+                + ticks(9) + [op('velocity', value=vec((1.5, .2, 0)))] + ticks(6))
+    # A member of a different vehicle tree ahead is hit while the owner's own
+    # tree (the fellow just passed) still holds the sweep.
+    yield arrow((20.5, 5, 25.5), (1.5, .25, 0),
+                [tree([(30, *lane(24.5, None)), (31, *lane(24.5, 30)), (32, *lane(26.5, 30)), (36, *lane(29.5, None)), (35, *lane(28.5, 36))], 31)] + ticks(9))
     # Despawning 1200 ticks after sticking in the floor.
     for _ in range(2):
         yield arrow((rng.uniform(18, 30), 6, rng.uniform(4, 30)), (0, -1, 0), ticks(1215))
