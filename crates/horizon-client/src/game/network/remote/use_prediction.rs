@@ -225,34 +225,37 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let preview = self.with_level(|b, level, _| {
+        let registry = self.pack.assets.registry;
+        self.with_level(|b, level, _| {
             let mut level = DryLevel::new(level);
-            match b.place_block(
-                &mut level,
-                &mut horizon_world::level::Ticks::default(),
-                &ctx,
-            ) {
-                horizon_world::level::PlaceOutcome::Placed { pos, state } => Some((
-                    pos,
-                    state,
-                    level.changed.into_iter().collect::<DryChanges>(),
-                )),
+            let mut ticks = horizon_world::level::Ticks::default();
+            match b.place_block(&mut level, &mut ticks, &ctx) {
+                horizon_world::level::PlaceOutcome::Placed { pos, state } => {
+                    // `BlockItem.updateBlockStateFromTag` runs inside
+                    // `placeBlock` on this client too (`MultiPlayerGameMode.
+                    // startPrediction` runs the placement locally): a picked
+                    // hive's honey level previews here, not only once the
+                    // server's block update lands. Applied through the dry
+                    // level with `UPDATE_CLIENTS`, as the host applies it, so
+                    // the shape updates the write causes (the upper door
+                    // half's correction) are previewed too; the changes stay
+                    // dry until the server acknowledges the use.
+                    let placed = super::super::block_items::item_block_state_in(
+                        registry, state, stack,
+                    );
+                    if placed != state {
+                        b.set_block(
+                            &mut level,
+                            &mut ticks,
+                            pos,
+                            placed,
+                            horizon_world::level::flags::UPDATE_CLIENTS,
+                        );
+                    }
+                    Some((pos, level.changed.into_iter().collect::<DryChanges>()))
+                }
                 horizon_world::level::PlaceOutcome::Failed => None,
             }
-        });
-        preview.map(|(pos, state, mut changes)| {
-            // `BlockItem.updateBlockStateFromTag` runs inside `placeBlock` on
-            // this client too (`MultiPlayerGameMode.startPrediction` runs the
-            // placement locally): a picked hive's honey level previews here,
-            // not only once the server's block update lands.
-            let placed = self.item_block_state(state, stack);
-            if placed != state {
-                match changes.iter_mut().find(|(p, _)| *p == pos) {
-                    Some((_, current)) => *current = placed,
-                    None => changes.push((pos, placed)),
-                }
-            }
-            (pos, changes)
         })
     }
 
