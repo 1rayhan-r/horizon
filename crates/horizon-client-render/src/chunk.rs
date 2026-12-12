@@ -1386,10 +1386,14 @@ pub(crate) fn biome_in_sections(
     y: i32,
     z: i32,
 ) -> u16 {
-    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
-    sections[(qy >> 2) as usize]
-        .biomes
-        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+    let y = (y - min_y).clamp(0, sections.len() as i32 * 16 - 1);
+    let biomes = &sections[(y >> 4) as usize].biomes;
+    let index = if biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+        (y & 15) << 8 | (z & 15) << 4 | (x & 15)
+    } else {
+        ((y & 15) >> 2) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2
+    };
+    biomes.get(index as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a

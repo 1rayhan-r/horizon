@@ -168,7 +168,15 @@ impl PreLightChunkStage {
         Self::Features,
     ];
     pub fn status(self) -> crate::chunk_status::ChunkStatus {
-        crate::chunk_status::ChunkStatus::ALL[self as usize]
+        use crate::chunk_status::ChunkStatus;
+        match self {
+            Self::Empty => ChunkStatus::Empty,
+            Self::StructureStarts => ChunkStatus::StructureStarts,
+            Self::StructureReferences => ChunkStatus::StructureReferences,
+            Self::Biomes => ChunkStatus::Biomes,
+            Self::Terrain => ChunkStatus::Terrain,
+            Self::Features => ChunkStatus::Features,
+        }
     }
     pub fn name(self) -> &'static str {
         self.status().name().strip_prefix("minecraft:").unwrap()

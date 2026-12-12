@@ -2716,11 +2716,9 @@ mod tests {
         let mut w = Writer::new();
         w.varint(0);
         w.string("minecraft:overworld");
-        w.i64(42);
-        // 26.3: the game type a VarInt, the previous one as id + 1 (0 for none).
+        // 26.4: the game type a VarInt, the previous one as id + 1 (0 for none).
         w.varint(1);
         w.varint(0);
-        w.bool(false);
         w.bool(true);
         w.bool(false);
         w.varint(0);
@@ -2735,7 +2733,7 @@ mod tests {
         let mut e = Writer::new();
         e.varint(0);
         e.string("minecraft:overworld");
-        e.i64(42);
+        e.i64(0);
         e.u8(1);
         e.u8(0xff);
         e.bool(false);

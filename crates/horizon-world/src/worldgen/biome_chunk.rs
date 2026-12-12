@@ -293,16 +293,12 @@ pub fn bake_block_biomes<T: Clone>(
 }
 
 fn prepare_fiddle_seed(seed: i64, [x, y, z]: [i32; 3]) -> i64 {
-    let mut mixed = seed
-        .wrapping_mul(seed.wrapping_mul(FIDDLE_A).wrapping_add(FIDDLE_B))
-        .wrapping_add(i64::from(x));
-    mixed = mixed
-        .wrapping_mul(mixed.wrapping_mul(FIDDLE_A).wrapping_add(FIDDLE_B))
-        .wrapping_add(i64::from(y));
-    mixed = mixed
-        .wrapping_mul(mixed.wrapping_mul(FIDDLE_A).wrapping_add(FIDDLE_B))
-        .wrapping_add(i64::from(z));
-    mixed
+    // BiomeManager.prepareFiddleSeed mixes the three coordinates twice.
+    [x, y, z, x, y, z]
+        .into_iter()
+        .fold(seed, |mixed, coordinate| {
+            next_fiddle_seed(i64::from(coordinate), mixed)
+        })
 }
 
 fn next_fiddle_seed(seed: i64, mixed: i64) -> i64 {
