@@ -3,7 +3,7 @@ use crate::{
     parse_nbt, read_nbt_record, tables,
 };
 use horizon_client_lib::{
-    chunk::{BIOME_STRATEGY, Chunk, Light, Section, block_strategy},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, Light, Section, block_strategy},
     save::{self, BackendChunk, BackendContext, BlockEntityCache},
 };
 use horizon_core::{
@@ -16,6 +16,9 @@ use horizon_world::{WORLD_DATA_VERSION, chunk::legacy_entities, worldgen::blendi
 use std::{io, sync::Arc};
 
 const VERSION: u8 = 1;
+// The high bit of a biome palette's width distinguishes 4096 block samples
+// from the original 64 quart samples, including uniform (zero-bit) sections.
+const BLOCK_BIOMES: u8 = 0x80;
 const FLAG_LIT: u8 = 1;
 const FLAG_DELTA: u8 = 2;
 const TAIL_FIELD: usize = 22;
@@ -312,7 +315,8 @@ fn put_container(
     strategy: Strategy,
     ids: usize,
 ) -> io::Result<()> {
-    if container.strategy() != strategy {
+    let block_biomes = strategy == BIOME_STRATEGY && container.strategy() == BLOCK_BIOME_STRATEGY;
+    if !block_biomes && container.strategy() != strategy {
         return Err(invalid("unexpected section palette strategy"));
     }
     let rebuilt;
@@ -321,8 +325,8 @@ fn put_container(
             .palette()
             .is_some_and(|palette| palette.iter().any(|&id| id as usize >= ids))
     {
-        let values: [_; BIOME_STRATEGY.entries()] =
-            std::array::from_fn(|index| container.get(index));
+        let strategy = container.strategy();
+        let values: Vec<_> = (0..strategy.entries()).map(|i| container.get(i)).collect();
         rebuilt = PalettedContainer::from_values(strategy, &values);
         &rebuilt
     } else {
@@ -330,7 +334,11 @@ fn put_container(
     };
     check_ids(container, ids)?;
     let (bits, palette, words) = container.to_wire();
-    out.push(bits);
+    out.push(if block_biomes {
+        bits | BLOCK_BIOMES
+    } else {
+        bits
+    });
     put_varint(out, palette.len() as u32);
     for id in palette {
         put_varint(out, id);
@@ -438,6 +446,11 @@ impl<'a> Reader<'a> {
 
     fn container(&mut self, strategy: Strategy, ids: usize) -> io::Result<PalettedContainer> {
         let bits = self.byte()?;
+        let (strategy, bits) = if strategy == BIOME_STRATEGY && bits & BLOCK_BIOMES != 0 {
+            (BLOCK_BIOME_STRATEGY, bits & !BLOCK_BIOMES)
+        } else {
+            (strategy, bits)
+        };
         let count = self.varint()? as usize;
         if count > strategy.entries()
             || count > self.0.len()

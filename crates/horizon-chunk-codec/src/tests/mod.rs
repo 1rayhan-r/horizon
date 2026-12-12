@@ -4,7 +4,9 @@ use horizon_client_lib::{
     assets::{Assets, Properties},
     biome::Biomes,
     block_entities::BlockEntities,
-    chunk::{BIOME_STRATEGY, Chunk, ChunkExtras, LevelShape, Light, SavedProto},
+    chunk::{
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ChunkExtras, LevelShape, Light, SavedProto,
+    },
     containers::BlockEntity,
     items::ItemStack,
     save::{self, BackendChunk, BackendContext, SaveTables},
@@ -156,9 +158,10 @@ fn native_round_trip_keeps_vanilla_export() {
             let section = Arc::make_mut(&mut chunk.sections[4]);
             section.blocks =
                 horizon_core::paletted::PalettedContainer::new(section.blocks.strategy(), 1);
-            section
-                .biomes
-                .set(63, u32::from(context().biomes.id("minecraft:plains")));
+            let plains = u32::from(context().biomes.id("minecraft:plains"));
+            let desert = u32::from(context().biomes.id("minecraft:desert"));
+            section.biomes = PalettedContainer::new(BLOCK_BIOME_STRATEGY, plains);
+            section.biomes.set(4095, desert);
             Arc::make_mut(&mut chunk.sections[0]).light = Light::Uniform(0x4a);
             Arc::make_mut(&mut chunk.sections[1]).light = Light::Sky(Box::new([0x39; 2048]), 6);
             Arc::make_mut(&mut chunk.sections[2]).light = Light::Block(Box::new([0xb4; 2048]), 8);
@@ -172,6 +175,8 @@ fn native_round_trip_keeps_vanilla_export() {
                 assert!(rest.tag.get(field).is_none(), "unexpected {field}");
             }
             let decoded = full(&reader, &encoded);
+            assert_eq!(decoded.sections[4].biomes.get(4094), plains);
+            assert_eq!(decoded.sections[4].biomes.get(4095), desert);
             assert_eq!(decoded.light_loaded, lit);
             if lit {
                 for (before, after) in chunk.sections.iter().zip(&decoded.sections) {
