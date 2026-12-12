@@ -1874,10 +1874,10 @@ impl Game<'_> {
                 // links (a boat a mob rides, itself ridden) keeps its
                 // riders in the passenger graph instead, so the slots are
                 // followed for those.
-                None => match mount_of.get(&id) {
-                    Some(mount) => *mount,
-                    None => self.passenger_vehicle(id),
-                },
+                None => mount_of
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| self.passenger_vehicle(id)),
             },
         };
         // `Entity.getRootVehicle`: follow the stack up until it stops or
