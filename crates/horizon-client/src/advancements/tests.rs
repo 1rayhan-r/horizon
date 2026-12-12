@@ -1879,6 +1879,8 @@ mod movement_model_tests {
             kind: "minecraft:player".into(),
             input: InputView {
                 forward: true,
+                left: true,
+                jump: true,
                 sprint: true,
                 ..Default::default()
             },
@@ -1888,8 +1890,8 @@ mod movement_model_tests {
         for input in [
             json!({"forward": true}),
             json!({"backward": false}),
-            json!({"left": false, "right": false}),
-            json!({"jump": false}),
+            json!({"left": true, "right": false}),
+            json!({"jump": true}),
             json!({"sneak": false}),
             json!({"sprint": true}),
             json!({}),
@@ -1902,7 +1904,9 @@ mod movement_model_tests {
         for input in [
             json!({"forward": false}),
             json!({"backward": true}),
-            json!({"jump": true}),
+            json!({"left": false}),
+            json!({"right": true}),
+            json!({"jump": false}),
             json!({"sneak": true}),
             json!({"sprint": false}),
         ] {

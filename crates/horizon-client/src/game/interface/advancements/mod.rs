@@ -1034,7 +1034,8 @@ impl Game<'_> {
         });
         // `Entity.getKnownMovement`: a mount a player controls (saddled,
         // with its stick held where one steers) takes its controller's
-        // movement; an unridden one takes its own velocity.
+        // movement; one nobody controls — unridden, or ridden without
+        // control — takes its own velocity (`getDeltaMovement`).
         let movement = if m.extra.mount.is_none()
             && !m.removed
             && horizon_client::mobs::equine::controlled(m)
@@ -1043,16 +1044,7 @@ impl Game<'_> {
                 per_tick: [v.x, v.y, v.z],
                 fall_distance: m.fall_distance,
             })
-        } else if m.extra.mount.is_none()
-            && m.rider.is_none()
-            && self.riding != Some(m.id)
-            && self.lan.as_ref().is_none_or(|host| {
-                host.hub
-                    .guests
-                    .iter()
-                    .all(|guest| guest.vehicle != Some(m.id))
-            })
-        {
+        } else if m.extra.mount.is_none() && !m.removed {
             Some(adv::MovementView {
                 per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
                 fall_distance: m.fall_distance,

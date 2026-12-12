@@ -2288,6 +2288,7 @@ impl Screen {
             }
             SubScreen::Configure {
                 server,
+                tab,
                 subscription,
                 subscription_job,
                 detail,
@@ -2367,7 +2368,13 @@ impl Screen {
                         // `updateOps`: the list reads again with the new operators.
                         Ok(()) => {
                             refetch_detail = true;
-                            state_changed = true;
+                            // Only the worlds tab's slot switch is a
+                            // `stateChanged` (`RealmsWorldsTab.
+                            // switchToFullSlot`); the players tab's
+                            // op/uninvite never call it.
+                            if *tab == ConfigureTab::Worlds {
+                                state_changed = true;
+                            }
                         }
                         Err(e) => *error = Some(e.text()),
                     }
@@ -2655,7 +2662,12 @@ impl Screen {
                     *select = None;
                     match result {
                         // `SwitchMinigameTask`: the configuration screen again.
-                        Ok(()) => back_to_worlds = Some(server.clone()),
+                        // `templateSelectionCallback` already called
+                        // `stateChanged()` for the switch.
+                        Ok(()) => {
+                            back_to_worlds = Some(server.clone());
+                            state_changed = true;
+                        }
                         Err(e) => task_error = Some(e.text()),
                     }
                 }
