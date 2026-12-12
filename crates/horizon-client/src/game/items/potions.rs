@@ -1921,17 +1921,13 @@ impl Game<'_> {
             if !who.contains(&member) {
                 who.push(member);
             }
-            let chain_box = if let Some((_, b)) = players.iter().find(|(w, _)| *w == member) {
-                Some(*b)
-            } else if let Some(m) = self.mobs.iter().find(|m| m.id == v) {
-                Some(m.bounds())
-            } else if let Some(b) = self.boats.iter().find(|b| b.id == v) {
-                Some(b.bounds())
-            } else if let Some(c) = self.carts.iter().find(|c| c.id == v) {
-                Some(c.bounds())
-            } else {
-                None
-            };
+            let chain_box = players
+                .iter()
+                .find(|(w, _)| *w == member)
+                .map(|(_, b)| *b)
+                .or_else(|| self.mobs.iter().find(|m| m.id == v).map(|m| m.bounds()))
+                .or_else(|| self.boats.iter().find(|b| b.id == v).map(|b| b.bounds()))
+                .or_else(|| self.carts.iter().find(|c| c.id == v).map(|c| c.bounds()));
             if let Some(b) = chain_box
                 && !boxed.contains(&member)
             {
