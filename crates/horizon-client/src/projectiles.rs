@@ -1484,13 +1484,18 @@ impl Projectile {
             }
         }
         if !self.left_owner {
+            // `Projectile.isOutsideOwnerCollisionRange`: the box swept by
+            // the motion and grown by 1 clear of the owner's box.
+            let swept = self
+                .bounds()
+                .expand_towards(self.velocity)
+                .inflate(Vec3::new(1.0, 1.0, 1.0));
             let owner_box = w
                 .targets()
                 .iter()
                 .find(|(who, _)| Some(*who) == self.collision_owner())
                 .map(|(_, b)| *b);
-            self.left_owner =
-                owner_box.is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(from));
+            self.left_owner = owner_box.is_none_or(|b| !swept.intersects(b));
         }
         if impact && let Some((who, at, _)) = best {
             self.position = at;
@@ -1887,14 +1892,19 @@ impl Projectile {
             }
         }
         if !self.left_owner {
-            // Leave the owner once no target box (the owner's) contains us.
+            // `Projectile.isOutsideOwnerCollisionRange`: leave the owner
+            // once our box, swept by the motion and grown by 1, no longer
+            // touches the owner's box.
+            let swept = self
+                .bounds()
+                .expand_towards(self.velocity)
+                .inflate(Vec3::new(1.0, 1.0, 1.0));
             let owner_box = w
                 .targets()
                 .iter()
                 .find(|(who, _)| Some(*who) == self.collision_owner())
                 .map(|(_, b)| *b);
-            self.left_owner = owner_box
-                .is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(self.position));
+            self.left_owner = owner_box.is_none_or(|b| !swept.intersects(b));
         }
         // `AbstractHurtingProjectile.tick` turns the projectile
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit

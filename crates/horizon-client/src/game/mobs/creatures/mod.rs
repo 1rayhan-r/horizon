@@ -4732,9 +4732,19 @@ impl Game<'_> {
                     }
                     let use_guests = (mob_shot || pvp) && has_guests;
                     let (keep, hit) = match (p.arrow.is_some(), use_guests, winds.is_empty()) {
-                        (true, false, true) => horizon_client::arrows::tick(p, &scene, pw.targets),
+                        (true, false, true) => {
+                            let (who, _, boxes) = self.thrown_ridden(p.owner, pw.targets);
+                            horizon_client::arrows::tick_tree(p, &scene, pw.targets, &who, &boxes)
+                        }
                         (true, true, true) => {
-                            horizon_client::arrows::tick(p, &scene, pw_guests.targets)
+                            let (who, _, boxes) = self.thrown_ridden(p.owner, pw_guests.targets);
+                            horizon_client::arrows::tick_tree(
+                                p,
+                                &scene,
+                                pw_guests.targets,
+                                &who,
+                                &boxes,
+                            )
                         }
                         (true, with_guests, false) => {
                             let mut targets = if with_guests {
@@ -4743,7 +4753,8 @@ impl Game<'_> {
                                 pw.targets.to_vec()
                             };
                             targets.extend_from_slice(&winds);
-                            horizon_client::arrows::tick(p, &scene, &targets)
+                            let (who, _, boxes) = self.thrown_ridden(p.owner, &targets);
+                            horizon_client::arrows::tick_tree(p, &scene, &targets, &who, &boxes)
                         }
                         (false, with_guests, no_winds) if free_stands => {
                             let mut targets = if with_guests {

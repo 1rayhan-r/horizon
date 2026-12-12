@@ -101,7 +101,7 @@ fn thrown_margin(age: u32) -> f64 {
 /// boxes of the thrower's vehicle tree (`owner.getRootVehicle().getSelfAndPassengers()`,
 /// here `ridden`) is within a block of the potion's (0.25 wide) grown by its
 /// motion; true too when there is no thrower (`ridden` empty).
-fn thrown_left_owner(ridden: &[Aabb], position: Vec3, velocity: Vec3) -> bool {
+pub(super) fn thrown_left_owner(ridden: &[Aabb], position: Vec3, velocity: Vec3) -> bool {
     let h = 0.125;
     let reach = Aabb::new(
         Vec3::new(position.x - h, position.y, position.z - h),
@@ -1747,11 +1747,12 @@ impl Game<'_> {
         targets
     }
     /// The thrower's vehicle tree as `Projectile` sees it
-    /// (`owner.getRootVehicle().getSelfAndPassengers()`): the players in it (the
-    /// thrower and who shares their vehicle), the mob that is the vehicle, and
-    /// the boxes of all of them. Until the potion has left it, none can be hit
-    /// (`canHitEntity`: `isPassengerOfSameVehicle`) and any one near keeps it
-    /// from leaving (`isOutsideOwnerCollisionRange`).
+    /// (`owner.getRootVehicle().getSelfAndPassengers()`): the owner, everyone
+    /// sharing their root vehicle (`Entity.isPassengerOfSameVehicle`: the
+    /// fellow passengers, the vehicle itself, anyone riding any of them), and
+    /// the boxes of all of them, the vehicle chain's included. Until the
+    /// potion has left it, none can be hit (`canHitEntity`) and any one near
+    /// keeps it from leaving (`isOutsideOwnerCollisionRange`).
     pub(super) fn thrown_ridden(
         &self,
         owner: Option<Who>,
@@ -1762,29 +1763,72 @@ impl Game<'_> {
         };
         let vehicle_of = |who: Who| match who {
             Who::Player => self.riding,
-            Who::Mob(id) => self
+            Who::Mob(id) => match self
                 .lan
                 .as_ref()
                 .and_then(|h| h.hub.guests.find_entity(id as i32, |_| true))
-                .and_then(|g| g.vehicle),
+            {
+                Some(g) => g.vehicle,
+                None => self
+                    .mobs
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.extra.mount),
+            },
         };
+        // `Entity.getRootVehicle`: follow the stack up, bounded like a stack
+        // of riders (a broken loop stops at the bound).
+        let root_of = |who: Who| {
+            let mut root = who;
+            for _ in 0..16 {
+                match vehicle_of(root) {
+                    Some(v) => root = Who::Mob(v),
+                    None => break,
+                }
+            }
+            root
+        };
+        let owner_root = root_of(owner);
         let vehicle = vehicle_of(owner);
         let mut who = vec![owner];
         let mut boxes = Vec::new();
         for (w, b) in players {
-            if *w == owner || (vehicle.is_some() && vehicle_of(*w) == vehicle) {
-                if *w != owner {
+            if root_of(*w) == owner_root {
+                if !who.contains(w) {
                     who.push(*w);
                 }
                 boxes.push(*b);
             }
         }
-        if let Some(v) = vehicle {
-            if let Some(m) = self.mobs.iter().find(|m| m.id == v) {
-                boxes.push(m.bounds());
+        // The vehicles between the owner and the root (a boat or cart among
+        // them is no target, so its box comes from the entity lists), then
+        // any mob in the tree the targets did not carry (a mount the potion
+        // targets never list).
+        let mut on_chain = vehicle;
+        for _ in 0..16 {
+            let Some(v) = on_chain else { break };
+            let member = Who::Mob(v);
+            if !who.contains(&member) {
+                who.push(member);
             }
-            if let Some(b) = self.boats.iter().find(|b| b.id == v) {
+            if let Some((_, b)) = players.iter().find(|(w, _)| *w == member) {
+                if !boxes.contains(b) {
+                    boxes.push(*b);
+                }
+            } else if let Some(m) = self.mobs.iter().find(|m| m.id == v) {
+                boxes.push(m.bounds());
+            } else if let Some(b) = self.boats.iter().find(|b| b.id == v) {
                 boxes.push(b.bounds());
+            } else if let Some(c) = self.carts.iter().find(|c| c.id == v) {
+                boxes.push(c.bounds());
+            }
+            on_chain = vehicle_of(member);
+        }
+        for m in self.mobs.iter().filter(|m| m.alive()) {
+            let member = Who::Mob(m.id);
+            if !who.contains(&member) && root_of(member) == owner_root {
+                who.push(member);
+                boxes.push(m.bounds());
             }
         }
         (who, vehicle, boxes)
