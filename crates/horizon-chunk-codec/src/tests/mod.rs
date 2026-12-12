@@ -245,6 +245,8 @@ fn proto_nbt_round_trips() {
             decorated: true,
             block_entities: Vec::new(),
             entities: Vec::new(),
+            noise_biomes: None,
+            retrogen: None,
         },
         ctx.registry,
         ctx.biomes,
