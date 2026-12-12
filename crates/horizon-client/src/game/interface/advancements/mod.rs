@@ -884,15 +884,7 @@ impl Game<'_> {
             sneaking: p.pose == horizon_client::pose::Pose::Crouching,
             // Input: the held keys, as `ServerboundPlayerInputPacket` sends
             // them (`Input.shift` being the sneak key).
-            input: adv::InputView {
-                forward: self.keys.held(Action::Forward),
-                backward: self.keys.held(Action::Back),
-                left: self.keys.held(Action::Left),
-                right: self.keys.held(Action::Right),
-                jump: self.keys.held(Action::Jump),
-                shift: self.keys.held(Action::Sneak),
-                sprint: self.keys.held(Action::Sprint),
-            },
+            input: self.player_input(),
             sprinting: p.sprinting,
             swimming: p.pose == horizon_client::pose::Pose::Swimming,
             flying: p.flying,
@@ -919,12 +911,33 @@ impl Game<'_> {
             ..Default::default()
         }
     }
+    /// The acting player's held inputs: the window player's held keys, or
+    /// the acting guest's client-input flags while a guest acts (the keys
+    /// left behind then hold only the guest's sneak, `turns.rs`).
+    fn player_input(&self) -> adv::InputView {
+        if let Some(conn) = self.lan_acting
+            && let Some(host) = self.lan.as_ref()
+            && let Some(g) = host.hub.guests.iter().find(|g| g.conn == conn)
+        {
+            return adv::InputView::from_flags(g.input);
+        }
+        adv::InputView {
+            forward: self.keys.held(Action::Forward),
+            backward: self.keys.held(Action::Back),
+            left: self.keys.held(Action::Left),
+            right: self.keys.held(Action::Right),
+            jump: self.keys.held(Action::Jump),
+            shift: self.keys.held(Action::Sneak),
+            sprint: self.keys.held(Action::Sprint),
+        }
+    }
     /// The player as a passenger of the vehicle `id` (`Entity.getPassengers`).
     fn rider_entity(&self, id: u32) -> Option<EntityView> {
         let p = self.player.as_ref().filter(|_| self.riding == Some(id))?;
         Some(EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
+            input: self.player_input(),
             gamemode: Some(self.mode.name().to_owned()),
             ..Default::default()
         })
@@ -935,7 +948,22 @@ impl Game<'_> {
     /// that drives it (`vehicle_driver`: a boat's first player passenger).
     fn controlling_movement(&self, vehicle: u32) -> Option<Vec3> {
         if self.riding == Some(vehicle) {
+            // `AbstractBoat.getControllingPassenger`: only the first
+            // passenger drives a boat, and only when it is a player.
+            if self.boats.iter().any(|b| b.id == vehicle) && !self.controls_boat(vehicle) {
+                return None;
+            }
             return Some(self.known_player_movement());
+        }
+        // The same first-passenger rule for a guest driver: a mob seated
+        // first leaves the vehicle driverless (`seated_passengers` is in
+        // boarding order).
+        if self
+            .seated_passengers(vehicle)
+            .first()
+            .is_some_and(|&(_, _, player)| !player)
+        {
+            return None;
         }
         let host = self.lan.as_ref()?;
         let driver = crate::game::lan_vehicles::vehicle_driver(&host.hub.guests, vehicle)?;
@@ -1034,29 +1062,27 @@ impl Game<'_> {
         });
         // `Entity.getKnownMovement`: a mount a player controls (saddled,
         // with its stick held where one steers) takes its controller's
-        // movement; an unridden one takes its own velocity.
+        // movement; one nobody controls — unridden, or ridden without its
+        // stick/saddle — falls back to its own velocity, as does a mount
+        // whose controller's movement this client cannot source. A mob
+        // that is itself a passenger keeps no movement view here.
+        let own_movement = || adv::MovementView {
+            per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
+            fall_distance: m.fall_distance,
+        };
         let movement = if m.extra.mount.is_none()
             && !m.removed
             && horizon_client::mobs::equine::controlled(m)
         {
-            self.controlling_movement(m.id).map(|v| adv::MovementView {
-                per_tick: [v.x, v.y, v.z],
-                fall_distance: m.fall_distance,
-            })
-        } else if m.extra.mount.is_none()
-            && m.rider.is_none()
-            && self.riding != Some(m.id)
-            && self.lan.as_ref().is_none_or(|host| {
-                host.hub
-                    .guests
-                    .iter()
-                    .all(|guest| guest.vehicle != Some(m.id))
-            })
-        {
-            Some(adv::MovementView {
-                per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
-                fall_distance: m.fall_distance,
-            })
+            Some(self.controlling_movement(m.id).map_or_else(
+                own_movement,
+                |v| adv::MovementView {
+                    per_tick: [v.x, v.y, v.z],
+                    fall_distance: m.fall_distance,
+                },
+            ))
+        } else if m.extra.mount.is_none() {
+            Some(own_movement())
         } else {
             None
         };
@@ -3523,6 +3549,33 @@ mod tests {
                 &View(game),
                 view.position,
             ));
+        });
+    }
+
+    /// `Entity.getKnownMovement` fallback: a mount ridden without being
+    /// controlled (unsaddled here, its rider holding no stick on a pig)
+    /// is read with its own velocity, not left without movement.
+    #[test]
+    #[ignore = "daily"]
+    fn an_uncontrolled_mount_reads_its_own_velocity() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game.res.mob_types()["minecraft:horse"].clone();
+            let mut horse =
+                horizon_client::mobs::Mob::new(32420, kind, Vec3::new(0.5, 64.0, 5.5), 0.0);
+            horse.rider = Some(horizon_client::mobs::equine::Rider::default());
+            horse.velocity = Vec3::new(0.25, 0.0, 0.0);
+            horse.fall_distance = 1.5;
+            game.mobs.push(horse);
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 5.5)).unwrap());
+            game.previous_position = Vec3::new(0.0, 64.0, 5.5);
+            game.riding = Some(32420);
+            let view = game.mob_entity(&game.mobs[0]);
+            assert_eq!(
+                view.movement.map(|m| (m.per_tick, m.fall_distance)),
+                Some(([0.25, 0.0, 0.0], 1.5)),
+                "the uncontrolled mount's own velocity"
+            );
         });
     }
 

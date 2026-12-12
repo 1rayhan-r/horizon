@@ -459,7 +459,7 @@ impl Game<'_> {
 
     /// AbstractBoat.getControllingPassenger: only the first player steers a boat.
     /// A non-remote world retains its existing local movement ownership.
-    pub(super) fn controls_boat(&self, id: u32) -> bool {
+    pub(in crate::game) fn controls_boat(&self, id: u32) -> bool {
         self.riding == Some(id) && self.remote.as_ref().is_none_or(|r| r.first_passenger)
     }
 

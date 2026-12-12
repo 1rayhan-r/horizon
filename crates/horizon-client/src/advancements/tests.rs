@@ -1911,6 +1911,61 @@ mod movement_model_tests {
                 "{input}"
             );
         }
+
+        // Held left and jump read on their own fields: a left/right swap
+        // in the flag construction fails these.
+        let view = EntityView {
+            kind: "minecraft:player".into(),
+            input: InputView {
+                left: true,
+                jump: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for input in [
+            json!({"left": true}),
+            json!({"right": false}),
+            json!({"jump": true}),
+            json!({"left": true, "right": false, "jump": true}),
+        ] {
+            assert!(
+                entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
+                "{input}"
+            );
+        }
+        for input in [
+            json!({"left": false}),
+            json!({"right": true}),
+            json!({"jump": false}),
+        ] {
+            assert!(
+                !entity(&player(input.clone()), &view, &super::Flat, [0.0; 3]),
+                "{input}"
+            );
+        }
+
+        // `Input`'s flag bits (forward 1, backward 2, left 4, right 8,
+        // jump 16, shift 32, sprint 64) land on the matching fields.
+        assert_eq!(
+            InputView::from_flags(1 | 4 | 16 | 32),
+            InputView {
+                forward: true,
+                left: true,
+                jump: true,
+                shift: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            InputView::from_flags(2 | 8 | 64),
+            InputView {
+                backward: true,
+                right: true,
+                sprint: true,
+                ..Default::default()
+            }
+        );
     }
 }
 

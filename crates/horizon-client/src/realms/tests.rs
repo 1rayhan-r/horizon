@@ -47,6 +47,7 @@ fn listed(servers: Vec<RealmServer>) -> Screen {
         other_slider: None,
         after_save: None,
         configure_changed: false,
+        pending_save_job: None,
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -539,6 +540,7 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         other_slider: None,
         after_save: None,
         configure_changed: false,
+        pending_save_job: None,
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -594,6 +596,13 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         panic!("still the invite screen");
     };
     assert_eq!(error.as_deref(), None, "a padded name is no duplicate");
+
+    // Java `equalsIgnoreCase` is Unicode simple case mapping, not ASCII:
+    // `ſ` folds to `s` and the Kelvin sign to `k`, but `ß` is no `ss`.
+    assert!(Screen::equals_ignore_case("\u{017F}am", "SAM"));
+    assert!(Screen::equals_ignore_case("\u{212A}", "k"));
+    assert!(!Screen::equals_ignore_case("ß", "ss"));
+    assert!(Screen::equals_ignore_case("ß", "ß"));
 }
 
 /// `RealmsConfigureWorldScreen.saveSettings`: `StringUtil.isBlank(desc)
@@ -630,6 +639,41 @@ fn closing_a_changed_configure_screen_resets_the_list() {
         "an unchanged screen keeps the list as it was"
     );
     assert!(matches!(screen.state, FetchState::Loaded(_)));
+}
+
+/// A settings save still in flight at close (`saveSettings` is synchronous
+/// in vanilla) is retained: closing does not refresh ahead of it, and the
+/// list reads again when it lands.
+#[test]
+fn a_save_in_flight_at_close_refreshes_the_list_when_it_lands() {
+    let mut screen = listed(vec![server(7, None)]);
+    let job = Arc::new(Mutex::new(None));
+    screen.subscreen = configure_screen(server(7, None), ConfigureTab::Settings);
+    if let SubScreen::Configure { saving, .. } = &mut screen.subscreen {
+        *saving = Some(job.clone());
+    }
+    screen.back_to_list();
+    assert!(matches!(screen.subscreen, SubScreen::Main));
+    assert_eq!(
+        screen.selected,
+        Some(0),
+        "no immediate read races the save still in flight"
+    );
+    assert!(
+        screen.pending_save_job.is_some(),
+        "the in-flight save is retained across the close"
+    );
+
+    *job.lock().expect("the save job") = Some(Ok(()));
+    let _ = screen.poll();
+    assert!(
+        screen.pending_save_job.is_none(),
+        "the landed save is spent"
+    );
+    assert!(
+        matches!(screen.state, FetchState::Unauthenticated),
+        "the landed save reads the list again (no client in tests)"
+    );
 }
 
 #[test]

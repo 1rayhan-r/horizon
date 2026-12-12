@@ -1383,6 +1383,11 @@ pub struct Screen {
     /// invite landed while configuring, so closing to the list resets it
     /// (`RealmsMainScreen.resetScreen`) instead of waiting for the poll.
     configure_changed: bool,
+    /// A settings save still in flight when the configure screen closed
+    /// (`saveSettings` is synchronous in vanilla, so its `stateChanged`
+    /// precedes the close): the list reads again when it lands, instead of
+    /// racing the save with an immediate read.
+    pending_save_job: Option<Job<Result<(), RealmsError>>>,
     /// `RealmsMainScreen.redirectToPdpIfNoRealms`: opened from the title screen, the first
     /// empty server list opens the product page.
     redirect_to_pdp: bool,
@@ -1761,6 +1766,7 @@ impl Screen {
             other_slider: None,
             after_save: None,
             configure_changed: false,
+            pending_save_job: None,
             redirect_to_pdp: false,
             template_link_rect: std::cell::Cell::new([0.0; 4]),
             trial: false,
@@ -2224,6 +2230,17 @@ impl Screen {
                 Err(e) => self.state = FetchState::Error(e),
             }
         }
+        if let Some(job) = &self.pending_save_job
+            && let Some(result) = take(job)
+        {
+            self.pending_save_job = None;
+            // The save outlived the configure screen: read the list again so
+            // it shows the saved name/description. A failure has no screen
+            // left to report to (the close already happened).
+            if result.is_ok() && matches!(self.subscreen, SubScreen::Main) {
+                self.refresh();
+            }
+        }
         let mut refresh = false;
         let mut refetch_detail = false;
         let mut slot_options_saved = false;
@@ -2365,9 +2382,10 @@ impl Screen {
                     *member_job = None;
                     match result {
                         // `updateOps`: the list reads again with the new operators.
+                        // No `stateChanged`: op/deop and uninvite never call it in
+                        // vanilla (only a slot switch does, at `switchToFullSlot`).
                         Ok(()) => {
                             refetch_detail = true;
-                            state_changed = true;
                         }
                         Err(e) => *error = Some(e.text()),
                     }
@@ -3533,16 +3551,25 @@ impl Screen {
     }
 
     fn back_to_list(&mut self) {
-        let saving = self.save_settings_tab();
+        self.save_settings_tab();
         if let Some((_, aborted)) = self.joining.take() {
             aborted.store(true, Ordering::Relaxed);
         }
+        // Retain a settings save still in flight (just started above, or
+        // started by a tab switch): replacing the configure screen drops
+        // its `saving` consumer, so the poll could never refresh on its
+        // completion — and an immediate read could beat the save.
+        if let SubScreen::Configure { saving, .. } = &mut self.subscreen
+            && let Some(job) = saving.take()
+        {
+            self.pending_save_job = Some(job);
+        }
         // `RealmsConfigureWorldScreen.onClose`: `stateChanged` resets the
         // list screen at once; the pending-invites screen's list reloads too
-        // (its accept/decline landed service-side).
-        let reload = saving
-            || self.configure_changed
-            || matches!(self.subscreen, SubScreen::PendingInvites { .. });
+        // (its accept/decline landed service-side). A save that has not
+        // landed yet refreshes from `pending_save_job` in the poll instead.
+        let reload =
+            self.configure_changed || matches!(self.subscreen, SubScreen::PendingInvites { .. });
         self.configure_changed = false;
         self.subscreen = SubScreen::Main;
         if reload {
@@ -3685,7 +3712,9 @@ impl Screen {
                 // `RealmsInviteScreen.onInvite`: the duplicate check reads
                 // the field whole (`equalsIgnoreCase(profileName)`); only
                 // the invite itself takes the trimmed name.
-                players.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
+                players
+                    .iter()
+                    .any(|p| Self::equals_ignore_case(&p.name, name)),
             ),
             _ => return,
         };
@@ -3748,6 +3777,19 @@ impl Screen {
         } else {
             description.to_owned()
         }
+    }
+
+    /// Java `String.equalsIgnoreCase`: same length, and each pair of chars
+    /// equal or equal under simple upper- or lowercase mapping (so `ſ`
+    /// matches `s` and the Kelvin sign matches `k`, where an ASCII-only
+    /// compare would miss them).
+    fn equals_ignore_case(a: &str, b: &str) -> bool {
+        a.chars().count() == b.chars().count()
+            && a.chars().zip(b.chars()).all(|(x, y)| {
+                x == y
+                    || x.to_uppercase().eq(y.to_uppercase())
+                    || x.to_lowercase().eq(y.to_lowercase())
+            })
     }
 
     /// `RealmsSettingsTab.onDeselected` → `RealmsConfigureWorldScreen.saveSettings`: the name,
@@ -4460,6 +4502,9 @@ impl Screen {
         let (server, slot, kind, group) = (server.clone(), *slot, *kind, *group);
         let creation = creation.clone();
         if group.is_none() {
+            // `RealmsWorldsTab.templateSelectionCallback`: `stateChanged()` for a
+            // MINIGAME template, before `SwitchMinigameTask` starts.
+            self.configure_changed = true;
             // `SwitchMinigameTask`: `putIntoMinigameMode`, then the configuration screen; the
             // task asks again when the service says no (`for i = 0; i < 25`).
             let task = client().map(|client| {
@@ -6433,6 +6478,8 @@ impl Screen {
                 let Some(client) = client() else {
                     return Outcome::None;
                 };
+                // `RealmsWorldsTab.switchToFullSlot`: `stateChanged()`.
+                self.configure_changed = true;
                 let id = server.id;
                 self.subscreen = SubScreen::Configure {
                     server,
