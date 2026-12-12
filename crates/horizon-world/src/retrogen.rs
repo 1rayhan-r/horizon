@@ -169,7 +169,13 @@ impl<F> RetrogenBiomeResolver<F> {
         if !self.upgrading
             || matches!(
                 biome_key(&candidate),
-                Some("minecraft:lush_caves" | "minecraft:dripstone_caves" | "minecraft:deep_dark")
+                Some(
+                    "minecraft:lush_caves"
+                        | "minecraft:dripstone_caves"
+                        | "minecraft:deep_dark"
+                        | "minecraft:sulfur_caves"
+                        | "minecraft:ice_caves"
+                )
             )
         {
             Ok(candidate)

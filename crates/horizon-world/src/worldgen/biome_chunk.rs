@@ -92,8 +92,10 @@ impl<T: Clone> BiomeChunk<T> {
     /// The caller is responsible for selecting the chunk containing X/Z.
     pub fn noise_biome(&self, quart: [i32; 3]) -> &T {
         let bottom = self.min_y >> 2;
-        let y = quart[1].clamp(bottom, bottom + (self.height >> 2) - 1);
-        let section = ((y - bottom) >> 2) as usize;
+        let y = quart[1]
+            .wrapping_sub(bottom)
+            .clamp(0, (self.height >> 2) - 1);
+        let section = (y >> 2) as usize;
         &self.sections[section][index(quart[0], y, quart[2])]
     }
     /// The quart Ys `noise_biome` clamps to: the lowest and the highest.
@@ -138,8 +140,8 @@ impl<T: Clone> BiomeChunk<T> {
         if min_y < self.min_y || max_y >= self.min_y + self.height || min_y > max_y {
             return Err(BiomeFillError::InvalidBounds);
         }
-        let x = self.position.x.wrapping_shl(4) >> 2;
-        let z = self.position.z.wrapping_shl(4) >> 2;
+        let x = self.position.x.wrapping_shl(2);
+        let z = self.position.z.wrapping_shl(2);
         for section_y in (min_y >> 4)..=(max_y >> 4) {
             let section = (section_y - (self.min_y >> 4)) as usize;
             let mut values = self.sections[section].clone();
