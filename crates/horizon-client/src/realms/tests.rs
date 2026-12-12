@@ -46,6 +46,7 @@ fn listed(servers: Vec<RealmServer>) -> Screen {
         settings_slider: None,
         other_slider: None,
         after_save: None,
+        configure_changed: false,
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -537,6 +538,7 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         settings_slider: None,
         other_slider: None,
         after_save: None,
+        configure_changed: false,
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -580,6 +582,54 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         error.as_deref(),
         Some(crate::lang::get("mco.configure.world.players.invite.duplicate").as_str())
     );
+
+    // `RealmsInviteScreen.onInvite` compares the field whole: " Alex "
+    // is no duplicate of Alex (the invite itself would trim it).
+    if let SubScreen::Invite { name, error, .. } = &mut screen.subscreen {
+        *name = " Alex ".into();
+        *error = None;
+    }
+    screen.invite_clicked();
+    let SubScreen::Invite { error, .. } = &screen.subscreen else {
+        panic!("still the invite screen");
+    };
+    assert_eq!(error.as_deref(), None, "a padded name is no duplicate");
+}
+
+/// `RealmsConfigureWorldScreen.saveSettings`: `StringUtil.isBlank(desc)
+/// ? "" : desc`.
+#[test]
+fn a_blank_description_saves_empty_and_any_other_verbatim() {
+    assert_eq!(Screen::saved_description("   "), "");
+    assert_eq!(Screen::saved_description(""), "");
+    assert_eq!(Screen::saved_description("\t\n"), "");
+    assert_eq!(Screen::saved_description(" hi "), " hi ");
+}
+
+/// `RealmsConfigureWorldScreen.onClose`: a changed state resets the main
+/// list at once (`RealmsMainScreen.resetScreen`); an unchanged one leaves
+/// it (and its selection) standing until the poll.
+#[test]
+fn closing_a_changed_configure_screen_resets_the_list() {
+    let mut screen = listed(vec![server(7, None)]);
+    screen.configure_changed = true;
+    screen.back_to_list();
+    assert!(matches!(screen.subscreen, SubScreen::Main));
+    assert_eq!(screen.selected, None, "resetScreen clears the selection");
+    assert!(
+        matches!(screen.state, FetchState::Unauthenticated),
+        "the reset reads the list again (no client in tests)"
+    );
+    assert!(!screen.configure_changed);
+
+    let mut screen = listed(vec![server(7, None)]);
+    screen.back_to_list();
+    assert_eq!(
+        screen.selected,
+        Some(0),
+        "an unchanged screen keeps the list as it was"
+    );
+    assert!(matches!(screen.state, FetchState::Loaded(_)));
 }
 
 #[test]

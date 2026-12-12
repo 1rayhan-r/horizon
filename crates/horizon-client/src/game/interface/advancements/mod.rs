@@ -688,7 +688,7 @@ impl Game<'_> {
                     kind: self.target_type(t),
                     position: g.position,
                     sneaking: g.sneaking,
-                    input_sneak: g.input & 32 != 0,
+                    input: adv::InputView::from_flags(g.input),
                     team: self
                         .score
                         .board
@@ -882,8 +882,17 @@ impl Game<'_> {
             // Entity.isOnFire on a server: remainingFireTicks (players aren't fire immune).
             on_fire: p.fire_ticks > 0,
             sneaking: p.pose == horizon_client::pose::Pose::Crouching,
-            // Input.shift: the held key, as `BlockItem.place`'s sneaking reads it.
-            input_sneak: self.keys.held(Action::Sneak),
+            // Input: the held keys, as `ServerboundPlayerInputPacket` sends
+            // them (`Input.shift` being the sneak key).
+            input: adv::InputView {
+                forward: self.keys.held(Action::Forward),
+                backward: self.keys.held(Action::Back),
+                left: self.keys.held(Action::Left),
+                right: self.keys.held(Action::Right),
+                jump: self.keys.held(Action::Jump),
+                shift: self.keys.held(Action::Sneak),
+                sprint: self.keys.held(Action::Sprint),
+            },
             sprinting: p.sprinting,
             swimming: p.pose == horizon_client::pose::Pose::Swimming,
             flying: p.flying,
@@ -920,10 +929,35 @@ impl Game<'_> {
             ..Default::default()
         })
     }
+    /// `Entity.getKnownMovement` of a vehicle `vehicle` a player controls:
+    /// the controlling player's own known movement — the window player's
+    /// when it rides the vehicle (`known_player_movement`), else the guest
+    /// that drives it (`vehicle_driver`: a boat's first player passenger).
+    fn controlling_movement(&self, vehicle: u32) -> Option<Vec3> {
+        if self.riding == Some(vehicle) {
+            return Some(self.known_player_movement());
+        }
+        let host = self.lan.as_ref()?;
+        let driver = crate::game::lan_vehicles::vehicle_driver(&host.hub.guests, vehicle)?;
+        let g = host.hub.guests.iter().find(|g| g.conn == driver)?;
+        let [x, y, z] = g.known_movement;
+        Some(Vec3::new(x, y, z))
+    }
     /// A boat as the predicates see it: its type, and its passengers (the
-    /// mobs seated on it, then the player riding it).
+    /// mobs seated on it, then the player riding it). Its known movement is
+    /// its driver's when a player drives it, else its own velocity
+    /// (`Entity.getKnownMovement`).
     pub(super) fn boat_entity(&self, b: &super::boats::Boat) -> EntityView {
+        let movement = adv::MovementView {
+            per_tick: self
+                .controlling_movement(b.id)
+                .map_or([b.velocity.x, b.velocity.y, b.velocity.z], |v| {
+                    [v.x, v.y, v.z]
+                }),
+            fall_distance: b.fall_distance,
+        };
         EntityView {
+            movement: Some(movement),
             kind: b.entity_type(),
             position: [b.position.x, b.position.y, b.position.z],
             on_ground: b.on_ground,
@@ -998,7 +1032,18 @@ impl Game<'_> {
             super::persist::add_passengers(&mut tag, riders);
             tag
         });
-        let movement = (m.extra.mount.is_none()
+        // `Entity.getKnownMovement`: a mount a player controls (saddled,
+        // with its stick held where one steers) takes its controller's
+        // movement; an unridden one takes its own velocity.
+        let movement = if m.extra.mount.is_none()
+            && !m.removed
+            && horizon_client::mobs::equine::controlled(m)
+        {
+            self.controlling_movement(m.id).map(|v| adv::MovementView {
+                per_tick: [v.x, v.y, v.z],
+                fall_distance: m.fall_distance,
+            })
+        } else if m.extra.mount.is_none()
             && m.rider.is_none()
             && self.riding != Some(m.id)
             && self.lan.as_ref().is_none_or(|host| {
@@ -1006,11 +1051,15 @@ impl Game<'_> {
                     .guests
                     .iter()
                     .all(|guest| guest.vehicle != Some(m.id))
-            }))
-        .then_some(adv::MovementView {
-            per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
-            fall_distance: m.fall_distance,
-        });
+            })
+        {
+            Some(adv::MovementView {
+                per_tick: [m.velocity.x, m.velocity.y, m.velocity.z],
+                fall_distance: m.fall_distance,
+            })
+        } else {
+            None
+        };
         EntityView {
             movement,
             kind: m.kind.id.clone(),
@@ -2080,7 +2129,8 @@ impl Game<'_> {
             }
         };
         for_each_entity!(entity_lists_of!(self), e => {
-            if !e.is_removed() {
+            // `ProjectileUtil.getEntityHitResult`: `e -> !e.isSpectator()`.
+            if !e.is_removed() && !e.is_spectator() {
                 offer(e.selector_target(), e.bounds());
             }
         });
@@ -3440,6 +3490,73 @@ mod tests {
                 "minecraft:speed": {"amplifier": 0, "duration": {"max": 399}}
             })
         ));
+    }
+
+    /// `Entity.getKnownMovement`: a mount a player controls (saddled, with
+    /// the player on it) is read with its controller's movement, not its
+    /// own velocity.
+    #[test]
+    #[ignore = "daily"]
+    fn a_controlled_mounts_movement_is_its_players() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game.res.mob_types()["minecraft:horse"].clone();
+            let mut horse =
+                horizon_client::mobs::Mob::new(32400, kind, Vec3::new(0.5, 64.0, 5.5), 0.0);
+            horse.extra.set_saddled(true);
+            horse.rider = Some(horizon_client::mobs::equine::Rider::default());
+            horse.velocity = Vec3::new(0.0, 0.0, 9.0);
+            horse.fall_distance = 2.5;
+            game.mobs.push(horse);
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 5.5)).unwrap());
+            game.previous_position = Vec3::new(0.0, 64.0, 5.5);
+            game.riding = Some(32400);
+            let view = game.mob_entity(&game.mobs[0]);
+            assert_eq!(
+                view.movement.map(|m| (m.per_tick, m.fall_distance)),
+                Some(([0.5, 0.0, 0.0], 2.5)),
+                "the controller's move (0.5 a tick), the mount's fall distance"
+            );
+            assert!(adv::entity(
+                &serde_json::json!({"minecraft:movement": {"speed": 10.0}}),
+                &view,
+                &View(game),
+                view.position,
+            ));
+        });
+    }
+
+    /// `PlayerPredicate.lookingAt`: the ray's entity test is
+    /// `e -> !e.isSpectator()`, so a spectator in the crosshair is passed
+    /// through to what stands behind it.
+    #[test]
+    #[ignore = "daily"]
+    fn looking_at_passes_through_a_spectator_to_whats_behind() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 0.0;
+            // A spectator player mob (its flag set from the tab list,
+            // `tick_entities`); a zombie stands in here so the kind tells
+            // the two apart.
+            let ghost_kind = game.res.mob_types()["minecraft:zombie"].clone();
+            let mut ghost =
+                horizon_client::mobs::Mob::new(32410, ghost_kind, Vec3::new(0.5, 64.0, 5.5), 0.0);
+            ghost.extra.spectator = true;
+            game.mobs.push(ghost);
+            let pig_kind = game.res.mob_types()["minecraft:pig"].clone();
+            game.mobs.push(horizon_client::mobs::Mob::new(
+                32411,
+                pig_kind,
+                Vec3::new(0.5, 65.0, 9.5),
+                0.0,
+            ));
+            let seen = game
+                .looking_at_entity()
+                .expect("the pig behind the spectator");
+            assert_eq!(seen.kind, "minecraft:pig");
+        });
     }
 
     #[test]

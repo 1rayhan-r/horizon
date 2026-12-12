@@ -134,6 +134,10 @@ pub(super) trait Entity: EntityRules {
     fn is_removed(&self) -> bool {
         false
     }
+    /// `Entity.isSpectator` (a player in spectator mode).
+    fn is_spectator(&self) -> bool {
+        false
+    }
     /// `instanceof LivingEntity`.
     fn is_living(&self) -> bool {
         false
@@ -1736,6 +1740,9 @@ impl Entity for Mob {
     }
     fn is_removed(&self) -> bool {
         self.removed
+    }
+    fn is_spectator(&self) -> bool {
+        self.extra.spectator
     }
     fn is_living(&self) -> bool {
         true

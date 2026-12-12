@@ -1379,6 +1379,10 @@ pub struct Screen {
     /// A button press that has to wait for the settings tab's save (`Play`, the open/close
     /// toggle): `RealmsConfigureWorldScreen` saves an active tab before either runs.
     after_save: Option<AfterSave>,
+    /// `RealmsConfigureWorldScreen.stateChanged`: a save, slot change or
+    /// invite landed while configuring, so closing to the list resets it
+    /// (`RealmsMainScreen.resetScreen`) instead of waiting for the poll.
+    configure_changed: bool,
     /// `RealmsMainScreen.redirectToPdpIfNoRealms`: opened from the title screen, the first
     /// empty server list opens the product page.
     redirect_to_pdp: bool,
@@ -1756,6 +1760,7 @@ impl Screen {
             settings_slider: None,
             other_slider: None,
             after_save: None,
+            configure_changed: false,
             redirect_to_pdp: false,
             template_link_rect: std::cell::Cell::new([0.0; 4]),
             trial: false,
@@ -2222,6 +2227,9 @@ impl Screen {
         let mut refresh = false;
         let mut refetch_detail = false;
         let mut slot_options_saved = false;
+        // `RealmsConfigureWorldScreen.stateChanged` from a finished save,
+        // slot change or invite in this poll.
+        let mut state_changed = false;
         let mut open_region_screen = false;
         let mut saved_code = false;
         let mut refetch_codes = false;
@@ -2357,7 +2365,10 @@ impl Screen {
                     *member_job = None;
                     match result {
                         // `updateOps`: the list reads again with the new operators.
-                        Ok(()) => refetch_detail = true,
+                        Ok(()) => {
+                            refetch_detail = true;
+                            state_changed = true;
+                        }
                         Err(e) => *error = Some(e.text()),
                     }
                 }
@@ -2385,7 +2396,7 @@ impl Screen {
                         Ok(()) => {
                             if let Some(draft) = settings.as_ref() {
                                 server.name = draft.name.trim().to_owned();
-                                server.motd = draft.description.clone();
+                                server.motd = Self::saved_description(&draft.description);
                                 server.region_selection_preference = Some(draft.preference_dto());
                                 if let Some(Ok(config)) = tier.as_mut() {
                                     let update = |range: &mut Option<RealmTierRange>,
@@ -2402,6 +2413,7 @@ impl Screen {
                             }
                             refetch_detail = true;
                             settings_saved = true;
+                            state_changed = true;
                         }
                         Err(e) => *error = Some(e.text()),
                     }
@@ -2424,7 +2436,10 @@ impl Screen {
                     *job = None;
                     match result {
                         // `saveSlotSettings`'s `setScreen(this)`.
-                        Ok(()) => slot_options_saved = true,
+                        Ok(()) => {
+                            slot_options_saved = true;
+                            state_changed = true;
+                        }
                         Err(e) => *error = Some(e.text()),
                     }
                 }
@@ -2436,6 +2451,7 @@ impl Screen {
                     *job = None;
                     match result {
                         Ok(_players) => {
+                            state_changed = true;
                             // `invitePlayer` succeeded: back to the players tab, which
                             // reads the list again.
                             let server = server.clone();
@@ -2883,6 +2899,7 @@ impl Screen {
         if refetch_detail {
             self.start_configure_detail();
         }
+        self.configure_changed |= state_changed;
         if refresh {
             self.refresh();
         }
@@ -3516,11 +3533,17 @@ impl Screen {
     }
 
     fn back_to_list(&mut self) {
-        self.save_settings_tab();
+        let saving = self.save_settings_tab();
         if let Some((_, aborted)) = self.joining.take() {
             aborted.store(true, Ordering::Relaxed);
         }
-        let reload = matches!(self.subscreen, SubScreen::PendingInvites { .. });
+        // `RealmsConfigureWorldScreen.onClose`: `stateChanged` resets the
+        // list screen at once; the pending-invites screen's list reloads too
+        // (its accept/decline landed service-side).
+        let reload = saving
+            || self.configure_changed
+            || matches!(self.subscreen, SubScreen::PendingInvites { .. });
+        self.configure_changed = false;
         self.subscreen = SubScreen::Main;
         if reload {
             self.refresh();
@@ -3659,9 +3682,10 @@ impl Screen {
             } if job.is_none() => (
                 name.trim().to_owned(),
                 server.id,
-                players
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(name.trim())),
+                // `RealmsInviteScreen.onInvite`: the duplicate check reads
+                // the field whole (`equalsIgnoreCase(profileName)`); only
+                // the invite itself takes the trimmed name.
+                players.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
             ),
             _ => return,
         };
@@ -3715,6 +3739,17 @@ impl Screen {
         self.start_configure_detail();
     }
 
+    /// `RealmsConfigureWorldScreen.saveSettings`: `StringUtil.isBlank(desc)
+    /// ? "" : desc` — a whitespace-only description saves empty, any other
+    /// keeps its spaces.
+    fn saved_description(description: &str) -> String {
+        if horizon_core::java_character::is_blank(description) {
+            String::new()
+        } else {
+            description.to_owned()
+        }
+    }
+
     /// `RealmsSettingsTab.onDeselected` → `RealmsConfigureWorldScreen.saveSettings`: the name,
     /// description and region preference through `RealmsClient.updateConfiguration`, and a
     /// changed distance through its own PUT — each only when it differs from what the service
@@ -3742,8 +3777,9 @@ impl Screen {
             wanted.region_selection_preference != client::AUTOMATIC_OWNER,
             |p| *p != wanted,
         );
-        let configuration_changed =
-            draft.name.trim() != server.name || draft.description != server.motd || region_changed;
+        let configuration_changed = draft.name.trim() != server.name
+            || Self::saved_description(&draft.description) != server.motd
+            || region_changed;
         let (render_distance, sim_distance) = match tier.as_ref() {
             Some(Ok(config)) => (
                 changed_distance(draft.render_distance, config.render_distance.as_ref()),
@@ -3766,7 +3802,7 @@ impl Screen {
         let (id, name, description) = (
             server.id,
             draft.name.trim().to_owned(),
-            draft.description.clone(),
+            Self::saved_description(&draft.description),
         );
         *saving = Some(spawn(move || {
             if configuration_changed {
@@ -4683,6 +4719,7 @@ impl Screen {
             Some(2) => Outcome::Back,
             Some(10) => {
                 if let Some(server) = self.selected_server().cloned() {
+                    self.configure_changed = false;
                     self.subscreen = SubScreen::Configure {
                         server,
                         tab: ConfigureTab::Worlds,
