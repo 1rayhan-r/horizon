@@ -5,8 +5,8 @@
 use super::Game;
 use horizon_client::{
     chunk::{
-        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy, known_block_state,
-        known_blocks_only, shared_generation,
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy,
+        known_block_state, known_blocks_only, shared_generation,
     },
     streaming::Streaming,
 };
@@ -399,7 +399,9 @@ impl ChunkFormat {
         let wire = r.u8().map_err(|e| e.to_string())?;
         if wire == 0 {
             let raw = r.varint().map_err(|e| e.to_string())?;
-            return Ok(keep.then(|| PalettedContainer::new(BLOCK_BIOME_STRATEGY, self.map_biome(raw))));
+            return Ok(
+                keep.then(|| PalettedContainer::new(BLOCK_BIOME_STRATEGY, self.map_biome(raw)))
+            );
         }
         let (has_palette, bits) = if wire <= 8 {
             (true, wire)
@@ -432,8 +434,12 @@ impl ChunkFormat {
         let mapped: Vec<u32> = palette.iter().map(|&b| self.map_biome(b)).collect();
         if mapped.len() >= 2
             && all_distinct(&mapped)
-            && let Ok(c) =
-                PalettedContainer::from_wire(BLOCK_BIOME_STRATEGY, bits, mapped.clone(), words.clone())
+            && let Ok(c) = PalettedContainer::from_wire(
+                BLOCK_BIOME_STRATEGY,
+                bits,
+                mapped.clone(),
+                words.clone(),
+            )
         {
             return Ok(Some(match c.uniform() {
                 Some(v) => PalettedContainer::new(BLOCK_BIOME_STRATEGY, v),
@@ -1352,10 +1358,20 @@ mod tests {
         };
         // Wire biome 2 (our 9) on the block x = 5, z = 6 of every layer, 1 (our 7) elsewhere.
         let blocks: Vec<i32> = (0..4096)
-            .map(|i| if i & 15 == 5 && i >> 4 & 15 == 6 { 2 } else { 1 })
+            .map(|i| {
+                if i & 15 == 5 && i >> 4 & 15 == 6 {
+                    2
+                } else {
+                    1
+                }
+            })
             .collect();
         let pinned = ChunkFormat::new(&overworld, vec![0, 7, 9], 2)
-            .column(&column(Paletted::from_values(&blocks, Wiring::BlockBiomes, 2)))
+            .column(&column(Paletted::from_values(
+                &blocks,
+                Wiring::BlockBiomes,
+                2,
+            )))
             .unwrap();
         assert!(pinned.block_biomes());
         for y in [-64, 3, 300] {

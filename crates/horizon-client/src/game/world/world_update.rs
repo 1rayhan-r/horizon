@@ -205,7 +205,11 @@ impl Game<'_> {
         self.poll_network();
         self.handle_dropped_sections();
         horizon_client::spans::time("prepare_lod", || self.prepare_lod());
-        if self.lod.as_ref().is_some_and(|lod| lod.source_invalidated()) {
+        if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.source_invalidated())
+        {
             self.lod_cache_invalidated = true;
             self.clear_lod();
         } else if self
