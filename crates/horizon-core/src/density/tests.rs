@@ -2,6 +2,28 @@ use super::*;
 use crate::{noise::PerlinNoise, random::LegacyRandom};
 
 #[test]
+fn clamp_rejects_invalid_bounds_after_sampling_its_input() {
+    let mut context = SamplerContext::default();
+    let volume = DensityVolume::new([1; 3], [0; 3], [1; 3]).unwrap();
+    for (min, max) in [(0.0, -0.0), (-1.0, f32::NEG_INFINITY), (f32::NAN, 1.0)] {
+        let sampler = UnarySampler {
+            input: Arc::new(ConstantSampler(2.0)),
+            operation: UnaryOp::Clamp { min, max },
+        };
+        assert_eq!(
+            sampler.sample_value(&mut context, [0; 3]),
+            Err(SampleError::InvalidClampBounds)
+        );
+        let mut buffer = [0.0; 2];
+        assert_eq!(
+            sampler.sample_volume(&mut context, &mut buffer, volume),
+            Err(SampleError::InvalidClampBounds)
+        );
+        assert_eq!(buffer, [2.0; 2]);
+    }
+}
+
+#[test]
 fn tail_writes_follow_the_selected_bulk_sampler() {
     let mut context = SamplerContext::default();
     let volume = DensityVolume::new([2, 3, 2], [-3, -4, -5], [1, 2, 1]).unwrap();

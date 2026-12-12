@@ -455,7 +455,7 @@ public final class VanillaDensityOracle {
                     case "query" -> {
                         var sampler=samplers.get(integer(args));int x=integer(args),y=integer(args),z=integer(args);
                         try { out.println("query "+bits(sampler.sampleValue(context,x,y,z))); }
-                        catch(ArithmeticException e) { out.println("query error"); }
+                        catch(ArithmeticException | IllegalArgumentException e) { out.println("query error"); }
                     }
                     case "volume" -> {
                         var sampler=samplers.get(integer(args));

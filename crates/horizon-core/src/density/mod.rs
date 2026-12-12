@@ -56,6 +56,7 @@ pub use terrain_noise::{
 pub enum SampleError {
     Volume(DensityError),
     ZeroGradientPeriod,
+    InvalidClampBounds,
     ExactBufferSizeRequired,
     CacheIdOutOfRange,
     RecursiveCache,
@@ -82,6 +83,7 @@ impl std::fmt::Display for SampleError {
             Self::ExactBufferSizeRequired => {
                 f.write_str("this density sampler requires exactly a volume-sized output")
             }
+            Self::InvalidClampBounds => f.write_str("invalid density clamp bounds"),
             Self::ZeroGradientPeriod => {
                 f.write_str("repeating gradient has a zero coordinate period")
             }
