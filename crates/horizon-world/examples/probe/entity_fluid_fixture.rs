@@ -359,8 +359,17 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             ])
         })
         .transpose()?;
-    let states = FluidKind::ALL
-        .map(|k| FluidState::from_json(&format!("{{\"id\":\"{}\"}}", k.name())).unwrap());
+    let states = FluidKind::ALL.map(|k| {
+        FluidState::new(
+            k,
+            if matches!(k, FluidKind::FlowingWater | FluidKind::FlowingLava) {
+                1
+            } else {
+                8
+            },
+            false,
+        )
+    });
     let input = fs::read_to_string(dir.join("inputs.txt"))?;
     let first: Value = serde_json::from_str(input.lines().next().unwrap())?;
     limit_checks(&first["ops"][0], states);
