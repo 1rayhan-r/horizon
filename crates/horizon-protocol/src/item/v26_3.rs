@@ -407,9 +407,17 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
                 };
                 let old = ids::component(raw);
                 if old >= 0 {
+                    // A value with no form on the client's side fails the whole predicate (and so the
+                    // component holding it), rather than going out in the pinned layout.
+                    let converted = super::raw_bytes(raw, &component_value)?;
                     let mut component = Writer::new();
                     component.varint(old);
-                    super::write_value(raw, &component_value, &mut component);
+                    super::write_prepared(
+                        raw,
+                        &component_value,
+                        converted.as_deref(),
+                        &mut component,
+                    );
                     exact.push(component.data);
                 }
             }
@@ -692,6 +700,43 @@ mod tests {
         let mut w = Writer::new();
         crate::item::Slot::write(&Some(stack), &mut w);
         // Count 3, the item, and an empty patch: the 26.4 bytes would be misread as 26.3's required sound.
+        let mut expected = Writer::new();
+        expected.varint(3);
+        expected.varint(ids::item(1));
+        expected.varint(0);
+        expected.varint(0);
+        assert_eq!(w.data, expected.data);
+    }
+
+    /// The same consumable inside a block predicate's exact matcher fails the whole `can_break`, which is left
+    /// out too, rather than going out with the 26.4 bytes 26.3 misreads.
+    #[test]
+    fn a_can_break_matching_a_consumable_whose_sound_26_3_lacks_is_left_out_of_the_patch() {
+        use crate::buf::Codec;
+        let _down = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), ids::Way::Down);
+        let absent = (0..4096)
+            .find(|id| ids::sound_event(*id) < 0)
+            .expect("26.4 adds sounds 26.3 lacks");
+        let mut can_break = Writer::new();
+        can_break.varint(1);
+        can_break.bool(false); // any block
+        can_break.bool(false); // no state properties
+        can_break.bool(false); // no nbt
+        can_break.varint(1);
+        can_break.varint(component::CONSUMABLE);
+        can_break.f32(1.6);
+        can_break.varint(1);
+        can_break.bool(true);
+        can_break.varint(absent + 1);
+        can_break.bool(true);
+        can_break.varint(0);
+        can_break.varint(0); // no partial matchers
+        let mut stack = crate::item::Stack::new(1, 3);
+        stack
+            .added
+            .push((component::CAN_BREAK, Component::Raw(can_break.data)));
+        let mut w = Writer::new();
+        crate::item::Slot::write(&Some(stack), &mut w);
         let mut expected = Writer::new();
         expected.varint(3);
         expected.varint(ids::item(1));

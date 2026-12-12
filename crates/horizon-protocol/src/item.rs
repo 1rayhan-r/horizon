@@ -7,6 +7,7 @@ use crate::{
     buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos},
 };
 use horizon_core::nbt::Tag;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -1298,6 +1299,12 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
 /// version's item ids, and a pot's sides as 26.2's item ids when it reads them so
 /// ([`ids::Quirks::pot_decorations_are_items`]). Written as they are when nothing is renumbered.
 fn write_value(kind: i32, c: &Component, w: &mut Writer) {
+    write_prepared(kind, c, None, w);
+}
+
+/// [`write_value`] with a raw value's bytes for the client already worked out ([`raw_bytes`]), so a value is
+/// converted once however many places use it.
+fn write_prepared(kind: i32, c: &Component, raw: Option<&[u8]>, w: &mut Writer) {
     use component::*;
     let quirks = ids::quirks_written();
     let renumbered = matches!(ids::active(), Some((_, ids::Way::Down)));
@@ -1323,7 +1330,10 @@ fn write_value(kind: i32, c: &Component, w: &mut Writer) {
         w.bool(true);
     }
     if !renumbered || !held {
-        return c.write(kind, w);
+        return match raw {
+            Some(bytes) => w.bytes(bytes),
+            None => c.write(kind, w),
+        };
     }
     let pinned = {
         let _pinned = ids::pinned();
@@ -1412,21 +1422,43 @@ fn raw_for_client(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     v26_3::write(kind, bytes).transpose()
 }
 
-/// Whether an added component can be written for the client: its id exists
-/// there, and a raw value converts (one that doesn't is left out of the patch).
-fn writable(kind: i32, c: &Component) -> bool {
-    ids::component(kind) >= 0
-        && !(matches!(ids::active(), Some((_, ids::Way::Down)))
-            && matches!(c, Component::Raw(bytes) if raw_for_client(kind, bytes).is_err()))
+/// The bytes raw component `c` goes out as for the client being written (what [`Component::write`] writes for
+/// it), `None` for any other component; an error when the value has no form on the client's side.
+fn raw_bytes(kind: i32, c: &Component) -> Result<Option<Cow<'_, [u8]>>> {
+    let Component::Raw(bytes) = c else {
+        return Ok(None);
+    };
+    Ok(Some(match raw_for_client(kind, bytes)? {
+        Some(converted) => Cow::Owned(converted),
+        None => Cow::Borrowed(bytes.as_slice()),
+    }))
+}
+
+/// The added components that can be written for the client, each with its raw bytes ([`raw_bytes`]): the id
+/// exists there, and for an older client a raw value converts (one that doesn't is left out of the patch).
+/// Each value is converted once and the result written: converting a 1.21.8 container writes its stacks'
+/// patches, so converting once per check multiplied the work with every nesting level.
+fn prepared(s: &Stack) -> Vec<(i32, &Component, Option<Cow<'_, [u8]>>)> {
+    let down = matches!(ids::active(), Some((_, ids::Way::Down)));
+    s.added
+        .iter()
+        .filter(|(kind, _)| ids::component(*kind) >= 0)
+        .filter_map(|(kind, c)| match raw_bytes(*kind, c) {
+            Ok(raw) => Some((*kind, c, raw)),
+            Err(_) if down => None,
+            Err(_) => Some((*kind, c, None)),
+        })
+        .collect()
 }
 
 fn write_patch(s: &Stack, w: &mut Writer) {
     let has = |kind: i32| ids::component(kind) >= 0;
-    w.varint(s.added.iter().filter(|(k, c)| writable(*k, c)).count() as i32);
+    let added = prepared(s);
+    w.varint(added.len() as i32);
     w.varint(s.removed.iter().filter(|k| has(**k)).count() as i32);
-    for (kind, c) in s.added.iter().filter(|(k, c)| writable(*k, c)) {
+    for (kind, c, raw) in &added {
         w.varint(ids::component(*kind));
-        write_value(*kind, c, w);
+        write_prepared(*kind, c, raw.as_deref(), w);
     }
     for kind in s.removed.iter().filter(|k| has(**k)) {
         w.varint(ids::component(*kind));
@@ -1536,14 +1568,14 @@ impl Codec<Option<Stack>> for DelimitedSlot {
             return;
         }
         let has = |kind: i32| ids::component(kind) >= 0;
-        let added: Vec<_> = s.added.iter().filter(|(k, c)| writable(*k, c)).collect();
+        let added = prepared(s);
         let removed: Vec<_> = s.removed.iter().filter(|k| has(**k)).collect();
         w.varint(added.len() as i32);
         w.varint(removed.len() as i32);
-        for (kind, c) in added {
+        for (kind, c, raw) in &added {
             w.varint(ids::component(*kind));
             let mut value = Writer::new();
-            write_value(*kind, c, &mut value);
+            write_prepared(*kind, c, raw.as_deref(), &mut value);
             w.byte_array(&value.data);
         }
         for kind in removed {
@@ -2019,6 +2051,51 @@ mod tests {
         predicate.extend([1, 0, 0, 0, 1, component::CAN_BREAK as u8].repeat(200_000));
         predicate.extend([0]);
         assert!(read_on_network_stack(predicate).is_err());
+    }
+
+    /// Twenty shulker boxes each holding the next reach a 1.21.8 client in one pass; converting each level's
+    /// container once per check (three times) took about 3^20 conversions, a stall for a tiny item.
+    #[test]
+    fn nested_containers_reach_a_1_21_8_client_without_repeated_conversion() {
+        let mut stack = Stack::new(1, 1);
+        for _ in 0..20 {
+            let mut slots = Writer::new();
+            slots.varint(1);
+            slots.bool(true);
+            Template::write(&stack, &mut slots);
+            stack = Stack::new(1, 1);
+            stack
+                .added
+                .push((component::CONTAINER, Component::Raw(slots.data)));
+        }
+        let (written, depth) = on_network_stack(move || {
+            let ids = crate::adapter::ServerVersion::V1_21_8.ids().unwrap();
+            let written = {
+                let _down = ids::renumbering(ids, ids::Way::Down);
+                let mut w = Writer::new();
+                Slot::write(&Some(stack), &mut w);
+                w.data
+            };
+            let _up = ids::renumbering(ids, ids::Way::Up);
+            let mut r = Reader::new(&written);
+            let mut stack = Slot::read(&mut r).unwrap().unwrap();
+            assert_eq!(r.remaining(), 0);
+            let mut depth = 0;
+            while let Some(Component::Raw(slots)) = stack.component(component::CONTAINER) {
+                let mut r = Reader::new(slots);
+                assert_eq!(r.count(256).unwrap(), 1);
+                assert!(r.bool().unwrap());
+                let inner = {
+                    let _pinned = ids::unrenumbered();
+                    Template::read(&mut r).unwrap()
+                };
+                stack = inner;
+                depth += 1;
+            }
+            (written.len(), depth)
+        });
+        assert!(written > 0);
+        assert_eq!(depth, 20);
     }
 
     #[test]
