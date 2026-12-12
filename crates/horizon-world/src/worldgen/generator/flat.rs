@@ -45,6 +45,7 @@ impl OverworldGenerator {
             flat,
             structures,
             &Value::from("minecraft:overworld"),
+            "minecraft:overworld",
         )
     }
     /// A flat level of dimension type `level_type` (a level stem's `type`, a name or inline),
@@ -55,15 +56,16 @@ impl OverworldGenerator {
         flat: &FlatSettings,
         structures: bool,
         level_type: &Value,
+        dimension: &str,
     ) -> Result<Self, GeneratorError> {
         Ok(Self {
             pipeline: Arc::new(Self::flat_pipeline_of_type(
-                data, seed, flat, structures, level_type,
+                data, seed, flat, structures, level_type, dimension,
             )?),
             noise_clamped: None,
             chunk_shaper: None,
         }
-        .with_chunk_shaper("minecraft:overworld", seed))
+        .with_chunk_shaper(dimension, seed))
     }
     /// The settings of a level stem's `minecraft:flat` generator, read as
     /// `FlatLevelGeneratorSettings.CODEC` reads them: `layers` is required, each layer a
@@ -127,7 +129,14 @@ impl OverworldGenerator {
         structures: bool,
     ) -> Result<Pipeline<XoroshiroRandom>, GeneratorError> {
         let overworld = Value::from("minecraft:overworld");
-        Self::flat_pipeline_of_type(data, seed, flat, structures, &overworld)
+        Self::flat_pipeline_of_type(
+            data,
+            seed,
+            flat,
+            structures,
+            &overworld,
+            "minecraft:overworld",
+        )
     }
     fn flat_pipeline_of_type(
         data: Arc<GeneratorData>,
@@ -135,6 +144,7 @@ impl OverworldGenerator {
         flat: &FlatSettings,
         structures: bool,
         level_type: &Value,
+        dimension: &str,
     ) -> Result<Pipeline<XoroshiroRandom>, GeneratorError> {
         let registry = data.registry;
         let (level_min_y, level_height) =
@@ -184,7 +194,8 @@ impl OverworldGenerator {
             structures,
             Some((level_min_y, level_height)),
             None,
-        )?;
+        )?
+        .with_dimension(Some(dimension));
         let mut states = Vec::new();
         let mut null = Vec::new();
         for (block, height) in &flat.layers {

@@ -389,6 +389,8 @@ struct Settings {
 struct Pipeline<R: RandomSource> {
     data: Arc<GeneratorData>,
     seed: i64,
+    /// The level's dimension id (`minecraft:overworld`), threaded into decoration.
+    dimension: Option<String>,
     settings: Settings,
     root: R::Positional,
     router: RouterSamplers,
@@ -803,6 +805,7 @@ where
             flat: None,
             mod_terrain: None,
             recipe: std::sync::OnceLock::new(),
+            dimension: None,
         };
         pipeline.decoration = pipeline
             .data
@@ -836,6 +839,10 @@ where
             }
         }
         Ok(pipeline)
+    }
+    pub(super) fn with_dimension(mut self, dimension: Option<&str>) -> Self {
+        self.dimension = dimension.map(str::to_owned);
+        self
     }
     /// `NoiseBasedChunkGenerator.getOrigin`'s spawn column: the
     /// NoiseSpawnFinder position, or 0 0 when the noise settings have no
@@ -2330,6 +2337,7 @@ where
                 decoration.decorate(
                     &self.data,
                     self.seed,
+                    self.dimension.as_deref(),
                     self.generation(),
                     worker,
                     region,
@@ -3365,7 +3373,14 @@ impl OverworldGenerator {
             // `FlatLevelSource`: a data pack's level stem may be superflat too.
             Some("minecraft:flat") => {
                 let flat = Self::flat_settings_of(&stem["generator"]["settings"])?;
-                return Self::flat_of_type(data, seed, &flat, with_structures, &stem["type"]);
+                return Self::flat_of_type(
+                    data,
+                    seed,
+                    &flat,
+                    with_structures,
+                    &stem["type"],
+                    dimension,
+                );
             }
             other => {
                 return Err(resource(format!(
@@ -3460,6 +3475,7 @@ impl OverworldGenerator {
                     regions.as_deref(),
                 )?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         } else {
@@ -3475,6 +3491,7 @@ impl OverworldGenerator {
                     regions.as_deref(),
                 )?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         };
