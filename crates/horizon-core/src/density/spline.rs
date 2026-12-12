@@ -74,20 +74,21 @@ impl<C: Copy> CubicSpline<C> {
             Self::Multipoint(node) => node,
         };
         let input = coordinate(node.coordinate)?;
-        // Vanilla binarySearch finds the first strictly greater location. Keep
-        // this search even for manually supplied unsorted or NaN locations.
-        let mut first = 0;
-        let mut remaining = node.points.len();
-        while remaining != 0 {
-            let half = remaining / 2;
-            let middle = first + half;
-            if input < node.points[middle].location {
-                remaining = half;
-            } else {
-                first = middle + 1;
-                remaining -= half + 1;
-            }
+        if input.is_nan() {
+            return Ok(f32::NAN);
         }
+        let len = node.points.len();
+        let first = if input <= node.points[0].location {
+            0
+        } else if input >= node.points[len - 1].location {
+            len
+        } else if len == 1 {
+            return Err(SampleError::InvalidSplineInterval);
+        } else {
+            (1..len - 1)
+                .find(|&i| input < node.points[i].location)
+                .unwrap_or(len - 1)
+        };
         if first == 0 || first == node.points.len() {
             let endpoint = if first == 0 { 0 } else { first - 1 };
             let point = &node.points[endpoint];
@@ -247,6 +248,7 @@ struct CompiledNode {
 #[derive(Clone, Debug)]
 struct CompiledSpline {
     root: CompiledChild,
+    invalid_singleton: bool,
     nodes: Box<[CompiledNode]>,
     locations: Box<[f32]>,
     derivatives: Box<[f32]>,
@@ -339,6 +341,10 @@ impl CompiledSplineBuilder {
         (
             CompiledSpline {
                 root,
+                invalid_singleton: self
+                    .nodes
+                    .iter()
+                    .any(|n| n.len == 1 && self.locations[n.start as usize].is_nan()),
                 nodes: self.nodes.into_boxed_slice(),
                 locations: self.locations.into_boxed_slice(),
                 derivatives: self.derivatives.into_boxed_slice(),
@@ -351,30 +357,19 @@ impl CompiledSplineBuilder {
 
 #[inline]
 fn find_interval(locations: &[f32], input: f32, linear_scan: bool) -> usize {
+    let last = locations.len() - 1;
+    if input <= locations[0] {
+        return 0;
+    }
+    if input >= locations[last] {
+        return locations.len();
+    }
+    // Short ordered nodes can count comparisons. Unsorted locations
+    // require vanilla's first match in encounter order.
     if linear_scan {
-        // For non-decreasing, NaN-free locations, `locations.len() - count(input < loc)`
-        // matches vanilla's binarySearch for every input, including NaN (`greater == 0`).
-        let mut greater = 0;
-        for &location in locations {
-            greater += usize::from(input < location);
-        }
-        return locations.len() - greater;
+        return locations.len() - locations.iter().filter(|&&v| input < v).count();
     }
-    // Vanilla binarySearch finds the first strictly greater location. Keep
-    // this search even for manually supplied unsorted or NaN locations.
-    let mut first = 0;
-    let mut remaining = locations.len();
-    while remaining != 0 {
-        let half = remaining / 2;
-        let middle = first + half;
-        if input < locations[middle] {
-            remaining = half;
-        } else {
-            first = middle + 1;
-            remaining -= half + 1;
-        }
-    }
-    first
+    (1..last).find(|&i| input < locations[i]).unwrap_or(last)
 }
 
 #[derive(Clone, Copy)]
@@ -426,6 +421,12 @@ impl CompiledSpline {
             let start = node.start as usize;
             let len = node.len as usize;
             let locations = &self.locations[start..start + len];
+            if input.is_nan() {
+                return Ok(f32::NAN);
+            }
+            if len == 1 && locations[0].is_nan() {
+                return Err(SampleError::InvalidSplineInterval);
+            }
             let first = find_interval(locations, input, node.linear_scan);
             if first == 0 || first == len {
                 let endpoint = if first == 0 { 0 } else { first - 1 };
@@ -479,6 +480,9 @@ impl CompiledSpline {
             let start = node.start as usize;
             let len = node.len as usize;
             let locations = &self.locations[start..start + len];
+            if input.is_nan() {
+                return f32::NAN;
+            }
             let first = find_interval(locations, input, node.linear_scan);
             if first == 0 || first == len {
                 let endpoint = if first == 0 { 0 } else { first - 1 };
@@ -738,7 +742,7 @@ impl SplineSampler {
         slots: &mut [Option<Vec<f32>>],
     ) -> Result<(), SampleError> {
         let coord_count = self.coordinates.len();
-        let can_inline = coord_count <= INLINE_COORDINATES;
+        let can_inline = coord_count <= INLINE_COORDINATES && !self.compiled.invalid_singleton;
         let mut loaded = 0_usize;
         let mut index = 0_usize;
         while index < output.len() {
@@ -792,7 +796,7 @@ impl SplineSampler {
         let active_mask = &mask[..columns];
         let valid_y_mask = u64::MAX >> (64 - size_y);
         let coord_count = self.coordinates.len();
-        let can_inline = coord_count <= INLINE_COORDINATES;
+        let can_inline = coord_count <= INLINE_COORDINATES && !self.compiled.invalid_singleton;
         let mut loaded = 0_usize;
         let mut col = 0_usize;
         let mut pending_bits = 0_u64;
@@ -1169,7 +1173,7 @@ mod tests {
         )
         .unwrap();
 
-        // NaN input must choose the LAST endpoint (`first == len`), not index 0.
+        // NaN input short-circuits before either endpoint.
         let nan_endpoint =
             CubicSpline::multipoint(0, vec![cpt(-1.0, 0.0, 100.0), cpt(1.0, -0.0, 200.0)]).unwrap();
 
@@ -1289,7 +1293,7 @@ mod tests {
         .unwrap();
         assert_eq!(scalar_context.scratch.len(), 1);
 
-        // Overflow `sample_value` path still retries NaN coordinates (id >= INLINE_COORDINATES).
+        // Overflow `sample_value` path short-circuits on NaN coordinates (id >= INLINE_COORDINATES).
         #[derive(Debug)]
         struct NanCounter(AtomicUsize);
         impl DensitySampler for NanCounter {
@@ -1317,8 +1321,13 @@ mod tests {
             .collect();
         nan_inputs.push(Arc::clone(&nan_coord) as Arc<dyn DensitySampler>);
         let nan_sampler = SplineSampler::new(&chain, &nan_inputs).unwrap();
-        assert_eq!(nan_sampler.sample_value(&mut context, [0; 3]), Ok(9.0));
-        assert_eq!(nan_coord.0.load(Ordering::Relaxed), 2);
+        assert!(
+            nan_sampler
+                .sample_value(&mut context, [0; 3])
+                .unwrap()
+                .is_nan()
+        );
+        assert_eq!(nan_coord.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]

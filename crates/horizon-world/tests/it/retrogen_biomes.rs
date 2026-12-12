@@ -136,3 +136,13 @@ fn retrogen_round_trips_the_requested_generation_stages_and_bedrock_mask() {
     ]);
     assert_eq!(BelowZeroRetrogen::from_nbt(&tag).unwrap().to_nbt(), tag);
 }
+
+#[test]
+fn raised_generation_floor_limits_the_end_of_the_noise_fill() {
+    let mut chunk = BiomeChunk::new(ChunkPos::new(0, 0), -64, 80, 0).unwrap();
+    chunk.fill(-47, -2, |_| Ok::<_, ()>(1)).unwrap();
+    assert_eq!(
+        [-16, -12, -8, -4, 0].map(|y| *chunk.noise_biome([0, y, 0])),
+        [0, 1, 1, 0, 0]
+    );
+}

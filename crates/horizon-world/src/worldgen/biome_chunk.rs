@@ -103,7 +103,7 @@ impl<T: Clone> BiomeChunk<T> {
         let bottom = self.min_y >> 2;
         (bottom, bottom + (self.height >> 2) - 1)
     }
-    /// Fill the sections intersecting inclusive generation bounds. Sections are
+    /// Fill noise biomes within the generation accessor. Sections are
     /// visited bottom to top; each resolver sees X/Y/Z loop order. A failed
     /// section retains its previous values while earlier sections stay committed.
     /// This does not decorate the resolver with blending or below-zero retrogen.
@@ -142,8 +142,12 @@ impl<T: Clone> BiomeChunk<T> {
         }
         let x = self.position.x.wrapping_shl(2);
         let z = self.position.z.wrapping_shl(2);
-        for section_y in (min_y >> 4)..=(max_y >> 4) {
-            let section = (section_y - (self.min_y >> 4)) as usize;
+        // NoiseBiomeChunk.fillSections uses the accessor's section count as
+        // the exclusive index, even when its first section is above ours.
+        let start = ((min_y >> 4) - (self.min_y >> 4)) as usize;
+        let count = ((max_y >> 4) - (min_y >> 4) + 1) as usize;
+        for section in start..count {
+            let section_y = (self.min_y >> 4) + section as i32;
             let mut values = self.sections[section].clone();
             for dx in 0..4 {
                 for dy in 0..4 {

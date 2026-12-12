@@ -729,7 +729,7 @@ fn surface_bulk_preserves_upper_bound_writes_and_sliced_error_isolation() {
 }
 
 #[test]
-fn spline_coordinate_cache_retries_nan_scalars_but_reuses_nan_volumes() {
+fn spline_nan_coordinates_short_circuit_scalar_and_volume() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Debug)]
     struct Counted {
@@ -778,7 +778,7 @@ fn spline_coordinate_cache_retries_nan_scalars_but_reuses_nan_volumes() {
         ],
     )
     .unwrap();
-    for (value, scalar_calls) in [(0.0, 1), (f32::NAN, 2)] {
+    for value in [0.0_f32, f32::NAN] {
         let input = Arc::new(Counted {
             value,
             scalar: AtomicUsize::new(0),
@@ -788,16 +788,25 @@ fn spline_coordinate_cache_retries_nan_scalars_but_reuses_nan_volumes() {
             SplineSampler::new(&root, &[Arc::new(ConstantSampler(99.0)), input.clone()]).unwrap();
         assert_eq!(sampler.coordinate_count(), 1);
         let mut context = SamplerContext::default();
-        assert_eq!(sampler.sample_value(&mut context, [0; 3]), Ok(7.0));
-        assert_eq!(input.scalar.load(Ordering::Relaxed), scalar_calls);
+        let sample = sampler.sample_value(&mut context, [0; 3]).unwrap();
+        assert!(if value.is_nan() {
+            sample.is_nan()
+        } else {
+            sample == 7.0
+        });
+        assert_eq!(input.scalar.load(Ordering::Relaxed), 1);
         let volume = DensityVolume::new([2, 3, 2], [0; 3], [1; 3]).unwrap();
         let mut output = [19.0; 12];
         sampler
             .sample_volume(&mut context, &mut output, volume)
             .unwrap();
-        assert_eq!(output, [7.0; 12]);
+        assert!(if value.is_nan() {
+            output.iter().all(|v| v.is_nan())
+        } else {
+            output == [7.0; 12]
+        });
         assert_eq!(input.bulk.load(Ordering::Relaxed), 1);
-        assert_eq!(input.scalar.load(Ordering::Relaxed), scalar_calls);
+        assert_eq!(input.scalar.load(Ordering::Relaxed), 1);
     }
     assert!(matches!(
         SplineSampler::new(&root, &[]),

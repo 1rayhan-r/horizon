@@ -455,7 +455,7 @@ public final class VanillaDensityOracle {
                     case "query" -> {
                         var sampler=samplers.get(integer(args));int x=integer(args),y=integer(args),z=integer(args);
                         try { out.println("query "+bits(sampler.sampleValue(context,x,y,z))); }
-                        catch(ArithmeticException | IllegalArgumentException e) { out.println("query error"); }
+                        catch(ArithmeticException | IllegalArgumentException | ArrayIndexOutOfBoundsException e) { out.println("query error"); }
                     }
                     case "volume" -> {
                         var sampler=samplers.get(integer(args));
@@ -465,7 +465,7 @@ public final class VanillaDensityOracle {
                         for(int i=0;i<buffer.size();i++)buffer.set(i,Float.intBitsToFloat(random.nextInt()));
                         for(int pass=0;pass<repeats;pass++) {
                             String status="ok";
-                            try { sampler.sampleVolume(context,buffer,volume); } catch(ArithmeticException | IllegalArgumentException e) { status="error"; }
+                            try { sampler.sampleVolume(context,buffer,volume); } catch(ArithmeticException | IllegalArgumentException | ArrayIndexOutOfBoundsException e) { status="error"; }
                             out.printf("volume %d %s%n",pass,status);
                             for(int i=0;i<buffer.size();i++)out.printf("cell %d %s%n",i,bits(buffer.get(i)));
                         }
