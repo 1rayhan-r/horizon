@@ -293,6 +293,10 @@ impl Game<'_> {
             return Ok(());
         };
         player.fluids.boat = boat;
+        // `Entity.isPassenger()` for this tick, from the vehicle the player
+        // rides (as a guest turn sets it from the guest's vehicle): the
+        // flying fall reset in `Player.aiStep` and the swim gate read it.
+        player.is_passenger = riding;
         if !riding && !self.replay.playing() {
             self.previous_position = player.position;
         }
