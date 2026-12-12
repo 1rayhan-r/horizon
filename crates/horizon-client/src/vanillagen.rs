@@ -1410,7 +1410,7 @@ impl ChunkGenerator for VanillaTerrain {
             decorated: chunk.is_decorated(),
             block_entities,
             entities: chunk.entities.iter().cloned().map(Tag::Compound).collect(),
-            noise_biomes: Some(
+            noise_biomes: Some(chunk.saved_noise_biomes.clone().unwrap_or_else(|| {
                 chunk
                     .noise_biome_sections()
                     .map(|values| {
@@ -1419,8 +1419,8 @@ impl ChunkGenerator for VanillaTerrain {
                         });
                         PalettedContainer::from_values(BIOME_STRATEGY, &values)
                     })
-                    .collect(),
-            ),
+                    .collect()
+            })),
             retrogen: chunk.terrain.below_zero_retrogen().cloned(),
         })
     }
@@ -1440,23 +1440,38 @@ impl ChunkGenerator for VanillaTerrain {
         } = saved;
         let column = &column;
         chunk.saved_biomes = Some(SavedBiomeCells::capture(column));
-        // Datafix 5116 marks old chunks with retrogen and asks the biomes
-        // status to run again. `proto` was generated through that fresh
-        // status above, so restoring the old noise cells here would undo the
-        // requested rerun. Ordinary proto resumes still need their saved
-        // noise cells for the later stages.
+        // SaveDir already baked biome-only upgrades. For remaining below-zero
+        // retrogen use the generated cells, otherwise resume the saved palette.
         let rerun_biomes = retrogen.is_some();
         chunk.terrain.set_below_zero_retrogen(retrogen);
         if !rerun_biomes && let Some(noise_biomes) = noise_biomes {
+            // Saved ids belong to the client's biome table. The generator has
+            // its own ordering and cannot index biomes removed with a mod.
+            let by_saved_id: std::collections::HashMap<_, _> = self
+                .biome_map
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, &id)| {
+                    (
+                        u32::from(id),
+                        horizon_world::worldgen::biome::BiomeId(index as u32),
+                    )
+                })
+                .collect();
             let sections = noise_biomes
-                .into_iter()
-                .map(|container| {
+                .iter()
+                .zip(chunk.noise_biome_sections())
+                .map(|(container, generated)| {
                     let mut values = [0u32; 64];
                     container.unpack(&mut values);
-                    values.map(horizon_world::worldgen::biome::BiomeId)
+                    std::array::from_fn(|i| {
+                        by_saved_id.get(&values[i]).copied().unwrap_or(generated[i])
+                    })
                 })
                 .collect();
             chunk.replace_noise_biomes(sections);
+            chunk.saved_noise_biomes = Some(noise_biomes);
         }
         let (bx, bz) = (column.x * 16, column.z * 16);
         let (lo, hi) = (

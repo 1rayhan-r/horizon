@@ -773,6 +773,16 @@ impl Default for Section {
     }
 }
 impl Section {
+    /// Index in the resident biome palette for a section-local block index.
+    pub fn biome_at_block(&self, index: usize) -> u32 {
+        let index = if self.biomes.strategy().entries() == 64 {
+            (index >> 6 & 48) | (index >> 4 & 12) | (index >> 2 & 3)
+        } else {
+            index
+        };
+        self.biomes.get(index)
+    }
+
     /// A biome per quart cell (y, then z, then x): the stored cells, or for a section holding a biome
     /// per block, the biome of each cell's block `4 * q + 2` on every axis, where 26.4's zoom
     /// keeps the cell's own biome.

@@ -1556,7 +1556,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut proto = encode(&chunk, assets.registry, &biomes);
     put(
         &mut proto.tag,
-        "Status",
+        "status",
         string(ChunkStatus::Terrain.name()),
     );
     put(&mut proto.tag, "xPos", Tag::Int(-3));

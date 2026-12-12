@@ -630,7 +630,7 @@ fn rest_nbt_that_is_not_a_full_chunk_rejected() {
     let old = nbt_bytes(&rest);
     let start = record.len() - 8 - old.len();
     assert_eq!(&record[start..record.len() - 8], old);
-    *rest.tag.get_mut("Status").unwrap() = Tag::String("minecraft:features".into());
+    *rest.tag.get_mut("status").unwrap() = Tag::String("minecraft:features".into());
     let new = nbt_bytes(&rest);
     let mut damaged = record[..start - 4].to_vec();
     damaged.extend((new.len() as u32).to_le_bytes());

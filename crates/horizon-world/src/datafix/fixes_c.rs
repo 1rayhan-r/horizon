@@ -1,4 +1,4 @@
-//! Fixes of 1.21.6 to 26.3 (keys 4424 to 5016).
+//! Fixes of 1.21.6 to 26.4 (keys 4424 to 5125).
 use super::dynamic::{
     as_bool, as_double, as_float, as_int, as_long, as_str, as_string, boolean, empty_map, int_list,
     namespaced, remove, rename, rename_and_fix, set, stream, string, update,
@@ -141,7 +141,7 @@ pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
             set(be, "sherds", unpack_pot_decorations(sherds));
         });
     }));
-    // 26.4 moved this fix to 5122; it stays while worlds save at 5023, and 5122 drops
+    // 26.4 moved this fix to 5122; keep it for upgrades targeting 5023, and 5122 drops
     // its output first, so updating past 5122 gives vanilla's result.
     out.push((key(4997, 0), |cx| cx.each_out(Ty::Chunk, blending_data)));
     out.push((key(5002, 0), |cx| {

@@ -188,7 +188,7 @@ fn compare(
         Some(_) => return Err("chunk coordinates do not match region slot".into()),
         None => {
             let tag = source.nbt(Limits::saved())?;
-            if matches!(tag.tag.get("Status"), Some(Tag::String(status)) if matches!(status.to_string_lossy().as_str(), "minecraft:full" | "full"))
+            if matches!(tag.tag.get("status").or_else(|| tag.tag.get("Status")), Some(Tag::String(status)) if matches!(status.to_string_lossy().as_str(), "minecraft:full" | "full"))
             {
                 return Err("Anvil could not load a full chunk".into());
             }
