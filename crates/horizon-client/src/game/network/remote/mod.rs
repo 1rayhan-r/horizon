@@ -83,7 +83,9 @@ use {
 
 mod abilities;
 mod chat_received;
+mod chunk_batch;
 use chat_received::QueuedChat;
+use chunk_batch::ChunkBatchSizeCalculator;
 pub(in crate::game) mod client_level_tick;
 mod entity_section_steps;
 mod item_use;
@@ -476,8 +478,10 @@ pub(super) enum ServicesKeys {
     /// `canValidateProfileKeys()` is false: none could be had.
     Missing,
 }
-/// The signed-in account's `/minecraft/profile` fetch after joining.
-enum OwnProfile {
+/// The signed-in account's `/minecraft/profile` fetch.
+#[derive(Default)]
+pub(super) enum OwnProfile {
+    #[default]
     Idle,
     Fetching(std::sync::mpsc::Receiver<Option<horizon_client::skins::Textures>>),
     Done(Option<horizon_client::skins::Textures>),
@@ -578,6 +582,10 @@ pub(super) struct Remote {
     /// `ClientLevel.serverSimulationDistance`: from the login or the last
     /// simulation-distance packet.
     pub(super) simulation_distance: i32,
+    /// `ClientPacketListener.chunkBatchSizeCalculator`: the chunks-per-tick
+    /// ask this connection answers each finished batch with. One per
+    /// connection, fresh with the listener.
+    pub(super) chunk_batch: ChunkBatchSizeCalculator,
     /// `BlockStatePredictionHandler.currentSequenceNr`: the level's, so a new level (a login,
     /// another dimension) counts from 0 again.
     sequence: i32,
@@ -1025,8 +1033,9 @@ impl Game<'_> {
         &mut self,
         chat_type: &play::ChatTypeBound,
         signature: Option<&Signature>,
+        sender: u128,
     ) {
-        self.handle_chat_message_error_body(chat_type, signature)
+        self.handle_chat_message_error_body(chat_type, signature, sender)
     }
     fn chat_trust(
         &self,
@@ -2258,6 +2267,18 @@ impl Remote {
 
     pub(super) fn overworld_clock_time(&self) -> i64 {
         self.clock_time(self.overworld_clock)
+    }
+
+    /// `ClientClockManager.getTotalTicks` of the named clock (0 for one this
+    /// client has no state for, as vanilla's fresh instance starts at 0).
+    pub(super) fn clock_time_by_name(&self, clock: &str) -> i64 {
+        if clock == "minecraft:overworld" {
+            return self.overworld_clock_time();
+        }
+        self.registries
+            .id("minecraft:world_clock", clock)
+            .and_then(|id| self.clocks.get(&id))
+            .map_or(0, |state| state.total_ticks)
     }
 
     /// `Minecraft.level != null`: from `handleLogin` until the next

@@ -175,6 +175,85 @@ fn merchant_cost_predicate_is_a_typed_list_without_patch_counts() {
 }
 
 #[test]
+fn a_trade_cost_is_written_in_an_older_clients_item_and_component_ids() {
+    use crate::adapter::{
+        ServerVersion,
+        ids::{self, Way},
+    };
+    // The 1.21.1 tables map 26.4's item 1036 (emerald in the bug report) to 806, its component type 54
+    // (potion_contents) to 31, and item 1 to 1.
+    let offers = vec![NetOffer {
+        cost_a: NetCost {
+            item: 1036,
+            count: 24,
+            components: vec![(
+                54,
+                Component::Potion {
+                    potion: Some(0),
+                    color: None,
+                    rest: Vec::new(),
+                },
+            )],
+        },
+        result: Stack::new(1, 1),
+        cost_b: None,
+        out_of_stock: false,
+        uses: 0,
+        max_uses: 0,
+        xp: 0,
+        special_price: 0,
+        price_multiplier: 0.0,
+        demand: 0,
+    }];
+    let mut w = Writer::new();
+    {
+        let _down = ids::renumbering(ServerVersion::V1_21_1.ids().unwrap(), Way::Down);
+        Offers::write(&offers, &mut w);
+    }
+    // One offer; cost_a: 806, 24, one component (31: a present potion 0, no colour, no effects; 1.21.1 has no
+    // custom name yet); the result item 1 x1 with no patch; no second cost; not out of stock; then 24 bytes of
+    // zeros (uses, max uses, xp, special price, multiplier, demand).
+    let mut expected = vec![1, 0xA6, 0x06, 24, 1, 31, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0];
+    expected.extend_from_slice(&[0; 24]);
+    assert_eq!(w.data, expected);
+}
+
+#[test]
+fn a_trade_item_an_older_client_lacks_is_shown_as_a_barrier() {
+    use crate::adapter::{
+        ServerVersion,
+        ids::{self, Way},
+    };
+    // 26.4's item 38 (sulfur) has no id and no stand-in in 1.21.6; the barrier is 473 there.
+    let offers = vec![NetOffer {
+        cost_a: NetCost {
+            item: 38,
+            count: 2,
+            components: Vec::new(),
+        },
+        result: Stack::new(38, 1),
+        cost_b: None,
+        out_of_stock: false,
+        uses: 0,
+        max_uses: 0,
+        xp: 0,
+        special_price: 0,
+        price_multiplier: 0.0,
+        demand: 0,
+    }];
+    let mut w = Writer::new();
+    {
+        let _down = ids::renumbering(ServerVersion::V1_21_6.ids().unwrap(), Way::Down);
+        Offers::write(&offers, &mut w);
+    }
+    // One offer; cost_a: 473 (0xD9 0x03), 2, no components; the result: 473 x1 with no patch; no second cost;
+    // not out of stock; then 24 bytes of zeros (uses, max uses, xp, special price, multiplier, demand).
+    let mut expected = vec![1, 0xD9, 0x03, 2, 0, 1, 0xD9, 0x03, 0, 0, 0, 0];
+    expected.extend_from_slice(&[0; 24]);
+    assert_eq!(w.data, expected);
+}
+
+#[test]
 fn custom_chat_completions_are_an_action_and_a_string_list() {
     // ClientboundCustomChatCompletionsPacket.STREAM_CODEC: Action.STREAM_CODEC
     // (ByteBufCodecs.idMapper, a VarInt), then STRING_UTF8 in a list.
@@ -1089,6 +1168,30 @@ fn post_effects_round_trips() {
         Clientbound::PostEffects(PostEffects {
             effects: Vec::new()
         })
+    );
+}
+
+/// `ClientboundPlayerCombatEnterPacket` is a unit codec and
+/// `ClientboundPlayerCombatEndPacket` writes one VarInt duration: the wire
+/// bytes are the packet id (68, 67) and, for the end, the VarInt 301
+/// (`0xAD 0x02`).
+#[test]
+fn player_combat_enter_and_end_round_trip() {
+    let enter = Clientbound::PlayerCombatEnter(Empty);
+    assert_eq!(enter.encode(), [69]);
+    assert_eq!(
+        Clientbound::decode(crate::ids::play::clientbound::PLAYER_COMBAT_ENTER, &[]).unwrap(),
+        enter
+    );
+    let end = Clientbound::PlayerCombatEnd(PlayerCombatEnd { duration: 301 });
+    assert_eq!(end.encode(), [68, 0xAD, 0x02]);
+    assert_eq!(
+        Clientbound::decode(
+            crate::ids::play::clientbound::PLAYER_COMBAT_END,
+            &[0xAD, 0x02]
+        )
+        .unwrap(),
+        end
     );
 }
 

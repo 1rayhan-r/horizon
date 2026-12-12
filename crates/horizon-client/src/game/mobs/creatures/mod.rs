@@ -35,6 +35,7 @@ mod spawn_egg_tests;
 #[cfg(test)]
 #[path = "../../creatures/spectator_view_tests.rs"]
 mod spectator_view_tests;
+mod template_tick;
 mod world_view;
 use super::api_values::TryIntoApi;
 use super::level_sounds::LevelSound;
@@ -275,6 +276,12 @@ pub(super) struct Creatures {
     seen_buf: Vec<Seen>,
     /// Per-tick scratch retained between creature ticks.
     event_buf: Vec<MobEvent>,
+    pub(super) tick_keep: Vec<bool>,
+    pub(super) tick_grid: horizon_client::mobs::seen_grid::SeenGrid,
+    pub(super) tick_index: horizon_client::fast_hash::FxHashMap<u32, u32>,
+    pub(super) tick_villager_slots: Vec<u32>,
+    pub(super) tick_solid_slots: Vec<u32>,
+    pub(super) tick_species_slots: horizon_client::mobs::species_slots::SpeciesSlots,
     pickable_projectile_targets: Vec<(Who, Aabb)>,
     pending: std::collections::HashMap<&'static str, PendingMobBatch>,
     /// The mobs whose own tick ran in the last `tick_creature_entities`:
@@ -1313,6 +1320,7 @@ impl Game<'_> {
         // waiting any more.
         // Resolve saved attacker UUIDs before the mobs run baseTick.
         self.resolve_last_hurt_by_refs();
+        self.resolve_angry_at_refs();
         self.combat.charged_exploders.clear();
         self.combat.exploded.clear();
         self.combat.exploded_kinds.clear();
@@ -1596,6 +1604,15 @@ impl Game<'_> {
         laps.lap("creature_outbox");
         // And for the sizes the ticks changed (a pose, a baby grown, a scale).
         self.native_mob_sizes();
+        // `ServerEntity.sendChanges` runs after every entity tick of the
+        // tick (`ChunkMap.tick`), projectiles included: the dirty-effects
+        // flag update (`LivingEntity.updateInvisibilityStatus`) lands here,
+        // so a goal this tick still read the flag as of the last sync, and
+        // an effect a splash potion applied in the projectile phase above
+        // reaches the next tick's goals and this tick's sync packets.
+        for m in &mut self.mobs {
+            horizon_client::mobs::ai::update_data_before_sync(m);
+        }
         Ok(())
     }
     /// `LivingEntity.makePoofParticles` (entity event 60) about a mob's box.
@@ -1734,13 +1751,47 @@ impl Game<'_> {
             let drawn = horizon_client::mobs::cube::split_count(&mut dying);
             if drawn > 0 {
                 let count = self.mob_split_count(&dying, drawn);
+                // `AbstractCubeMob.remove` captures `getTeam()` into the
+                // `ConversionParams` before the loop; `ConversionType.
+                // convertCommon` adds each child to that team and takes the
+                // parent out of it while it is still the parent's team.
+                self.load_scoreboard();
+                let dying_name = horizon_client::save::uuid_text(self.uuid_for(dying.id));
+                let team = self
+                    .score
+                    .board
+                    .players_team(&dying_name)
+                    .map(|t| t.name.clone());
                 for i in 0..count {
                     self.next_entity += 1;
                     let mut child =
                         Mob::new(self.next_entity, dying.kind.clone(), dying.position, 0.0);
                     horizon_client::mobs::cube::split_child(&mut dying, &mut child, i);
+                    let mut child_name = None;
+                    if let Some(team) = &team {
+                        let name = horizon_client::save::uuid_text(self.uuid_for(child.id));
+                        self.score.board.add_to_team(&name, team);
+                        if self
+                            .score
+                            .board
+                            .players_team(&dying_name)
+                            .is_some_and(|t| &t.name == team)
+                        {
+                            self.score.board.remove_from_team(&dying_name);
+                        }
+                        child_name = Some(name);
+                    }
+                    let child_id = child.id;
                     self.mobs.push(child);
                     self.native_mobs_joined(self.mobs.len() - 1, false);
+                    // A mod canceling the join takes the child back out and
+                    // forgets its UUID, so the destroyed-entity cleanup can
+                    // no longer find its team entry: drop it here instead.
+                    if let Some(name) = child_name
+                        && !self.mobs.iter().any(|m| m.id == child_id)
+                    {
+                        self.score.board.remove_from_team(&name);
+                    }
                 }
             }
         }
@@ -2123,6 +2174,7 @@ impl Game<'_> {
         let stacks = match (loot, this) {
             (Some(loot), Some(this)) if loot.has_table(table) => {
                 let params = EntityLootParams {
+                    origin: this.position,
                     this,
                     ..EntityLootParams::default()
                 };
@@ -2950,6 +3002,7 @@ impl Game<'_> {
                                 attacker: Some(Who::Mob(attacker)),
                                 from: Some(from),
                                 attacker_species: Some(Species::Warden),
+                                direct: true,
                             };
                             let hurt = self.mob_hits_mob(id, 10.0, source);
                             let resistance = self
@@ -3117,10 +3170,36 @@ impl Game<'_> {
                             None
                         }
                     };
-                    if let Some(wait) = wait
-                        && let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob)
+                    // `PiglinAi.broadcastAngerTarget` (and a brute's): a piglin or
+                    // brute handed a target is angry at it, which outranks its
+                    // player and nemesis branches while it stands. The hunt
+                    // wait in this handler is the guarded `wait` above:
+                    // `set_anger_target`'s own hoglin roll is kept only where
+                    // that guard passes.
+                    if accepted
+                        && let Some(at) = self.mobs.iter().position(|m| {
+                            m.id == mob
+                                && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
+                        })
+                        && let Some(who) = self.mobs[at].ai.target
                     {
-                        m.extra.ints[0] = wait;
+                        // The resulting target's species, for `setAngerTarget`'s
+                        // hoglin hunt wait.
+                        let species = match who {
+                            Who::Mob(id) => self
+                                .mobs
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| m.species()),
+                            Who::Player => None,
+                        };
+                        let hunt_before = self.mobs[at].extra.ints[0];
+                        horizon_client::mobs::piglin::set_anger_target(
+                            &mut self.mobs[at],
+                            who,
+                            species,
+                        );
+                        self.mobs[at].extra.ints[0] = wait.unwrap_or(hunt_before);
                     }
                 }
                 MobEvent::PiglinAlertTarget(alert) => self.piglin_alert_target(alert),
@@ -3146,7 +3225,30 @@ impl Game<'_> {
                             .as_ref()
                             .and_then(|host| host.mob_players.get(&mob).copied())
                             .or(self.lan_acting);
-                        self.set_event_ai_target(mob, Some(Who::Mob(target)), player);
+                        if self.set_event_ai_target(mob, Some(Who::Mob(target)), player)
+                            && let Some(at) = self.mobs.iter().position(|m| m.id == mob)
+                            && let Some(who) = self.mobs[at].ai.target
+                        {
+                            // `StartHuntingHoglin`'s `broadcastAngerTarget`:
+                            // the joined piglin is angry at the hoglin too.
+                            // A listener may have redirected the hunt target
+                            // (or cleared it, handled by the `who` above), so
+                            // the anger follows the accepted target, as in
+                            // the `SetTarget` arm.
+                            let species = match who {
+                                Who::Mob(id) => self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == id)
+                                    .map(|m| m.species()),
+                                Who::Player => None,
+                            };
+                            horizon_client::mobs::piglin::set_anger_target(
+                                &mut self.mobs[at],
+                                who,
+                                species,
+                            );
+                        }
                     }
                 }
                 MobEvent::Projectile(p) => self.launch_mob_projectile(p),
@@ -3277,16 +3379,10 @@ impl Game<'_> {
                     // 0 (no setDefaultPickUpDelay).
                     self.spawn_item(horn, at, motion, 0);
                 }
-                MobEvent::DropGift { table, at } => {
-                    let stacks =
-                        self.res
-                            .items()
-                            .loot_table(table, false, None, &mut self.world.random);
-                    for stack in stacks {
-                        // The ItemEntity constructor's motion, from the
-                        // entity's own random (not the level's).
-                        self.spawn_item_own(stack, at, 10);
-                    }
+                MobEvent::DropGift { mob, table, at } => {
+                    // `dropFromGiftLootTable`: the table's own random
+                    // sequence, not the level random.
+                    self.drop_gift_loot(mob, table, at);
                 }
                 // `Level.setBlockAndUpdate`: neighbour and shape updates, so a crop
                 // above trampled farmland breaks and drops.
@@ -4123,12 +4219,14 @@ impl Game<'_> {
             }
             _ => p.kind.id.clone(),
         };
+        // Animal.spawnChildFromBreeding: snapTo(this.position(), 0, 0) faces
+        // the baby south without a level-random draw.
         let mut child = self.create_mob_reason(
             &kind,
             [p.position.x, p.position.y, p.position.z],
             true,
             SpawnSite::Raw,
-            None,
+            Some(0.0),
         )?;
         'offspring: {
             let child = &mut child;
@@ -4907,7 +5005,14 @@ impl Game<'_> {
                         && !wind
                         && breezes.contains(&id)
                     {
-                        super::wind::reverse(p);
+                        // `Projectile.hitTargetOrDeflectSelf`: the same
+                        // deflector again neither deflects (no draw, no
+                        // sound) nor runs `onHit`; it only turns back once.
+                        let first = p.last_deflected_by != Some(id);
+                        if first {
+                            super::wind::reverse(p);
+                            p.last_deflected_by = Some(id);
+                        }
                         if p.arrow.is_some() {
                             horizon_client::arrows::finish_entity_hit(
                                 p,
@@ -4922,7 +5027,9 @@ impl Game<'_> {
                                 (p.position, e)
                             }));
                         }
-                        deflections.push((id, [at.x, at.y, at.z]));
+                        if first {
+                            deflections.push((id, [at.x, at.y, at.z]));
+                        }
                         return;
                     }
                     // AbstractWindCharge.tick: out of the world's top it bursts.
@@ -5192,6 +5299,7 @@ impl Game<'_> {
             attacker: p.owner,
             from: None,
             attacker_species: None,
+            direct: false,
         });
         if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             let kind = self.boats[i].entity_type();
@@ -5854,6 +5962,7 @@ impl Game<'_> {
             attacker: p.owner,
             from: Some([p.previous.x, p.previous.y, p.previous.z]),
             attacker_species,
+            direct: true,
         };
         let aim = self.attacker_aim(source.attacker);
         match (&p.kind, hit) {
@@ -6041,8 +6150,21 @@ impl Game<'_> {
                     } else {
                         "minecraft:arrow"
                     };
+                    // `Enchantment.damageContext`: ORIGIN is the victim's position.
+                    let origin = match who {
+                        Who::Player => self
+                            .player
+                            .as_ref()
+                            .map(|p| [p.position.x, p.position.y, p.position.z]),
+                        Who::Mob(id) => self
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| [m.position.x, m.position.y, m.position.z]),
+                    };
                     let ctx = horizon_client::enchant::EffectContext {
                         this: victim,
+                        origin,
                         attacker: owner,
                         direct_attacker: Some(arrow_type),
                         damage_type: Some("minecraft:arrow"),
@@ -6717,11 +6839,19 @@ impl Game<'_> {
             // The id the packet named, under the filters the crosshair pick
             // applies (`mob_hit`): a mob in its death animation is not clicked
             // by either path, so naming one in a packet must not reach the
-            // feed, shear, leash or name paths either.
+            // feed, shear, leash or name paths either. Nor does a mob discarded
+            // earlier this tick (a fish in a bucket): it waits in the list for the
+            // creature pass, but `Entity.discard` takes it out of the level at once.
             Some(t) => Self::named_entity(&self.mobs, t.id, |m| m.id)
                 .filter(|&i| {
                     let m = &self.mobs[i];
-                    named_mob_pickable(m.alive(), m.id, self.riding, self.remote_camera_id())
+                    !m.removed
+                        && named_mob_pickable(
+                            m.alive(),
+                            m.id,
+                            self.riding,
+                            self.remote_camera_id(),
+                        )
                 })
                 .map(|i| (i, 0.0, [0.0; 3])),
             None => self.mob_hit(),
@@ -8663,12 +8793,9 @@ impl Game<'_> {
                     self.player_cape_geometry(mob, chest, camera, alpha as f32, packed, out);
                 }
                 if !invisible
-                    && let Some((_, name)) = self
-                        .remote_player_names()
-                        .into_iter()
-                        .find(|(id, _)| *id == mob.id)
+                    && let Some(name) = self.remote_player_name(mob.id)
                 {
-                    self.player_ears_geometry(mob, &name, camera, alpha as f32, packed, out);
+                    self.player_ears_geometry(mob, name, camera, alpha as f32, packed, out);
                 }
                 self.player_elytra_geometry(mob, chest, camera, alpha as f32, packed, out);
                 self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
@@ -8893,7 +9020,8 @@ impl Game<'_> {
                 let m = glam::Mat4::from_translation(c)
                     * glam::Mat4::from_rotation_y((a.yaw - 90.0).to_radians())
                     * glam::Mat4::from_rotation_z((a.pitch + 90.0).to_radians());
-                let poses = horizon_client::mobs::anim::Poses::new(model);
+                let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                poses.reset(model);
                 horizon_client::mobs::render::draw(
                     model,
                     m,
@@ -8925,7 +9053,8 @@ impl Game<'_> {
                 {
                     use horizon_core::geometry::trig;
                     let tc = a.age as f32 + alpha as f32;
-                    let mut poses = horizon_client::mobs::anim::Poses::new(model);
+                    let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                    poses.reset(model);
                     poses.yrot("main", a.yaw.to_radians());
                     poses.xrot("main", a.pitch.to_radians());
                     let light = (packed & 0xFF) | ((15 * 16) << 8);
@@ -8979,7 +9108,8 @@ impl Game<'_> {
                     "entity/wither/wither"
                 };
                 if let (Some(model), Some(r)) = (model, atlas.sprites.get(tex).copied()) {
-                    let mut poses = horizon_client::mobs::anim::Poses::new(model);
+                    let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                    poses.reset(model);
                     poses.yrot("head", a.yaw.to_radians());
                     poses.xrot("head", a.pitch.to_radians());
                     let base = glam::Mat4::from_translation(c)
@@ -9570,6 +9700,48 @@ mod tests {
         });
     }
 
+    /// `AbstractCubeMob.remove` + `ConversionType.convertCommon`: a dead
+    /// cube's split children join the parent's scoreboard team, and the
+    /// parent leaves it.
+    #[test]
+    #[ignore = "daily"]
+    fn split_cube_children_inherit_the_parents_team() {
+        use horizon_client::{mobs::Mob, save::uuid_text};
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game.res.mob_types().get("minecraft:slime").unwrap().clone();
+            let mut parent = Mob::new(100, kind, Vec3::ZERO, 0.0);
+            horizon_client::mobs::cube::set_size(&mut parent, 4);
+            game.mobs.push(parent.clone());
+            game.next_entity = 100;
+            let old = uuid_text(game.uuid_for(100));
+            game.load_scoreboard();
+            game.score.board.add_team("test");
+            game.score.board.add_to_team(&old, "test");
+            game.split_dead_cube(parent);
+            let children: Vec<u32> = game
+                .mobs
+                .iter()
+                .filter(|m| m.id != 100)
+                .map(|m| m.id)
+                .collect();
+            assert!(children.len() >= 2, "a size-4 slime splits: {children:?}");
+            for id in &children {
+                let name = uuid_text(game.uuid_for(*id));
+                assert_eq!(
+                    game.score.board.players_team(&name).unwrap().name,
+                    "test",
+                    "split child {id} keeps the parent's team"
+                );
+            }
+            assert!(
+                game.score.board.players_team(&old).is_none(),
+                "the dead parent leaves the team"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn wolf_owner_rejoining_receives_the_kill_statistic() {
@@ -10087,6 +10259,41 @@ mod breeze_random_tests {
             assert_eq!(game.world.random.state(), before);
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_second_hit_on_the_same_breeze_neither_deflects_nor_hits() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let breeze = game
+                .res
+                .mob_types()
+                .get("minecraft:breeze")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(1, breeze, Vec3::new(0.0, 64.0, 0.0), 0.0));
+            let mut projectile =
+                Projectile::new(ProjectileKind::Snowball, Vec3::new(-2.0, 64.5, 0.0), None);
+            projectile.velocity = Vec3::new(3.0, 0.0, 0.0);
+            game.creatures.projectiles.push(projectile);
+            game.tick_projectiles().unwrap();
+            assert!(game.creatures.projectiles[0].velocity.x < 0.0);
+            let health = game.mobs[0].health;
+            // `Projectile.lastDeflectedBy` is that breeze: thrown at it
+            // again, the snowball keeps its motion and does not break on it.
+            game.creatures.projectiles.update(0, |p| {
+                p.position = Vec3::new(-2.0, 64.5, 0.0);
+                p.velocity = Vec3::new(3.0, 0.0, 0.0);
+            });
+            game.tick_projectiles().unwrap();
+            assert_eq!(game.creatures.projectiles.len(), 1, "no onHit discard");
+            assert!(
+                game.creatures.projectiles[0].velocity.x > 0.0,
+                "not deflected a second time"
+            );
+            assert_eq!(game.mobs[0].health, health);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -10106,6 +10313,7 @@ mod damage_type_tests {
                     attacker,
                     from: None,
                     attacker_species: None,
+                    direct: false,
                 }),
                 "example:fan_fire"
             );
@@ -10128,6 +10336,7 @@ mod damage_type_tests {
                     attacker: None,
                     from: None,
                     attacker_species: None,
+                    direct: false,
                 }),
                 ty
             );
@@ -10156,6 +10365,7 @@ mod damage_type_tests {
                         attacker: None,
                         from,
                         attacker_species: None,
+                        direct: false,
                     },
                 ));
                 assert_eq!(mob.health, 8.0, "the source still bypasses armor");
@@ -10247,6 +10457,7 @@ mod damage_type_tests {
             attacker,
             from: Some([0.0; 3]),
             attacker_species: None,
+            direct: false,
         };
         let creeper = blast(Some(Who::Mob(7)));
         assert_eq!(source_damage_type(creeper), "minecraft:player_explosion");
@@ -10614,6 +10825,75 @@ mod living_drops_tests {
                     "minecraft:armor_stand [] minecraft:player_explosion false"
                 );
             });
+        });
+    }
+}
+
+#[cfg(test)]
+mod cat_gift_loot_tests {
+    use super::*;
+
+    /// `CatRelaxOnOwnerGoal.giveMorningGift` drops through
+    /// `LivingEntity.dropFromGiftLootTable`: the gift is rolled from the
+    /// `cat_morning_gift` table's declared random sequence (the level random
+    /// is not drawn from, and the sequence stream advances to hold the roll).
+    #[test]
+    #[ignore = "daily"]
+    fn a_cats_morning_gift_is_rolled_from_the_tables_random_sequence() {
+        use horizon_core::random::RandomSource;
+        use horizon_world::loot::EntityLootParams;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.load_server_loot();
+            let loot = game.server_loot.get().unwrap().clone();
+            let table = "minecraft:gameplay/cat_morning_gift";
+            let sequence = loot
+                .random_sequence(table)
+                .expect("the vanilla table declares its random sequence")
+                .to_owned();
+            assert!(loot.has_table(table));
+            let cat_type = game.res.mob_types().get("minecraft:cat").unwrap().clone();
+            game.next_entity += 1;
+            let cat_id = game.next_entity;
+            let cat = Mob::new(cat_id, cat_type, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let params = EntityLootParams {
+                this: game.mob_loot_entity(&cat),
+                ..EntityLootParams::default()
+            };
+            game.mobs.push(cat);
+            game.level.seed = 2077;
+            game.world.random.set_seed(2077);
+            game.rand_sequences = Default::default();
+            // The gift the sequence stream gives from its start.
+            let mut fresh = crate::random_sequences::RandomSequences::default();
+            let expected: Vec<String> = loot
+                .roll_entity(table, fresh.get(&sequence, 2077), &params)
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.item.clone())
+                .collect();
+            assert!(!expected.is_empty(), "the gift table rolls an item");
+            let mut level_random = game.world.random.clone();
+            let dropped_before = game.dropped.len();
+            game.handle_mob_events(vec![MobEvent::DropGift {
+                mob: cat_id,
+                table,
+                at: [0.5, 64.0, 0.5],
+            }])
+            .unwrap();
+            assert_eq!(
+                game.world.random.next_long(),
+                level_random.next_long(),
+                "the gift roll does not draw from the level random"
+            );
+            assert!(
+                game.rand_sequences.ids().iter().any(|id| id == &sequence),
+                "the table's sequence stream was drawn from"
+            );
+            let dropped: Vec<String> = game.dropped[dropped_before..]
+                .iter()
+                .map(|d| d.stack.item.to_string())
+                .collect();
+            assert_eq!(dropped, expected);
         });
     }
 }

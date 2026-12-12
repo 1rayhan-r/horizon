@@ -168,6 +168,10 @@ pub(super) fn registry_data(version: ServerVersion, payload: &[u8]) -> Result<Op
     let mut changed = false;
     for e in &mut p.entries {
         if let Some(data) = &mut e.data {
+            // Before `rewrite` takes the 26.3 spawn attribute out: these releases read the spawns at the top.
+            if registry == BIOMES && reads_attributes(version) {
+                changed |= spawners_down(data);
+            }
             changed |= if before_attributes && registry == BIOMES {
                 old_effects(data)
             } else if before_attributes {
@@ -239,20 +243,219 @@ fn colour(tag: &Tag) -> Option<i32> {
     }
 }
 
-/// An attribute's own value in a biome's `attributes`: plain or behind `override`.
-fn attribute_value<'a>(data: &'a Tag, name: &str) -> Option<&'a Tag> {
+fn attribute_entry<'a>(data: &'a Tag, name: &str) -> Option<&'a Tag> {
     let Some(Tag::Compound(map)) = data.get("attributes") else {
         return None;
     };
-    let value = map.iter().find_map(|(k, v)| {
+    map.iter().find_map(|(k, v)| {
         let k = k.to_string_lossy();
         (k.strip_prefix("minecraft:").unwrap_or(&k) == name).then_some(v)
-    })?;
+    })
+}
+
+/// An attribute's own value in a biome's `attributes`: plain or behind `override`.
+fn attribute_value<'a>(data: &'a Tag, name: &str) -> Option<&'a Tag> {
+    let value = attribute_entry(data, name)?;
     match string(value.get("modifier")) {
         None => Some(value),
         Some(m) if m == "override" => value.get("argument"),
         Some(_) => None,
     }
+}
+
+fn bool_value(tag: &Tag) -> Option<bool> {
+    match tag {
+        Tag::Byte(value) => Some(*value != 0),
+        _ => None,
+    }
+}
+
+/// Applies the boolean environment modifiers used by the attribute codec.
+fn attribute_bool(data: &Tag, name: &str, default: bool) -> bool {
+    let Some(value) = attribute_entry(data, name) else {
+        return default;
+    };
+    let argument = || value.get("argument").and_then(bool_value);
+    match string(value.get("modifier")).as_deref() {
+        None => bool_value(value).unwrap_or(default),
+        Some("override") => argument().unwrap_or(default),
+        Some("and") => default && argument().unwrap_or(default),
+        Some("nand") => !(default && argument().unwrap_or(default)),
+        Some("or") => default || argument().unwrap_or(default),
+        Some("nor") => !(default || argument().unwrap_or(default)),
+        Some("xor") => default ^ argument().unwrap_or(default),
+        Some("xnor") => default == argument().unwrap_or(default),
+        Some(_) => default,
+    }
+}
+
+fn number(tag: &Tag) -> Option<f32> {
+    match tag {
+        Tag::Float(bits) => Some(f32::from_bits(*bits)),
+        Tag::Double(bits) => Some(f64::from_bits(*bits) as f32),
+        Tag::Int(value) => Some(*value as f32),
+        _ => None,
+    }
+}
+
+fn attribute_float(data: &Tag, name: &str, default: f32) -> Option<f32> {
+    let value = attribute_entry(data, name)?;
+    let argument = || value.get("argument").and_then(number);
+    let base = default;
+    Some(match string(value.get("modifier")).as_deref() {
+        None => number(value)?,
+        Some("override") => argument()?,
+        Some("alpha_blend") => {
+            let argument = value.get("argument")?;
+            let (value, alpha) = match argument {
+                Tag::Compound(argument) => (
+                    number(argument.get(&JavaString::from("value"))?)?,
+                    argument
+                        .get(&JavaString::from("alpha"))
+                        .and_then(number)
+                        .unwrap_or(1.0),
+                ),
+                value => (number(value)?, 1.0),
+            };
+            base + (value - base) * alpha
+        }
+        Some("add") => base + argument()?,
+        Some("subtract") => base - argument()?,
+        Some("multiply") => base * argument()?,
+        Some("minimum") => base.min(argument()?),
+        Some("maximum") => base.max(argument()?),
+        Some(_) => base,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ArgbColor {
+    red: f32,
+    green: f32,
+    blue: f32,
+    alpha: f32,
+}
+
+impl ArgbColor {
+    fn rgb(value: i32) -> Self {
+        Self {
+            red: ((value >> 16) & 0xff) as f32 / 255.0,
+            green: ((value >> 8) & 0xff) as f32 / 255.0,
+            blue: (value & 0xff) as f32 / 255.0,
+            alpha: 1.0,
+        }
+    }
+
+    fn from_tag(tag: &Tag) -> Option<Self> {
+        if let Tag::String(s) = tag {
+            let value = s.to_string_lossy();
+            let hex = value.strip_prefix('#')?;
+            let value = u32::from_str_radix(hex, 16).ok()?;
+            return match hex.len() {
+                6 => Some(Self {
+                    red: ((value >> 16) & 0xff) as f32 / 255.0,
+                    green: ((value >> 8) & 0xff) as f32 / 255.0,
+                    blue: (value & 0xff) as f32 / 255.0,
+                    alpha: 1.0,
+                }),
+                8 => Some(Self {
+                    alpha: (value >> 24) as f32 / 255.0,
+                    red: ((value >> 16) & 0xff) as f32 / 255.0,
+                    green: ((value >> 8) & 0xff) as f32 / 255.0,
+                    blue: (value & 0xff) as f32 / 255.0,
+                }),
+                _ => None,
+            };
+        }
+        if let Tag::List(parts) = tag
+            && (parts.len() == 3 || parts.len() == 4)
+        {
+            return Some(Self {
+                red: number(&parts[0])?,
+                green: number(&parts[1])?,
+                blue: number(&parts[2])?,
+                alpha: parts.get(3).map_or(Some(1.0), number)?,
+            });
+        }
+        match tag {
+            Tag::Int(value) => Some(Self {
+                red: ((*value >> 16) & 0xff) as f32 / 255.0,
+                green: ((*value >> 8) & 0xff) as f32 / 255.0,
+                blue: (*value & 0xff) as f32 / 255.0,
+                alpha: ((*value >> 24) & 0xff) as f32 / 255.0,
+            }),
+            _ => None,
+        }
+    }
+
+    fn rgb_int(self) -> i32 {
+        let channel = |value: f32| (value * 255.0).floor() as i32 & 0xff;
+        channel(self.red) << 16 | channel(self.green) << 8 | channel(self.blue)
+    }
+}
+
+fn attribute_colour(data: &Tag, name: &str, default: i32) -> Option<i32> {
+    let value = attribute_entry(data, name)?;
+    let modifier = string(value.get("modifier"));
+    let argument = || value.get("argument").and_then(ArgbColor::from_tag);
+    let base = ArgbColor::rgb(default);
+    let result = match modifier.as_deref() {
+        None => ArgbColor::from_tag(value)?,
+        Some("override") => argument()?,
+        Some("alpha_blend") => {
+            let source = argument()?;
+            ArgbColor {
+                red: base.red + (source.red - base.red) * source.alpha,
+                green: base.green + (source.green - base.green) * source.alpha,
+                blue: base.blue + (source.blue - base.blue) * source.alpha,
+                alpha: base.alpha,
+            }
+        }
+        Some("add") => {
+            let value = argument()?;
+            ArgbColor {
+                red: (base.red + value.red).min(1.0),
+                green: (base.green + value.green).min(1.0),
+                blue: (base.blue + value.blue).min(1.0),
+                alpha: base.alpha,
+            }
+        }
+        Some("subtract") => {
+            let value = argument()?;
+            ArgbColor {
+                red: (base.red - value.red).max(0.0),
+                green: (base.green - value.green).max(0.0),
+                blue: (base.blue - value.blue).max(0.0),
+                alpha: base.alpha,
+            }
+        }
+        Some("multiply") => {
+            let value = argument()?;
+            ArgbColor {
+                red: base.red * value.red,
+                green: base.green * value.green,
+                blue: base.blue * value.blue,
+                alpha: base.alpha * value.alpha,
+            }
+        }
+        Some("blend_to_gray") => {
+            let Tag::Compound(argument) = value.get("argument")? else {
+                return None;
+            };
+            let brightness = number(argument.get(&JavaString::from("brightness"))?)?;
+            let factor = number(argument.get(&JavaString::from("factor"))?)?;
+            let gray = (base.red * 0.3 + base.green * 0.59 + base.blue * 0.11) * brightness;
+            let gray = gray.clamp(0.0, 1.0);
+            ArgbColor {
+                red: base.red + (gray - base.red) * factor,
+                green: base.green + (gray - base.green) * factor,
+                blue: base.blue + (gray - base.blue) * factor,
+                alpha: base.alpha,
+            }
+        }
+        Some(_) => base,
+    };
+    Some(result.rgb_int())
 }
 
 /// A biome's `effects` as a release before 1.21.11 reads them; whether anything changed.
@@ -261,7 +464,7 @@ fn old_effects(data: &mut Tag) -> bool {
         .iter()
         .filter(|(field, _, _)| data.get("effects").and_then(|e| e.get(field)).is_none())
         .map(|(field, attribute, default)| {
-            let value = attribute_value(data, attribute).and_then(colour);
+            let value = attribute_colour(data, attribute, *default);
             (*field, value.unwrap_or(*default))
         })
         .collect();
@@ -291,12 +494,106 @@ fn old_effects(data: &mut Tag) -> bool {
     changed
 }
 
+/// The `minecraft:gameplay/natural_mob_spawns` attribute of a biome: its plain value, or the argument of its
+/// modifier (`overlay`, how 26.3 writes a biome's spawns, or `override`).
+fn natural_mob_spawns(data: &Tag) -> Option<&Tag> {
+    let Some(Tag::Compound(map)) = data.get("attributes") else {
+        return None;
+    };
+    let value = map.iter().find_map(|(key, value)| {
+        let key = key.to_string_lossy();
+        (key.strip_prefix("minecraft:").unwrap_or(&key) == "gameplay/natural_mob_spawns")
+            .then_some(value)
+    })?;
+    match string(value.get("modifier")) {
+        None => Some(value),
+        Some(_) => value.get("argument"),
+    }
+}
+
+/// A spawner's `count` (26.3's int provider) as the range 26.2 reads: a number or a constant is both ends, a
+/// range (`min_inclusive`, `max_inclusive`) its ends. A count below 1 is raised to 1 (26.2 takes no less), a
+/// maximum below the minimum to the minimum.
+fn count_range(count: &Tag) -> (i32, i32) {
+    let int = |tag: Option<&Tag>| match tag {
+        Some(Tag::Int(v)) => Some(*v),
+        _ => None,
+    };
+    let (min, max) = match count {
+        Tag::Int(v) => (Some(*v), Some(*v)),
+        _ if string(count.get("type"))
+            .is_some_and(|t| t.strip_prefix("minecraft:").unwrap_or(&t) == "constant") =>
+        {
+            let v = int(count.get("value"));
+            (v, v)
+        }
+        _ => (
+            int(count.get("min_inclusive")),
+            int(count.get("max_inclusive")),
+        ),
+    };
+    let min = min.unwrap_or(1).max(1);
+    (min, max.unwrap_or(min).max(min))
+}
+
+/// A spawner as 26.2 reads it: its `count` becomes `minCount` and `maxCount`.
+fn spawner_down(spawner: &Tag) -> Tag {
+    let Tag::Compound(map) = spawner else {
+        return spawner.clone();
+    };
+    let mut map: Compound = map.clone();
+    if let Some(count) = map.remove(&JavaString::from("count")) {
+        let (min, max) = count_range(&count);
+        map.insert(JavaString::from("minCount"), Tag::Int(min));
+        map.insert(JavaString::from("maxCount"), Tag::Int(max));
+    }
+    Tag::Compound(map)
+}
+
+/// The spawners of one category as 26.2 reads them.
+fn spawner_list_down(list: &Tag) -> Tag {
+    match list {
+        Tag::List(spawners) => Tag::List(spawners.iter().map(spawner_down).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A biome's spawn settings at its top, where 26.2, 26.1 and 1.21.11 read `spawners` (by category) and
+/// `spawn_costs`, both required. 26.3 keeps them in the `minecraft:gameplay/natural_mob_spawns` attribute,
+/// which these releases lack, so they are taken from it (before `rewrite` takes the attribute out). A biome
+/// without that attribute has 26.3's default there, `MobSpawnSettings.EMPTY`: both lists are then empty.
+/// Whether anything changed: nothing for a biome with `spawners` already.
+fn spawners_down(data: &mut Tag) -> bool {
+    if data.get("spawners").is_some() {
+        return false;
+    }
+    let natural = natural_mob_spawns(data)
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let spawners = match natural.get("spawns_by_category") {
+        Some(Tag::Compound(categories)) => Tag::Compound(
+            categories
+                .iter()
+                .map(|(category, list)| (category.clone(), spawner_list_down(list)))
+                .collect(),
+        ),
+        _ => Tag::Compound(Compound::new()),
+    };
+    let costs = natural
+        .get("spawn_costs")
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let Tag::Compound(root) = data else {
+        return false;
+    };
+    root.insert(JavaString::from("spawners"), spawners);
+    root.insert(JavaString::from("spawn_costs"), costs);
+    true
+}
+
 /// A boolean attribute of `data` (plain or behind `override`), else its default.
 fn flag(data: &Tag, name: &str, default: bool) -> bool {
-    match attribute_value(data, name) {
-        Some(Tag::Byte(v)) => *v != 0,
-        _ => default,
-    }
+    attribute_bool(data, name, default)
 }
 
 /// A dimension type as a release before 1.21.11 reads it: the six fields 1.21.11 moved into attributes,
@@ -337,12 +634,7 @@ fn old_dimension_type(version: ServerVersion, data: &mut Tag) -> bool {
     };
     let fixed = matches!(data.get("has_fixed_time"), Some(Tag::Byte(v)) if *v != 0);
     let cloud_height = if !version.at_most(ServerVersion::V1_21_5) {
-        match attribute_value(data, "visual/cloud_height") {
-            Some(Tag::Float(bits)) => Some(f32::from_bits(*bits) as f64),
-            Some(Tag::Double(bits)) => Some(f64::from_bits(*bits)),
-            Some(Tag::Int(v)) => Some(*v as f64),
-            _ => None,
-        }
+        attribute_float(data, "visual/cloud_height", 192.33).map(f64::from)
     } else {
         None
     };
@@ -536,6 +828,104 @@ mod tests {
     }
 
     #[test]
+    fn a_26_2_client_gets_a_biomes_spawns_at_its_top_where_it_reads_them() {
+        let spawns = Tag::compound([
+            ("spawn_costs", Tag::Compound(Compound::new())),
+            (
+                "spawns_by_category",
+                Tag::compound([(
+                    "monster",
+                    Tag::List(vec![
+                        Tag::compound([
+                            ("type", s("minecraft:zombie")),
+                            ("weight", Tag::Int(95)),
+                            ("count", Tag::Int(4)),
+                        ]),
+                        Tag::compound([
+                            ("type", s("minecraft:skeleton")),
+                            ("weight", Tag::Int(10)),
+                            (
+                                "count",
+                                Tag::compound([
+                                    ("type", s("minecraft:uniform")),
+                                    ("min_inclusive", Tag::Int(1)),
+                                    ("max_inclusive", Tag::Int(3)),
+                                ]),
+                            ),
+                        ]),
+                    ]),
+                )]),
+            ),
+        ]);
+        let biome = Tag::compound([(
+            "attributes",
+            Tag::compound([(
+                "minecraft:gameplay/natural_mob_spawns",
+                Tag::compound([("argument", spawns), ("modifier", s("overlay"))]),
+            )]),
+        )]);
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![("aether:autumn", Some(biome))],
+        );
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        assert_eq!(
+            data.get("spawners"),
+            Some(&Tag::compound([(
+                "monster",
+                Tag::List(vec![
+                    Tag::compound([
+                        ("type", s("minecraft:zombie")),
+                        ("weight", Tag::Int(95)),
+                        ("minCount", Tag::Int(4)),
+                        ("maxCount", Tag::Int(4)),
+                    ]),
+                    Tag::compound([
+                        ("type", s("minecraft:skeleton")),
+                        ("weight", Tag::Int(10)),
+                        ("minCount", Tag::Int(1)),
+                        ("maxCount", Tag::Int(3)),
+                    ]),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            data.get("spawn_costs"),
+            Some(&Tag::Compound(Compound::new()))
+        );
+        assert!(!attributes(&out, 0).contains_key(&key("minecraft:gameplay/natural_mob_spawns")));
+    }
+
+    #[test]
+    fn a_26_2_client_gets_empty_spawns_at_the_top_of_a_biome_that_has_none() {
+        let bytes = payload(
+            "minecraft:worldgen/biome",
+            vec![(
+                "aether:quiet",
+                Some(Tag::compound([("has_precipitation", Tag::Byte(0))])),
+            )],
+        );
+        assert_eq!(registry_data(ServerVersion::Current, &bytes).unwrap(), None);
+        let out = read(
+            &registry_data(ServerVersion::V26_2, &bytes)
+                .unwrap()
+                .unwrap(),
+        );
+        let data = out.entries[0].data.as_ref().unwrap();
+        assert_eq!(data.get("spawners"), Some(&Tag::Compound(Compound::new())));
+        assert_eq!(
+            data.get("spawn_costs"),
+            Some(&Tag::Compound(Compound::new()))
+        );
+        assert_eq!(data.get("has_precipitation"), Some(&Tag::Byte(0)));
+    }
+
+    #[test]
     fn the_pinned_version_gets_the_payload_as_it_is_and_older_releases_keep_their_attributes_out() {
         let bytes = payload(
             "minecraft:worldgen/biome",
@@ -562,20 +952,24 @@ mod tests {
 
     #[test]
     fn a_readable_entry_or_another_registry_is_left_as_it_is() {
-        let plain = Tag::compound([(
-            "attributes",
-            Tag::compound([
-                ("minecraft:visual/sky_color", s("#78a7ff")),
-                // A plain compound value is no modifier entry.
-                (
-                    "minecraft:audio/background_music",
-                    Tag::compound([(
-                        "default",
-                        Tag::compound([("sound", s("minecraft:music.game"))]),
-                    )]),
-                ),
-            ]),
-        )]);
+        let plain = Tag::compound([
+            ("spawners", Tag::Compound(Compound::new())),
+            ("spawn_costs", Tag::Compound(Compound::new())),
+            (
+                "attributes",
+                Tag::compound([
+                    ("minecraft:visual/sky_color", s("#78a7ff")),
+                    // A plain compound value is no modifier entry.
+                    (
+                        "minecraft:audio/background_music",
+                        Tag::compound([(
+                            "default",
+                            Tag::compound([("sound", s("minecraft:music.game"))]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
         let bytes = payload(
             "minecraft:worldgen/biome",
             vec![("aether:plain", Some(plain))],
@@ -606,6 +1000,141 @@ mod tests {
         let a = attributes(&out, 0);
         assert_eq!(a.len(), 1);
         assert!(a.contains_key(&key("visual/sky_color")));
+    }
+
+    #[test]
+    fn legacy_fields_apply_boolean_and_colour_modifiers() {
+        let dimension = Tag::compound([(
+            "attributes",
+            Tag::compound([
+                (
+                    "minecraft:gameplay/water_evaporates",
+                    Tag::compound([("argument", Tag::Byte(1)), ("modifier", s("or"))]),
+                ),
+                (
+                    "minecraft:visual/cloud_height",
+                    Tag::compound([
+                        ("argument", Tag::Float(200.0f32.to_bits())),
+                        ("modifier", s("alpha_blend")),
+                    ]),
+                ),
+            ]),
+        )]);
+        let biome = Tag::compound([(
+            "attributes",
+            Tag::compound([
+                (
+                    "minecraft:visual/sky_color",
+                    Tag::compound([("argument", s("#010203")), ("modifier", s("add"))]),
+                ),
+                (
+                    "minecraft:visual/fog_color",
+                    Tag::compound([
+                        (
+                            "argument",
+                            Tag::List(vec![
+                                Tag::Float(0.0f32.to_bits()),
+                                Tag::Float(0.0f32.to_bits()),
+                                Tag::Float(0.0f32.to_bits()),
+                                Tag::Float(0.5f32.to_bits()),
+                            ]),
+                        ),
+                        ("modifier", s("alpha_blend")),
+                    ]),
+                ),
+                (
+                    "minecraft:visual/water_fog_color",
+                    Tag::compound([
+                        ("argument", Tag::Int(0x80010203u32 as i32)),
+                        ("modifier", s("alpha_blend")),
+                    ]),
+                ),
+            ]),
+        )]);
+        let string_colour_biome = Tag::compound([(
+            "attributes",
+            Tag::compound([(
+                "minecraft:visual/water_fog_color",
+                Tag::compound([("argument", s("#55020202")), ("modifier", s("alpha_blend"))]),
+            )]),
+        )]);
+        let dimensions = read(
+            &registry_data(
+                ServerVersion::V1_21_10,
+                &payload(
+                    "minecraft:dimension_type",
+                    vec![("aether:hot", Some(dimension))],
+                ),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        assert_eq!(
+            dimensions.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("ultrawarm"),
+            Some(&Tag::Byte(1))
+        );
+        assert_eq!(
+            dimensions.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("cloud_height"),
+            Some(&Tag::Int(200))
+        );
+        let biomes = read(
+            &registry_data(
+                ServerVersion::V1_21_10,
+                &payload(
+                    "minecraft:worldgen/biome",
+                    vec![
+                        ("aether:hot", Some(biome)),
+                        ("aether:hot_string_colour", Some(string_colour_biome)),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        assert_eq!(
+            biomes.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("effects")
+                .and_then(|effects| effects.get("sky_color")),
+            Some(&Tag::Int(0x79a9ff))
+        );
+        assert_eq!(
+            biomes.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("effects")
+                .and_then(|effects| effects.get("fog_color")),
+            Some(&Tag::Int(0x606c7f))
+        );
+        assert_eq!(
+            biomes.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("effects")
+                .and_then(|effects| effects.get("water_fog_color")),
+            Some(&Tag::Int(0x02031a))
+        );
+        assert_eq!(
+            biomes.entries[1]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("effects")
+                .and_then(|effects| effects.get("water_fog_color")),
+            Some(&Tag::Int(0x040422))
+        );
     }
 
     #[test]

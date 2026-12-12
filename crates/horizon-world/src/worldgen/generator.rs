@@ -33,7 +33,7 @@ use super::{
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
     material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
-    material_surface::{ClayBandBlocks, MaterialSurface},
+    material_surface::{ClayBandBlocks, MaterialSurface, SurfaceGrid},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
     settings::NoiseSettings,
@@ -1310,7 +1310,8 @@ where
                     volume,
                     context,
                 )
-                .map_err(stage("aquifer"))?,
+                .map_err(stage("aquifer"))?
+                .for_terrain(),
             ),
             None => Box::new(DisabledAquifer::new(
                 self.picker,
@@ -1379,6 +1380,7 @@ where
                         temperatures: &mut worker.temperatures,
                         biome: Biomes::Region(&biomes),
                         uniform_biomes: Some(&mut worker.uniform_biomes),
+                        grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
                         possible_ids: Some(possible_ids),
                     },
                     preliminary_surface: self.preliminary.clone(),
@@ -1421,6 +1423,7 @@ where
                         temperatures: &mut worker.temperatures,
                         biome: Biomes::Resolver(&mut resolver, &mut biome_context),
                         uniform_biomes: None,
+                        grid: None,
                         possible_ids: None,
                     },
                     preliminary_surface: self.preliminary.clone(),
@@ -2014,6 +2017,7 @@ struct SurfaceQueries<'a, 'b, R: RandomSource> {
     pipeline: &'a Pipeline<R>,
     temperatures: &'a mut [BiomeTemperature],
     biome: Biomes<'a, 'b>,
+    grid: Option<&'a mut SurfaceGrid>,
     possible_ids: Option<&'a [u64]>,
     uniform_biomes: Option<&'a mut UniformSurfaceBiomes>,
 }
@@ -2029,10 +2033,16 @@ impl<R: RandomSource> SurfaceQueries<'_, '_, R> {
 }
 impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
-        self.pipeline.surface.surface_depth(x, z)
+        match &self.grid {
+            Some(grid) => grid.depth(&self.pipeline.surface, x, z),
+            None => self.pipeline.surface.surface_depth(x, z),
+        }
     }
     fn surface_secondary(&mut self, x: i32, z: i32) -> f64 {
-        self.pipeline.surface.surface_secondary(x, z)
+        match &mut self.grid {
+            Some(grid) => grid.secondary(&self.pipeline.surface, x, z),
+            None => self.pipeline.surface.surface_secondary(x, z),
+        }
     }
     fn band(&mut self, p: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.pipeline
@@ -2727,6 +2737,7 @@ where
             temperatures: &mut worker.temperatures,
             biome: Biomes::Resolver(&mut resolver, &mut biome_context),
             uniform_biomes: None,
+            grid: None,
             possible_ids: None,
         };
         let sources = MaterialDensitySources::new(
@@ -3056,6 +3067,7 @@ where
             temperatures: &mut worker.temperatures,
             biome: Biomes::Memo(&mut resolver, &mut biome_context, &mut biome_memo),
             uniform_biomes: None,
+            grid: None,
             possible_ids: None,
         };
         let sources = MaterialDensitySources::new(

@@ -118,8 +118,9 @@ impl Paletted {
             vec![r.varint()?]
         } else {
             let n = r.count(1 << bits)?;
-            let mut palette = Vec::with_capacity(r.initial_capacity(n));
+            let mut palette = r.vec_for(n)?;
             for _ in 0..n {
+                Reader::grow_charged(&mut palette, n);
                 palette.push(r.varint()?);
             }
             palette
@@ -344,8 +345,7 @@ packet!(
 pub struct Heightmaps;
 impl Codec<Vec<(i32, Vec<i64>)>> for Heightmaps {
     fn read(r: &mut Reader) -> Result<Vec<(i32, Vec<i64>)>> {
-        let n = r.count(16)?;
-        (0..n).map(|_| Ok((r.varint()?, r.long_array()?))).collect()
+        r.collect(16, |r| Ok((r.varint()?, r.long_array()?)))
     }
     fn write(v: &Vec<(i32, Vec<i64>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -404,7 +404,7 @@ pub struct Layers;
 impl Codec<Vec<Vec<u8>>> for Layers {
     fn read(r: &mut Reader) -> Result<Vec<Vec<u8>>> {
         let n = r.count(r.remaining())?;
-        let mut layers = Vec::with_capacity(r.initial_capacity(n));
+        let mut layers = r.vec_for(n)?;
         for _ in 0..n {
             let layer = r.byte_array(2048)?;
             if layer.len() != 2048 {
@@ -413,6 +413,7 @@ impl Codec<Vec<Vec<u8>>> for Layers {
                     layer.len()
                 )));
             }
+            Reader::grow_charged(&mut layers, n);
             layers.push(layer);
         }
         Ok(layers)

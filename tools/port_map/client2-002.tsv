@@ -65,7 +65,7 @@ SkyRenderer.renderSunriseAndSunset	port	crates/horizon-client-render/src/gfx/pac
 SkyRenderer.renderEndSky	port	crates/horizon-client-render/src/gfx/end_sky.rs::EndSky::draw	End sky cube
 SkyRenderer.buildSunriseFan	port	crates/horizon-client-render/src/gfx/pack_sky.rs::PackSky::new	gap: minor: a unit 16-segment fan; the 120 and -40 block shape is not built here
 SkyRenderer.buildCelestialQuad	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the sun's sprite quad (+/-size corners at height 100) with the sun's UV order, built in the body closure
-SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the moon sprite quad with the moon phases' reversed UV order, phase picked from sky.moon_phase; gap: minor: the phase comes from the dimension's moon_phase(game time), not the environment's visual/moon_phase value
+SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the moon sprite quad with the moon phases' reversed UV order, phase picked from sky.moon_phase
 SkyRenderer.buildSkyDisc	port	crates/horizon-client-render/src/gfx/pack_sky.rs::disc	16-block disc fan (top and bottom)
 SkyRenderer.close	skip:other		releases sky buffers; Rust drops the wgpu buffers
 SpriteCoordinateExpander.addVertex	skip:other		no callers in this vanilla tree; UV wrapper for sprite quads
@@ -105,7 +105,7 @@ SubmitNodeCollection.submitCrumblingOverlay	port	crates/horizon-client/src/game/
 SubmitNodeCollection.submitMovingBlock	port	crates/horizon-client/src/game/blocks/moving_pistons.rs::Game::moving_piston_geometry	moving piston blocks
 SubmitNodeCollection.submitBlockModel	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_block	gap: minor: block models driven by block entities only
 SubmitNodeCollection.getOutlineRenderType	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	one outline pass; the render type choice is folded into it
-SubmitNodeCollection.submitBreakingBlockModel	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	gap: minor: drawn as cracks; the block model itself is not redrawn
+SubmitNodeCollection.submitBreakingBlockModel	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	vanilla redraws the model parts with the crumbling RenderType (SheetedDecal UVs); Horizon draws the same baked quads with decal UVs and the crumbling blend (breaking::geometry), geometry-matched by tools/test_breaking_model_parity.py
 SubmitNodeCollection.submitShapeOutline	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	block shape outline (selection box)
 SubmitNodeCollection.submitItem	port	crates/horizon-client/src/game/interface/item_draw.rs::Game::dropped_item_geometry	dropped item entities
 SubmitNodeCollection.submitCustomGeometry	port	crates/horizon-client/src/mobs/guardian.rs::beam_geometry	gap: minor: the guardian beam only; screen overlay quads are built in ScreenEffects::build

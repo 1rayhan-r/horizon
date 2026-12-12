@@ -206,11 +206,11 @@ pub const SOUND_EVENT_DOWN: &[(u16, u16, u16)] = &[
 /// `minecraft:data_component_type`: 111 in 26.2, 123 pinned.
 #[rustfmt::skip]
 pub const DATA_COMPONENT_TYPE_UP: &[(u16, u16, u16)] = &[
-    (0, 0, 40), (41, 42, 1), (42, 46, 3), (46, 49, 36), (82, 89, 29),
+    (0, 0, 40), (40, 40, 1), (41, 42, 1), (42, 46, 3), (46, 49, 36), (82, 89, 29),
 ];
 #[rustfmt::skip]
 pub const DATA_COMPONENT_TYPE_DOWN: &[(u16, u16, u16)] = &[
-    (0, 0, 40), (42, 41, 1), (46, 42, 3), (49, 46, 36), (89, 82, 29),
+    (0, 0, 40), (40, 40, 1), (42, 41, 1), (46, 42, 3), (49, 46, 36), (89, 82, 29),
 ];
 /// `minecraft:command_argument_type`: 57 in 26.2, 63 pinned.
 #[rustfmt::skip]

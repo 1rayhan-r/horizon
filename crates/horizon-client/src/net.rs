@@ -202,7 +202,7 @@ pub enum Event {
 /// The play ingress byte budget. Bundle staging (raw payloads and decoded
 /// packets between delimiters) is charged against what is still free here
 /// before it is accepted, so staging cannot grow past the connection budget.
-const INGRESS_BUDGET: usize = 96 << 20;
+const INGRESS_BUDGET: usize = horizon_protocol::buf::MAX_PACKET_HEAP;
 
 fn event_channel() -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
     event_channel_with_capacity(INGRESS_BUDGET)
@@ -286,7 +286,7 @@ pub struct Session {
     /// Monotonic play epoch incremented on `StartConfiguration`.
     play_epoch: Arc<AtomicU64>,
     /// Play epoch last acknowledged by the game thread via `Event::Reconfigured`.
-    client_play_epoch: AtomicU64,
+    client_play_epoch: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     pub address: String,
     pub name: String,
@@ -452,7 +452,7 @@ impl Session {
             writer: Arc::new(Mutex::new(None)),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             payloads: crate::raw_payloads::Transport::empty(),
             address: "studio-replay".to_owned(),
@@ -487,9 +487,10 @@ impl Session {
             .cloned()
             .unwrap_or_else(|_| crate::raw_payloads::Transport::empty());
         let thread_payloads = payloads.clone();
-        let writer = Arc::new(Mutex::new(None));
+        let writer: Arc<Mutex<Option<QueuedWriter>>> = Arc::new(Mutex::new(None));
         let configuring = Arc::new(AtomicBool::new(true));
         let play_epoch = Arc::new(AtomicU64::new(0));
+        let client_play_epoch = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(Mutex::new(None));
         // Connection.initiateServerboundPlayConnection: a transfer's
         // handshake says so (ClientIntent.TRANSFER).
@@ -500,6 +501,64 @@ impl Session {
         let thread_configuring = configuring.clone();
         let thread_play_epoch = play_epoch.clone();
         let far = Arc::new(crate::lod_net::Inbox::default());
+        // The samplers' requests go out from their own threads, as `Session::send` does.
+        far.attach({
+            let (writer, configuring, play_epoch, client_play_epoch) = (
+                writer.clone(),
+                configuring.clone(),
+                play_epoch.clone(),
+                client_play_epoch.clone(),
+            );
+            Arc::new(
+                move |data: &[u8], inbox: &crate::lod_net::Inbox, epoch: u64| {
+                    use crate::lod_net::SinkOutcome;
+                    let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::lod_net::CHANNEL.into(),
+                        data: data.to_vec(),
+                    });
+                    let Ok(body) = packet.try_encode() else {
+                        // Not sent: the game thread's `send` refuses it (with a
+                        // log) rather than the request vanishing here.
+                        return SinkOutcome::Declined;
+                    };
+                    // Sent only inside `send_if_current`, under the writer lock:
+                    // a cancellation (or reset) that completes before this point
+                    // bumps the inbox epoch first, so the stale request is
+                    // declined here and never reaches the (new) server.
+                    inbox.send_if_current(epoch, || {
+                        let mut writer = writer.lock().unwrap();
+                        // Not while the server has the connection back in configuration (a proxy's
+                        // next server): the game thread's `send_far_terrain` finds it there.
+                        // Configuration ends (and this clears) before the game thread
+                        // necessarily handles `Reconfiguring` and resets the inbox, so
+                        // also require, as `Session::send` does, that the game has
+                        // acknowledged the current play epoch: an old-world request
+                        // must not reach the new server in that window.
+                        if configuring.load(Ordering::Relaxed)
+                            || client_play_epoch.load(Ordering::Acquire)
+                                != play_epoch.load(Ordering::Acquire)
+                        {
+                            return SinkOutcome::Declined;
+                        }
+                        match writer.as_mut() {
+                            Some(w) => {
+                                if w.send(&body).is_err() {
+                                    // The writer queue full-closed the transport: this
+                                    // request is gone, not sent. Report it gone so the
+                                    // inbox releases its waiter instead of retrying on
+                                    // the dead writer.
+                                    w.shutdown();
+                                    SinkOutcome::Gone
+                                } else {
+                                    SinkOutcome::Sent
+                                }
+                            }
+                            None => SinkOutcome::Declined,
+                        }
+                    })
+                },
+            )
+        });
         let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
@@ -558,7 +617,7 @@ impl Session {
             writer,
             configuring,
             play_epoch,
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch,
             thread,
             address: address.to_owned(),
             name: name.to_owned(),
@@ -3923,7 +3982,7 @@ mod tests {
                 writer: writer.clone(),
                 configuring: Arc::new(AtomicBool::new(false)),
                 play_epoch: Arc::new(AtomicU64::new(0)),
-                client_play_epoch: AtomicU64::new(0),
+                client_play_epoch: Arc::new(AtomicU64::new(0)),
                 thread: Some(thread),
                 address: "local".into(),
                 name: "TestPlayer".into(),
@@ -4341,7 +4400,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -4388,7 +4447,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -4766,7 +4825,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "StudioTester".into(),
@@ -5682,7 +5741,7 @@ mod tests {
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
             play_epoch: Arc::new(AtomicU64::new(0)),
-            client_play_epoch: AtomicU64::new(0),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),

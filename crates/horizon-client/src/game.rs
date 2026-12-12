@@ -1335,6 +1335,8 @@ struct Game<'a> {
     guardian_sounds: HashSet<u32>,
     /// Remote guardian eye targets reused between ticks.
     guardian_look_scratch: Vec<(usize, [f64; 3])>,
+    /// Spatial cell index for dropped-item merging, reused between ticks.
+    item_cells_scratch: horizon_client::entities::ItemCells,
     dropped: horizon_client::join_seq::JoinList<ItemEntity>,
     next_entity: u32,
     /// The last entity id when this level's entity pass began: an item with a
@@ -1436,9 +1438,8 @@ struct Game<'a> {
     /// The save a native mod asked the title to open (`request_world`), taken by the title's next frame, which
     /// asks the player first.
     native_world_request: Option<native_world_request::Request>,
-    /// What a native mod's own title page asked for (`request_title`), run by the title's next frame as the main
-    /// page's button would run it.
-    native_title_request: Option<mod_api::TitleRequest>,
+    /// The built-in screen a mod asked the title to open on its next frame.
+    native_title_request: Option<native_title_request::PendingTitleRequest>,
     /// Armor slots: head, chest, legs, feet.
     armor: [Option<ItemStack>; 4],
     /// The off hand (Inventory slot 40, saved as slot 150; menu slot 504 here).
@@ -1679,6 +1680,7 @@ struct Game<'a> {
     /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
     /// and mannequins) resolve through the services in the background.
     skin_profiles: RefCell<horizon_client::skins::Resolver>,
+    player_preview_account: RefCell<gui_entity::PlayerPreviewAccount>,
     skin_slots: horizon_client::skins::SkinSlots,
     /// Cosmetics on players (game/cosmetics.rs), off by default.
     cosmetics: cosmetics::Cosmetics,
@@ -1788,7 +1790,7 @@ struct Game<'a> {
     visual_offset: i64,
     /// `render-capture DIR`: replied once the renderer wrote the scene.
     pending_render_capture: Option<std::sync::mpsc::Sender<String>>,
-    pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>, bool)>,
+    pending_bench: Option<control::PendingBench>,
     /// Recent frame times for the performance overlay.
     frame_graph: horizon_client::perf_overlay::FrameGraph,
     /// Horizon's extras (minimap, auto-reconnect; mods' counters): `game/interface/extras.rs`.
@@ -2417,11 +2419,22 @@ fn rolled_camera(rotation: glam::Quat, roll: f32) -> glam::Quat {
     }
 }
 impl Game<'_> {
-    /// `Level.canHaveWeather`, from the level's dimension type (sky light, no
-    /// ceiling) and the End, which vanilla names by id. Every rain, thunder
-    /// and lightning rule asks this, never the dimension's id.
+    /// The level in place, by the identifier it is actually named: a remote
+    /// client's level as its server named it, else this game's dimension
+    /// (`Dim::id` already names a custom dimension). `MobWorld.level` asks
+    /// this, so a `GlobalPos` a mob records here keeps a custom level
+    /// distinct from the overworld instead of aliasing it.
     fn level_key(&self) -> horizon_core::LevelKey {
-        horizon_core::LevelKey::builtin_or_overworld(self.dim.id())
+        let level = self
+            .remote
+            .as_ref()
+            .map(|r| r.level.as_str())
+            .filter(|level| !level.is_empty())
+            .unwrap_or_else(|| self.dim.id());
+        horizon_core::LevelKey::parse(level)
+            .ok()
+            .filter(|key| !key.path().is_empty())
+            .unwrap_or(horizon_core::LevelKey::OVERWORLD)
     }
     /// The level's dimension type: a mod's or a data pack's own when it has one, else the
     /// built-in level's.
@@ -2757,6 +2770,48 @@ impl Game<'_> {
             self.world.block_lock(key),
         ))
     }
+    /// `CampfireBlock.isSmokeyPos` at `pos` from this game's own readers:
+    /// a loot place is captured for every roll, so it must not build a
+    /// `MobWorld` (and its mob/team view) to ask.
+    pub(in crate::game) fn smokey_at(&self, pos: [i32; 3]) -> bool {
+        horizon_client::beehive::smokey_with(
+            pos,
+            |x, y, z| &self.res.facts().get(self.world.block(x, y, z)).name,
+            |x, y, z, key| {
+                self.pack
+                    .assets
+                    .registry
+                    .state(self.world.block(x, y, z))
+                    .and_then(|s| s.properties.get(key))
+                    .map(String::as_str)
+            },
+            |tag, block| {
+                self.items()
+                    .block_tags
+                    .get(tag)
+                    .is_some_and(|s| s.contains(block))
+            },
+            |x, y, z| {
+                let mut scene = horizon_client::collisions::SceneCollisions {
+                    world: &self.world,
+                    binding: self.collision,
+                    subject: None,
+                };
+                self.collision
+                    .collision_shape_with_context(
+                        &mut scene,
+                        self.world.block(x, y, z),
+                        horizon_core::position::BlockPos::new(x, y, z),
+                        &horizon_world::collision_context::CollisionContext::empty(false),
+                    )
+                    .map(|shape| {
+                        let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                        shape.boxes().iter().map(|b| b.move_by(offset)).collect()
+                    })
+                    .unwrap_or_default()
+            },
+        )
+    }
     /// Where a loot roll at `origin` happens, for a mod's own loot kinds:
     /// the block entity it may copy from, the block and light facts at the
     /// origin (`LocationPredicate`), and this level as
@@ -2800,11 +2855,15 @@ impl Game<'_> {
         let state = at_state.or_else(|| loaded.then(|| self.world.block(pos[0], pos[1], pos[2])));
         let facts = state.map(|state| self.res.facts().get(state));
         let packed = loaded.then(|| self.world.light(pos[0], pos[1], pos[2]));
-        let fluid = match facts.map(|facts| facts.fluid) {
-            Some(crate::blocks::Fluid::Water) => Some("minecraft:water".to_owned()),
-            Some(crate::blocks::Fluid::Lava) => Some("minecraft:lava".to_owned()),
-            _ => None,
-        };
+        // `Level.getFluidState` at the origin: a known block with no
+        // fluid is the captured empty fluid; no known block (unloaded,
+        // no supplied state) leaves it uncaptured so a fluid predicate
+        // fails there, as `FluidPredicate` does unloaded.
+        let fluid = facts.map(|facts| match facts.fluid {
+            crate::blocks::Fluid::Water => "minecraft:water".to_owned(),
+            crate::blocks::Fluid::Lava => "minecraft:lava".to_owned(),
+            _ => "minecraft:empty".to_owned(),
+        });
         horizon_world::loot::LootPlace {
             origin: Some(origin),
             block_entity,
@@ -2845,6 +2904,9 @@ impl Game<'_> {
             }),
             can_see_sky: packed.map(|packed| packed >> 4 >= 15),
             fluid,
+            // Read from the block at the origin (or the state a broken
+            // block left): captured exactly where `state` was read.
+            fluid_captured: state.is_some(),
             // `StructureManager.getStructureAt` / `getStructureWithPieceAt`
             // at the origin: which structures' start boxes reach it, and
             // whether one of their pieces covers it too.
@@ -2854,6 +2916,9 @@ impl Game<'_> {
                     .map(|(name, piece)| horizon_world::loot::LootStructure { name, piece })
                     .collect()
             }),
+            // `CampfireBlock.isSmokeyPos` at the origin's block, as the
+            // advancement predicate view reads it.
+            smokey: loaded.then(|| self.smokey_at(pos)),
         }
     }
     /// `Block.getDrops` for a block a player breaks: the block's loot table
@@ -4039,7 +4104,7 @@ impl Game<'_> {
                     }
                     PlayerEffect::InteractLoot(_) => {}
                 },
-                LevelEvent::PrimeTnt { pos } => self.prime_tnt_event_checked(pos),
+                LevelEvent::PrimeTnt { pos, rot } => self.prime_tnt_event(pos, rot),
                 LevelEvent::BlockEvent {
                     pos,
                     state,
@@ -4422,7 +4487,14 @@ impl Game<'_> {
         let facts = self.res.facts().get(state).clone();
         let held = self.held().cloned();
         let key = (pos[0], pos[1], pos[2]);
-        self.unpack_loot(container_loot::LootTarget::Block(key), None);
+        // `ShulkerBoxBlock.getDrops` unpacks a loot-table box with the
+        // breaking player (`RandomizableContainer.unpackLootTable`): luck,
+        // this-entity and the generate-loot trigger. Other containers
+        // unpack playerless on break, and a creative break never drops.
+        let loot_player = (!self.creative && storage::is_shulker_box(&facts.name))
+            .then(|| self.breaking_player())
+            .flatten();
+        self.unpack_loot(container_loot::LootTarget::Block(key), loot_player);
         let loot_entity = if self.creative {
             None
         } else {
@@ -4859,7 +4931,6 @@ impl Game<'_> {
         cancel
     }
     fn tick(&mut self) -> Result<()> {
-        self.expire_client_cracks();
         if self.agent.hold_server {
             return Ok(());
         }
@@ -4873,11 +4944,19 @@ impl Game<'_> {
             if self.remote.is_some() {
                 return self.with_residency_tick(Self::tick_remote);
             }
+            // No connection: a client with no level of its own to simulate.
+            // The frame loop does not tick at all here (the title screen);
+            // the authoritative ticks below are a logical server's alone
+            // (`tick_server`'s first level), never the window's.
+            return Ok(());
         }
         self.tick_first_level()
     }
-    /// What the tick runs after the local player's own update: effects, the
-    /// world's entities and blocks, and the network hub.
+    /// One level's authoritative tick: effects, the world's entities and
+    /// blocks, and the network hub. A logical server's alone (the first
+    /// level through `tick_first_level`, the rest from `tick_server`); a
+    /// connected client's copies of the window's own ticks live on the
+    /// remote path (`tick_remote_level_body`, `tick_remote_player_body`).
     fn tick_world(&mut self, running: bool) -> Result<()> {
         // Entities added since the last tick join the level before it ticks.
         span("mods_joins_flush", || self.native_joins_flush(false, 0));
@@ -4890,20 +4969,11 @@ impl Game<'_> {
         self.update_chunk_tickets();
         self.score_destroyed_entities();
         horizon_client::spans::time("tick_effects", || self.tick_effects(running));
-        // The window's own ticks: a game that is not a logical server runs them, as it always did.
-        let window = !self.is_logical_server();
-        if window {
-            self.tick_sign_editor();
-        }
         // Player.tick's ItemCooldowns.tick for the window's player (a
         // server's players count theirs down in `tick_guests`).
         self.shield_cooldown = self.shield_cooldown.saturating_sub(1);
         self.cooldowns.tick();
         horizon_client::spans::time("tick_using", || self.tick_using());
-        if window {
-            self.tick_bundle_hover();
-            horizon_client::spans::time("tick_hud", || self.tick_hud());
-        }
         // The player's digging comes in with its packets, before the level
         // ticks; ServerLevel.tick then runs the scheduled and random block
         // ticks before any entity, so what they drop or spawn (dispensed
@@ -5029,9 +5099,6 @@ impl Game<'_> {
             log.extend(held);
         }
         span("tick_friends", || self.tick_friends());
-        if window {
-            horizon_client::spans::time("tick_hand", || self.tick_hand());
-        }
         horizon_client::spans::time("tick_sleep", || self.tick_sleep());
         span("sleep_status", || self.announce_sleep_status());
         span("sleep_status", || self.free_left_beds());
@@ -5059,83 +5126,25 @@ impl Game<'_> {
             horizon_client::spans::time("tick_sculk_blocks", || self.tick_sculk_blocks())?;
         }
         if running {
-            if window {
-                // ClientLevel.tickBlockEntities (not while paused or frozen):
-                // chest lids, books, shulker boxes, bells, conduits, heads.
-                horizon_client::spans::time("tick_block_entity_anims", || {
-                    self.tick_block_entity_anims()
-                });
-            } else {
-                // The bells' and conduits' server tickers (not while paused or frozen).
-                horizon_client::spans::time("tick_block_entity_servers", || {
-                    self.tick_block_entity_servers()
-                });
-            }
+            // The bells' and conduits' server tickers (not while paused or frozen).
+            // The client copies' anims tick on the remote path instead.
+            horizon_client::spans::time("tick_block_entity_servers", || {
+                self.tick_block_entity_servers()
+            });
             // A conduit's hurt teleports an enderman now (`Enderman.hurtServer`).
             span("settle_hurt_teleports", || self.settle_hurt_teleports())?;
             horizon_client::spans::time("tick_particles", || self.tick_particles());
-            if window {
-                span("tick_client_ambient", || self.tick_client_ambient());
-            }
         }
         // ServerLevel.tick's `entityManager.tick()`, frozen or not, after every
         // block entity ticker (the bells, conduits and gateways above too): the
         // chunks loaded before this pass have their entities loaded from the next.
         self.world.entities_pending.clear();
-        if window {
-            span("tick_frame_visuals", || self.tick_frame_visuals(running));
-        }
         if running {
             // MinecraftServer.tickServer: GameTestTicker.SINGLETON.tick().
             span("tick_game_tests", || self.tick_game_tests());
         }
         // ServerBossEvent broadcasts, after this level's entities have ticked.
         span("publish_boss_bars", || self.publish_boss_bars());
-        // Minecraft.handleKeybinds: held use repeats only while no item is in
-        // use (a raised shield or a drawn bow places and uses nothing).
-        // A native mod may inspect or replace the held buttons and the use
-        // delay before the repeat is decided (`client_click_input`).
-        let mut use_down = self.right;
-        if window
-            && self.screen == Screen::Playing
-            && self.title.is_none()
-            && self.sleeping.is_none()
-        {
-            let vanilla = mod_api::ClickInput {
-                miss_time: self.clicks.miss_time,
-                right_click_delay: self.clicks.right_click_delay,
-                use_delay: self.use_delay,
-                attack_clicks: 0,
-                use_clicks: 0,
-                attack_down: self.left,
-                use_down,
-            };
-            let mut input = None;
-            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
-                held_repeat: true,
-                vanilla,
-                input: &mut input,
-            });
-            if let Some(input) = input {
-                use_down = input.use_down;
-                let (miss_time, use_delay, right_click_delay) =
-                    resolve_click_delays(vanilla, input);
-                self.clicks.miss_time = miss_time;
-                self.use_delay = use_delay;
-                self.clicks.right_click_delay = right_click_delay;
-            }
-        }
-        if window
-            && use_down
-            && self.use_delay == 0
-            && self.using.is_none()
-            && self.screen == Screen::Playing
-            && !self.dialog_open()
-            && self.sleeping.is_none()
-        {
-            self.use_with_hand()?;
-            self.use_delay = 4;
-        }
         if running {
             horizon_client::spans::time("lan_note_joined", || self.lan_note_joined());
         }
@@ -5207,6 +5216,9 @@ impl Game<'_> {
     }
     fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
         self.input_hud_begin();
+        if self.title.is_some() {
+            self.flush_skin_atlas();
+        }
         batch.reset(size, self.settings.gui_scale_inputs());
         batch.glint_colour = self.pvp_glint_texel();
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
@@ -6650,7 +6662,8 @@ impl Game<'_> {
     }
 
     /// `ServerLevel.destroyBlockProgress`: breaker `breaker`'s crack on `pos`
-    /// (0..=9, anything else takes it away), for every player within 64 blocks.
+    /// (0..=9, anything else takes it away), for every other player strictly
+    /// within 32 blocks (`distSqr < 1024.0`).
     pub(super) fn server_destroy_block_progress(
         &mut self,
         breaker: i32,
@@ -6659,9 +6672,16 @@ impl Game<'_> {
     ) {
         self.destroy_block_progress(breaker, pos, progress);
         if let Some(host) = self.lan.as_ref() {
+            // Vanilla leaves out the breaker itself (`player.getId() != id`).
+            let except = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.entity_id == breaker)
+                .map(|g| g.conn);
             host.hub.broadcast_near(
                 [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
-                64.0,
+                32.0,
                 &horizon_protocol::packets::play::Clientbound::BlockDestruction(
                     horizon_protocol::packets::play::BlockDestruction {
                         id: breaker,
@@ -6673,7 +6693,7 @@ impl Game<'_> {
                         },
                     },
                 ),
-                None,
+                except,
             );
         }
     }
@@ -6683,7 +6703,11 @@ impl Game<'_> {
     /// .getLocation() - entity.position()`, the interact packet's location).
     fn mob_hit(&self) -> Option<(usize, f64, [f64; 3])> {
         if let Some(hit) = self.tick_mob {
-            return hit;
+            // The tick's pick was cached before its clicks ran: a mob one of them discarded
+            // (a fish in a bucket, whose entry the creature pass drops only at the tick's
+            // end) is gone from the level at once, as `Entity.discard` leaves it in vanilla,
+            // so a later click this tick finds nothing, not the cached hit.
+            return hit.filter(|(i, _, _)| self.mobs.get(*i).is_some_and(|m| !m.removed));
         }
         self.mob_hit_within(self.entity_reach)
     }
@@ -6950,6 +6974,8 @@ impl Game<'_> {
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
         self.level = level;
+        // `WorldLoader`: the selection `configurePackRepository` made is the world data's.
+        self.record_pack_selection();
         self.check_mod_mismatch();
         self.world_adopted = true;
         // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
@@ -6973,9 +6999,18 @@ impl Game<'_> {
         self.tick_chunks.clear();
         self.clear_entities();
         self.player = None;
-        self.sleeping = None;
+        // LivingEntity.readAdditionalSaveData: the sleeper comes back in
+        // its bed; `tick_sleep` wakes it if the bed is gone.
+        self.sleeping = self.level.sleeping_pos;
         self.sleep_timer = 0;
         self.player_beds.clear();
+        // The restored bed joins the beds `free_left_beds` frees on waking,
+        // as `lie_in_bed` registered it when the sleeper first lay down;
+        // without this the saved bed stays occupied (and a straw bed
+        // unbroken) after the restored sleeper gets up.
+        if let Some(head) = self.sleeping {
+            self.occupy_bed(head);
+        }
         self.spawn = None;
         self.respawn_config = self
             .level
@@ -7751,6 +7786,12 @@ impl Game<'_> {
                     self.sculk_actor(),
                     None,
                 );
+                // `FlintAndSteelItem.useOn`: PLACED_BLOCK on the ServerPlayer at
+                // the fire, before the stack is hurt. A fire charge has no
+                // trigger in vanilla.
+                if item == "flint_and_steel" {
+                    self.trigger_block("minecraft:placed_block", target, stack);
+                }
                 self.award_stat("used", &stack.item, 1);
                 if item == "fire_charge" {
                     self.consume_held();
@@ -8350,6 +8391,7 @@ impl Game<'_> {
         level.game_mode = mode;
         level.previous_game_mode = self.previous_mode.map(mod_api::GameMode::id);
         level.spawn = self.spawn.map(|s| [s.x, s.y, s.z]);
+        level.sleeping_pos = self.sleeping;
         level.respawn_elsewhere = self.respawn_config.map(|c| c.saved());
         level.rotation = [self.yaw, self.pitch];
         level.xp_level = self.experience.level;
@@ -8686,6 +8728,22 @@ impl Game<'_> {
         })
     }
 
+    /// The bend every world shader is built with (`gfx::world_warp::WarpShape`): none, in
+    /// vanilla. A mod whose world is drawn bent replaces this with a `[[native.mixin]]`; it is
+    /// asked once at start, before the first renderer (`mods::register_world_warp`).
+    pub(crate) fn world_warp_shape()
+    -> Option<&'static dyn horizon_client::gfx::world_warp::WarpShape> {
+        None
+    }
+
+    /// The parameters this frame bends the world with, seen from the camera at `camera`: the
+    /// installed shape's four (`gfx::WorldWarp::params`), or `None` for a flat frame. Never, in
+    /// vanilla. A mod that installs a shape replaces this with a `[[native.mixin]]`; culling and
+    /// every world shader follow its answer.
+    fn frame_world_warp(&self, camera: glam::DVec3) -> Option<[f32; 4]> {
+        let _ = camera;
+        None
+    }
     /// Build the complete frame before handing its borrowed geometry and lighting to
     /// the consumer. Tests use the same boundary as GPU submission.
     fn render_with(
@@ -9054,8 +9112,22 @@ impl Game<'_> {
             polytone_frame = Some(frame.clone());
             environment.set_frame(frame);
         }
+        let view_day_time = self.view_day_time();
+        // A timeline track reads the clock its timeline names; the clock
+        // the viewed day time follows is the viewed day time itself (with
+        // any view override applied), every other clock its own total --
+        // so an overworld-named track in another dimension reads the
+        // overworld clock, not this dimension's day time.
+        let clock = |name: &str| {
+            if name == self.active_clock() {
+                view_day_time
+            } else {
+                self.named_clock_time(name)
+            }
+        };
         let mut sky = environment.sample(&horizon_client::environment::Sample {
-            day_time: self.view_day_time(),
+            day_time: view_day_time,
+            clock: Some(&clock),
             rain,
             thunder,
             blend: Some(&blend),
@@ -9314,6 +9386,16 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // This frame's warp, before the culls that keep what it bends into view.
+        let world_warp = if title {
+            None
+        } else {
+            self.frame_world_warp(camera)
+                .and_then(horizon_client::gfx::WorldWarp::installed)
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_world_warp(world_warp);
+        }
         // A panorama looks from the camera entity's eye, also in a third-person view.
         if let Some(renderer) = self.renderer.as_mut().filter(|_| !title) {
             renderer.set_cube_capture_eye(eye.map_or(camera, |e| e.0));
@@ -9501,6 +9583,7 @@ impl Game<'_> {
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
             detail_distance: (self.streaming.radius * 16) as f32,
+            world_warp,
             depth_far,
             underwater,
             water_plane: if title
@@ -10028,6 +10111,22 @@ impl Game<'_> {
                 _ => {}
             }
             return;
+        }
+        // MouseHandler.onButton: a mouse-bound global key (fullscreen,
+        // screenshot) is taken before the screen, the grab or any mapping
+        // sees the press, as the keyboard's are above. Vanilla sets its
+        // active button before that dispatch, so a taken press still drags.
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button,
+            ..
+        } = &event
+            && !self.pad_synthetic_input()
+        {
+            self.track_drag_button(*button, true);
+            if self.global_mouse_press(*button) {
+                return;
+            }
         }
         // ScreenEvent.KeyPressed.Pre: the open screen hears of the key before
         // it acts on it, and a cancelled press goes no further — no focus
@@ -10643,7 +10742,9 @@ impl Game<'_> {
                     match self.screen {
                         Screen::Playing => {
                             if pressed && !self.captured {
-                                self.capture(true);
+                                // `MouseHandler.onButton`: a press with no
+                                // screen open grabs the mouse.
+                                self.capture_vanilla_grab();
                                 return Ok(());
                             }
                             let input = horizon_client::keybinds::mouse_name(button);
@@ -11729,6 +11830,7 @@ impl<'a> Game<'a> {
             bee_sounds: HashMap::new(),
             guardian_sounds: HashSet::new(),
             guardian_look_scratch: Vec::new(),
+            item_cells_scratch: Default::default(),
             dropped: Default::default(),
             next_entity: 0,
             ticked_entities_through: u32::MAX,
@@ -11914,6 +12016,7 @@ impl<'a> Game<'a> {
                 downloads
             }),
             skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
+            player_preview_account: RefCell::default(),
             skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
             cosmetics: Default::default(),
             skin_3d: Default::default(),
@@ -12252,8 +12355,11 @@ pub(crate) fn run_with(
     }
     // A dedicated server too: vanilla's "Server Shutdown Thread" (`DedicatedServer.initServer`'s
     // shutdown hook) halts the server and saves its players and levels on SIGTERM, SIGINT or SIGHUP.
-    if options.execution_role.is_client()
-        || options.execution_role == execution_role::ExecutionRole::DedicatedServer
+    // A cache-only run (`--warm-cache`) never enters an event loop that would consume the counted
+    // request, so it keeps the default handling: one Ctrl-C or SIGTERM stops the preparation.
+    if (options.execution_role.is_client()
+        || options.execution_role == execution_role::ExecutionRole::DedicatedServer)
+        && !options.prepare_caches
     {
         horizon_threads::catch_stop_signals();
     }
@@ -12369,6 +12475,15 @@ pub(crate) fn run_with(
     mods::register_particles(options.execution_role);
     mods::freeze_declarations()?;
     mod_phase.advance(mod_api::__private::ModPhase::Setup)?;
+    // Only the caches: before the start's own marks in options.txt, so the player's first
+    // launch still is one.
+    if options.prepare_caches {
+        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+        horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+        Behaviours::set_cache_dir(cache_dir);
+        let settings = Settings::load(&Game::options_path());
+        return resource_load::prepare_caches(&options, &settings, vanilla_root, started);
+    }
     // Minecraft.<init>: read the last start's flag, then mark this one as not
     // finished until onGameLoadFinished. A dedicated server has no options.txt.
     if options.execution_role.is_client() {
@@ -12405,6 +12520,7 @@ pub(crate) fn run_with(
     // shared resources.
     let cache_dir = std::env::current_dir()?.join(".horizon-cache");
     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+    horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
     Behaviours::set_cache_dir(cache_dir);
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);

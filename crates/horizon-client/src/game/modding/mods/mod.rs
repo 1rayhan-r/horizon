@@ -593,6 +593,22 @@ pub(super) fn register_client_presentations(role: ExecutionRole) {
     register_entity_spectator_shaders(role);
     register_render_pipelines(role);
     register_entity_renderers(role);
+    register_world_warp(role);
+}
+
+/// Install a mod's world warp once at start, before the first renderer builds the world shaders
+/// with it (`gfx::world_warp::install`). A shape the renderer refuses is logged and the world is
+/// drawn flat.
+fn register_world_warp(role: ExecutionRole) {
+    if !role.is_client() {
+        return;
+    }
+    let Some(shape) = Game::world_warp_shape() else {
+        return;
+    };
+    if let Err(error) = horizon_client::gfx::world_warp::install(shape) {
+        log::error!("Horizon: the world warp a mod supplies is not installed: {error}");
+    }
 }
 
 /// Resolve client dimension-transition registrations once, before the first level opens.
@@ -1548,6 +1564,7 @@ fn not_built(
 pub(super) struct PreparedLoopContext {
     game: Arc<horizon_world::native_load_context::LoopContext>,
     audio: Option<horizon_world::native_load_context::LoopContext>,
+    particles: Option<horizon_world::native_load_context::LoopContext>,
     /// A server's context for the features it generates (`alter_ground`).
     worldgen: Option<horizon_world::native_load_context::WorldgenContext>,
 }
@@ -1609,10 +1626,12 @@ impl Game<'_> {
             .execution_role
             .is_client()
             .then(|| game.as_ref().clone());
+        let particles = audio.clone();
         let worldgen = self.is_logical_server().then(|| game.worldgen_context());
         PreparedLoopContext {
             game,
             audio,
+            particles,
             worldgen,
         }
     }
@@ -1624,6 +1643,9 @@ impl Game<'_> {
         self.setting_overrides.borrow_mut().clear();
         if let Some(audio) = context.audio {
             self.audio.set_loop_context(audio);
+        }
+        if let Some(particles) = context.particles {
+            self.particles.set_loop_context(particles);
         }
         if let Some(worldgen) = context.worldgen {
             horizon_world::native_worldgen_hooks::publish_context(Arc::new(worldgen));
