@@ -53,7 +53,7 @@ public final class VanillaWorldgenOracle {
             functions.put("depth",router.depth());functions.put("ridges",router.ridges());
             functions.put("chunk_surface_level",router.chunkSurfaceLevel());functions.put("final_density",router.finalDensity());
         }
-        var state=net.minecraft.world.level.levelgen.RandomState.create(noises,seed,legacy,net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(),63,router);
+        var state=new net.minecraft.world.level.levelgen.RandomState(noises,seed,legacy,router,new net.minecraft.world.level.levelgen.VerticalAnchor.Context(-64,384,63));
         var compilerField=state.getClass().getDeclaredField("densityFunctionCompiler");compilerField.setAccessible(true);
         var compiler=(net.minecraft.world.level.levelgen.densityfunction.DensityFunctionCompiler)compilerField.get(state);
         var contextField=compiler.getClass().getDeclaredField("context");contextField.setAccessible(true);
