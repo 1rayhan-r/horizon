@@ -87,7 +87,7 @@ def main():
     for side in jars:java(side,"export",build/f"facts-{side}.json")
     facts=json.loads((build/"facts-server.json").read_text())
     if facts!=json.loads((build/"facts-client.json").read_text()):raise ValueError("client/server state facts differ")
-    if len(facts["states"])!=35723:raise ValueError("incomplete pinned state table")
+    if len(facts["states"])!=37840:raise ValueError("incomplete pinned state table")
     bundle={"tags":tags}
     for field,kind in [("noises","noise"),("densities","density_function"),("settings","noise_settings")]:
         resources=worldgen.registry_resources(jars["server"],kind)
