@@ -221,7 +221,7 @@ public final class VanillaArrowOracle {
                             var at=VanillaSceneCollisionOracle.vector(op.get("position"));
                             field(Entity.class,"level").set(t,level);field(Entity.class,"position").set(t,at);
                             field(Entity.class,"bb").set(t,EntityDimensions.scalable(0.6F,1.8F).makeBoundingBox(at));
-                            passengersField.set(t,new ArrayList<>());
+                            passengersField.set(t,com.google.common.collect.ImmutableList.of());
                             level.targets.add(t);
                         }
                         // The owner's root-vehicle tree: every member carries its
@@ -238,16 +238,19 @@ public final class VanillaArrowOracle {
                                 var at=VanillaSceneCollisionOracle.vector(m.get("position"));
                                 field(Entity.class,"level").set(t,level);field(Entity.class,"position").set(t,at);
                                 field(Entity.class,"bb").set(t,EntityDimensions.scalable(0.6F,1.8F).makeBoundingBox(at));
-                                passengersField.set(t,new ArrayList<>());
                                 byId.put(t.label,t);level.targets.add(t);
                             }
+                            // `passengers` is an ImmutableList in 26.3 (startRiding
+                            // replaces it): collect each vehicle's riders, then set.
+                            Map<String,List<Target>> riders=new java.util.HashMap<>();
                             for(var member:op.getAsJsonArray("members")){
                                 var m=member.getAsJsonObject();
                                 if(m.get("mount").isJsonNull())continue;
                                 var rider=byId.get(m.get("id").getAsString());var vehicle=byId.get(m.get("mount").getAsString());
                                 vehicleField.set(rider,vehicle);
-                                ((java.util.List<Entity>)passengersField.get(vehicle)).add(rider);
+                                riders.computeIfAbsent(vehicle.label,k->new ArrayList<>()).add(rider);
                             }
+                            for(var entry:byId.entrySet())passengersField.set(entry.getValue(),com.google.common.collect.ImmutableList.copyOf(riders.getOrDefault(entry.getKey(),List.of())));
                             a.setOwner(byId.get(op.get("owner").getAsString()));
                         }
                         // ArrowItem.asProjectile (dispensers) sets pickup directly.
