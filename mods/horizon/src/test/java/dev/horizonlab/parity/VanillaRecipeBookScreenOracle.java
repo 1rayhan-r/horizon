@@ -403,6 +403,11 @@ public final class VanillaRecipeBookScreenOracle {
         put(mc, Minecraft.class, "options", new net.minecraft.client.Options(mc, Files.createTempDirectory("opts").toFile()));
         var level = alloc(ClientLevel.class);
         put(level, Level.class, "registryAccess", ParityData.access);
+        // 26.4: a slot display context reads the level's difficulty through
+        // its LevelData, which an allocated ClientLevel lacks.
+        var levelData = alloc(ClientLevel.ClientLevelData.class);
+        put(levelData, ClientLevel.ClientLevelData.class, "difficulty", net.minecraft.world.Difficulty.NORMAL);
+        put(level, ClientLevel.class, "clientLevelData", levelData);
         // The hovered button's tooltip asks the level for its enabled features.
         var connection = alloc(net.minecraft.client.multiplayer.ClientPacketListener.class);
         put(connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "enabledFeatures", FeatureFlags.VANILLA_SET);
