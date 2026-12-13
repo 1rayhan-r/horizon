@@ -4113,16 +4113,9 @@ mod tests {
     /// A pack's level on a generator nobody registered: opening it is an
     /// error for the caller to report, and the noise levels still build.
     #[test]
+    #[ignore = "daily"]
     fn a_level_stem_naming_an_unknown_generator_is_an_error() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let mut ov = WorldgenOverrides::default();
         ov.set(
@@ -4143,16 +4136,9 @@ mod tests {
         assert!(open("minecraft:overworld").is_ok());
     }
     #[test]
+    #[ignore = "daily"]
     fn a_pack_level_stem_names_taller_noise_which_clamps_to_the_build_height() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let dir = root.join("worldgen");
         let vanilla = GeneratorData::load(&dir, registry).unwrap();
@@ -4185,16 +4171,9 @@ mod tests {
     /// floating islands' noise (from Y 0) in the Overworld's range (from Y -64), with a density
     /// that leaves every column air, answers -64 (#20696).
     #[test]
+    #[ignore = "daily"]
     fn an_empty_noise_column_above_the_level_floor_has_the_level_min_y_as_base_height() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
@@ -4226,16 +4205,9 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "daily"]
     fn end_identity_surface_matches_normal_surface_and_rejects_custom_rules() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
@@ -4517,17 +4489,9 @@ mod tests {
     /// the default block. The second half of this test samples the same tile at
     /// Full detail to prove the first half is discriminating, not vacuous.
     #[test]
+    #[ignore = "daily"]
     fn reduced_far_detail_paints_only_the_top_of_a_wide_column() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4574,17 +4538,9 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "daily"]
     fn far_surface_matches_undecorated_land_and_keeps_end_void() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4679,16 +4635,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn local_carver_cache_is_worker_owned_and_eviction_preserves_terrain() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -4729,21 +4678,14 @@ mod tests {
         assert_eq!(second.state.carver_biomes, expected);
     }
 
-    /// The prepared worldgen data, if this checkout has it.
-    fn prepared_data() -> Option<Arc<GeneratorData>> {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return None;
-        }
+    /// The prepared worldgen data. Panics naming the missing bundle when this
+    /// checkout has none: its callers are `#[ignore = "daily"]` tests.
+    fn prepared_data() -> Arc<GeneratorData> {
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
-        Some(GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data"))
+        GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data")
     }
 
     /// A superflat world decorates with what `adjustGenerationSettings` keeps of its biome
@@ -4752,10 +4694,9 @@ mod tests {
     /// structure steps (plains' monster rooms are underground structures); nothing of the
     /// biome when every layer is air, unless the biome is the_void.
     #[test]
+    #[ignore = "daily"]
     fn a_superflat_world_keeps_what_adjust_generation_settings_keeps() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         use super::super::generator_decoration::{Decoration, FlatDecoration};
         let plains = ResolvedBiomeSource::Fixed(super::super::biome_source::FixedBiomeSource {
             biome: "minecraft:plains".into(),
@@ -4957,10 +4898,9 @@ mod tests {
     /// its quarts through fresh resolvers, which broke climate ties their own
     /// way: three of the 128 were up to 6 chunks off.
     #[test]
+    #[ignore = "daily"]
     fn stronghold_rings_match_vanilla() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, 1234).expect("generator");
         let rings = generator
             .worker()
@@ -4981,10 +4921,9 @@ mod tests {
     /// wholly in (-26, 24): its own chunk still holds the start, as vanilla's
     /// getAllStarts does, though no piece reaches it.
     #[test]
+    #[ignore = "daily"]
     fn a_chunk_holds_its_starts_whose_pieces_lie_elsewhere() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, 8675309).expect("generator");
         let mut worker = generator.worker();
         let proto = worker
@@ -5000,10 +4939,9 @@ mod tests {
     /// Chunks no ring search can end near are decided without the rings,
     /// which stay unsearched, and get the starts they get with them.
     #[test]
+    #[ignore = "daily"]
     fn chunks_far_from_the_rings_do_not_search_them() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data.clone(), 4321).expect("generator");
         let mut worker = generator.worker();
         let summary = |worker: &mut GeneratorWorker, c: ChunkPos| -> Vec<(String, i32, i32)> {
@@ -5036,10 +4974,9 @@ mod tests {
     /// set around the camp TiesB2007's map went looking from, a skipped structure is never
     /// one the chunk's full starts hold, and some are skipped.
     #[test]
+    #[ignore = "daily"]
     fn may_start_never_skips_a_start_the_chunk_holds() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let generator = OverworldGenerator::new(data, -3292718948513116954).expect("generator");
         let mut worker = generator.worker();
         let (mut held, mut skipped) = (0, 0);
@@ -5072,10 +5009,9 @@ mod tests {
     /// Generators of one seed and dimension share their ring positions;
     /// another seed or generator gets its own, and old entries go.
     #[test]
+    #[ignore = "daily"]
     fn ring_positions_are_shared_by_seed_and_dimension() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         let first = OverworldGenerator::new(data.clone(), 1234).expect("generator");
         let again = OverworldGenerator::new(data.clone(), 1234).expect("generator");
         {
@@ -5111,10 +5047,9 @@ mod tests {
     /// Generators of every seed share their biome source's decoration, the
     /// one the world screens' preload built; another dimension gets its own.
     #[test]
+    #[ignore = "daily"]
     fn decoration_is_shared_by_biome_source() {
-        let Some(data) = prepared_data() else {
-            return;
-        };
+        let data = prepared_data();
         data.prepare_decoration("minecraft:normal", "minecraft:overworld")
             .expect("decoration");
         let built = |i: usize| {
@@ -5191,16 +5126,9 @@ mod tests {
     /// Emptying the shared caches (every worker idle) changes no chunk: the
     /// chunks generated after it have the same blocks and biomes.
     #[test]
+    #[ignore = "daily"]
     fn released_caches_generate_the_same_chunks() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -5269,16 +5197,9 @@ mod tests {
     /// A chunk shaper's `keeps_piece` trims the structure starts: refused pieces are left out,
     /// and a start whose first piece is refused goes.
     #[test]
+    #[ignore = "daily"]
     fn a_chunk_shaper_keeps_structures_out_of_its_shape() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -5503,16 +5424,9 @@ mod tests {
     /// structure pieces. Exercise cold ring startup before work coordination,
     /// then cache eviction and explicit start invalidation with old Arcs alive.
     #[test]
+    #[ignore = "daily"]
     fn concurrent_neighbours_share_results_and_survive_invalidation() {
-        let root = std::env::var_os("HORIZON_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(
             crate::level::data::load_registry(&root).expect("registry"),
         ));
@@ -5777,12 +5691,9 @@ mod tests {
     /// those settings describe: the amplified and large-biome presets are not
     /// the overworld's terrain under another name.
     #[test]
+    #[ignore = "daily"]
     fn world_presets_use_their_own_noise_settings() {
-        let root = test_root();
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let data =
             GeneratorData::load(&root.join("worldgen"), &TEST_REGISTRY).expect("worldgen data");
         let surface = |preset: &str| {
@@ -7180,16 +7091,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn worker_reuse_matches_fresh_workers_on_overworld_bundle() {
-        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4")
-            });
-        if !root.join("worldgen/world_presets.json").exists() {
-            eprintln!("skipping: no worldgen bundle at {}", root.display());
-            return;
-        }
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
         let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
         let data = GeneratorData::load(&root.join("worldgen"), registry).unwrap();
         let generator = OverworldGenerator::new(data, 12345).unwrap();
