@@ -98,7 +98,7 @@ def compile_oracle(build, oracle_name, jars, libraries, java_major):
     return classes, dependencies, oracle
 
 
-def build_probe(build, example, timeout=900):
+def build_probe(build, example, timeout=3600):
     """Build the horizon-client probe binary; returns the command that runs probe `example`."""
     run_logged(['cargo', 'build', '--locked', '-p', 'horizon-client-lib', '--example', 'client_probe'],
                build, 'compile-rust-' + example, timeout=timeout, env=dict(os.environ, CARGO_BUILD_JOBS='3'))
