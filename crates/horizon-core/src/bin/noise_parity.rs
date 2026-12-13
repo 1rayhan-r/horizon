@@ -51,16 +51,6 @@ impl Sampler {
         self.as_noise().get3(x, y, z)
     }
 }
-// Vanilla 26.4 stores X/Z/Y, Horizon stores Z/X/Y. Transpose between the
-// two layouts so sequential buffer fills and prints line up per coordinate;
-// cells past the volume keep their sequential order.
-fn transpose(index: usize, [outer, height, inner]: [usize; 3]) -> usize {
-    let column = index / height;
-    if column >= outer * inner {
-        return index;
-    }
-    (column % inner * outer + column / inner) * height + index % height
-}
 fn read<T: std::str::FromStr>(
     args: &mut std::str::SplitWhitespace<'_>,
 ) -> Result<T, Box<dyn std::error::Error>> {
@@ -199,7 +189,7 @@ fn normal_probe<R: RandomSource>(
             let volume = DensityVolume::new([2, 5, 2], [-17, -64, 32], [4, 1, 4])?;
             let mut values = vec![0.0f32; volume.size()];
             for i in 0..volume.size() {
-                values[transpose(i, volume.sizes())] = (i as f32 - 10.0) * 0.125;
+                values[i] = (i as f32 - 10.0) * 0.125;
             }
             for (pass, amplitude) in [0.5, -0.25].into_iter().enumerate() {
                 noise.add_to_volume(&mut values, volume, 0.125, 0.25, amplitude)?;
@@ -207,7 +197,7 @@ fn normal_probe<R: RandomSource>(
                     writeln!(
                         out,
                         "normal-volume {pass} {i} {}",
-                        bits(values[transpose(i, volume.sizes())])
+                        bits(values[i])
                     )?;
                 }
             }
@@ -344,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut values = vec![0.0f32; volume.size() + 4];
                         for i in 0..values.len() {
                             let value = f32::from_bits(random.next_int() as u32);
-                            values[transpose(i, volume.sizes())] = value;
+                            values[i] = value;
                         }
                         let sampler = &samplers[id];
                         for _ in 0..repeats {
@@ -369,9 +359,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         for z in 0..sz {
                             for x in 0..sx {
                                 for y in 0..sy {
-                                    // Display index is vanilla 26.4's
-                                    // indexUnchecked; the value is read at
-                                    // Horizon's index for the same coordinate.
+                                    // Vanilla 26.4's indexUnchecked, which is
+                                    // also Horizon's layout.
                                     let index = y + (z + x * sz) * sy;
                                     let here = volume.index([x, y, z]).unwrap();
                                     writeln!(
