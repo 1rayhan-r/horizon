@@ -37,31 +37,17 @@ impl Game<'_> {
     /// old entry goes. End gateway traveller entries are keyed separately
     /// and stay put.
     pub(in crate::game) fn transfer_portal_cooldown(&mut self, from: u32, to: u32) {
-        if from == to {
-            return;
-        }
-        let cooldown = self
-            .portals
-            .entities
-            .get(&from)
-            .map_or(0, |state| state.cooldown);
-        self.portals.entities.remove(&from);
-        if cooldown > 0 {
-            self.portals.entities.entry(to).or_default().cooldown = cooldown;
-        }
+        horizon_client::nether_portal::transfer_portal_cooldown(
+            &mut self.portals.entities,
+            from,
+            to,
+        );
     }
     /// `ConversionType.SPLIT_ON_DEATH`'s share of `convertCommon`: every
     /// split child gets the parent's portal cooldown; the caller drops the
     /// parent's entry once the children are made.
     pub(super) fn copy_portal_cooldown(&mut self, from: u32, to: u32) {
-        let cooldown = self
-            .portals
-            .entities
-            .get(&from)
-            .map_or(0, |state| state.cooldown);
-        if cooldown > 0 {
-            self.portals.entities.entry(to).or_default().cooldown = cooldown;
-        }
+        horizon_client::nether_portal::copy_portal_cooldown(&mut self.portals.entities, from, to);
     }
     /// `IEntityExtension.copyAttachmentsFrom(from, false)` (NeoForge's conversion copy): every
     /// attachment of the old mob with a codec, a mod's that isn't loaded included, goes to the

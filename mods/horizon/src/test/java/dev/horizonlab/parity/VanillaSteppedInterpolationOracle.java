@@ -23,10 +23,11 @@ import net.minecraft.world.phys.Vec3;
  * entity's own {@code setPos} / {@code setRot}. The handler's entity hooks are out of scope: the
  * entity moves only by its interpolation (no deltas to adjust) at the normal tick rate.
  *
- * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH} (a fresh entity there
- * with a handler of that many interpolation steps), {@code move L X Y Z} or {@code move S N
- * (X Y Z TICKS)xN} or {@code move N} (no position), then {@code R YAW PITCH} or {@code -} (no
- * rotation), and {@code tick}. Output (args[1]): the entity after every event.
+ * <p>Input (args[0]), one event a line: {@code case STEPS X Y Z YAW PITCH [SPEED]} (a fresh entity
+ * there with a handler of that many interpolation steps and a relative tick speed, default 1),
+ * {@code move L X Y Z} or {@code move S N (X Y Z TICKS)xN} or {@code move N} (no position), then
+ * {@code R YAW PITCH} or {@code -} (no rotation), and {@code tick}. Output (args[1]): the entity
+ * after every event.
  */
 public final class VanillaSteppedInterpolationOracle {
     private static Method method(Class<?> owner, String name, Class<?>... types) throws Exception {
@@ -58,6 +59,7 @@ public final class VanillaSteppedInterpolationOracle {
 
         Object data = null;
         int steps = 0;
+        float relativeTickSpeed = 1.0F;
         Vec3 pos = Vec3.ZERO;
         float yRot = 0;
         float xRot = 0;
@@ -73,6 +75,8 @@ public final class VanillaSteppedInterpolationOracle {
                         pos = new Vec3(Double.parseDouble(f[2]), Double.parseDouble(f[3]), Double.parseDouble(f[4]));
                         yRot = Float.parseFloat(f[5]);
                         xRot = Float.parseFloat(f[6]);
+                        // ClientLevel.getRelativeTickSpeed: 1 at the normal rate.
+                        relativeTickSpeed = f.length > 7 ? Float.parseFloat(f[7]) : 1.0F;
                         what = "c";
                     }
                     case "move" -> {
@@ -135,7 +139,7 @@ public final class VanillaSteppedInterpolationOracle {
                             pos = t.position();
                             yRot = t.yRot() % 360.0F;
                             xRot = Math.clamp(t.xRot() % 360.0F % 360.0F, -90.0F, 90.0F);
-                            advance.invoke(data, 1.0F, steps);
+                            advance.invoke(data, relativeTickSpeed, steps);
                             what = "t";
                         }
                     }
