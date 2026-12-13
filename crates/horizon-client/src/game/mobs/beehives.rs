@@ -92,7 +92,7 @@ impl HiveHost for GameHive<'_, '_> {
             .play(&format!("minecraft:{name}"), Some(at), 1.0, 1.0);
     }
     fn set_changed(&mut self, at: [i32; 3]) {
-        self.game.world.modified.insert((at[0] >> 4, at[2] >> 4));
+        self.game.world.mark_dirty((at[0] >> 4, at[2] >> 4));
     }
 }
 
@@ -319,7 +319,7 @@ impl Game<'_> {
         let mut host = GameHive::new(self);
         host.at = at;
         let released = hive.release_all(at, facing, honey, Release::Emergency, &mut host);
-        let sedated = beehive::smokey(&self.mob_world_base(&[]), at);
+        let sedated = self.smokey_at(at);
         if let Some(p) = self.player_view().map(|p| p.position) {
             let ids: Vec<u32> = self
                 .mobs
@@ -387,7 +387,14 @@ impl Game<'_> {
         } else {
             // shrink(1), then the honey bottle in the hand, the inventory or
             // on the ground.
-            self.audio.play("minecraft:item.bottle.fill", at, 1.0, 1.0);
+            // BeehiveBlock.useItemOn: SoundSource.BLOCKS.
+            self.audio.play_on(
+                mod_api::SoundSource::Blocks.index(),
+                "minecraft:item.bottle.fill",
+                at,
+                1.0,
+                1.0,
+            );
             self.edit_block_use_stack(|cell| {
                 if let Some(s) = cell.as_mut() {
                     s.count -= 1;
@@ -409,7 +416,7 @@ impl Game<'_> {
             self.post_block_game_event("minecraft:fluid_pickup", pos, self.sculk_actor(), None);
         }
         self.award_stat("used", &held.item, 1);
-        let smokey = beehive::smokey(&self.mob_world_base(&[]), pos);
+        let smokey = self.smokey_at(pos);
         let key = (pos[0], pos[1], pos[2]);
         if !smokey
             && matches!(self.world.block_entities.get(&key), Some(BlockEntity::Beehive(h)) if !h.bees.is_empty())

@@ -64,8 +64,21 @@ impl Game<'_> {
         self.sync_level();
         // Level::write can synchronously replace the integrated owner file.
         let _ = self.finish_player_autosaves(true);
-        let stored_owner = self.store_owner();
-        if self.keep_owner_files {
+        // A stop's player phase saved the owner before the world, or could not
+        // (`save_leaving_guests`): level.dat keeps that, and no player file follows it. An
+        // owner a panic displaced is unplaced, which `store_owner` skips, and `keep_owner_files`
+        // keeps their files.
+        let owner_saved = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.owner.as_ref())
+            .is_some_and(|o| self.stop_save(o.uuid) != super::lan::StopSave::Unsaved);
+        let stored_owner = if owner_saved {
+            None
+        } else {
+            self.store_owner()
+        };
+        if self.keep_owner_files || owner_saved {
             // Crash teardown: `sync_level` filled the player from whatever is in place, not
             // from the owner's last consistent state.
             self.level.write_keeping_player(&self.world_root)?;
@@ -76,6 +89,7 @@ impl Game<'_> {
                 self.options.execution_role,
             )?;
         }
+        self.drop_legacy_pack_selection();
         // PlayerEvent.SaveToFile for the owner, once level.dat is written.
         if let Some((uuid, name)) = stored_owner {
             let directory = horizon_client::lan::playerdata::directory(&self.world_root);
@@ -85,12 +99,27 @@ impl Game<'_> {
         // their own file (`PlayerDataStorage.save`); the owner is also in the
         // file level.dat names, which is the one it loads from
         // (`playerdata::load_owner`).
+        // A stop saved its players before the world and writes none after it.
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer
+            && self.stop_players.is_none()
             && let Some(host) = self.lan.as_mut()
         {
             // The vehicle tree goes into a player's file when they leave
             // (`take_parent_vehicle`); here it stays in the chunk saves.
-            host.hub.guests.update_all(|g| {
+            use horizon_core::provenance::{Pass, Place};
+            // The owner's live attachments, captured for this autosave alone as
+            // `store_owner` swaps them in for the pause save: the owner's guest
+            // record holds a stored map, and enqueuing it as-is would overwrite
+            // the file the level save just wrote with the live values.
+            let owner = host.owner.as_ref().map(|o| o.uuid);
+            let live = owner.map(|_| self.player_state.attachments.clone());
+            let tick = host.hub.ticks;
+            let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let (guests, mut provenance) = host.hub.provenance_parts();
+            // With provenance the files are written to the disk all at once below, and each seal
+            // observed once its file is there: the same view, in the same tick.
+            let mut sealed = Vec::new();
+            guests.update_all(|g| {
                 if g.placed {
                     // Read-only fixture input, correlated with the real save receipt.
                     // Keep this identical on the untouched/fixed selector builds.
@@ -103,9 +132,36 @@ impl Game<'_> {
                                 "progress":g.advancements.to_json(&self.adv.tree, horizon_world::DATA_VERSION)})
                         );
                     }
-                    self.player_autosaves.enqueue(g, &self.world_root);
+                    if let Some(provenance) = provenance.as_deref_mut() {
+                        let mut view = provenance.census_view(&max_stack);
+                        view.player(g, true, false);
+                        view.saved_vehicle(g);
+                        sealed.push((g.conn, view.finish()));
+                    } else if let (Some(owner), Some(live)) = (owner, live.as_ref()) {
+                        self.player_autosaves
+                            .enqueue_live(g, &self.world_root, Some((owner, live)));
+                    } else {
+                        self.player_autosaves.enqueue(g, &self.world_root);
+                    }
                 }
             });
+            if let Some(provenance) = provenance {
+                let players: Vec<_> = (sealed.into_iter())
+                    .filter_map(|(conn, held)| {
+                        guests.iter().find(|g| g.conn == conn).map(|g| {
+                            let live = match (owner, &live) {
+                                (Some(owner), Some(live)) if owner == g.uuid => Some(live),
+                                _ => None,
+                            };
+                            (g, held, live)
+                        })
+                    })
+                    .collect();
+                self.player_autosaves
+                    .save_disk_sealed_live(players, &self.world_root, |player, held| {
+                        provenance.census(tick, Pass::Save, Place::Player(player.uuid), &held)
+                    });
+            }
         }
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer
             && let Some(host) = self.lan.as_ref()
@@ -147,6 +203,9 @@ impl Game<'_> {
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
+        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+            sink.flush(horizon_core::provenance::Flush::Save);
+        }
         if dedicated {
             dedicated::events::record_server("saved", serde_json::json!({}));
         }

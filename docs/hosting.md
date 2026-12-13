@@ -43,19 +43,20 @@ plan are in [server.md](server.md).
 Linux (x86-64) and macOS (Apple Silicon or Intel):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
+curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh
 ```
 
 Windows (x64 or ARM64), in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex
+irm https://dl.playhorizon.dev/install/install.ps1 | iex
 ```
 
-The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It downloads
-the current Horizon Nightly from GitHub (the only build Horizon ships;
-`--version` picks another), checks it against the release's signature when OpenSSL 3 is installed (on Windows, Git
-for Windows includes it), else against the SHA-256 GitHub publishes, and never asks for sudo or administrator rights. It installs:
+The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It installs
+the newest Horizon Nightly that Horizon's signed releases list offers (`--version` picks another listed build),
+downloaded from dl.playhorizon.dev and checked against the SHA-256 the list pins. It needs OpenSSL 3 to check the
+list's signature (on Windows, Git for Windows includes it; on macOS, `brew install openssl@3`) and installs nothing
+without it. It never asks for sudo or administrator rights. It installs:
 
 - the release in `~/.local/share/horizon/releases/<version>` (Windows: `%LOCALAPPDATA%\Horizon`), with
   `current` pointing at the one in use;
@@ -85,9 +86,37 @@ horizon-prepare --prepare --server-jar /path/to/server.jar
 Add `--minecraft-dir PATH` if your launcher keeps the game elsewhere. The prepared files go to
 `game-files`, which updates keep.
 
-**On a headless machine** (a VPS, a home server), prepare on your own computer instead, with the launcher or
-`horizon-prepare`, and copy the prepared `26.3` folder to the server with `horizon-server import-resources DIR` (it checks the
-folder and its version first), or by hand: into
+**On a headless machine** (a VPS, a home server), `horizon-launcher` can do the whole job on the host itself —
+no official-launcher install played once, and no `server.jar` to fetch by hand. Section 1's installer puts only
+`horizon-server` and `horizon-prepare` on the host, so download the launcher for this OS and architecture from
+[playhorizon.dev/download](https://playhorizon.dev/download) first (Linux: the `.tar.gz` or the AppImage; macOS
+and Windows: the zip, Windows also `horizon-launcher-setup.exe`), put `horizon-launcher` on the PATH, and then:
+
+```sh
+horizon-launcher install latest
+horizon-launcher account sign-in
+horizon-launcher prepare --download
+horizon-launcher servers set-up
+horizon-launcher servers create --name "My server" --player Alex --accept-eula
+horizon-launcher servers run "My server" -- start
+```
+
+`account sign-in` prints a link and a code to enter in a browser (a device-code flow), so the host needs no
+display; use a Microsoft account that owns Minecraft: Java Edition. `prepare --download` checks that ownership
+again and, for an owner, downloads the pinned 26.3 files from Mojang itself — the version file, client jar,
+libraries and assets, each checked against Mojang's size and SHA-1. It downloads the server jar too (the
+`downloads.server` entry of that same version file, SHA-1 checked), and it runs on a Java 25 it finds on the
+host or on Mojang's own runtime, which it downloads when none is installed; on Linux x86-64 that Java download
+needs the glibc loader (`/lib64/ld-linux-x86-64.so.2`), so without it prepare needs a Java 25 already
+installed — and the Linux launcher itself needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and
+newer), so a host without that is better off with the copy route below. `servers set-up` copies
+the installed, prepared version's programs and game files into the launcher's server runtime, `servers create`
+writes the server folder (a new survival world, normal difficulty, 10 players, whitelist on, `--player` the
+first player and operator — say a name of your own for `Alex`), and `servers run … -- start` starts it in the
+background, as `horizon-server start` does in section 3.
+
+If you would rather prepare on your own computer instead, copy the prepared `26.3` folder to the server with
+`horizon-server import-resources DIR` (it checks the folder and its version first), or by hand: into
 `~/.local/share/horizon/game-files/horizon-client/26.3`, or into `resources/` in the server folder, or anywhere
 `[engine] resources` in `server.toml` names. A folder copied this way needs release v2026.10.17.07 or
 newer: older ones don't keep `registries.json` and `commands.json` with the prepared files, and the
@@ -207,12 +236,12 @@ keep = 1                     # other releases kept by updates, besides the one i
 
 [panel]
 bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x); "" turns it off
-allow_public = false
+allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 
 [api]
 bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
 token = ""                   # 16 characters or more; "" a new random one at every start
-allow_public = false
+allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 ```
 
 The defaults are vanilla 26.3's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
@@ -242,7 +271,7 @@ server sends anything it would misread. 26.3 clients are served exactly as befor
 ### Seeing further: `max_view_distance`
 
 Off by default (0), a Horizon setting with no vanilla equivalent. Past `view_distance`, up to
-`max_view_distance` (at most 32), each player is also sent the chunks the world has already saved, as far
+`max_view_distance` (no upper bound: the server owner decides), each player is also sent the chunks the world has already saved, as far
 as their own render distance goes. Those chunks are only read and sent: the server never generates them,
 keeps them loaded or ticks them, so what lies out there stands still (no mobs, no growing crops, no
 redstone) until a player comes within `view_distance`. A chunk the world hasn't saved yet stays empty on
@@ -374,21 +403,10 @@ on the running server, through its control API; `ban`, `pardon`, `ban-ip` and `p
 is running and edit the vanilla files directly while it is stopped. `players` reads the
 lists from the files when the server is stopped. Any console command works through
 `cmd`: `horizon-server cmd ban Griefer`, `horizon-server cmd say Restarting in 5 minutes`.
-#### Temporary bans
+#### Mutes and temporary bans
 
-`tempban PLAYER DURATION [REASON]` is a Horizon extra for dedicated servers (vanilla has only `ban`, which is
-permanent). Operators of level 3 (`/ban`'s level) run it in game as `/tempban`; the console takes the same words
-without the slash, and `horizon-server cmd tempban Griefer 12h griefing` runs it through the control API. The
-duration is a whole number and `s`, `m`, `h`, `d` or `w`: `30m`, `12h`, `7d`. It writes an entry with `expires` set
-to `banned-players.json`, the way vanilla writes a ban and the chat filter's automatic temporary ban does, so it
-survives a restart, `banlist` shows it, `pardon` lifts it and the entry goes away once it has ended. A player who
-is online is kicked with the reason and the time the ban ends, and the same message is what they read when they
-try to join. A player who is already banned (and whose ban has not ended) is left as they are: `pardon` first to
-change a ban. The player may be offline if the server has seen them. The console logs it as
-`[tempban] <operator> banned <player> for <duration>`, and the event stream (`GET /api/v1/events`) gets a `ban`
-event with `reason`, `by` and `until`. `tempbanlist` lists the bans that end by themselves, soonest first, with
-who banned, the time left, the end and the reason. Both are in operators' command tree (level 3 and above), so
-their clients complete them, as they do the [mute commands](chat-filter.md#muting-by-hand).
+Vanilla's `ban` is permanent and vanilla has no mutes; Horizon adds neither. Install the `punishments` server
+mod for them, and `chat_guard` to refuse slurs and spam ([mutes and temporary bans](mutes.md)).
 
 To generate the world around spawn ahead of the players, Horizon has its own `pregen` command, off until
 `server.toml` has `horizon-pregen = true` under `[properties]`: `horizon-server cmd pregen start 2500`
@@ -403,12 +421,35 @@ Horizon clients can get their far terrain (Video Settings → LOD Distance) from
 `horizon-lod-distance` under `[properties]` to how far, in chunks (1024 at most), and the server samples the
 tiles each player's client asks for out to there. It is off (0) by default: far tiles show the world's terrain
 far past the view distance, which helps players find the seed. A player's own LOD Distance applies when it is
-shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and one background thread
-samples them for everyone in turn, behind the ticks, so far terrain never slows the server down; a tile past the
+shorter. Each player may have 16 tiles waiting and ask for 256 a second on average (a client reads these limits from the server's offer, so an older server's 8 and 64 hold for it), and background threads
+(the logical CPUs less two, at least one and at most 64; `HORIZON_FAR_WORKERS=n` sets the number, clamped to 1–64) sample them for everyone in turn, behind the
+ticks. Far terrain gives way to the ticks like the far ring does (`[properties] max_view_distance`): once a
+second the average tick sets how many of the threads may take a tile. Over 50 ms (under 20 TPS) the number halves
+each second down to one thread, and past 100 ms none works; after 30 seconds of ticks under 45 ms one more thread
+works every 5 seconds, back to all of them. Between 45 and 50 ms it stays as it is. With many players filling at
+once the ticks run a little longer, and the threads settle at the number the ticks can bear. A request is checked as it arrives and a tile
+leaves the moment it is sampled, neither waiting for a tick; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
+A player's waiting tiles are sampled nearest to where the player is now first, and one the player has left behind
+(a /tp, a new level) before a thread comes to it is refused without a sample.
 A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
-32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
-with it: players looking at the same land cost one sample. Vanilla clients never hear of it.
+32 MiB, about 2,500 tiles; the least recently asked for go first) and answers the next player who asks for one
+with it: players looking at the same land cost one sample, even when they ask while it is being sampled.
+`horizon-lod-memory-mb` under `[properties]` sets the 32. A full pass of one player's 256 chunks is about 3,500
+tiles and 46 MB, so a player who joins after another has finished finds the memory holding only the far end of it;
+a server that wants the next player served from memory raises it past that (64 holds a pass: the CPU it
+saves is about a second a player, since a tile the memory has dropped is cheap, below). A tile in memory shows the
+saved chunks as they were when it was sampled, until the memory pushes it out.
+Most of what a tile costs is the world generator, whose samples the server keeps on disk in each level's
+folder (`dimensions/<namespace>/<level>/horizon_lod/`, the folder single player keeps its far terrain in too): a
+restarted server answers from there, and so does a tile the memory has dropped, at a seventh of the CPU of a new
+sample, and one tile takes about 3 KB (10 MB for a pass of 256 chunks). The folder is emptied when the world's seed, its
+generator settings or data packs, or this build of Horizon change, and held to 512 MiB a level: past it the file
+written longest ago goes first (`horizon-lod-disk-mb` under `[properties]` sets the 512; 0 keeps nothing). Saved chunks are not in it: they are laid over a
+sample as the tile is made, so builds show as before, and a damaged file only costs a new sample. Vanilla clients never hear of it. Start the server with
+`HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
+they waited in the queue, took to sample, and waited to be sent (a player's connection with a backlog waits, as does one
+that just changed level), how busy each thread was and how many may work now. The console also says when that number changes.
 
 `horizon-server report` records the running server for 60 seconds (`report 300` for five minutes, up to 600) into
 `reports/profile-<time>Z.hzperf`, a capture the performance tools read ([perf-platform.md](perf-platform.md)), and
@@ -514,7 +555,7 @@ minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, a
 after it starts and every 6 hours after, and says so in its log, in `status` and in the panel; it never
 updates by itself. `horizon-server update --check` (add `--json` for machine output) asks once. `horizon-server update`:
 
-1. downloads the current Nightly and checks it against its signed SHA-256;
+1. downloads the newest Nightly Horizon's signed releases list offers and checks it against the SHA-256 the list pins;
 2. stops the game, backs up the world (`backups/<time>-before-<release>.zip`) and switches to the new
    release;
 3. starts the game on it and waits up to 5 minutes (`--timeout SECONDS`) for it to come up.
@@ -546,11 +587,14 @@ only. To reach it from your other devices:
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
 - forward the port over SSH: `ssh -L 8130:127.0.0.1:8130 your-server`, then open the link on your computer.
 
-Any other address, such as `0.0.0.0` or a public IP, is refused unless you set `allow_public = true`, and
-even then the panel warns at every start. With `bind = "0.0.0.0:8130"` it answers on every address of this
-computer, so a LAN whose router hands out a new IP keeps working: open `http://<its LAN IP>:8130`, and the
-login link names that IP. It has no passwords to leak: whoever can read the server folder can
-make a login link, and no one else can. Never put it on the open internet.
+Any other address, such as `0.0.0.0`, a LAN address or a public IP, is refused, and no setting opens it:
+`allow_public` is kept only so older files still parse. The panel is plain HTTP, so a public bind would
+carry sign-in over a public interface in cleartext. To reach it from elsewhere, use your tailnet or SSH
+forwarding (above), or put a TLS reverse proxy in front of a loopback or tailnet bind. Such a proxy must
+send the backend its `Host` as the listener's address and port (`127.0.0.1:8130` here): the panel refuses
+any other `Host` (`403 wrong Host`), so keep hostname validation at the proxy and rewrite the forwarded
+`Host` to the upstream's. It has no passwords to leak: whoever can read the server folder can make a
+login link, and no one else can. Never put it on the open internet.
 
 ### A bot or a tool of your own
 
@@ -565,8 +609,12 @@ bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
 token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
 ```
 
-The same rules as the panel's hold: a tailnet or loopback address, unless `allow_public = true` (the token is then
-all that guards the server, and it warns at every start). The API can't change `[engine]`, `[panel]`, `[api]` or
+The same rules as the panel's hold: only a tailnet or loopback address — the token travels over plain
+HTTP, so no setting (`allow_public` is legacy and ignored) opens the API to a LAN or the internet; use
+Tailscale, SSH forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there
+must likewise forward the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or
+the API answers `403 wrong Host` even with a valid token; validate the public hostname at the proxy
+and rewrite `Host` to the upstream's. The API can't change `[engine]`, `[panel]`, `[api]` or
 `[discord]`, nor turn on RCON or another remote console.
 
 ### Chat in a Discord channel
@@ -583,7 +631,7 @@ enabled = true                                     # false pauses it and keeps t
 
 The lines of each 2 seconds are drawn as one picture of the in-game chat (transparent, shadowed letters, colours
 included), and a channel gets at most one post every 2 seconds (more when Discord asks for it: a burst beyond 20
-lines is counted, not drawn). Only `chat` is forwarded, never a message the server's chat filter held back. Posts
+lines is counted, not drawn). Only `chat` is forwarded, never a message a mute or a server mod held back. Posts
 never ping: they allow no mention, and an `@everyone` typed in game reaches Discord defused. Every post comes
 from the webhook's own name and avatar (set them in Discord), never a player's; players' addresses are never sent,
 and a player is always named by their account's name (a nickname only next to it). The server only makes outgoing HTTPS calls to Discord;
@@ -629,7 +677,8 @@ As in vanilla, a wrong secret or keystore stops the server from starting.
 ### Tools that speak RCON
 
 Hosting panels, Discord bridges and scripts often run commands through RCON, vanilla's remote console, and Horizon's
-server serves it. It's off by default and needs a password; turn it on in `server.toml` (the dotted keys are
+server serves it. It's off by default and needs a password of 16 characters or more (as for `[api] token`: RCON is
+clear text, so a short one could be guessed despite the login throttling); turn it on in `server.toml` (the dotted keys are
 quoted in TOML):
 
 ```toml
@@ -645,12 +694,17 @@ A client logs in with the password and each command runs as one typed in the ser
 output (`horizon-server cmd` does the same from the shell). RCON isn't encrypted: the password and every command
 travel in clear text, and it gives full control of the server. Keep its port closed to the internet: a firewall, a
 tailnet or an SSH tunnel. As in vanilla, an empty password or a port outside 1 to 65535 leaves RCON off with a
-warning in the log, and a port already in use is a warning too, not a server that doesn't start. The settings are
-read when the server starts. To turn it off again, set `enable-rcon = false`: taking the lines out of
+warning in the log, and a port already in use is a warning too, not a server that doesn't start. A password
+shorter than 16 characters does the same, with a warning saying so and where to set a longer one: an existing
+short password therefore loses only RCON on the next start (the server and game still run); lengthen
+`"rcon.password"` in `server.toml` (or `rcon.password` in `server.properties`) to 16 characters or more and
+restart the `horizon-server` process to get RCON back — a game restart (`horizon-server restart`, the API
+or the panel) does not recreate the RCON listener, which only a new supervisor process starts. The
+settings are read when the server starts. To turn it off again, set `enable-rcon = false`: taking the lines out of
 `server.toml` leaves what `server.properties` already holds, as for any other key.
 
-Where it differs from vanilla: a connection that hasn't logged in within 30 seconds is closed, at most 16 are open
-at once, and a command a client's TCP splits in two still works.
+Where it differs from vanilla: a password under 16 characters is refused, a connection that hasn't logged in
+within 30 seconds is closed, at most 16 are open at once, and a command a client's TCP splits in two still works.
 
 A command runs from a source named `Rcon`: operators in game see what it did as `[Rcon: ...]` (gray, italic) unless
 `broadcast-rcon-to-ops` is `false`, and a `say` shows as `[Rcon] ...`.
@@ -803,11 +857,11 @@ the world first.
 
 Import `packaging/server/pterodactyl-egg.json` under Nests. Its Docker image is
 `ghcr.io/ptero-eggs/yolks:debian`. The `HORIZON_VERSION` variable picks the release to install (`nightly`, or a tag);
-it is read at install and reinstall.
+it is read at install and reinstall. The install fetches `install.sh` from GitHub and runs it, so it installs only
+what Horizon's signed releases list pins; it installs OpenSSL in the installer container when the image lacks it.
 
 **AMP** (CubeCoders): `packaging/server/amp/` is a template for AMP's generic module, the same setup with AMP's
-words. Its update runs the egg's install script (the release named by "Horizon release", checked against its
-SHA-256) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
+words. Its update runs the egg's install script (the release named by "Horizon release", through `install.sh`) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
 from the root of a configuration repository: put the five files at the root of a repository of yours (a fork of
 CubeCoders/AMPTemplates, for example), add it under Configuration → Instance Deployment → Configuration Repositories,
 then Fetch latest, and "Horizon" is in the list of applications for a new instance. Linux only, x86-64.
@@ -842,25 +896,23 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 
 ## 10. How fast is it
 
-The latest bot benchmark compares Horizon with vanilla 26.3, Paper and Fabric + Lithium:
-[benchmarks/server-four-way-2026-10-19](https://github.com/horizon-rust/horizon/blob/main/benchmarks/server-four-way-2026-10-19/README.md).
-It ran release v2026.10.19 on a 4-thread laptop CPU (i7-7500U), with 1 to 50 players walking, exploring and
-standing around spawn, the bots on another machine. All four servers did the same work. Against
-Pumpkin: [performance/server-vs-pumpkin.md](performance/server-vs-pumpkin.md). In short:
+The latest bot benchmark compares Horizon with vanilla 26.3, Paper, Fabric + Lithium and Pumpkin:
+[performance/server-benchmarks.md](performance/server-benchmarks.md). It ran main on 2026-12-07 on 4 cores of
+a Ryzen 5 5600X, with 0 to 100 players walking, exploring and standing around spawn. In short:
 
-- **Memory:** 0.7 GB with one player and 1.1 GB with 50, against 3.4 to 4.5 GB for the Java servers
-  (each with a 4 GB heap): 3.8 to 4.8 times less.
-- **Start:** ready in 8 to 9 s, against 15 s for vanilla, 17 s for Fabric and 19 to 22 s for Paper.
-- **CPU:** from 10 players up, the least of the four (1.4 cores at 50, against Paper's 2.1 and Fabric's 2.4).
-- **Average tick:** Paper's is shorter at every count (10.3 against 13.7 ms with one player, 46.9 against
-  47.8 with 50), and Fabric + Lithium's with 1 and 10 players. Horizon's is shorter than vanilla's (equal
-  with 10), and than Fabric's from 25 players up.
-- **Slow ticks:** from 10 players up, Horizon's slowest ticks (99th percentile) are the shortest of the
-  four (73 ms with 50, against 110 for Paper and 174 for Fabric).
-- **50 players:** Horizon and Paper keep 20 TPS, Fabric + Lithium drops to 17, and vanilla's watchdog
-  stopped it.
+- **Memory:** 0.35 GB idle, 0.8 GB with 10 players and 1.25 GB with 100, against 3.7 to 4.8 GB for the Java
+  servers (each with a 4 GB heap). Pumpkin uses less up to 50 players (80 MB idle).
+- **Start:** ready in 1.6 s, against 6 s for vanilla, 7 s for Fabric and 8 s for Paper (Pumpkin: 0.1 s).
+- **CPU:** the least of the five at every load (1.8 cores with 100 players, against Pumpkin's 2.4 and the
+  Java servers' 3.4 to 3.8).
+- **Average tick:** 34 to 44 % shorter than vanilla's. Pumpkin's is 5 to 15 % shorter than Horizon's, and
+  Paper's slightly shorter with 10 and 25 players; Horizon's is shorter than Paper's from 50 up.
+- **Slow ticks:** from 50 players up, Horizon's 99th percentile is the shortest of the five (61 ms with 100).
+- **100 players:** Horizon and Pumpkin keep 20 TPS; Paper, Fabric + Lithium and vanilla drop to 13 to 15.
+- **New terrain:** with players flying outwards, Horizon generates 1.9 times Pumpkin's chunks a second and
+  4 to 14 times the Java servers', at the cost of its tick (17.7 TPS with 25 explorers).
 
-For more than 50 active players, give it more cores.
+For more than 100 active players, give it more cores.
 
 ### Less memory: `low_memory`
 

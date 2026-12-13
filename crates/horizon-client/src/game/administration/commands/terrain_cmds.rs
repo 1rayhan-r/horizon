@@ -145,7 +145,7 @@ impl Game<'_> {
         columns: &[(i32, i32)],
     ) {
         for key in touched {
-            self.world.modified.insert(*key);
+            self.world.mark_dirty(*key);
             for sy in 0..self.world.layout().sections() as i32 {
                 self.world.dirty_sections.insert((key.0, sy, key.1));
             }
@@ -226,7 +226,9 @@ impl Game<'_> {
             self.native_world_border_bounds_change_finish();
         }
         self.player_border();
-        self.border_damage();
+        // The game's own player: the in-wall hurt is a guest's
+        // (`server_hazards_tick`), so none comes first here.
+        self.border_damage(false);
     }
     /// The player's movement collides with the border as it is now
     /// (`CollisionGetter.borderCollision`): from inside, its walls stop it.
@@ -237,8 +239,15 @@ impl Game<'_> {
     }
     /// `LivingEntity.baseTick`: a player outside the border, further than
     /// its safe zone, is hurt by the blocks beyond it. The game's player, or
-    /// a guest's in their turn (`as_guest`).
-    pub(in crate::game) fn border_damage(&mut self) {
+    /// a guest's in their turn (`as_guest`). It is the `else` of the in-wall
+    /// hurt: a player `in_wall` this tick takes none of it. Every tick, as
+    /// vanilla: only the hurt cooldown (`invulnerableTime`, `lastHurt`)
+    /// spaces the hits, so the first tick past the safe zone hurts at once
+    /// and a deeper step mid-cooldown hurts by the difference.
+    pub(in crate::game) fn border_damage(&mut self, in_wall: bool) {
+        if in_wall {
+            return;
+        }
         let Some((px, pz, half)) = self.player.as_ref().map(|p| {
             (
                 p.position.x,
@@ -254,7 +263,7 @@ impl Game<'_> {
             return;
         }
         let dist = self.border.distance(px, pz) + self.border.safe_zone;
-        if dist < 0.0 && self.border.damage_per_block > 0.0 && self.ticks.is_multiple_of(10) {
+        if dist < 0.0 && self.border.damage_per_block > 0.0 {
             let amount = (-dist * self.border.damage_per_block).floor().max(1.0) as f32;
             self.hurt_player_by("minecraft:outside_border", amount);
         }
@@ -279,6 +288,7 @@ impl Game<'_> {
                 None => (0, None),
             };
             return Ok(Some(ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: p.id.as_str().into(),
                 count: 1,
                 damage,
@@ -507,6 +517,7 @@ impl Game<'_> {
         let mut used: Vec<ItemStack> = Vec::new();
         let literals = &ctx.literals;
         if literals.iter().any(|l| l == "give") {
+            let issuer = self.provenance_on().then(|| self.command_mint_actor());
             for d in &drops {
                 for &t in &self.entities(ctx, "players", true)? {
                     // LootCommand.playerGive gives to every target player: a
@@ -514,9 +525,28 @@ impl Game<'_> {
                     // `Inventory.add` keeps what fits and throws nothing out. It is true
                     // only when all of it went in, or always for a player with infinite
                     // materials (creative).
-                    let added = self.for_player(t, |g| {
-                        g.add_stack_to_inventory(d.clone()).is_none() || g.creative
-                    });
+                    let added = if let Some(issuer) = issuer {
+                        let conn = match t {
+                            Target::Guest(conn) => Some(conn),
+                            Target::Player => self.lan_acting,
+                            _ => None,
+                        };
+                        self.observe_give(conn, |game| {
+                            game.for_player(t, |g| {
+                                let left = g.add_stack_to_inventory(d.clone());
+                                let count = d.count - left.as_ref().map_or(0, |stack| stack.count);
+                                if count > 0 {
+                                    let mut stack = d.clone();
+                                    g.command_minted_quantity(&mut stack, count, issuer);
+                                }
+                                left.is_none() || g.creative
+                            })
+                        })
+                    } else {
+                        self.for_player(t, |g| {
+                            g.add_stack_to_inventory(d.clone()).is_none() || g.creative
+                        })
+                    };
                     if added == Some(true) {
                         used.push(d.clone());
                     }
@@ -533,7 +563,14 @@ impl Game<'_> {
                     0.2,
                     r.next_double() * 0.2 - 0.1,
                 ];
-                self.spawn_item(d.clone(), at, v, 10);
+                let mut stack = d.clone();
+                let event = if self.provenance_on() {
+                    self.prepare_command_mint(&mut stack, at.map(|v| v.floor() as i32), None)
+                } else {
+                    None
+                };
+                self.spawn_item(stack, at, v, 10);
+                self.report_command_mint(event);
                 used.push(d.clone());
             }
         } else if literals.iter().any(|l| l == "insert") {
@@ -555,7 +592,11 @@ impl Game<'_> {
                     }
                     match self.slot_get(s) {
                         None => {
-                            self.slot_set(s, Some(left.clone()));
+                            if self.provenance_on() {
+                                self.slot_set_minted_by_command(s, Some(left.clone()), None);
+                            } else {
+                                self.slot_set(s, Some(left.clone()));
+                            }
                             placed = true;
                             left.count = 0;
                             break;
@@ -568,9 +609,16 @@ impl Game<'_> {
                             let max = self.items().get(&cur.item).map_or(64, |i| i.max_stack);
                             let take = left.count.min(max.saturating_sub(cur.count));
                             if take > 0 {
+                                let event = if self.provenance_on() {
+                                    self.prepare_command_mint(&mut cur, p, Some(take))
+                                } else {
+                                    None
+                                };
                                 cur.count += take;
                                 left.count -= take;
-                                self.slot_set(s, Some(cur));
+                                if self.slot_set(s, Some(cur)) {
+                                    self.report_command_mint(event);
+                                }
                                 placed = true;
                             }
                             if left.count == 0 {
@@ -631,9 +679,10 @@ impl Game<'_> {
                     let Some(slot) = slot else { continue };
                     let item = loot_replace_slot_item(&drops, i);
                     if self.slot_accepts(&slot, item.as_ref())
-                        && self.slot_set_by_command(&slot, item.clone())
+                        && self.slot_set_minted_by_command(&slot, item.clone(), None)
                     {
                         used.push(item.unwrap_or(ItemStack {
+                            stack_id: horizon_core::provenance::StackId::NONE,
                             item: "minecraft:air".into(),
                             count: 0,
                             damage: 0,
@@ -755,6 +804,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "border_damage_tests.rs"]
+mod border_damage_tests;
 
 #[cfg(test)]
 mod loot_mine_component_tests {

@@ -324,6 +324,7 @@ impl Game<'_> {
                 horizon_client::item_data::decode_components(Some(&tag))
             });
         let _ = self.add_stack_to_inventory(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             // One stack at most, as the creative inventory hands out.
             count: count.min(max),
@@ -639,6 +640,7 @@ impl Game<'_> {
             let overlay = horizon_world::loot::PackOverlay {
                 conditions: &conditions,
                 files: &files,
+                hidden: &[],
             };
             let own = horizon_items::recipe_sources::sources(root, &overlay)?;
             let all = synced_sources(own, received, &types);

@@ -4,14 +4,23 @@
 use super::*;
 
 /// `ArmorSlot.mayPlace`: the stack's own `equippable` slot is the slot's.
-fn armor_slot_accepts(items: &horizon_client::items::Items, stack: &ItemStack, slot: usize) -> bool {
+fn armor_slot_accepts(
+    items: &horizon_client::items::Items,
+    stack: &ItemStack,
+    slot: usize,
+) -> bool {
     let wanted = ["head", "chest", "legs", "feet"][slot - 500];
     horizon_client::item_sync::equippable_slot(stack, items).as_deref() == Some(wanted)
 }
 
-/// `ItemStack.getMaxStackSize` of the stack a click merges into.
-fn merge_max(items: &horizon_client::items::Items, stack: &ItemStack) -> u32 {
-    horizon_client::menu::item_max_stack(items, stack)
+/// `ItemStack.getMaxStackSize` of the stack a click merges into, with the native
+/// `item_stack_max_stack_size` hook applied through the player's loop context.
+fn merge_max(
+    context: &horizon_world::native_load_context::LoopContext,
+    items: &horizon_client::items::Items,
+    stack: &ItemStack,
+) -> u32 {
+    horizon_client::menu::item_max_stack(Some(context), items, stack)
 }
 
 impl Game<'_> {
@@ -309,13 +318,13 @@ impl Game<'_> {
                 BlockEntity::Mod(_) => Kind::Mod(horizon_client::containers::mod_menu_type(
                     self.remote_menu_type()?,
                 )?),
-                BlockEntity::Furnace(f) => {
-                    Kind::Furnace(match f.kind.recipe_type().trim_start_matches("minecraft:") {
+                BlockEntity::Furnace(f) => Kind::Furnace(
+                    match f.kind.recipe_type().trim_start_matches("minecraft:") {
                         "blasting" => "blasting",
                         "smoking" => "smoking",
                         _ => "smelting",
-                    })
-                }
+                    },
+                ),
                 _ => return None,
             },
             None if !self.mount_active() && self.craft_size == 3 => Kind::Crafting,
@@ -587,8 +596,7 @@ impl Game<'_> {
             && let Some((selected, state)) = stone
         {
             // The same: the list and selection between clicks, then the result.
-            menu.data[0] = selected;
-            menu.stone = state;
+            menu.stone_restore(&env, selected, state);
             menu.set_slot(&env, 1, before[1].clone());
         }
         if anvil_open && let Some(s) = self.station.as_ref() {
@@ -701,7 +709,8 @@ impl Game<'_> {
                 && let (Some(pos), Some(p)) = (self.container, self.player.as_ref())
             {
                 let at = [p.position.x, p.position.y, p.position.z];
-                self.award_furnace_recipes(pos, at);
+                let recipes = self.award_furnace_recipes(pos, at);
+                self.award_furnace_used_recipes(pos, &recipes);
             }
         } else if self.screen == Screen::Creative {
             // A THROW in the creative screen with an empty hand: on an item tab's hotbar
@@ -827,7 +836,7 @@ impl Game<'_> {
         }
         if held_shift && self.container.is_some() && self.container_quick_move(slot) {
             if let Some(key) = self.container {
-                self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+                self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
             }
             return;
         }
@@ -836,12 +845,11 @@ impl Game<'_> {
         {
             return;
         }
-        let max = merge_max;
         let shift = held_shift;
         if slot >= 300
             && let Some(key) = self.container
         {
-            self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+            self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
         }
         let is_furnace = matches!(self.container_kind(), Some(BlockEntity::Furnace(_)));
         if is_furnace && slot == 302 {
@@ -853,7 +861,8 @@ impl Game<'_> {
                 None => self.carried = Some(result),
                 Some(c)
                     if c.item == result.item
-                        && c.count + result.count <= max(world_items!(self), c) =>
+                        && c.count + result.count
+                            <= merge_max(&self.loop_context, world_items!(self), c) =>
                 {
                     c.count += result.count
                 }
@@ -880,7 +889,8 @@ impl Game<'_> {
                         None => self.carried = Some(result),
                         Some(c)
                             if c.item == result.item
-                                && c.count + result.count <= max(world_items!(self), c) =>
+                                && c.count + result.count
+                                    <= merge_max(&self.loop_context, world_items!(self), c) =>
                         {
                             c.count += result.count
                         }
@@ -960,7 +970,7 @@ impl Game<'_> {
             }
             (Some(c), None) => (Some(c), None),
             (Some(mut c), Some(mut s)) if c.same_item_same_components(&s) => {
-                let room = max(items, &s).saturating_sub(s.count);
+                let room = merge_max(&self.loop_context, items, &s).saturating_sub(s.count);
                 let moved = if right {
                     1.min(room).min(c.count)
                 } else {
@@ -988,6 +998,10 @@ impl Game<'_> {
         self.inv_clicks.cancel_drag();
         self.inv_drag = None;
         self.last_inv_click = None;
+        // A fresh `AbstractContainerScreen` starts with no pending double
+        // click and an empty `lastQuickMoved`.
+        self.inv_double_click = false;
+        self.last_quick_moved = None;
     }
 
     /// A sound a menu click made the player play (a bundle's insert or
@@ -1019,7 +1033,7 @@ mod stack_component_click_tests {
     #[test]
     fn an_armour_slot_click_reads_the_stacks_equippable() {
         let mut items = Items::for_tests(Default::default());
-        items.items.insert(
+        std::sync::Arc::make_mut(&mut items.items).insert(
             "minecraft:iron_helmet".into(),
             ItemInfo {
                 equip_slot: Some("head".into()),
@@ -1051,14 +1065,18 @@ mod stack_component_click_tests {
     #[test]
     fn a_merge_reads_the_stacks_own_max_stack_size() {
         let items = Items::for_tests(Default::default());
+        let server_load = crate::game::test_server_load();
+        let context =
+            server_load.loop_context(horizon_world::native_load_context::LoopSide::Server, []);
         let mut stone = ItemStack::new("minecraft:stone", 1);
         stone
             .data_mut()
             .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
-        assert_eq!(merge_max(&items, &stone), 16);
-        stone
-            .data_mut()
-            .set_other("!minecraft:max_stack_size", Some(Tag::compound(Vec::<(&str, Tag)>::new())));
-        assert_eq!(merge_max(&items, &stone), 1);
+        assert_eq!(merge_max(&context, &items, &stone), 16);
+        stone.data_mut().set_other(
+            "!minecraft:max_stack_size",
+            Some(Tag::compound(Vec::<(&str, Tag)>::new())),
+        );
+        assert_eq!(merge_max(&context, &items, &stone), 1);
     }
 }

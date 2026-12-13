@@ -6,6 +6,9 @@ use mod_api::DimensionTransitionCause;
 impl Game<'_> {
     pub(super) fn apply_packet_body(&mut self, packet: C) -> Result<()> {
         self.observe_client_packet(&packet);
+        if let Some(r) = self.remote.as_mut() {
+            r.entity_mirror.apply(&packet);
+        }
         match packet {
             // ClientCommonPacketListenerImpl.handlePing runs on the game
             // thread, after all preceding packets (especially teleports).
@@ -73,6 +76,9 @@ impl Game<'_> {
                 // replaces ServerReconfigScreen.
                 if let Some(r) = self.remote.as_mut() {
                     r.reconfiguring = None;
+                    r.abilities = None;
+                    r.last_input = 0;
+                    r.was_sprinting = false;
                     r.attachments.clear();
                     r.viewed.clear();
                     // A new ClientPacketListener owns a fresh clock manager.
@@ -104,6 +110,7 @@ impl Game<'_> {
                     r.local_entity_silent = false;
                     // handleLogin: the new LocalPlayer is the camera.
                     r.camera = None;
+                    self.spectated_camera_last.set(None);
                     r.logged_in = true;
                     r.view_distance = p.chunk_radius;
                     r.simulation_distance = p.simulation_distance;
@@ -111,15 +118,15 @@ impl Game<'_> {
                     r.reduced_debug_info = p.reduced_debug_info;
                     r.do_limited_crafting = p.limited_crafting;
                 }
+                // handleLogin: a server that doesn't enforce secure chat warns once a connection.
+                self.insecure_chat
+                    .logged_in(self.connection_has_server_data());
+                self.add_insecure_chat_toast();
                 self.bind_local_player_residency();
                 self.refresh_debug_renderers();
                 // LocalPlayer.setReducedDebugInfo always rebuilds, also on a second login.
                 self.debug_entries.invalidate();
-                self.streaming.radius = self
-                    .settings
-                    .render_distance
-                    .min(p.chunk_radius.saturating_add(1))
-                    .max(2);
+                self.streaming.radius = self.streaming_render_distance(Some(p.chunk_radius));
 
                 // handleLogin: startWaitingForNewLevel(.., Reason.OTHER).
                 self.enter_remote_dimension(
@@ -160,6 +167,10 @@ impl Game<'_> {
                 }
                 self.using = None;
                 self.end_mod_use();
+                // handleRespawn's new LocalPlayer has an empty `ItemCooldowns`: the hotbar
+                // draws no cooldown left from before, on a death or a change of level.
+                self.cooldowns = Default::default();
+                self.shield_cooldown = 0;
                 // After a death (no KEEP_ENTITY_DATA) the new LocalPlayer
                 // rides nothing: the server pairs a vehicle again with its
                 // passengers. A dimension change keeps the vehicle it travels in.
@@ -174,6 +185,8 @@ impl Game<'_> {
                         r.own_on_fire = false;
                         r.own_pose = None;
                         r.local_entity_silent = false;
+                        r.last_input = 0;
+                        r.was_sprinting = false;
                     }
                 }
                 // handleRespawn compares the levels' keys: a mod's level is
@@ -229,6 +242,7 @@ impl Game<'_> {
                     r.health = (20.0, 20, 5.0);
                     // handleRespawn: the new LocalPlayer is the camera.
                     r.camera = None;
+                    self.spectated_camera_last.set(None);
                 }
                 self.capture(true);
                 if let Some((old_id, uuid)) = old_player {
@@ -254,10 +268,21 @@ impl Game<'_> {
             C::ForgetLevelChunk(p) => {
                 self.forget_remote_columns(&mut [(p.pos[0], p.pos[1])].into_iter().collect(), true);
             }
-            C::ChunkBatchFinished(_) => {
-                // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
+            // ClientPacketListener.handleChunkBatchStart.
+            C::ChunkBatchStart(_) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.chunk_batch.on_batch_start();
+                }
+            }
+            // ClientPacketListener.handleChunkBatchFinished: fold the batch
+            // in and answer with the calculator's desired rate.
+            C::ChunkBatchFinished(p) => {
+                let chunks_per_tick = self
+                    .remote
+                    .as_mut()
+                    .map_or(64.0, |r| r.chunk_batch.on_batch_finished(p.size));
                 self.send(S::ChunkBatchReceived(play::ChunkBatchReceived {
-                    chunks_per_tick: 64.0,
+                    chunks_per_tick,
                 }));
             }
             C::BlockUpdate(p) => self.server_block(p.pos, p.state),
@@ -347,7 +372,6 @@ impl Game<'_> {
                 .audio
                 .stop_sounds(p.sound.as_deref(), p.source.map(|s| s as usize)),
             C::AddEntity(p) => {
-                self.audio.remove_sound_entity(p.id as u32);
                 let kind = self
                     .remote
                     .as_ref()
@@ -358,15 +382,42 @@ impl Game<'_> {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
+                // ClientPacketListener.createEntityFromPacket: a player
+                // whose UUID has no player-info entry yet is refused before
+                // anything is removed, sounded or spawned. The gate is the
+                // roster entry alone (`tab_players`, vanilla's
+                // `playerInfoMap`): a known-but-unlisted player still spawns.
+                if kind == "minecraft:player"
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| !r.tab_players.contains_key(&p.uuid))
+                {
+                    log::warn!(
+                        "Server attempted to add player prior to sending player info (Player id {})",
+                        horizon_protocol::crypto::uuid_string(p.uuid)
+                    );
+                    return Ok(());
+                }
+                self.audio.remove_sound_entity(p.id as u32);
                 let rotation =
                     [p.yaw, p.pitch, p.head_yaw].map(horizon_protocol::buf::unpack_degrees);
                 if let Some(r) = self.remote.as_mut() {
                     // ClientLevel.addEntity: an id it holds already is removed
                     // and added again, after the player.
                     r.ticked_before_player.remove(&(p.id as u32));
-                    // A new entity looks its PlayerInfo up afresh.
-                    r.level_player_textures.remove(&p.id);
+                    // A new entity looks its PlayerInfo up afresh, taking a
+                    // snapshot right away so same-frame PlayerInfoRemove (NPCs)
+                    // does not drop its skin before rendering.
                     if kind == "minecraft:player" {
+                        match r.skin_textures.get(&p.uuid) {
+                            Some(textures) => {
+                                r.level_player_textures.insert(p.id, textures.clone());
+                            }
+                            None => {
+                                r.level_player_textures.remove(&p.id);
+                            }
+                        }
                         r.level_players.insert(p.id, p.uuid);
                         // ClientLevel.addEntity: a player entity whose
                         // PlayerInfo the client holds is a seen player.
@@ -381,6 +432,7 @@ impl Game<'_> {
                     } else {
                         r.level_players.remove(&p.id);
                         r.level_player_names.remove(&p.id);
+                        r.level_player_textures.remove(&p.id);
                     }
                 }
                 // Entity.getTeam: a mob is on a team by its UUID, a player by
@@ -396,7 +448,7 @@ impl Game<'_> {
                 };
                 self.initialize_entity(holder, &kind);
                 let replace = self.tracks_remote_entity(p.id);
-                self.spawn_entity(p.id, &kind, p.position, rotation);
+                self.spawn_entity(p.id, p.uuid, &kind, p.position, rotation);
                 if let Some(r) = self.remote.as_mut() {
                     r.cart_lerps.remove(&p.id);
                     r.lerps.remove(&p.id);
@@ -513,10 +565,18 @@ impl Game<'_> {
                     p.on_ground,
                     MovePacket::Teleport,
                 );
-                // handleTeleportEntity: the mount this client moves is put
-                // there at once.
-                if self.driven_mount().is_some_and(|m| m.id as i32 == p.id) {
-                    self.remote_move_vehicle(position, p.yaw);
+                // handleTeleportEntity: the mount this client moves takes
+                // the packet's place, turn and motion.
+                self.remote_teleport_driven_mount(&p);
+                // That mount stands where its own place put it: a later relative teleport
+                // (after the rider gets off, too) counts from there, not from the server's.
+                if let Some(at) = self
+                    .driven_mount()
+                    .filter(|m| m.id as i32 == p.id)
+                    .map(|m| [m.position.x, m.position.y, m.position.z])
+                    && let Some(t) = self.remote.as_mut().and_then(|r| r.entities.get_mut(&p.id))
+                {
+                    t.position = at;
                 }
                 self.entity_section_moved_id(p.id as u32);
             }
@@ -549,7 +609,7 @@ impl Game<'_> {
                     });
                 }
             }
-            C::MoveVehicle(p) => self.remote_move_vehicle_and_file(p.position, p.yaw),
+            C::MoveVehicle(p) => self.remote_move_vehicle_and_file(p.position, p.yaw, p.pitch),
             C::MoveMinecartAlongTrack(p) => self.remote_move_minecart(p),
             // ClientPacketListener.handleRotateMob: lerpHeadTo(yHeadRot, 3).
             C::RotateHead(p) => {
@@ -605,6 +665,34 @@ impl Game<'_> {
                     } else {
                         r.glowing.remove(&p.id);
                     }
+                }
+                // `VehicleEntity`'s synched hurt counters (DATA_ID_HURT,
+                // DATA_ID_HURTDIR, DATA_ID_DAMAGE): the wobble a hurt
+                // minecart or boat shows on this client. A server's
+                // `hurtServer` sets them, so they arrive here, not with
+                // the damage event.
+                if let Some(i) = self.carts.iter().position(|c| c.id == p.id as u32) {
+                    self.carts.update(i, |c| {
+                        for (index, _, value) in &p.values {
+                            match (index, value) {
+                                (8, Value::Int(t)) => c.hurt_time = *t,
+                                (9, Value::Int(d)) => c.hurt_dir = *d,
+                                (10, Value::Float(d)) => c.damage = *d,
+                                _ => {}
+                            }
+                        }
+                    });
+                } else if let Some(i) = self.boats.iter().position(|b| b.id == p.id as u32) {
+                    self.boats.update(i, |b| {
+                        for (index, _, value) in &p.values {
+                            match (index, value) {
+                                (8, Value::Int(t)) => b.hurt_time = *t,
+                                (9, Value::Int(d)) => b.hurt_dir = *d,
+                                (10, Value::Float(d)) => b.damage = *d,
+                                _ => {}
+                            }
+                        }
+                    });
                 }
                 self.remote_mob_data(p.id, &p.values);
                 if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
@@ -823,8 +911,9 @@ impl Game<'_> {
                     }
                 }
                 // Entity.DATA_SHARED_FLAGS_ID's crouching and sprinting bits:
-                // another player's or a mannequin's crouch (their model and
-                // Entity.isDiscrete's name tag), and the dust a runner raises.
+                // another player's crouch (the model and Entity.isDiscrete's
+                // name tag), and the dust a runner raises. A mannequin crouches
+                // by its pose (remote_mob_data's DATA_POSE).
                 if (mannequin
                     || self
                         .remote
@@ -834,7 +923,9 @@ impl Game<'_> {
                 {
                     for (index, _, value) in &p.values {
                         if let (0, Value::Byte(flags)) = (index, value) {
-                            m.extra.crouching = flags & 2 != 0;
+                            if !mannequin {
+                                m.extra.crouching = flags & 2 != 0;
+                            }
                             m.extra.sprinting = flags & 8 != 0;
                         }
                     }
@@ -1064,16 +1155,38 @@ impl Game<'_> {
                     }
                 } else if let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32) {
                     m.hurt_time = 10;
+                } else if let Some(i) = self.carts.iter().position(|c| c.id == p.id as u32) {
+                    // `AbstractMinecart.animateHurt`: flip the hurt
+                    // direction, restart at 10, damage grows by ten times
+                    // itself.
+                    self.carts.update(i, |c| {
+                        c.hurt_dir = -c.hurt_dir;
+                        c.hurt_time = 10;
+                        c.damage += c.damage * 10.0;
+                    });
+                } else if let Some(i) = self.boats.iter().position(|b| b.id == p.id as u32) {
+                    // `AbstractBoat.animateHurt`: the same wobble.
+                    self.boats.update(i, |b| {
+                        b.hurt_dir = -b.hurt_dir;
+                        b.hurt_time = 10;
+                        b.damage *= 11.0;
+                    });
                 } else {
                     self.remote_dragon_hurt(p.id);
                 }
             }
             C::EntityEvent(p) => {
+                if let Some(epoch) = self.native_lifecycle.epoch() {
+                    let entity = mod_api::EntityRef::new(epoch, p.id as u32);
+                    self.native_entity_event_received(entity, p.event as u8);
+                }
                 if p.event == super::super::fireworks::FIREWORK_EXPLODE_EVENT {
                     self.remote_firework_explosion(p.id);
                 }
                 self.remote_fangs_event(p.id as u32, p.event);
                 self.remote_boat_event(p.id, p.event);
+                // FishingHook.handleEntityEvent 31: a reeled-in hook pulls this player.
+                self.remote_hook_event(p.id, p.event);
                 // MinecartTNT.handleEntityEvent 70: prime the fuse the window draws.
                 self.remote_tnt_cart_event(p.id, p.event);
                 // Arrow.handleEntityEvent 0: a tipped arrow's burst of particles.
@@ -1110,9 +1223,23 @@ impl Game<'_> {
                 if p.event == 21 {
                     self.start_guardian_sound(p.id as u32);
                 }
+                // ArmorStand.handleEntityEvent 32: a first hit's sound and wobble.
+                if p.event == super::super::armor_stands::ARMOR_STAND_HIT_EVENT {
+                    self.armor_stand_hit_event(p.id as u32);
+                }
                 // ZombieVillager.handleEntityEvent 16: the cure starts.
                 if p.event == 16 {
                     self.zombie_villager_cure_sound(p.id as u32);
+                }
+                // Armadillo.handleEntityEvent 64: the peek's playLocalSound
+                // (the server sends only the event).
+                if let Some(horizon_client::mobs::MobEvent::Sound(name, at, volume, pitch)) = self
+                    .mob_index
+                    .get(&self.mobs, p.id as u32)
+                    .and_then(|m| horizon_client::mobs::armadillo::peek_sound(m, p.event as u8))
+                {
+                    self.audio
+                        .play_unshared(&format!("minecraft:{name}"), Some(at), volume, pitch);
                 }
                 // Witch.handleEntityEvent 15: the magic puffs over its hat.
                 if p.event == 15 {
@@ -1217,26 +1344,16 @@ impl Game<'_> {
                 self.entity_event_particles(p.id as u32, p.event);
                 // Snowball and ThrownEgg.handleEntityEvent 3: the crumbs where
                 // the projectile is (the server removes it right after).
-                if p.event == 3 {
-                    let crumbs = self
+                if p.event == 3
+                    && let Some(pr) = self
                         .creatures
                         .projectiles
                         .iter()
                         .find(|pr| pr.id == p.id as u32)
-                        .and_then(|pr| {
-                            let item = match pr.kind {
-                                horizon_client::projectiles::ProjectileKind::Snowball => {
-                                    "minecraft:snowball"
-                                }
-                                horizon_client::projectiles::ProjectileKind::Egg => "minecraft:egg",
-                                horizon_client::projectiles::ProjectileKind::Thrown(t) => t.item,
-                                _ => return None,
-                            };
-                            Some(([pr.position.x, pr.position.y, pr.position.z], item))
-                        });
-                    if let Some((at, item)) = crumbs {
-                        self.item_burst(at, item);
-                    }
+                        .cloned()
+                {
+                    let at = [pr.position.x, pr.position.y, pr.position.z];
+                    self.item_burst(at, &pr);
                 }
                 if p.event == super::super::combat::DROWN_EVENT {
                     self.remote_drown(p.id);
@@ -1298,13 +1415,7 @@ impl Game<'_> {
             }
             C::UpdateAttributes(p) => self.remote_mob_attributes(p.id, &p.values),
             C::UpdateMobEffect(p) => self.remote_effect(&p),
-            C::RemoveMobEffect(p) => {
-                if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id)
-                    && let Some(id) = self.remote_effect_id(p.effect)
-                {
-                    self.potions.effects.list.retain(|e| e.id != id);
-                }
-            }
+            C::RemoveMobEffect(p) => self.remote_remove_effect(&p),
             C::ChangeDifficulty(p) => {
                 self.ui.difficulty = p.difficulty.clamp(0, 3) as u8;
                 self.level.difficulty_locked = p.locked;
@@ -1333,6 +1444,9 @@ impl Game<'_> {
                     self.capture(false);
                 }
             }
+            // ClientPacketListener.handlePlayerCombatEnter /
+            // handlePlayerCombatEnd: empty handlers.
+            C::PlayerCombatEnter(_) | C::PlayerCombatEnd(_) => {}
             C::PlayerCombatKill(p) => {
                 // The component resolves in the client's current language, as
                 // the chat line does, not in the language the session joined
@@ -1459,6 +1573,8 @@ impl Game<'_> {
                         );
                     }
                 }
+                // DEMO_EVENT: the demo intro popup, or a help line in chat.
+                5 => self.demo_event(p.param),
                 // LIMITED_CRAFTING: LocalPlayer.setDoLimitedCrafting.
                 12 => {
                     if let Some(r) = self.remote.as_mut() {
@@ -1487,7 +1603,9 @@ impl Game<'_> {
                     let stack = self.to_stack(item);
                     self.set_menu_slot(p.container, slot as i32, stack);
                 }
-                self.carried = self.to_stack(&p.carried);
+                if p.container == self.remote_menu().0 {
+                    self.carried = self.to_stack(&p.carried);
+                }
                 self.remote_synced();
             }
             C::ContainerSetSlot(p) => {
@@ -1585,23 +1703,8 @@ impl Game<'_> {
             C::RecipeBookSettings(p) => self.remote_recipe_book_settings(p),
             C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(p),
             C::MerchantOffers(p) => self.remote_merchant_offers(p),
-            C::ContainerClose(_) => {
-                // `LocalPlayer.clientSideCloseContainer` sets the screen to
-                // null, including dialogs and WaitingForResponseScreen. This
-                // differs from clearDialog, which restores the parent screen.
-                let dialog = self.dialog_open();
-                if dialog {
-                    self.close_dialogs();
-                    self.ui.chat_screen = None;
-                    self.book = None;
-                    self.sign_edit = None;
-                }
-                if !self.remote_lectern_closed() && (self.screen == Screen::Inventory || dialog) {
-                    self.remote_close_local();
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-            }
+            // ClientPacketListener.handleContainerClose: the window id is not checked.
+            C::ContainerClose(_) => self.remote_client_side_close_container(),
             C::TagQuery(p) => self.answer_tag_query(p.transaction, p.tag),
             C::Unknown(id, data)
                 if id == horizon_protocol::ids::play::clientbound::COMMAND_SUGGESTIONS =>
@@ -1654,6 +1757,11 @@ impl Game<'_> {
                 // language; mods may change or cancel it. ChatListener.handleOverlay
                 // for the action bar.
                 let mut text = remote_text(&p.content);
+                // ChatListener.handleSystemMessage drops a `<Name> …` line from a
+                // player the Social Interactions screen hides before any hook sees it.
+                if !p.overlay && self.hides_matched_name(&text) {
+                    return Ok(());
+                }
                 if !self.chat_received(true, p.overlay, 0, None, None, &mut text) {
                     return Ok(());
                 }
@@ -1709,7 +1817,7 @@ impl Game<'_> {
                         "Received player chat packet for unknown player with ID: {:032x}",
                         p.sender
                     );
-                    self.handle_chat_message_error(&p.chat_type, signature.as_ref());
+                    self.handle_chat_message_error(&p.chat_type, signature.as_ref(), p.sender);
                     return Ok(());
                 }
                 let now = std::time::SystemTime::now()
@@ -1729,7 +1837,7 @@ impl Game<'_> {
                     filter: &p.filter,
                 };
                 let Some(validated) = r.validate_chat(&incoming, now) else {
-                    self.handle_chat_message_error(&p.chat_type, signature.as_ref());
+                    self.handle_chat_message_error(&p.chat_type, signature.as_ref(), p.sender);
                     return Ok(());
                 };
                 let signature = signature.filter(|_| validated == secure_chat::Validated::Signed);
@@ -1758,7 +1866,9 @@ impl Game<'_> {
                     p.unsigned_content.as_ref(),
                     &line,
                 );
-                // A hidden or fully filtered message counts as processed, not shown.
+                // A fully filtered message counts as processed, not shown.
+                // (Blocked and friend-restricted senders are dropped when
+                // the message shows, in `player_chat_line_body`.)
                 let Some((line, narration)) = self.shown_player_chat(&p, line, narration) else {
                     if let Some(signature) = &signature {
                         self.mark_message_processed(signature, false);
@@ -1774,7 +1884,7 @@ impl Game<'_> {
                     trust,
                     narration,
                     sender: p.sender,
-                    chat_type: p.chat_type.chat_type,
+                    chat_type: p.chat_type.chat_type.registry_id(),
                     player,
                 });
             }
@@ -1790,12 +1900,13 @@ impl Game<'_> {
                     trust: ChatTrust::Secure,
                     narration,
                     sender: 0,
-                    chat_type: p.chat_type.chat_type,
+                    chat_type: p.chat_type.chat_type.registry_id(),
                     player: None,
                 });
             }
             C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
             C::PlayerInfoUpdate(p) => {
+                let mut added_players = Vec::new();
                 if let Some(r) = self.remote.as_mut() {
                     // handlePlayerInfoUpdate: new entries first, then every
                     // action on every known entry.
@@ -1810,27 +1921,43 @@ impl Game<'_> {
                     if p.actions & 1 != 0 {
                         for e in &p.entries {
                             if let Some(name) = &e.name {
+                                if !r.tab_players.contains_key(&e.uuid) {
+                                    added_players.push((e.uuid, name.clone()));
+                                }
                                 r.tab_players.entry(e.uuid).or_insert_with(|| {
                                     horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                 });
                                 if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                 {
-                                    // Without the services' profile property keys a
-                                    // signature can't be checked; a signed property
-                                    // counts as genuine.
+                                    // The raw property travels with the
+                                    // unpacked textures: `signed` is settled
+                                    // against the services' profile-property
+                                    // keys (`Remote::settle_skin_signatures`),
+                                    // never from the signature's presence.
                                     use horizon_client::skins::{self, Signature};
-                                    let signature = if t.signature.is_some() {
-                                        Signature::Signed
-                                    } else {
-                                        Signature::Unsigned
-                                    };
-                                    let textures =
-                                        skins::unpack(&t.value, signature, skins::texture_uris());
-                                    r.skin_textures.entry(e.uuid).or_insert(textures);
+                                    let textures = skins::unpack(
+                                        &t.value,
+                                        Signature::Unsigned,
+                                        skins::texture_uris(),
+                                    );
+                                    r.skin_textures
+                                        .entry(e.uuid)
+                                        .or_insert(super::StoredTextures {
+                                            textures,
+                                            property: Some((
+                                                t.value.clone(),
+                                                t.signature.clone(),
+                                            )),
+                                            verified: false,
+                                        });
                                 }
                             }
                         }
                     }
+                }
+                // `PlayerSocialManager.addPlayer` for each new player-list entry.
+                for (id, name) in added_players {
+                    self.social_add_player(id, &name);
                 }
                 for e in p.entries {
                     if mod_api::__private::listened(mod_api::HookId::ClientPlayerChangeGameType)
@@ -1929,7 +2056,7 @@ impl Game<'_> {
             C::SetBorderSize(p) => self.border.set_size(p.size),
             C::SetBorderWarningDelay(p) => self.border.warning_time = p.delay,
             C::SetBorderWarningDistance(p) => self.border.warning_distance = p.blocks,
-            C::SetObjective(p) => self.remote_objective(p),
+            C::SetObjective(p) => self.remote_objective(p)?,
             C::SetDisplayObjective(p) => {
                 // DisplaySlot ids: list, sidebar, below_name, then the team sidebars.
                 let slot = match p.slot {
@@ -1961,18 +2088,14 @@ impl Game<'_> {
                 Some(o) => self.score.board.reset_one(&p.owner, o),
                 None => self.score.board.reset_all(&p.owner),
             },
-            C::SetPlayerTeam(p) => self.remote_team(p),
+            C::SetPlayerTeam(p) => self.remote_team(p)?,
             C::SetSimulationDistance(p) => {
                 if let Some(r) = self.remote.as_mut() {
                     r.simulation_distance = p.distance;
                 }
             }
             C::SetChunkCacheRadius(p) => {
-                self.streaming.radius = self
-                    .settings
-                    .render_distance
-                    .min(p.distance.saturating_add(1))
-                    .max(2);
+                self.streaming.radius = self.streaming_render_distance(Some(p.distance));
                 if let Some(r) = self.remote.as_mut() {
                     r.view_distance = p.distance;
                     let center = r.chunk_center;
@@ -1992,7 +2115,20 @@ impl Game<'_> {
             C::OpenBook(p) => self.remote_open_book(p.hand),
             // handleSetSpawn: ClientLevel.setRespawnData, which spawn compasses point at.
             C::SetDefaultSpawnPosition(p) => {
-                let [x, y, z] = p.pos.pos;
+                let [x, y, z] = border_adjusted_spawn(
+                    self.border.geometry(),
+                    p.pos.pos,
+                    |x, z| {
+                        self.world.motion_blocking(x, z, |s| {
+                            horizon_world::heightmap::HeightmapType::MotionBlocking.is_opaque(
+                                horizon_world::worldgen::terrain::TerrainBlockStates::heightmap_state(
+                                    &self.pack.assets.properties,
+                                    s,
+                                ),
+                            )
+                        })
+                    },
+                );
                 self.spawn = (p.pos.dimension == "minecraft:overworld")
                     .then(|| Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5));
                 // 1.20.2 handleSetSpawn notified ReceivingLevelScreen here; the later
@@ -2072,5 +2208,62 @@ impl Game<'_> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// `Level.getWorldBorderAdjustedRespawnData` for a block position: inside the border it
+/// stands; outside, it becomes the border-centre column --
+/// `BlockPos.containing(centerX, 0, centerZ)`, each centre floored -- at its
+/// MOTION_BLOCKING height (`motion_blocking` is `Level.getHeight` there: the loaded
+/// column's heightmap height, or the dimension minimum Y where that column is not loaded).
+fn border_adjusted_spawn(
+    border: &horizon_core::geometry::border::BorderGeometry,
+    pos: [i32; 3],
+    motion_blocking: impl Fn(i32, i32) -> i32,
+) -> [i32; 3] {
+    if border.is_within_bounds(f64::from(pos[0]), f64::from(pos[2]), 0.0) {
+        return pos;
+    }
+    let center = border.center();
+    let x = center[0].floor() as i32;
+    let z = center[1].floor() as i32;
+    [x, motion_blocking(x, z), z]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::border_adjusted_spawn;
+    use horizon_client::worldborder::WorldBorder;
+
+    /// `ClientLevel.setRespawnData`: a default spawn inside the border is stored as sent;
+    /// outside it, the border-centre column at its MOTION_BLOCKING height -- the loaded
+    /// centre's height, or the dimension minimum Y (-64) where that column is not loaded.
+    /// The centre (-10.5, 20.9) floors to (-11, 20), not the truncated (-10, 20).
+    #[test]
+    fn a_default_spawn_outside_the_border_moves_to_the_centre() {
+        let mut border = WorldBorder::default();
+        border.set_center([-10.5, 20.9]);
+        border.set_size(100.0);
+        let border = border.geometry();
+
+        assert_eq!(
+            border_adjusted_spawn(border, [0, 64, 0], |_, _| panic!("inside: no lookup")),
+            [0, 64, 0]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [39, 64, 0], |_, _| panic!("inside: no lookup")),
+            [39, 64, 0]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [1000, 64, 1000], |x, z| {
+                assert_eq!((x, z), (-11, 20));
+                77
+            }),
+            [-11, 77, 20]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [40, 64, 0], |_, _| -64),
+            [-11, -64, 20]
+        );
     }
 }

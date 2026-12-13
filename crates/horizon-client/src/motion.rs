@@ -58,6 +58,23 @@ pub fn native_living_jump(context: &LoopContext, entity: u32, kind: &str) {
     crate::native_client_hooks::living_jump(context, entity, kind);
 }
 
+/// A living entity jumped (`LivingEvent.LivingJumpEvent`), with its post-write jump velocity.
+#[inline(never)]
+pub fn native_living_jump_velocity(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    velocity: [f64; 3],
+) {
+    crate::native_client_hooks::living_jump_velocity(context, entity, kind, velocity);
+}
+
+/// Notify both `living_jump` and `living_jump_velocity` after a living entity writes its jump velocity.
+pub(crate) fn fire_living_jump(context: &LoopContext, entity: u32, kind: &str, velocity: Vec3) {
+    native_living_jump(context, entity, kind);
+    native_living_jump_velocity(context, entity, kind, [velocity.x, velocity.y, velocity.z]);
+}
+
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
 /// Mods may change it. Fires on replayed ticks too, so a listener must be a pure function of its inputs.
 #[inline(never)]
@@ -147,18 +164,31 @@ pub(crate) fn pushing_flow<W: horizon_world::fluid_flow::FluidFlowWorld>(
 mod auto_jump;
 pub(crate) mod environment;
 use environment::fly_into_wall_damage;
+pub mod closest_space;
 mod fluids;
 pub mod ladder;
 pub mod surface;
 pub use fluids::{
     BubbleColumn, FluidResources, FluidTags, LAVA, PlayerFluids, RiddenBoat, WATER,
-    bubble_column_at, bubble_column_push, bubble_column_push_over, bubble_column_surfaces,
+    bubble_column_at, bubble_column_at_fluids, bubble_column_push, bubble_column_push_over,
+    bubble_column_surfaces,
 };
 pub(crate) use surface::ModBlockFactors;
 pub use surface::{
     block_friction, native_block_jump_factor, native_block_speed_factor, native_friction,
     native_is_ladder,
 };
+
+/// Blocks whose Java class hierarchy includes `TrapDoorBlock` (`LivingEntity.onClimbable`).
+pub fn trapdoor_blocks(facts: &crate::blocks::BlockFacts) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for state in &facts.states {
+        if state.has_class("TrapDoorBlock") && !out.contains(state.name.as_ref()) {
+            out.insert(state.name.as_ref().to_owned());
+        }
+    }
+    out
+}
 
 pub struct MotionResources {
     pub attributes: Arc<Catalog>,
@@ -239,7 +269,7 @@ impl MotionResources {
         };
         let climbing = ClimbingRegistry::new(
             assets.registry,
-            &tag("minecraft:trapdoors")?,
+            &trapdoor_blocks(facts),
             &tag("minecraft:climbable")?,
             &tag("minecraft:can_glide_through")?,
         )?;
@@ -293,6 +323,10 @@ pub enum MotionEvent {
     Health(crate::health::HealthEvent),
     /// `LivingEntity.handleDamageEvent`: the hurt sound the player hears.
     HurtSound(&'static str),
+    /// `Entity.lavaHurt`'s broadcast GENERIC_BURN after a landed lava hit.
+    LavaBurn {
+        pitch: f32,
+    },
     Fall(crate::landing::FallEvent),
     Recorded {
         mover: MoverType,
@@ -553,6 +587,9 @@ pub struct PlayerMotion {
     pub leather_boots: bool,
     /// An armor piece in `#freeze_immune_wearables` (`LivingEntity.canFreeze`).
     pub freeze_immune: bool,
+    /// `LivingEntity.canBreatheUnderwater`: `minecraft:player` in the world's
+    /// `#can_breathe_under_water`, which only a data pack puts it in.
+    pub breathes_under_water: bool,
     /// A worn enchantment's `damage_immunity` to `#burn_from_stepping` (frost walker).
     pub burn_from_stepping_immune: bool,
     /// `Entity.oldPosition`: where this tick started.
@@ -589,6 +626,13 @@ pub struct PlayerMotion {
     pub border: Option<horizon_core::geometry::border::BorderGeometry>,
     /// A mod's boxes in which the level's blocks don't stop this player (arismoko/horizon#3717).
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
+    /// Where its moves' collisions looked for blocks while something keeps them (the anticheat's
+    /// recorder, whose window has the blocks a replay read): a move's swept box, and an edge
+    /// back-off's probes as one box.
+    pub collision_reads: Option<Vec<Aabb>>,
+    /// The box this body stood in when its block sweep found nothing but air around it, with what that was
+    /// worked out from (`block_contact::QuietBox`).
+    pub inside_quiet: Option<Box<crate::block_contact::QuietBox>>,
 }
 impl PlayerMotion {
     /// `ServerGamePacketListenerImpl.handleMovePlayer`: the movement the client
@@ -635,6 +679,16 @@ impl PlayerMotion {
                 .and_then(|t| crate::save::number(t.get("invulnerable_time")))
                 .unwrap_or(0) as i32;
             self.fall_distance = level.fall_distance;
+            // ServerPlayer.readAdditionalSaveData:
+            // `getBooleanOr("spawn_extra_particles_on_fall", false)` (byte
+            // value), so a launch saved mid-flight still throws its extra
+            // fall particles.
+            self.spawn_extra_particles_on_fall = level
+                .player_fall_particles
+                .or_else(|| {
+                    extra.map(|t| crate::entity_nbt::flag(t, "spawn_extra_particles_on_fall"))
+                })
+                .unwrap_or(false);
             // LivingEntity.readAdditionalSaveData: the impulse context, so a launch
             // saved mid-air still measures its fall from the impact point.
             self.impulse = crate::save::saved_impulse(extra);
@@ -745,7 +799,14 @@ impl PlayerMotion {
     pub fn bounds(&self) -> Aabb {
         self.dimensions.bounds(self.position)
     }
-    pub fn attribute(&mut self, name: &str) -> Result<f64> {
+    /// [`Self::attribute`] without the error and without `&mut`: the computed value, None when the
+    /// body has no such attribute.
+    pub fn attribute_value(&self, name: &str) -> Option<f64> {
+        self.attributes.value_of(name, ValueKind::Computed).ok()
+    }
+    /// The computed value of the movement attribute `name`. A read: `&self`, so a caller that
+    /// looks at a body it only has shared access to (the guest list's rows) need not edit it.
+    pub fn attribute(&self, name: &str) -> Result<f64> {
         let key = self
             .attributes
             .key(name)
@@ -987,6 +1048,14 @@ impl PlayerMotion {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The block sweeps of this thread left out for a body that stood still in air.
+    pub(crate) static QUIET_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test sets this to sweep a standstill every tick, the reference the quiet box is compared with.
+    pub(crate) static QUIET_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Which `Entity.applyEffectsFromBlocks` a sweep of the moves stands for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockPass {
@@ -1023,6 +1092,13 @@ enum TickInput {
     Living([f32; 3]),
     PreparedLocal { direction: [f32; 2], jumping: bool },
 }
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to make the server's two block passes sweep the cells each, the reference the
+    /// shared pass is compared with.
+    static SHARE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl MotionWorld<'_, '_, '_> {
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
@@ -1296,12 +1372,25 @@ impl MotionWorld<'_, '_, '_> {
         self.player.replaying = true;
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
-            Ok(false) => self.local_tick(keys, false, |world, _, _| {
-                if world.player.sprinting == sprinting {
-                    Ok(())
-                } else {
-                    world.player.set_sprinting(sprinting)
+            Ok(false) => self.local_tick(keys, false, |world, keys, in_water| {
+                if world.player.sprinting != sprinting {
+                    return world.player.set_sprinting(sprinting);
                 }
+                // LocalPlayer.aiStep with the sprint key held: a client that may start a sprint
+                // does, and one that must stop it (against a wall) stops it again in the same
+                // tick. It says nothing of either, but the stop takes the movement speed's sprint
+                // modifier, which the server's attributes may have left it with after its sprint
+                // ended (ClientPacketListener.handleUpdateAttributes takes them as sent).
+                if !sprinting && keys.sprint && world.player.has_sprint_modifier() {
+                    let under_water = world.eyes_in_swimmable_fluid();
+                    let conditions = world
+                        .player
+                        .sprint_conditions_for_swim(in_water, under_water);
+                    if conditions.can_start(keys.direction()[1] > 1.0e-5) {
+                        world.player.set_sprint_modifier(false)?;
+                    }
+                }
+                Ok(())
             }),
             Err(err) => Err(err),
         };
@@ -1954,6 +2043,30 @@ impl MotionWorld<'_, '_, '_> {
         }
         Ok(())
     }
+    /// The parts of a standstill's quiet box that do not move with the body: the block
+    /// table's identity (the registry is leaked once per process, so its address names it) and the position's bits.
+    fn inside_quiet_key(&self, at: Vec3) -> ([u64; 3], (usize, usize)) {
+        (
+            [at.x, at.y, at.z].map(f64::to_bits),
+            (std::ptr::from_ref(self.assets.registry) as usize, 0),
+        )
+    }
+    /// Whether the quiet box kept for this body holds for a standstill at `at`.
+    fn inside_quiet_holds(&mut self, at: Vec3) -> bool {
+        let (key, facts) = self.inside_quiet_key(at);
+        let bounds = self.player.dimensions.bounds(at);
+        match self.player.inside_quiet.as_mut() {
+            Some(quiet) => quiet.holds(&*self.scene, bounds, key, facts),
+            None => false,
+        }
+    }
+    /// Keeps that the cells around this body's box at `at` hold only air.
+    fn keep_inside_quiet(&mut self, at: Vec3) {
+        let (key, facts) = self.inside_quiet_key(at);
+        let bounds = self.player.dimensions.bounds(at);
+        self.player.inside_quiet =
+            crate::block_contact::QuietBox::learn(&*self.scene, bounds, key, facts).map(Box::new);
+    }
     fn effects_from_blocks(&mut self, pass: BlockPass) -> Result<()> {
         use horizon_world::entity_move::MovementRecord;
         thread_local! {
@@ -2071,19 +2184,110 @@ impl MotionWorld<'_, '_, '_> {
         }
         visited.clear();
         let _ = effects.take_planned();
-        let sweep_result = {
+        // The server's early pass keeps the cells its sweep found; the damage pass over
+        // the same moves takes them while the box, the moves and the blocks are the same (`block_contact::Share`).
+        thread_local! {
+            static KEPT_WALKS: std::cell::RefCell<Vec<crate::block_contact::KeptWalk>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        #[cfg(test)]
+        let shared = !SHARE_OFF.get();
+        #[cfg(not(test))]
+        let shared = true;
+        let share_on = pass != BlockPass::Client && shared;
+        // A body whose one move is a standstill, in a box that was found to be air all around and whose cells were
+        // not written since, finds no block to be inside of: the sweep is left out.
+        #[cfg(test)]
+        let quiet_allowed = !QUIET_OFF.get();
+        #[cfg(not(test))]
+        let quiet_allowed = true;
+        let still_at = match movements.as_slice() {
+            [m] if pass != BlockPass::Client && quiet_allowed && m.from == m.to => Some(m.to),
+            _ => None,
+        };
+        let quiet = still_at.is_some_and(|at| self.inside_quiet_holds(at));
+        let mut kept = if share_on && pass == BlockPass::ServerDamage {
+            KEPT_WALKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        } else {
+            Vec::new()
+        };
+        // The early pass records into the buffer the last damage pass handed back (its allocation is kept from tick
+        // to tick: a body that finds nothing would otherwise pay an allocation for the cells it keeps).
+        let mut recorded = if share_on && pass == BlockPass::ServerStuck {
+            KEPT_WALKS.with(|cell| {
+                let mut walks = std::mem::take(&mut *cell.borrow_mut());
+                walks.clear();
+                walks
+            })
+        } else {
+            Vec::new()
+        };
+        let sweep_result = if quiet {
+            // The old way sweeps the same cells and visits none: a debug build checks it.
+            #[cfg(debug_assertions)]
+            {
+                let inside = PlayerInside {
+                    m: &mut *self,
+                    pass,
+                    melt_step: None,
+                };
+                debug_assert!(
+                    crate::block_contact::finds_nothing(&inside, &movements),
+                    "a body swept as quiet has a block to be inside of"
+                );
+            }
+            #[cfg(test)]
+            QUIET_SKIPPED.set(QUIET_SKIPPED.get() + 1);
+            Ok(())
+        } else {
             let mut inside = PlayerInside {
                 m: self,
                 pass,
                 melt_step: None,
             };
-            crate::block_contact::sweep_movements(
+            let mut share = match pass {
+                BlockPass::ServerStuck if share_on => {
+                    crate::block_contact::Share::Record(&mut recorded)
+                }
+                BlockPass::ServerDamage if share_on => crate::block_contact::Share::Replay {
+                    kept: &mut kept,
+                    next: 0,
+                },
+                _ => crate::block_contact::Share::Off,
+            };
+            crate::block_contact::sweep_movements_shared(
                 &mut inside,
                 &movements,
                 &mut visited,
                 &mut effects,
+                &mut share,
             )
         };
+        // The early pass's sweep of a standstill found no block at all: kept.
+        if let Some(at) = still_at
+            && !quiet
+            && pass == BlockPass::ServerStuck
+            && share_on
+            && sweep_result.is_ok()
+            && !recorded.is_empty()
+            && recorded
+                .iter()
+                .all(crate::block_contact::KeptWalk::found_nothing)
+        {
+            self.keep_inside_quiet(at);
+        }
+        if share_on && pass == BlockPass::ServerStuck {
+            KEPT_WALKS.with(|cell| *cell.borrow_mut() = recorded);
+        } else if share_on && pass == BlockPass::ServerDamage {
+            // Taken (or never kept): what is left is dropped, the buffer goes back empty for the next early pass.
+            kept.clear();
+            KEPT_WALKS.with(|cell| {
+                let mut walks = cell.borrow_mut();
+                if walks.capacity() < kept.capacity() {
+                    *walks = std::mem::take(&mut kept);
+                }
+            });
+        }
         let planned_list = effects.take_planned();
         drop(Restore(movements, visited, effects));
         sweep_result?;
@@ -2145,13 +2349,13 @@ impl MotionWorld<'_, '_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) {
-        let Some(dimension) = crate::block_contact::current_level() else {
+        let (Some((dimension, client_side)), Some(hooks)) = (
+            crate::block_contact::inside_level(),
+            crate::block_contact::HOOKS.get(),
+        ) else {
             return;
         };
-        if !crate::block_contact::HOOKS
-            .get()
-            .is_some_and(|hooks| (hooks.inside_listens)(state))
-        {
+        if !(hooks.inside_listens)(state) {
             return;
         }
         // The part is told mid-walk, on the level random host, its whole callback
@@ -2166,33 +2370,37 @@ impl MotionWorld<'_, '_, '_> {
             self.tag_items,
             self.block_registries,
             self.damage_hooks,
+        )
+        .on_client(client_side);
+        debug_assert_eq!(level.client_side(), client_side);
+        (hooks.inside_fire)(
+            &mut level,
+            dimension,
+            crate::block_contact::Contact {
+                entity: self.player.entity_id,
+                kind: "minecraft:player",
+                state,
+                position: p,
+            },
+            precise,
+            &mod_api::SweptEntity::new(
+                self.player.position,
+                self.player.old_position,
+                self.player.velocity,
+                self.player.pose == crate::pose::Pose::Crouching,
+                self.player.shift_key_down,
+                self.player.fall_distance,
+                true,
+            ),
+            &mut staged,
+            &mut writes,
         );
-        if let Some(hooks) = crate::block_contact::HOOKS.get() {
-            (hooks.inside_fire)(
-                &mut level,
-                dimension,
-                crate::block_contact::Contact {
-                    entity: self.player.entity_id,
-                    kind: "minecraft:player",
-                    state,
-                    position: p,
-                },
-                precise,
-                &mod_api::SweptEntity::new(
-                    self.player.position,
-                    self.player.old_position,
-                    self.player.velocity,
-                    self.player.pose == crate::pose::Pose::Crouching,
-                    self.player.shift_key_down,
-                    self.player.fall_distance,
-                    true,
-                ),
-                &mut staged,
-                &mut writes,
-            );
-            effects.absorb_step(staged);
+        if client_side {
+            staged.retain_player_movement();
+        } else {
             crate::block_contact::inside_written(state, p, writes);
         }
+        effects.absorb_step(staged);
     }
 
     /// A typed entity write an `entity_inside` part queued, applied to this
@@ -2309,7 +2517,11 @@ impl MotionWorld<'_, '_, '_> {
     fn lava_cauldron_inside(&mut self) -> Result<()> {
         self.player.ticks_frozen = 0;
         self.player.ignite_for_ticks(300)?;
-        self.environment_hurt("minecraft:lava", 4.0)
+        if self.environment_hurt("minecraft:lava", 4.0)? {
+            let pitch = 2.0 + self.player.random.next_float() * 0.4;
+            self.player.events.push(MotionEvent::LavaBurn { pitch });
+        }
+        Ok(())
     }
     /// `LayeredCauldronBlock.entityInside`: on a server, a burning player
     /// asks for the cauldron's `handleEntityOnFireInside` (runBefore
@@ -2422,10 +2634,11 @@ impl MotionWorld<'_, '_, '_> {
     pub fn jump_from_ground(&mut self) -> Result<()> {
         living_motion::jump_from_ground(self)?;
         if !self.player.replaying {
-            native_living_jump(
+            fire_living_jump(
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                self.player.velocity,
             );
         }
         self.player
@@ -2640,6 +2853,9 @@ impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
         Ok(self.player.ground.on_ground)
     }
     fn no_collision(&mut self, bounds: Aabb) -> Result<bool> {
+        if let Some(reads) = &mut self.player.collision_reads {
+            reads.push(bounds);
+        }
         self.no_player_collision(bounds)
     }
 }
@@ -2699,18 +2915,34 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             fall_distance: self.player.fall_distance,
             query_budget: 1_000_000,
         };
-        edge_backoff::back_off_from_edge(self, input)
-            .map_err(|e| io::Error::other(e.to_string()).into())
+        let kept = self.player.collision_reads.as_ref().map(Vec::len);
+        let backed = edge_backoff::back_off_from_edge(self, input)
+            .map_err(|e| io::Error::other(e.to_string()).into());
+        // Up to one probe per 0.05 blocks of the move: kept as the box around them all.
+        if let (Some(kept), Some(reads)) = (kept, &mut self.player.collision_reads) {
+            let probes = reads.drain(kept..).reduce(Aabb::union_bounds);
+            reads.extend(probes);
+        }
+        backed
     }
     fn collide(&mut self, movement: Vec3) -> Result<Vec3> {
         let max_step = self.player.attribute("minecraft:step_height")? as f32;
+        let bounds = self.player.bounds();
+        if let Some(reads) = &mut self.player.collision_reads {
+            // What `resolve_world_movement` scans at most: the sweep, and a step's raised box.
+            reads.push(bounds.expand_towards(movement).expand_towards(Vec3::new(
+                0.0,
+                f64::from(max_step.max(0.0)),
+                0.0,
+            )));
+        }
         Ok(collision_exclusions::resolve_world_movement(
             &mut self.movement_collisions(),
             &self.player.collision_exclusions,
             MovementRequest {
                 entity: EntityIdentity(0),
                 context: self.context(),
-                bounds: self.player.bounds(),
+                bounds,
                 movement,
                 max_step,
                 on_ground: self.player.ground.on_ground,
@@ -3397,6 +3629,14 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
     fn is_alive(&self) -> bool {
         !self.m.player.health.dead_or_dying()
     }
+    /// The block table and the chunk map's write cursor: the blocks the walk reads
+    /// are the same while both are.
+    fn world_stamp(&self) -> Option<(usize, (u64, u64))> {
+        Some((
+            std::ptr::from_ref(self.m.assets.registry) as usize,
+            self.m.scene.chunks.touch_cursor(),
+        ))
+    }
     fn block(&self, at: BlockPos) -> BlockStateId {
         self.m.scene.block(at.x, at.y, at.z)
     }
@@ -3509,7 +3749,9 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
         // (`entity.hurt`, the fire and the fill level), and WitherRoseBlock's
         // server-side effect.
         match name {
-            "minecraft:cactus" => self.m.environment_hurt("minecraft:cactus", 1.0)?,
+            "minecraft:cactus" => {
+                self.m.environment_hurt("minecraft:cactus", 1.0)?;
+            }
             "minecraft:lava_cauldron" => self.m.lava_cauldron_inside()?,
             "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
                 self.m.layered_cauldron_inside(p);

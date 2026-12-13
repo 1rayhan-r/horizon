@@ -6,6 +6,8 @@ use super::{
     surface_format, timing,
 };
 // Mesh shader capability negotiation on request (spec #17243 step 1).
+#[path = "mesh_autotune.rs"]
+pub(super) mod mesh_autotune;
 #[path = "mesh_shader.rs"]
 pub(super) mod mesh_shader;
 use std::sync::Arc;
@@ -22,9 +24,10 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
 };
 
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
-/// copies screenshots and frame generation make, and Mailbox when the surface offers it
-/// (`keep_mode`, a replaced renderer's mode, first). `caps` are the surface's capabilities
-/// on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
+/// copies screenshots and frame generation make, Mailbox when the surface offers it
+/// (`keep_mode`, a replaced renderer's mode, first), and how many frames the swapchain may
+/// hold ahead (`direct_scanout`, a Wayland window: `output_apply::frame_latency`). `caps`
+/// are the surface's capabilities on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
 /// this device: a hybrid laptop's discrete GPU under Wayland accepts the surface in
 /// `request_adapter` and fails only here (#13493).
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +39,7 @@ pub(super) fn set_up_surface(
     caps: wgpu::SurfaceCapabilities,
     size: winit::dpi::PhysicalSize<u32>,
     keep_mode: Option<wgpu::PresentMode>,
+    direct_scanout: bool,
     log_step: bool,
 ) -> std::result::Result<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities), String> {
     let max_side = device.limits().max_texture_dimension_2d;
@@ -47,7 +51,15 @@ pub(super) fn set_up_surface(
         )
         .ok_or("surface has no supported configuration")?;
     config.format = surface_format(&caps.formats, config.format);
-    config.view_formats = vec![config.format.remove_srgb_suffix()];
+    let supports_view_formats = adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+    config.view_formats = if supports_view_formats {
+        vec![config.format.remove_srgb_suffix()]
+    } else {
+        Vec::new()
+    };
     // Screenshots copy the presented frame back from the swapchain, frame
     // generation's present thread copies its frames in.
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -65,11 +77,12 @@ pub(super) fn set_up_surface(
                 wgpu::PresentMode::Fifo
             }
         });
-    config.desired_maximum_frame_latency = super::output_apply::frame_latency(config.present_mode);
+    config.desired_maximum_frame_latency =
+        super::output_apply::frame_latency(config.present_mode, direct_scanout);
     if log_step {
         log_configured(&config, Some("device ready; "));
     }
-    Renderer::configure(device, surface, &config, None, device_lost)?;
+    Renderer::configure(device, surface, &config, None, direct_scanout, device_lost)?;
     Ok((config, caps))
 }
 /// The swapchain's size, format and present mode as last logged.
@@ -226,7 +239,8 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
-                | wgpu::Features::FLOAT32_FILTERABLE));
+                | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::PIPELINE_CACHE));
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
@@ -282,6 +296,7 @@ pub(super) async fn open_adapter(
                 caps,
                 window.inner_size(),
                 None,
+                super::window_on_wayland(window),
                 true,
             )
             .map_err(AdapterFailure::CannotPresent)?,

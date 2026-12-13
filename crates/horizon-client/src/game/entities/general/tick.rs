@@ -64,6 +64,7 @@ impl Game<'_> {
             &self.resident_entities.general.rows,
             self.resident_entities.general.mount_writes,
         );
+        self.resident_entities.general.walking = true;
         for index in 0..total {
             let (id, slot, join, mount, at) = {
                 let row = &self.resident_entities.general.rows[index];
@@ -119,6 +120,7 @@ impl Game<'_> {
             // rider still takes its own ride tick.
             self.tick_general_riders(index, born, catalog, &subscribed, epoch, &mut round);
         }
+        self.resident_entities.general.walking = false;
         Ok(())
     }
 
@@ -191,14 +193,20 @@ impl Game<'_> {
         }
     }
 
-    /// One row's subscribed behavior, contained: the dispatch runs in a
+    /// One row's subscribed behavior, or a template mob's
+    /// (`mobs/creatures/template_tick.rs`), contained: the dispatch runs in a
     /// transaction, so a native panic unwinding out of it (caught here, as
     /// the mob tick's is) or a wasm trap inside it (a wasm dispatch fails
     /// without unwinding) rolls back every write the row's parts made —
     /// their counters and listener edits — and nothing leaves the row. The
     /// pass's lift stays balanced either way, and the next row ticks as if
     /// nothing happened; a panicking subscriber is reported, not disabled.
-    fn dispatch_general_tick(&mut self, kind: &str, epoch: mod_api::WorldEpoch, id: u32) {
+    pub(in crate::game) fn dispatch_general_tick(
+        &mut self,
+        kind: &str,
+        epoch: mod_api::WorldEpoch,
+        id: u32,
+    ) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             mod_api::run_transaction(self, |game, _| {
                 let before = game.wasm_dispatch_failures.get();

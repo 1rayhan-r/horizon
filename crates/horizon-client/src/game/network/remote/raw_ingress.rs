@@ -95,6 +95,20 @@ fn prepare_export_ingress(
 }
 
 impl Game<'_> {
+    /// `ClientCommonPacketListenerImpl.onPacketError`: a packet its handler failed on ends the
+    /// connection as `disconnect.packetError` ("Network Protocol Error"), with a disconnect
+    /// report and the server's bug report link.
+    fn packet_error(&mut self, error: &str) -> Result<()> {
+        log::error!("Failed to handle packet, disconnecting: {error}");
+        self.store_disconnection_report(error);
+        self.reset_book_view();
+        const KEY: &str = "disconnect.packetError";
+        let reason = Text::translate(KEY, &[]);
+        let retry = self.reconnect_after(&reason.plain(), Some(KEY), false);
+        self.leave_server(Some(reason))?;
+        self.offer_reconnect(retry);
+        Ok(())
+    }
     pub(super) fn poll_remote_events(&mut self) -> Result<()> {
         let gate = self.export_ingress();
         let Some(r) = self.remote.as_mut() else {
@@ -252,6 +266,7 @@ impl Game<'_> {
                 Event::Brand(brand) => {
                     if let Some(remote) = &mut self.remote {
                         remote.brand = brand;
+                        remote.brand_received = true;
                     }
                 }
                 Event::QuietCommands => {
@@ -305,14 +320,25 @@ impl Game<'_> {
                     if let Some(r) = self.remote.as_mut() {
                         r.reconfiguring = Some(ticks);
                         r.chat_tree_received = false;
+                        r.abilities = None;
+                        r.last_input = 0;
+                        r.was_sprinting = false;
                     }
                 }
-                Event::Reconfigured(registries) => {
+                Event::Reconfigured(epoch, registries) => {
+                    if let Some(r) = self.remote.as_ref() {
+                        r.session.set_client_play_epoch(epoch);
+                    }
                     // handleConfigurationStart → clearClientLevel, and the next
                     // ClientPacketListener starts with no players or scoreboard,
                     // no waypoints (its own ClientWaypointManager: a proxy's next
                     // server never untracks the last one's), and its new
                     // ClientSuggestionProvider with no custom chat completions.
+                    // Its nextChatIndex starts at 0 (a proxy's next server, or the
+                    // same one restarted, counts its chat from 0 again), and its
+                    // new PlayerInfos have new message validators and no chat
+                    // session from the last server (a later INITIALIZE_CHAT
+                    // installs the new server's).
                     // clearClientLevel clears the narrator.
                     self.clear_narrator();
                     self.hud_disconnected();
@@ -324,6 +350,9 @@ impl Game<'_> {
                         r.tab_players.clear();
                         r.listed.clear();
                         r.signatures = Default::default();
+                        r.next_chat_index = 0;
+                        r.chat_validators.clear();
+                        r.chat_sessions.clear();
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();
@@ -360,6 +389,7 @@ impl Game<'_> {
                     reason,
                     key,
                     from_server,
+                    exception,
                 } => {
                     self.reset_book_view();
                     log::info!(
@@ -383,6 +413,11 @@ impl Game<'_> {
                         self.connect_server_with_cookies(&address, &name, Some(cookies))?;
                         return Ok(());
                     }
+                    // ClientCommonPacketListenerImpl.createDisconnectionInfo: an exception
+                    // leaves a report and the server's bug report link.
+                    if let Some(exception) = &exception {
+                        self.store_disconnection_report(exception);
+                    }
                     let retry = self.reconnect_after(&reason, key.as_deref(), from_server);
                     self.leave_server(Some(Text::literal(reason)))?;
                     self.offer_reconnect(retry);
@@ -404,7 +439,11 @@ impl Game<'_> {
                     C::CustomPayload(p) if p.channel == horizon_client::perf_net::CHANNEL => {
                         self.remote_perf_reply(&p.data)
                     }
-                    packet => self.handle_packet(packet)?,
+                    packet => {
+                        if let Err(error) = self.handle_packet(packet) {
+                            return self.packet_error(&error.to_string());
+                        }
+                    }
                 },
                 Event::Bundle(_) => {
                     unreachable!("bundles are not transported inside bundles")
@@ -527,6 +566,7 @@ mod tests {
                 reason: String::from("test"),
                 key: None,
                 from_server: true,
+                exception: None,
             },
         );
         assert_eq!(

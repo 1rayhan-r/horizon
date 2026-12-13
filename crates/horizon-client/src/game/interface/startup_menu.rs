@@ -62,6 +62,7 @@ fn quick_play_server(saves: &std::path::Path, address: &str, name: String) -> Pe
     horizon_client::multiplayer::remember_direct_join(saves, address);
     PendingWorldEntry::Server {
         address: address.to_owned(),
+        server_name: None,
         name,
         cookies: None,
         lan: false,
@@ -85,7 +86,7 @@ impl StartupMenu {
                 .map(|folder| PendingWorldEntry::Local {
                     folder: folder.clone(),
                     name: None,
-                    seed: Some(options.seed),
+                    seed: options.seed,
                     creative: options.creative,
                     create: None,
                     existing_only: false,
@@ -269,8 +270,10 @@ impl StartupMenu {
                 address,
                 lan,
                 realm,
+                server_name,
             } => PendingWorldEntry::Server {
                 address,
+                server_name,
                 name: player_name,
                 cookies: None,
                 lan,
@@ -1165,20 +1168,16 @@ impl Loading {
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ModifiersChanged(modifiers) => self.menu.modifiers = modifiers.state(),
-            // `PackSelectionScreen.onFilesDrop`: a pack dropped on the window
-            // joins the Create New World screen's data packs.
+            // `PackSelectionScreen.onFilesDrop`: a drop on the Resource Packs or
+            // Data Packs screen; every other screen ignores it.
             WindowEvent::DroppedFile(path) => {
                 let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
-                let handled = self.menu.options_open
-                    && self.gui.as_ref().is_some_and(|gui| {
-                        self.menu.options.drop_resource_pack(
-                            path.clone(),
-                            &gui.atlas,
-                            (batch.width, batch.height),
-                        )
-                    });
-                if !handled && let Some(title) = &mut self.menu.title {
-                    title.drop_file(path);
+                if self.menu.options_open
+                    && let Some(gui) = &self.gui
+                {
+                    self.menu
+                        .options
+                        .drop_pack(path, &gui.atlas, (batch.width, batch.height));
                 }
             }
             WindowEvent::Focused(false) => {
@@ -2063,12 +2062,13 @@ mod tests {
                 address: "localhost:25565".into(),
                 lan: true,
                 realm: false,
+                server_name: Some("Hub".into()),
             },
             "Guest".into(),
         );
         assert!(
-            matches!(menu.pending.take(), Some(PendingWorldEntry::Server { address, name, lan: true, .. })
-            if address == "localhost:25565" && name == "Guest")
+            matches!(menu.pending.take(), Some(PendingWorldEntry::Server { address, server_name, name, lan: true, .. })
+            if address == "localhost:25565" && name == "Guest" && server_name.as_deref() == Some("Hub"))
         );
         assert!(menu.pending.take().is_none(), "an entry is consumed once");
     }

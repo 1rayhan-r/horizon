@@ -94,7 +94,7 @@ impl LevelAccess for RainView<'_> {
 impl Game<'_> {
     /// The attribute stack a level reads (`Level.environmentAttributes`): its environment, its
     /// rain and thunder levels and its day clock's time.
-    fn level_environment_in(
+    pub(in crate::game) fn level_environment_in(
         &self,
         world: &World,
         dimension: Dim,
@@ -271,7 +271,20 @@ impl Game<'_> {
     ) -> Option<mod_api::Difficulty> {
         let world = self.native_level_world(level)?;
         let at = pos.map(f64::from);
-        Some(super::creatures::local_difficulty_in(world, at).into())
+        let dimension = self.dimension_facts_for(
+            horizon_core::LevelKey::parse(level.dimension_id())
+                .unwrap_or(horizon_core::LevelKey::OVERWORLD),
+        );
+        Some(
+            super::creatures::local_difficulty_in(
+                world,
+                dimension,
+                at,
+                self.named_clock_time("minecraft:overworld"),
+                self.moon_brightness_at(world, Dim::from_id(level.dimension_id()), at),
+            )
+            .into(),
+        )
     }
     /// Read a registered boolean game rule.
     pub(super) fn level_game_rule_bool(

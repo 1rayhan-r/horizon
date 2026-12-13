@@ -1143,10 +1143,11 @@ pub fn goat_spawn(m: &mut Mob, r: &mut impl RandomSource) {
         m.extra.lost_horns[usize::from(!left)] = true;
     }
 }
-/// `SpawnEggItem.spawnsEntity`: the spawn egg is for the mob's own kind, so
-/// it is used on it (`Mob.checkAndHandleImportantInteractions`).
-pub fn spawn_egg_is_for(egg: &str, kind: &str) -> bool {
-    egg.strip_suffix("_spawn_egg") == Some(kind)
+/// `SpawnEggItem.spawnsEntity`: the egg's type (`getType`, its
+/// `entity_data` id) is the mob's own kind, so it is used on it
+/// (`Mob.checkAndHandleImportantInteractions`).
+pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
+    crate::block_entity_item::spawn_egg_type(egg).as_deref() == Some(kind)
 }
 
 /// `SpawnEggItem.spawnOffspringFromSpawnEgg`: the offspring of a spawn egg
@@ -1256,6 +1257,24 @@ pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
         Some(stack)
     })
 }
+/// The worn stacks `collectEquipmentChanges` compares, when the gear store
+/// adds to them: a hand or armour slot whose enchantments or trim live only
+/// there (a loot table's `equip_stack` keeps a plain item in `equipment`)
+/// reads as [`item_stack`] gives it. None when no slot needs it: `equipment`
+/// is what the mob wears.
+pub fn worn_equipment(m: &Mob) -> Option<horizon_items::equipment::Equipment> {
+    let g = gear::gear(m)?;
+    let overlaid =
+        |slot: usize| !g.slots[gear_slot(slot)].is_empty() || g.trims[gear_slot(slot)].is_some();
+    if !(MAINHAND..=HEAD).any(overlaid) {
+        return None;
+    }
+    let mut equipment = m.extra.equipment.clone();
+    for slot in (MAINHAND..=HEAD).filter(|&slot| overlaid(slot)) {
+        equipment.set(slot, item_stack(m, slot));
+    }
+    Some(equipment)
+}
 /// `LivingEntity.getItemBySlot` from the stacks a mob keeps: the hands and
 /// armour from `item_stack` (`EquipmentSlot` ordinals match these slots), the
 /// body and saddle from their own fields.
@@ -1347,13 +1366,32 @@ pub fn equip_stack(
         set_drop_chance(m, slot, chance);
     }
 }
-/// `Mob.setDropChance`.
+/// `Mob.setDropChance`. The first chance a mob stores keeps what `drops::drop_chance` answered
+/// for the items it already wears (a saddle or body armour put on by `Equippable`, a captain's
+/// banner), so storing one slot's chance never turns another slot's guaranteed drop into the
+/// default.
 pub fn set_drop_chance(m: &mut Mob, slot: usize, chance: f32) {
-    let c = m
-        .extra
-        .drop_chances
-        .get_or_insert_with(|| Box::new([super::drops::DEFAULT_DROP_CHANCE; 8]));
-    c[slot] = chance;
+    if m.extra.drop_chances.is_none() {
+        let mut seeded = [super::drops::DEFAULT_DROP_CHANCE; 8];
+        for (i, name) in super::drops::SLOTS.iter().enumerate() {
+            if m.extra.slot_stack(i).is_some() {
+                seeded[i] = super::drops::drop_chance(m, name);
+            }
+        }
+        m.extra.drop_chances = Some(Box::new(seeded));
+    }
+    if let Some(c) = m.extra.drop_chances.as_mut() {
+        c[slot] = chance;
+    }
+}
+/// `Mob.setGuaranteedDrop` after a player's `Equippable.equipOnTarget` (a saddle, harness or
+/// body armour) or `AbstractHorse.equipBodyArmor` (`setItemSlotAndDropWhenKilled`). While the
+/// mob stores no chances, `drops::drop_chance` already answers 2.0 for those slots; once it
+/// stores them (a dispenser's guaranteed drop seeds them), the slot's 2.0 is stored too.
+pub fn guarantee_equipped_drop(m: &mut Mob, slot: usize) {
+    if m.extra.drop_chances.is_some() {
+        set_drop_chance(m, slot, 2.0);
+    }
 }
 /// The drop chance stored for a slot (`DropChances.byEquipment`).
 pub fn stored_drop_chance(m: &Mob, slot: usize) -> f32 {
@@ -1569,13 +1607,25 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             return;
         }
         self.enchant_slot(m, MAINHAND, 0.25);
-        // Pillager.enchantSpawnedWeapon: one crossbow in 300 pierces
-        // (`pillager_spawn_crossbow`).
+        // Pillager.enchantSpawnedWeapon: one crossbow in 300 through the
+        // `pillager_spawn_crossbow` provider.
         if m.species() == Species::Pillager
             && self.int(300) == 0
             && item(m, MAINHAND).as_deref() == Some("minecraft:crossbow")
         {
-            gear::upgrade(m, gear::MAIN, "minecraft:piercing", 1);
+            let d = self.level.spawn_data();
+            let stack = item_stack(m, MAINHAND)
+                .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:crossbow", 1));
+            let picked = d.enchantments.enchant_from_provider(
+                d.items,
+                "minecraft:pillager_spawn_crossbow",
+                self.random,
+                &stack,
+                self.special(),
+            );
+            for (enchantment, level) in picked {
+                gear::upgrade(m, gear::MAIN, &enchantment, level);
+            }
         }
         // EquipmentSlot.VALUES order: feet, legs, chest, head.
         for slot in [FEET, LEGS, CHEST, HEAD] {
@@ -1589,20 +1639,18 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         }
         self.enchant_by_cost(m, slot, &id);
     }
-    /// `EnchantmentsByCostWithDifficulty.enchant` (`mob_spawn_equipment`:
-    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`).
+    /// `EnchantmentHelper.enchantItemFromProvider` with the
+    /// `mob_spawn_equipment` provider (`EnchantmentsByCostWithDifficulty`:
+    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`,
+    /// as the loaded provider file resolves them).
     fn enchant_by_cost(&mut self, m: &mut Mob, slot: usize, id: &str) {
-        let top = 5 + (self.special() * 17.0) as i32;
-        let cost = self.random.next_int_between_inclusive(5, top).unwrap_or(5);
         let d = self.level.spawn_data();
-        let e = d.enchantments;
-        let pool = e.tag("minecraft:on_mob_spawn_equipment");
-        let picked = e.select(
+        let picked = d.enchantments.enchant_from_provider(
             d.items,
+            "minecraft:mob_spawn_equipment",
             self.random,
             &item_stack(m, slot).unwrap_or_else(|| crate::items::ItemStack::new(id, 1)),
-            cost,
-            pool,
+            self.special(),
         );
         for (enchantment, level) in picked {
             gear::upgrade(m, gear_slot(slot), &enchantment, level);
@@ -2848,12 +2896,19 @@ mod tests {
         // It keeps the parent's variant.
         assert_eq!(child.extra.variant, 3);
         // The egg is for the mob's own kind.
-        assert!(spawn_egg_is_for("minecraft:cow_spawn_egg", "minecraft:cow"));
-        assert!(!spawn_egg_is_for(
-            "minecraft:pig_spawn_egg",
+        let stack = |item: &str| crate::items::ItemStack::new(item, 1);
+        assert!(spawn_egg_is_for(
+            &stack("minecraft:cow_spawn_egg"),
             "minecraft:cow"
         ));
-        assert!(!spawn_egg_is_for("minecraft:stick", "minecraft:cow"));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:pig_spawn_egg"),
+            "minecraft:cow"
+        ));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:stick"),
+            "minecraft:cow"
+        ));
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.

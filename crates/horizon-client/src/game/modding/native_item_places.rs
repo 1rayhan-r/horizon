@@ -82,6 +82,9 @@ impl Game<'_> {
     /// All player place mutations use the command/host slot writer (and its journal).
     fn write_player_place(&mut self, place: &ItemPlace, stack: Option<ItemStack>) {
         use super::commands::items::Slot;
+        if let Some(player) = self.place_player(place) {
+            self.after_commit(After::ProvenanceModWrite(player));
+        }
         let slot = match place {
             ItemPlace::PlayerSlot {
                 slot: slot @ 0..=35,
@@ -750,7 +753,12 @@ pub(super) mod tests {
     fn editing_worn_equipment_updates_in_place_without_reequipping() {
         use mod_api::{EquipmentSlot, HostTransaction, ItemPlace, Tag};
         with_game(|game| {
-            let kind = game.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
             let mut mob = horizon_client::mobs::Mob::new(
                 9010,
                 kind,
@@ -1413,6 +1421,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1502,6 +1511,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1667,6 +1677,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:furnace",
+                None,
                 horizon_core::nbt::Tag::String("furnace".into()),
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),

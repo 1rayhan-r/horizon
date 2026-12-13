@@ -67,6 +67,7 @@ pub(super) const IMPORTS: &[&str] = &[
     "CauldronInteractions",
     "SectionGeometryRenderers",
     "SectionGeometryContext",
+    "SkinProcessors",
     "ParticleProviders",
     "EnchantmentDamageEffects",
     "PoiTypeExtensions",
@@ -80,6 +81,10 @@ pub(super) const IMPORTS: &[&str] = &[
     "CriterionContext",
     "UnspawnedMobEdits",
 ];
+
+/// Imported traits some calls hand over (a loot event lends its tags) and every other call
+/// reaches through another's method: the lent one first, else `(accessor, expression on h)`.
+pub(super) const LENT_OR_REACHED: &[(&str, &str, &str)] = &[("Tags", "host", "h.tags()")];
 
 /// Imported traits a call never hands over, each reached through another's method instead.
 pub(super) const REACHED: &[(&str, &str, &str)] = &[
@@ -154,6 +159,7 @@ const EXPORTS: &[&str] = &[
     "BlockTintSource",
     "Interaction",
     "SectionGeometry",
+    "SkinProcessor",
     "ParticleProvider",
     "EnchantmentDamageEffect",
     "CommandArgumentType",
@@ -195,7 +201,8 @@ const LOAD_CONTEXTS: &[&str] = &[
 
 /// The traits the game calls on its worker threads: a mod's structure types and their pieces on
 /// the worldgen workers, its block tint sources, colour resolvers and section geometry on the
-/// meshing workers. They keep no mutable state and get no `Host`.
+/// meshing workers, its skin processors on the skin download workers. They keep no mutable state and get
+/// no `Host`.
 const WORKERS: &[&str] = &[
     "BlockEntityTransform",
     "StructureType",
@@ -203,6 +210,7 @@ const WORKERS: &[&str] = &[
     "BlockTintSource",
     "BiomeColorResolver",
     "SectionGeometry",
+    "SkinProcessor",
 ];
 
 /// What a call of `method` is to the runtime, for its limits and its wait. A method given the
@@ -315,6 +323,15 @@ pub(super) struct Surface<'a> {
     /// Each imported trait with the area traits that are parts of it.
     pub(super) parts: Vec<(&'static str, String)>,
 }
+
+/// The calls a wasm mod is denied, with the reply the host gives a binary that still imports
+/// one. Their trait methods are `#[cfg(not(target_arch = "wasm32"))]`, so the wasm guest has no
+/// impl of them, and a mod that calls one fails to compile for wasm; the import names stay in the
+/// table so the runtime can refuse a binary built before (#20072).
+pub(super) const WASM_DENIED: &[(&str, &str, &str)] = &[
+    ("ClientHost", "clipboard_text", "None::<String>"),
+    ("ClientHost", "set_clipboard_text", "false"),
+];
 
 /// The line on a method's doc that keeps it off wasm, and says why.
 const NOT_ON_WASM: &str = "Not on wasm: ";

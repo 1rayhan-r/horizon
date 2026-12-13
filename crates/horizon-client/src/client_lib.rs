@@ -18,6 +18,7 @@ pub mod item_damage;
 pub mod packet_source;
 pub mod parallel;
 pub mod powder_snow;
+pub mod stack_memo;
 #[cfg(test)]
 mod test_log;
 #[cfg(test)]
@@ -158,6 +159,7 @@ pub mod player_sync;
 pub mod portal_sections;
 pub mod pose;
 pub mod pregen;
+pub mod projectile_reach;
 pub mod projectiles;
 pub mod raid;
 pub mod random_tick_sections;

@@ -486,7 +486,10 @@ fn emit_skinned_layer(
         } else {
             -1
         };
-        let colors = AXES.map(|d| shaded(argb(color), normals.face(d), lights));
+        // Skinned layers are cutout-only (`submit_skinned_poses` rejects translucent and
+        // foil ones), so their vertex alpha is forced opaque like a cutout quad's.
+        let colors =
+            AXES.map(|d| cutout_vertex_color(shaded(argb(color), normals.face(d), lights), false));
         frame.jobs.push(SkinJob {
             first: run.first,
             count: run.count,
@@ -1368,13 +1371,14 @@ impl ItemRenderer {
         base: &str,
         parts: &[horizon_assets::item_model::SpecialPart],
     ) -> PreparedParts {
-        let part = |model: &str, tints, pose| {
+        let part = |model: &str, tints, pose, item_transform| {
             let entry = self.bake_entry(model);
             PreparedPart {
                 extents: entry.extents,
                 geometry: entry.model,
                 tints,
                 pose,
+                item_transform,
             }
         };
         let parts = match parts.iter().find(|p| !self.library.resolves(&p.model)) {
@@ -1384,18 +1388,20 @@ impl ItemRenderer {
                     MISSING_MODEL,
                     Vec::new(),
                     horizon_assets::math::Mat4::IDENTITY,
+                    None,
                 )]
             }
             None => parts
                 .iter()
-                .map(|p| part(&p.model, p.tints.clone(), p.pose))
+                .map(|p| part(&p.model, p.tints.clone(), p.pose, p.item_transform.clone()))
                 .collect(),
         };
         let base = self.bake(base);
         PreparedParts(Arc::new(PreparedSpecial { base, parts }))
     }
     /// The layers of a prepared answer (`LayerContent::Parts`), one for each part: the part's own
-    /// model's quads, posed under the layer's transform, with the base model's display transform,
+    /// model's quads, posed under the layer's transform, with the part's own item display
+    /// transform when set or the base model's display transform otherwise, and the base model's
     /// particle and GUI light.
     fn push_parts(
         &self,
@@ -1412,11 +1418,20 @@ impl ItemRenderer {
         for part in &prepared.parts {
             // Under `applyTransform`'s half-block offset, so a part's pose is about the model's
             // corner, as its elements are.
+            let local = transform.mul(&part.pose);
+            let matrix = match part.item_transform.as_ref() {
+                Some(item_transform) => horizon_assets::item_bake::item_transform_matrix(
+                    Some(item_transform),
+                    display.left_hand(),
+                )
+                .mul(&local),
+                None => base.layer_matrix(display, &local),
+            };
             layers.push(LayerRender {
                 geometry: LayerGeometry::Quads(part.geometry.clone()),
                 tints: part.tints.clone(),
                 foil,
-                matrix: glam_matrix(&base.layer_matrix(display, &transform.mul(&part.pose))),
+                matrix: glam_matrix(&matrix),
                 uses_block_light: base.uses_block_light,
                 particle: sprite_name(&base.particle.sprite).to_owned(),
                 extents: part.extents.clone(),
@@ -1616,6 +1631,7 @@ struct PreparedPart {
     extents: Arc<Vec<Vec3>>,
     tints: Vec<i32>,
     pose: horizon_assets::math::Mat4,
+    item_transform: Option<horizon_assets::model::ItemTransform>,
 }
 /// Says once per model id that a mod's special model renderer drew a model the packs don't have.
 fn warn_unknown_part_once(model: &str) {
@@ -1664,6 +1680,24 @@ pub fn stack_view(stack: &crate::items::ItemStack) -> StackView {
     view
 }
 
+thread_local! {
+    /// The views [`stack_view_shared`] kept.
+    static KEPT_VIEWS: std::cell::RefCell<crate::stack_memo::StackMemo<std::sync::Arc<StackView>>> =
+        const { std::cell::RefCell::new(crate::stack_memo::StackMemo::new()) };
+}
+/// [`stack_view`] for a stack of content seen before: the view built then, shared.
+/// A hit asks for the view of the held weapon five times (its attack range, its enchantments, its damage type, its
+/// piercing component) and every player of a side with the same kit holds the same one; building a view encodes the whole stack to NBT
+/// and then to JSON, so the answer is kept with the stack it came from (`stack_memo`, every field compared).
+pub fn stack_view_shared(stack: &crate::items::ItemStack) -> std::sync::Arc<StackView> {
+    if let Some(view) = KEPT_VIEWS.with(|kept| kept.borrow().get(stack, |_| true)) {
+        return view;
+    }
+    let view = std::sync::Arc::new(stack_view(stack));
+    KEPT_VIEWS.with(|kept| kept.borrow_mut().put(stack, std::sync::Arc::clone(&view)));
+    view
+}
+
 // ---------------------------------------------------------------------------
 // World drawing
 // ---------------------------------------------------------------------------
@@ -1683,6 +1717,17 @@ pub struct WorldSink<'a> {
     /// HDR output's tier (`ItemRenderState::hdr_tier`): rides in the layer's high bits.
     pub tier: u8,
 }
+/// The vertex colour a cutout item quad carries. Vanilla's cutout item pipelines test
+/// texel alpha before the tint and blend nothing, so the tint's alpha byte (0 for a
+/// bare-RGB dye default like BoatLabs' `16777215`, #22148) must not reach Horizon's
+/// blended entity pipeline. Translucent quads keep it, as the translucent sheet blends by it.
+fn cutout_vertex_color(color: u32, translucent: bool) -> u32 {
+    if translucent {
+        color
+    } else {
+        color | 0xFF00_0000
+    }
+}
 /// The vertex colour [`WorldSink`] gives a quad of `color` (ARGB) facing `normal`:
 /// shaded by `lights` (`None`: unshaded), as ABGR bytes.
 fn shaded(color: u32, normal: Vec3, lights: Option<(Vec3, Vec3)>) -> u32 {
@@ -1693,7 +1738,7 @@ fn shaded(color: u32, normal: Vec3, lights: Option<(Vec3, Vec3)>) -> u32 {
 }
 impl ItemSink for WorldSink<'_> {
     fn quad(&mut self, q: ItemQuad) {
-        let color = shaded(q.color, q.normal, self.lights);
+        let color = cutout_vertex_color(shaded(q.color, q.normal, self.lights), q.translucent);
         // `LightCoordsUtil.lightCoordsWithEmission`: block light at least the emission.
         let emission = u32::from(q.light_emission) * 16;
         let light = if (self.light >> 8 & 0xFF) < emission {
@@ -2089,10 +2134,7 @@ mod tests {
                 let mut models = ItemModels::default();
                 Arc::make_mut(&mut models.prototypes).insert(
                     "minecraft:diamond".into(),
-                    BTreeMap::from([(
-                        "minecraft:item_model".into(),
-                        serde_json::json!("minecraft:diamond"),
-                    )]),
+                    serde_json::json!({"minecraft:item_model": "minecraft:diamond"}),
                 );
                 models.definitions.insert("minecraft:diamond".into(), ClientItem::decode(&serde_json::json!({
                     "model": {"type": "minecraft:condition", "property": "minecraft:custom_model_data", "index": index,
@@ -2200,10 +2242,8 @@ mod tests {
             "minecraft:written_book",
             "minecraft:frog_spawn_egg",
         ] {
-            Arc::make_mut(&mut models.prototypes).insert(
-                id.into(),
-                BTreeMap::from([("minecraft:item_model".into(), Value::String(id.into()))]),
-            );
+            Arc::make_mut(&mut models.prototypes)
+                .insert(id.into(), serde_json::json!({"minecraft:item_model": id}));
         }
         let ctx = Context {
             display: DisplayContext::Gui,
@@ -2514,16 +2554,7 @@ mod tests {
         for default in [false, true] {
             Arc::make_mut(&mut models.prototypes).insert(
                 "minecraft:diamond".into(),
-                BTreeMap::from([
-                    (
-                        "minecraft:item_model".into(),
-                        serde_json::json!("horizon:fixture"),
-                    ),
-                    (
-                        "minecraft:enchantment_glint_override".into(),
-                        Value::Bool(default),
-                    ),
-                ]),
+                serde_json::json!({"minecraft:item_model": "horizon:fixture", "minecraft:enchantment_glint_override": default}),
             );
             for (tag, flag) in [
                 (Tag::Byte(1), true),
@@ -2601,6 +2632,40 @@ mod tests {
         assert_eq!(transform_normal(m, Vec3::X), Vec3::X);
         let r = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         assert!((transform_normal(r, Vec3::Z) - Vec3::X).length() < 1e-6);
+    }
+
+    /// #22148: a bare-RGB dye tint (alpha 0) on a cutout quad reaches the blended
+    /// entity pipeline opaque, as vanilla's cutout sheet draws it; a translucent
+    /// quad keeps the tint alpha vanilla blends by.
+    #[test]
+    fn cutout_item_quads_carry_opaque_vertex_alpha_translucent_ones_keep_the_tints() {
+        let quad = |translucent: bool| ItemQuad {
+            pos: [Vec3::ZERO; 4],
+            uv: [[0.0, 0.0]; 4],
+            foil_uv: [[0.0, 0.0]; 4],
+            gui_glint_uv: None,
+            normal: Vec3::Z,
+            color: 0x00FF_FFFF,
+            foil: Foil::None,
+            light_emission: 0,
+            cull_back: false,
+            translucent,
+            oit: false,
+        };
+        let mut out = Vec::new();
+        let mut sink = WorldSink {
+            out: &mut out,
+            light: 0xF0F0,
+            lights: None,
+            glint: None,
+            tier: 0,
+        };
+        sink.quad(quad(false));
+        sink.quad(quad(true));
+        assert_eq!(out[0].color, 0xFFFF_FFFF);
+        assert_eq!(out[0].layer & 0xFFFF, 0);
+        assert_eq!(out[4].color, 0x00FF_FFFF);
+        assert_eq!(out[4].layer & 0xFFFF, crate::gfx::TRANSLUCENT_ITEM_OVERLAY);
     }
 
     /// Every vanilla item on the ground, held in either hand, framed and worn on the

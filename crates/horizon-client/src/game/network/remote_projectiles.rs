@@ -10,12 +10,12 @@ use horizon_client::{
     particles::{ParticleOptions, ParticleType},
 };
 use horizon_core::{geometry::Vec3, position::BlockPos, random::RandomSource};
-use horizon_protocol::entity_data::Value;
+use horizon_protocol::entity_data::{Value, decode_optional_unsigned_int};
 use horizon_world::registry::BlockStateId;
 
 /// An `AreaEffectCloud` a server tracks: what its client tick reads.
 pub(super) struct RemoteCloud {
-    id: u32,
+    pub(super) id: u32,
     pub(super) at: [f64; 3],
     pub(super) radius: f32,
     waiting: bool,
@@ -187,18 +187,38 @@ fn shulker_bullet_trail_at(at: Vec3, random: &mut impl RandomSource) -> [f64; 3]
 }
 
 /// `ClientPacketListener.handleSetEntityData`'s `Fireball.DATA_ITEM_STACK`:
-/// the item the guest draws the fireball as, through `Fireball.setItem`;
-/// a kind that is no `Fireball` has none.
+/// the item the guest draws the fireball as, through `Fireball.setItem`; and
+/// a throwable's `ThrowableItemProjectile.DATA_ITEM_STACK` (a snowball's,
+/// an egg's, an ender pearl's, an experience bottle's or a mod thrown
+/// type's), the stack its crumbs and drawing read. Another kind keeps none.
 pub(super) fn remote_projectile_item(
     projectiles: &mut horizon_client::join_seq::JoinList<Projectile, false>,
     id: u32,
     stack: ItemStack,
 ) {
-    if let Some(i) = projectiles
-        .iter()
-        .position(|p| p.id == id && p.kind.is_item_fireball())
-    {
-        projectiles.update(i, |p| p.set_item(stack));
+    let Some(i) = projectiles.iter().position(|p| p.id == id) else {
+        return;
+    };
+    match projectiles[i].kind {
+        ProjectileKind::Snowball
+        | ProjectileKind::Egg
+        | ProjectileKind::EnderPearl
+        | ProjectileKind::ExperienceBottle
+        | ProjectileKind::Thrown(_) => {
+            // An empty stack puts the kind's own item back, not the one synced before.
+            let empty = stack.count == 0 || &*stack.item == "minecraft:air";
+            projectiles.update(i, |p| {
+                if empty {
+                    p.item = None;
+                } else {
+                    p.set_thrown_item(&stack);
+                }
+            });
+        }
+        _ if projectiles[i].kind.is_item_fireball() => {
+            projectiles.update(i, |p| p.set_item(stack));
+        }
+        _ => {}
     }
 }
 
@@ -563,9 +583,10 @@ impl Game<'_> {
                             r.item = stack;
                         }
                     }
-                    // DATA_ATTACHED_TO_TARGET (OptionalInt: the id plus 1).
+                    // DATA_ATTACHED_TO_TARGET (OptionalInt: the id plus 1,
+                    // wrapping — a negative wire value is a high-bit id).
                     (9, Value::Id(v)) => {
-                        let v = (*v > 0).then(|| (*v - 1) as u32);
+                        let v = decode_optional_unsigned_int(*v).map(|id| id as u32);
                         if let Some(r) = self.rockets.iter_mut().find(|r| r.id == id) {
                             r.attached_to = v;
                         }
@@ -579,6 +600,26 @@ impl Game<'_> {
                     _ => {}
                 }
             }
+        }
+        // EyeOfEnder.DATA_ITEM_STACK: the stack an eye is drawn as.
+        if let Some(stack) = values
+            .iter()
+            .find_map(|(index, _, value)| match (index, value) {
+                (8, Value::Item(stack)) => Some(stack),
+                _ => None,
+            })
+            && self.end.eye_positions().any(|(e, _)| e == id)
+        {
+            match self.to_stack(stack) {
+                Some(stack) => {
+                    self.end.remote_eye_item(id, stack);
+                }
+                // An empty stack replaces the old one; a stack refused for its
+                // unnegotiated components leaves it.
+                None if stack.is_none() => self.end.remote_eye_cleared(id),
+                None => {}
+            }
+            return;
         }
         if self.potions.has_thrown(id) {
             // ThrowableItemProjectile.DATA_ITEM_STACK: the potion it is.
@@ -598,16 +639,16 @@ impl Game<'_> {
                 (8, Value::Item(stack)) => Some(stack),
                 _ => None,
             })
-            && let Some(stack) = self.to_stack(stack)
         {
+            // An empty stack is an update too: it resets the item (`to_stack` drops it).
+            let stack = self
+                .to_stack(stack)
+                .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
             remote_projectile_item(&mut self.creatures.projectiles, id, stack);
         }
         for (index, _, value) in values {
             if let Some(t) = self.tnts.iter_mut().find(|t| t.id == id) {
-                // PrimedTnt.DATA_FUSE_ID.
-                if let (8, Value::Int(fuse)) = (index, value) {
-                    t.fuse = *fuse;
-                }
+                super::tnt_sync::apply_tnt_data(t, *index, value, self.pack.assets.registry);
             } else if let Some(i) = self.falling.iter().position(|f| f.id == id) {
                 // FallingBlockEntity.DATA_START_POS (the model's seed).
                 if let (8, Value::Pos(p)) = (index, value) {
@@ -622,12 +663,15 @@ impl Game<'_> {
                     _ => {}
                 }
             } else if let Some(t) = self.tridents.iter_mut().find(|t| t.id == id) {
-                // AbstractArrow.ID_FLAGS (no physics) and IN_GROUND, and
+                // AbstractArrow.ID_FLAGS (critical, no physics) and IN_GROUND, and
                 // ThrownTrident.ID_LOYALTY.
                 match (index, value) {
                     // Clients retain the server's fire flag until the next update.
                     (0, Value::Byte(flags)) => t.fire_ticks = i32::from(flags & 1),
-                    (8, Value::Byte(flags)) => t.no_physics = flags & 2 != 0,
+                    (8, Value::Byte(flags)) => {
+                        t.critical = flags & 1 != 0;
+                        t.no_physics = flags & 2 != 0;
+                    }
                     (10, Value::Bool(in_ground)) => t.in_ground = *in_ground,
                     (11, Value::Byte(loyalty)) => t.loyalty = u32::from(*loyalty as u8),
                     _ => {}
@@ -767,7 +811,7 @@ impl Game<'_> {
             self.res.facts(),
             &self.res.motion().fluids,
             Some(self.border.geometry()),
-            Some(&self.res.motion().blocks),
+            Some(world_movement!(self)),
         );
         self.tnts.retain_mut(|t| {
             // A fluid lookup that fails leaves it where its move put it.
@@ -1243,7 +1287,6 @@ mod tests {
         let mut list: horizon_client::join_seq::JoinList<Projectile, false> = [
             tracked(ProjectileKind::LargeFireball { power: 1 }, 12),
             tracked(ProjectileKind::SmallFireball, 13),
-            tracked(ProjectileKind::Snowball, 14),
         ]
         .into_iter()
         .collect();
@@ -1254,14 +1297,73 @@ mod tests {
             "one of it, as `setItem` keeps"
         );
         // The default fire charge goes back when the server sends an empty
-        // stack, and a snowball is no `Fireball`: it has no item to set.
+        // stack.
         remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:air", 1));
         assert_eq!(
             list[1].item.as_ref().map(|i| (&*i.item, i.count)),
             Some(("minecraft:fire_charge", 1))
         );
+    }
+
+    #[test]
+    fn a_guests_egg_breaks_into_crumbs_of_the_item_the_server_sends() {
+        // ThrowableItemProjectile.DATA_ITEM_STACK: `ThrownEgg` and `Snowball`
+        // break into `ItemParticleOption(ITEM, getItem())`, the synced stack,
+        // their kind's own item until the server sends another.
+        let mut list: horizon_client::join_seq::JoinList<Projectile, false> = [
+            tracked(ProjectileKind::Egg, 12),
+            tracked(ProjectileKind::Snowball, 13),
+            tracked(ProjectileKind::Egg, 14),
+        ]
+        .into_iter()
+        .collect();
+        remote_projectile_item(&mut list, 12, ItemStack::new("minecraft:blue_egg", 3));
+        remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:diamond", 1));
+        let crumbs = |p: &Projectile| p.thrown_stack().map(|s| (s.item.to_string(), s.count));
+        assert_eq!(crumbs(&list[0]), Some(("minecraft:blue_egg".into(), 1)));
+        assert_eq!(crumbs(&list[1]), Some(("minecraft:diamond".into(), 1)));
+        assert_eq!(crumbs(&list[2]), Some(("minecraft:egg".into(), 1)));
+    }
+
+    #[test]
+    fn a_guests_pearl_is_drawn_as_the_item_the_server_sends() {
+        // ThrowableItemProjectile.DATA_ITEM_STACK of an ender pearl, an
+        // experience bottle and a mod's thrown type: the stack the guest
+        // draws (`ThrownItemRenderer`'s `getItem`), its kind's default
+        // until the server sends another — an empty stack puts a pearl
+        // back to its own sprite.
+        use horizon_client::projectiles::ThrownType;
+        static BOLT: ThrownType = ThrownType {
+            id: "ruby:bolt",
+            item: "ruby:gem",
+            damage: 2.0,
+            slot: 0,
+        };
+        let mut list: horizon_client::join_seq::JoinList<Projectile, false> = [
+            tracked(ProjectileKind::EnderPearl, 12),
+            tracked(ProjectileKind::ExperienceBottle, 13),
+            tracked(ProjectileKind::Thrown(&BOLT), 14),
+            tracked(ProjectileKind::EnderPearl, 15),
+        ]
+        .into_iter()
+        .collect();
+        remote_projectile_item(&mut list, 12, ItemStack::new("minecraft:diamond", 4));
+        remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:emerald", 1));
         remote_projectile_item(&mut list, 14, ItemStack::new("minecraft:diamond", 1));
-        assert_eq!(list[2].item, None);
+        remote_projectile_item(&mut list, 15, ItemStack::new("minecraft:diamond", 1));
+        remote_projectile_item(&mut list, 15, ItemStack::new("minecraft:air", 0));
+        let drawn = |p: &Projectile| p.drawn_item().map(|s| (s.item.to_string(), s.count));
+        assert_eq!(drawn(&list[0]), Some(("minecraft:diamond".into(), 1)));
+        assert_eq!(drawn(&list[1]), Some(("minecraft:emerald".into(), 1)));
+        assert_eq!(drawn(&list[2]), Some(("minecraft:diamond".into(), 1)));
+        assert_eq!(drawn(&list[3]), None);
+        assert_eq!(list[3].item_sprite(), Some("item/ender_pearl"));
+        assert_eq!(
+            list[3]
+                .thrown_stack()
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:ender_pearl".into(), 1))
+        );
     }
 }
 

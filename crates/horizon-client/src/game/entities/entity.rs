@@ -56,6 +56,19 @@ pub(super) enum ThunderHit {
     Item,
 }
 
+/// A blast push added to a velocity, guarded against non-finite results:
+/// a push with any non-finite component, or a sum with any non-finite
+/// component (finite + finite overflowing to infinity included), is
+/// rejected whole and the existing velocity stands. `None` for a rejected
+/// push, so callers apply (and report) only a push that was accepted.
+pub(in crate::game) fn finite_velocity_add(current: Vec3, push: Vec3) -> Option<Vec3> {
+    if !push.is_finite() {
+        return None;
+    }
+    let summed = current.add_vector(push);
+    summed.is_finite().then_some(summed)
+}
+
 /// What a blast knows about itself, for the entities in its reach to answer.
 #[derive(Clone, Copy)]
 pub(super) struct Blast {
@@ -177,6 +190,14 @@ pub(super) trait Entity: EntityRules {
     fn pushed_by_explosion(&self) -> bool {
         true
     }
+    /// `ServerExplosion.hurtEntities`: the share of the push a `LivingEntity`
+    /// resists (`EXPLOSION_KNOCKBACK_RESISTANCE`); nothing for the rest.
+    fn explosion_knockback_resistance(
+        &self,
+        _cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        0.0
+    }
     /// The box the blast casts its rays at: `getSeenPercent`.
     fn explosion_box(&self) -> Aabb {
         self.bounds()
@@ -201,7 +222,9 @@ pub(super) trait Entity: EntityRules {
     /// `Entity.push` with the explosion's knockback.
     fn push_from_explosion(&mut self, push: Vec3) {
         let v = self.velocity_mut();
-        *v = Vec3::new(v.x + push.x, v.y + push.y, v.z + push.z);
+        if let Some(summed) = finite_velocity_add(*v, push) {
+            *v = summed;
+        }
     }
     /// `Entity.isSupportedBy`.
     fn is_supported_by(&self, _pos: BlockPos) -> bool {
@@ -406,8 +429,10 @@ impl RenderEntityBounds for Mob {
         )
     }
 
-    fn render_glowing(&self, _game: &Game<'_>) -> bool {
-        self.is_currently_glowing()
+    /// `Minecraft.shouldEntityAppearGlowing`: a glowing mob, or a player a spectator
+    /// highlights, draws behind walls.
+    fn render_glowing(&self, game: &Game<'_>) -> bool {
+        self.is_currently_glowing() || game.spectator_highlights(&self.kind.id)
     }
 }
 
@@ -590,12 +615,21 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> horizon_client::block_contact::InsideShape {
-        // `getEntityInsideCollisionShape` is the whole block for every block
-        // an item meets, as the item's own sweep always treated it.
-        horizon_client::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the item: the whole block but
+        // for powder snow falling fast, the filled cauldrons, tripwires and
+        // end portals.
+        match self.game.pack.assets.registry.state(state) {
+            Some(definition) => horizon_client::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.item.fall_distance,
+                at,
+            ),
+            None => horizon_client::block_contact::InsideShape::Full,
+        }
     }
     fn entity_inside(
         &mut self,
@@ -663,10 +697,21 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> horizon_client::block_contact::InsideShape {
-        horizon_client::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the projectile: the whole
+        // block but for powder snow falling fast, the filled cauldrons,
+        // tripwires and end portals.
+        match self.game.pack.assets.registry.state(state) {
+            Some(definition) => horizon_client::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.shot.fall_distance,
+                at,
+            ),
+            None => horizon_client::block_contact::InsideShape::Full,
+        }
     }
     fn entity_inside(
         &mut self,
@@ -711,12 +756,14 @@ mod render_bounds_tests {
         stand.show_arms = true;
         stand.pose[2] = [180.0, 0.0, 45.0];
         stand.equipment[0] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:iron_sword".into(),
             count: 1,
             damage: 0,
             extra: None,
         });
         stand.equipment[5] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:banner".into(),
             count: 1,
             damage: 0,
@@ -1686,7 +1733,7 @@ impl Entity for Mob {
     /// section enumeration immediately, before the entity list is swept; and
     /// `EntitySelectorParser`'s `Entity::isAlive` drops a dying mob at once.
     fn selector_target(&self) -> Option<Target> {
-        (!self.removed && self.alive()).then_some(Target::Mob(self.id))
+        (!self.removed).then_some(Target::Mob(self.id))
     }
     fn bounds(&self) -> Aabb {
         Mob::bounds(self)
@@ -1694,6 +1741,8 @@ impl Entity for Mob {
     fn on_ground(&self) -> bool {
         self.on_ground
     }
+    /// The type's default: the piston push reads [`Mob::max_up_step`], with
+    /// the mob's attribute map.
     fn get_step_height(&self) -> f32 {
         self.kind.step_height as f32
     }
@@ -1717,6 +1766,12 @@ impl Entity for Mob {
             || (self.species() == Species::Warden
                 && horizon_client::mobs::warden::digging_or_emerging(self))
     }
+    fn explosion_knockback_resistance(
+        &self,
+        cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        super::living_attributes::explosion_knockback_resistance(cx, self)
+    }
     /// `getEyeHeight` of the mob as it stands: a baby's, a slime's or a
     /// phantom's own scaled eye height, not the adult kind's. The blast's box
     /// is its real `bounds`, so it needs no override.
@@ -1725,12 +1780,10 @@ impl Entity for Mob {
     }
     /// `Entity.push` sets `needsSync`.
     fn push_from_explosion(&mut self, push: Vec3) {
-        self.velocity = Vec3::new(
-            self.velocity.x + push.x,
-            self.velocity.y + push.y,
-            self.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+        if let Some(summed) = finite_velocity_add(self.velocity, push) {
+            self.velocity = summed;
+            self.needs_sync = true;
+        }
     }
     fn is_supported_by(&self, pos: BlockPos) -> bool {
         self.supporting == Some([pos.x, pos.y, pos.z])
@@ -1753,6 +1806,10 @@ impl Entity for Mob {
 }
 
 impl Entity for ItemEntity {
+    fn set_position(&mut self, position: Vec3) {
+        ItemEntity::set_position(self, position);
+    }
+
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
@@ -1760,8 +1817,7 @@ impl Entity for ItemEntity {
         if gate.skipped() {
             return;
         }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
+        ItemEntity::set_position(self, self.position.add_vector(movement));
     }
 
     fn set_on_ground(&mut self, on_ground: bool) {
@@ -1824,7 +1880,7 @@ impl Entity for ItemEntity {
         blast.items_ignore
     }
     fn explosion_eye_height(&self) -> f64 {
-        0.2125
+        ItemEntity::EYE_HEIGHT
     }
     fn bounds(&self) -> Aabb {
         ItemEntity::bounds(self)
@@ -2580,12 +2636,10 @@ impl Entity for Projectile {
         self.kind.eye_height()
     }
     fn push_from_explosion(&mut self, push: Vec3) {
-        self.velocity = Vec3::new(
-            self.velocity.x + push.x,
-            self.velocity.y + push.y,
-            self.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+        if let Some(summed) = finite_velocity_add(self.velocity, push) {
+            self.velocity = summed;
+            self.needs_sync = true;
+        }
     }
     fn bounds(&self) -> Aabb {
         Projectile::bounds(self)
@@ -2689,9 +2743,10 @@ impl Entity for Rocket {
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Rocket(self.id))
     }
-    /// 0.25 wide, so 0.2125 to the eyes.
+    /// 0.25 tall with no declared eye height, so the default
+    /// `height * 0.85F` (in `f32`), widened to `f64` here.
     fn explosion_eye_height(&self) -> f64 {
-        0.2125
+        f64::from(0.25f32 * 0.85f32)
     }
     fn bounds(&self) -> Aabb {
         Rocket::bounds(self)
@@ -2821,6 +2876,35 @@ impl EntityRules for FallingBlock {
     /// `FallingBlockEntity.getDefaultGravity`.
     fn get_default_gravity(&self) -> f64 {
         0.04
+    }
+}
+
+#[cfg(test)]
+mod dropped_item_eye_height_tests {
+    use super::Entity as _;
+    use horizon_client::entities::ItemEntity;
+    use horizon_client::items::ItemStack;
+    use horizon_core::geometry::Vec3;
+
+    /// `ServerExplosion` aims knockback `getEyeHeight` above the feet; for a
+    /// dropped item that is vanilla's `float` `0.2125F` widened to `f64`,
+    /// which differs bit-for-bit from the `f64` literal `0.2125`.
+    #[test]
+    fn a_dropped_item_explosion_eye_height_is_the_widened_float() {
+        let item = ItemEntity::new(
+            1,
+            ItemStack::new("minecraft:stone", 1),
+            Vec3::new(0.5, 64.0, 0.5),
+            Vec3::ZERO,
+            0.0,
+        );
+        let widened = f64::from(0.2125f32);
+        assert_eq!(item.explosion_eye_height().to_bits(), widened.to_bits());
+        assert_eq!(
+            item.explosion_eye_height().to_bits(),
+            ItemEntity::EYE_HEIGHT.to_bits()
+        );
+        assert_ne!(item.explosion_eye_height().to_bits(), 0.2125f64.to_bits());
     }
 }
 

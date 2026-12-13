@@ -1,6 +1,7 @@
 //! Target dispatch: the level, position and type a command's target names,
 //! by family. Moved out of `mod.rs` unchanged (arismoko/horizon#2791's discipline).
 use super::*;
+use horizon_client::mobs::Mob;
 
 impl Game<'_> {
     /// The level `t` is in (`Entity.level`): a server's players have their
@@ -13,7 +14,7 @@ impl Game<'_> {
             _ => None,
         };
         conn.and_then(|c| self.command_guest(c))
-            .map_or(self.dim, |g| Dim::from_id(&g.dimension))
+            .map_or(self.dim, |g| Dim::from_name(g.dimension))
     }
     /// Whether `t` is currently in spectator mode (`ServerPlayer.isSpectator`).
     pub(in crate::game) fn target_spectator(&self, t: Target) -> bool {
@@ -24,6 +25,94 @@ impl Game<'_> {
             _ => false,
         }
     }
+    /// Whether `t` is alive (`Entity.isAlive` / `LivingEntity.isAlive`): not
+    /// removed, and for living entities still holding positive health.
+    pub(in crate::game) fn target_alive(&self, t: Target) -> bool {
+        if self.target_removed(&t) {
+            return false;
+        }
+        match t {
+            Target::Player => self
+                .player
+                .as_ref()
+                .is_some_and(|p| !p.health.dead && p.health.health() > 0.0),
+            Target::Guest(conn) if self.lan_acting == Some(conn) => self
+                .player
+                .as_ref()
+                .is_some_and(|p| !p.health.dead && p.health.health() > 0.0),
+            Target::Guest(conn) => self
+                .command_guest(conn)
+                .is_some_and(|g| !g.dead && g.health > 0.0),
+            Target::Mob(id) => self.mob_by_id(id).is_some_and(|m| !m.removed && m.alive()),
+            Target::Stand(id) => self
+                .armor_stands
+                .iter()
+                .find(|a| a.id == id)
+                .is_some_and(|a| a.health > 0.0),
+            Target::Dragon(id) => self
+                .dragon
+                .as_ref()
+                .filter(|d| d.id == id)
+                .is_some_and(|d| d.alive()),
+            Target::Item(_)
+            | Target::Orb(_)
+            | Target::Projectile(_)
+            | Target::Frame(_)
+            | Target::Painting(_)
+            | Target::Boat(_)
+            | Target::Cart(_)
+            | Target::Other(_)
+            | Target::Fangs(_)
+            | Target::Crystal(_)
+            | Target::DragonPart(_)
+            | Target::Tnt(_)
+            | Target::Cushion(_)
+            | Target::Falling(_)
+            | Target::Rocket(_)
+            | Target::Trident(_)
+            | Target::Spawner(_)
+            | Target::Cloud(_)
+            | Target::General(_)
+            | Target::Hook(_)
+            | Target::Knot(_) => true,
+        }
+    }
+    /// Built-in `@e` and `@n` skip dead entities (`EntitySelectorParser`:
+    /// `addPredicate(Entity::isAlive)`) before type/predicate filters, sorting,
+    /// and limiting. Registered mod selector tokens decide for themselves.
+    pub(super) fn filter_alive_candidates(
+        &self,
+        s: &Selector,
+        candidates: Vec<Target>,
+    ) -> Vec<Target> {
+        if matches!(s.kind, 'e' | 'n') && s.token.is_none() {
+            candidates
+                .into_iter()
+                .filter(|&t| self.target_alive(t))
+                .collect()
+        } else {
+            candidates
+        }
+    }
+    /// `Entity.level` for a target a selector may have found in any loaded level: a player's
+    /// own level ([`Self::target_level`]), else the level whose entity table holds it, else the
+    /// level in place.
+    pub(in crate::game) fn target_entity_level(&self, t: Target) -> Dim {
+        if t.is_player() {
+            return self.target_level(t);
+        }
+        self.resident_target_dimension(t)
+            .unwrap_or_else(|| self.target_level(t))
+    }
+    /// The mob with this id, from the mob index when its slot still holds it,
+    /// else by a scan of the list. A selection fills the index once so the
+    /// per-candidate lookups do not scan every mob each time.
+    pub(in crate::game) fn mob_by_id(&self, id: u32) -> Option<&Mob> {
+        self.mob_index
+            .cached(&self.mobs, id)
+            .map(|i| &self.mobs[i])
+            .or_else(|| self.mobs.iter().find(|m| m.id == id))
+    }
     pub(in crate::game) fn target_position(&self, t: Target) -> Option<[f64; 3]> {
         match t {
             Target::Player => self
@@ -32,9 +121,7 @@ impl Game<'_> {
                 .map(|p| [p.position.x, p.position.y, p.position.z]),
             Target::Guest(conn) => self.command_guest(conn).map(|g| g.position),
             Target::Mob(id) => self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
+                .mob_by_id(id)
                 .map(|m| [m.position.x, m.position.y, m.position.z]),
             Target::Item(id) => self
                 .dropped
@@ -155,13 +242,9 @@ impl Game<'_> {
     pub(in crate::game) fn target_type(&self, t: Target) -> String {
         match t {
             Target::Player | Target::Guest(_) => "minecraft:player".into(),
-            Target::Mob(id) => self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
-                .map_or_else(String::new, |m| {
-                    horizon_client::command::args::normalize(&m.kind.id)
-                }),
+            Target::Mob(id) => self.mob_by_id(id).map_or_else(String::new, |m| {
+                horizon_client::command::args::normalize(&m.kind.id)
+            }),
             Target::Item(_) => "minecraft:item".into(),
             Target::Orb(_) => "minecraft:experience_orb".into(),
             Target::Projectile(id) => self

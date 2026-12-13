@@ -1126,6 +1126,19 @@ impl Game<'_> {
             self.capture(true);
         }
     }
+    /// `ChatScreen.removed` with the INTERRUPTED reason (another screen, or
+    /// none, took the chat's place): the text left in the box stays the draft.
+    pub(super) fn chat_screen_interrupted(&mut self) {
+        let text = self
+            .ui
+            .chat_screen
+            .as_ref()
+            .map_or_else(String::new, |s| s.value().to_owned());
+        self.keep_chat_draft(&text, ChatExit::Interrupted);
+        self.ui.chat_draft_shown = false;
+        self.ui.chat_screen = None;
+        self.ui.chat.reset_scroll();
+    }
     /// `ChatScreen.removed`: the text left in the box becomes the draft unless
     /// `shouldDiscardDraft` (closed on purpose without Save Chat Drafts, or
     /// sent); blank text discards the draft. A draft still shown unchanged
@@ -1161,15 +1174,7 @@ impl Game<'_> {
         // Another screen took over the open chat (death, a container the
         // server opened): `ChatScreen.removed` runs with the INTERRUPTED reason.
         if self.screen != Screen::Chat && self.ui.chat_screen.is_some() {
-            let text = self
-                .ui
-                .chat_screen
-                .as_ref()
-                .map_or_else(String::new, |s| s.value().to_owned());
-            self.keep_chat_draft(&text, ChatExit::Interrupted);
-            self.ui.chat_draft_shown = false;
-            self.ui.chat_screen = None;
-            self.ui.chat.reset_scroll();
+            self.chat_screen_interrupted();
         }
         if self.screen != Screen::Chat {
             self.ui.in_bed_chat = false;
@@ -2000,7 +2005,8 @@ impl Game<'_> {
         self.ui.registries.random_sequences = self.rand_sequences.ids();
         &mut self.ui.registries
     }
-    /// Advance every clock the world has met (ServerClockManager.tick) when `advance_time` allows
+    /// Advance every registered clock (ServerClockManager.init makes one per
+    /// WORLD_CLOCK element and tick ticks them all) when `advance_time` allows
     /// it: each at its own rate, unless paused. The active clock's total is World.day_time.
     pub(super) fn advance_clock(&mut self) {
         if !self
@@ -2013,6 +2019,11 @@ impl Game<'_> {
             return;
         }
         let mut names: Vec<String> = self.ui.command_clocks.keys().cloned().collect();
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         let active = self.active_clock().to_owned();
         for name in [
             OVERWORLD_CLOCK.to_owned(),
@@ -2055,6 +2066,14 @@ impl Game<'_> {
             self.ui.command_clocks.get(clock).map_or(0, |c| c.0)
         }
     }
+    /// The named clock's total the sky samples a timeline on: a remote
+    /// client's `ClientClockManager` total, else the integrated server's.
+    pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
+        match &self.remote {
+            Some(remote) => remote.clock_time_by_name(clock),
+            None => self.command_clock_time(clock),
+        }
+    }
     pub(in crate::game) fn set_command_clock_time(&mut self, clock: &str, total: i64) {
         if clock == "minecraft:the_end" {
             self.world.end_clock = total;
@@ -2093,7 +2112,8 @@ impl Game<'_> {
             .unwrap_or_else(|| OVERWORLD_CLOCK.to_owned())
     }
     /// What the LAN hub's time packets need: the Overworld's total while `World.day_time` follows
-    /// another clock, and that clock with its rate.
+    /// another clock, and that clock with its rate; each instance's partial tick
+    /// (`ServerClockInstance.packNetworkState`).
     pub(in crate::game) fn sync_hub_clocks(&mut self) {
         let active = self.active_clock().to_owned();
         let overworld = self.command_clock_time(OVERWORLD_CLOCK);
@@ -2109,13 +2129,25 @@ impl Game<'_> {
             0.0
         };
         if let Some(host) = self.lan.as_mut() {
+            host.hub.overworld_partial = self.ui.clock.partial;
+            host.hub.end_partial = self.ui.end_clock.partial;
             if active == OVERWORLD_CLOCK {
                 host.hub.overworld_day = None;
                 host.hub.level_clock = None;
             } else {
                 host.hub.overworld_day = Some(overworld);
-                host.hub.level_clock = Some((active, rate));
+                host.hub.level_clock = Some((active, rate, state.partial));
             }
+        }
+    }
+    /// A `/time` mutation of a clock instance (`ServerClockManager.modifyClock`):
+    /// refresh what the hub would tell and bump its clock revision for the next
+    /// publication to each audience, partial resets included — the jump threshold
+    /// in `sync_world` alone would swallow a reset whose total barely moved.
+    pub(in crate::game) fn note_clock_mutation(&mut self) {
+        self.sync_hub_clocks();
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.clock_revision = host.hub.clock_revision.wrapping_add(1);
         }
     }
     /// Makes `to` the clock `World.day_time` follows, as the level entered has it as its default
@@ -2171,6 +2203,7 @@ impl Game<'_> {
             fire_spread_radius_around_player: r
                 .int_at(horizon_client::gamerules::vanilla::FIRE_SPREAD_RADIUS_AROUND_PLAYER),
             spread_vines: r.bool_at(horizon_client::gamerules::vanilla::SPREAD_VINES),
+            tnt_explodes: r.bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
         }
     }
     /// Apply rules mirrored in other state (natural regeneration, difficulty).
@@ -2265,6 +2298,14 @@ impl Game<'_> {
         self.world.day_time = self.switch_clock(&clock);
         self.ui.chat.clear();
         self.build_registries();
+        // `ServerClockManager.init`: one instance per registered world clock,
+        // loaded above where the save had it; the rest start at 0 here and
+        // tick from the first tick, never-met clocks included.
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if name != OVERWORLD_CLOCK && name != "minecraft:the_end" {
+                self.ui.command_clocks.entry(name).or_default();
+            }
+        }
         // The world opens with its test instances (`Registries.TEST_INSTANCE`).
         self.snapshot_test_defs();
         self.sync_rules();
@@ -3246,7 +3287,8 @@ mod enchantment_snapshot_tests {
                 .unwrap()
                 .unwrap(),
         );
-        game.world_tables.as_mut().unwrap().stations.enchantments = synced.clone();
+        let stations = &mut game.world_tables.as_mut().unwrap().stations;
+        std::sync::Arc::make_mut(stations).enchantments = synced.clone();
         std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
             synced;
         assert!(
@@ -3291,7 +3333,8 @@ mod enchantment_snapshot_tests {
             assert_eq!(reg.ids("minecraft:item"), item_ids);
             assert_eq!(reg.effects, effects);
         }
-        game.world_tables.as_mut().unwrap().stations.enchantments = base.clone();
+        let stations = &mut game.world_tables.as_mut().unwrap().stations;
+        std::sync::Arc::make_mut(stations).enchantments = base.clone();
         std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
             base;
         assert!(

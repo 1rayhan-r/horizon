@@ -3,6 +3,8 @@
 //! like a player (walk, look, break, place, use, click buttons). Actions that
 //! take time run as a task advanced every frame and reply when they finish or
 //! time out, so `horizon-ctl break 10 64 3` returns what the block dropped.
+#[path = "agent_aim.rs"]
+mod aim;
 #[path = "agent_navigation.rs"]
 mod navigation;
 
@@ -455,6 +457,9 @@ impl Game<'_> {
         if self.player.is_none() {
             return Err("the player has not spawned yet; try wait-ready".into());
         }
+        if self.screen == Screen::Dead {
+            return Err("the player is dead; use: respawn".into());
+        }
         if self.screen != Screen::Playing || self.book.is_some() || self.sign_edit.is_some() {
             return Err(format!(
                 "the {} screen is open; close it first (close, or click-button)",
@@ -496,6 +501,7 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
+            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
@@ -956,62 +962,10 @@ impl Game<'_> {
         self.pitch = pitch.clamp(-90.0, 90.0);
         Ok(())
     }
+
     /// Aim at a face of `pos` the crosshair can reach; the face hit.
     fn aim_block(&mut self, pos: [i32; 3], face: Option<[i32; 3]>) -> Result<[i32; 3]> {
-        let eye = self.eye_position().ok_or("no player")?;
-        let centre = pos.map(|v| f64::from(v) + 0.5);
-        let mut faces: Vec<[i32; 3]> = match face {
-            Some(f) => vec![f],
-            None => FACES.iter().map(|(_, d)| *d).collect(),
-        };
-        // Faces turned towards the eye first, nearest first.
-        faces.sort_by(|a, b| {
-            let point = |f: &[i32; 3]| [0, 1, 2].map(|i| centre[i] + f64::from(f[i]) * 0.45);
-            dist(eye, point(a)).total_cmp(&dist(eye, point(b)))
-        });
-        // The first other block a ray stopped at, to name what is in the way.
-        let mut in_the_way: Option<[i32; 3]> = None;
-        for f in faces {
-            for inset in [0.45, 0.3, 0.0] {
-                let point = [0, 1, 2].map(|i| centre[i] + f64::from(f[i]) * inset);
-                let (yaw, pitch) = yaw_pitch(eye, point);
-                let dir = super::view_vector(yaw, pitch);
-                let hit = self.clip_ray(eye, dir, self.reach());
-                if let Some(hit) = &hit
-                    && hit.pos == pos
-                    && (face.is_none() || hit.face == f)
-                {
-                    self.yaw = yaw;
-                    self.pitch = pitch;
-                    return Ok(hit.face);
-                }
-                if let Some(hit) = hit
-                    && hit.pos != pos
-                {
-                    in_the_way.get_or_insert(hit.pos);
-                }
-            }
-        }
-        let d = dist(eye, centre);
-        if d > self.reach() + 0.9 {
-            return Err(format!(
-                "block {pos:?} is {d:.1} blocks away, out of reach ({:.1}); goto it first",
-                self.reach()
-            )
-            .into());
-        }
-        if let Some(p) = in_the_way {
-            let name = &self
-                .res
-                .facts()
-                .get(self.world.block(p[0], p[1], p[2]))
-                .name;
-            return Err(format!(
-                "no face of block {pos:?} is visible from here: {name} at {p:?} is in the way"
-            )
-            .into());
-        }
-        Err(format!("no face of block {pos:?} is visible from here").into())
+        self.aim_block_impl(pos, face)
     }
 
     /// `--sneak` on place or interact: hold the sneak key now and click a

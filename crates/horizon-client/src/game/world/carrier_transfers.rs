@@ -444,7 +444,7 @@ impl Game<'_> {
                 level.remove_block_entity(*pos, old, false);
                 _b.set_block(level, ticks, *pos, air, 3);
             });
-            self.world.modified.insert((pos.x >> 4, pos.z >> 4));
+            self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
         }
         // Fence the world cells and the carrier until the barrier lifts.
         for pos in cells {
@@ -699,7 +699,7 @@ impl Game<'_> {
             self.with_level(|_b, level, ticks| {
                 _b.set_block(level, ticks, pos, state, 3);
             });
-            self.world.modified.insert((pos.x >> 4, pos.z >> 4));
+            self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
             if let Some(Tag::Compound(map)) = cell.after.entity.clone() {
                 self.with_level(|_b, level, _ticks| {
                     level.load_block_entity(pos, map);
@@ -1009,6 +1009,7 @@ impl Game<'_> {
         if chunks.is_empty() {
             return Ok(());
         }
+        self.install_poi_claim_snapshot();
         self.save
             .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
         self.save.flush()
@@ -1368,6 +1369,7 @@ mod tests {
             let entity = horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                 None,
                 Some(horizon_client::items::ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 3,
                     damage: 0,
@@ -1443,6 +1445,7 @@ mod tests {
             let entity = horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                 None,
                 Some(horizon_client::items::ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 3,
                     damage: 0,
@@ -1730,6 +1733,7 @@ mod tests {
                 horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                     None,
                     Some(horizon_client::items::ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: "minecraft:stone".into(),
                         count: 3,
                         damage: 0,

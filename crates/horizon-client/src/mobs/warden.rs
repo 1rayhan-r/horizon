@@ -351,6 +351,8 @@ pub fn register(m: &mut Mob) {
     };
     m.extra.warden = Some(Box::new(st));
     m.ai.nav.can_float = true;
+    // Warden.createNavigation: its PathFinder's `distance` is `distanceToXZ`.
+    m.ai.nav.horizontal_step_cost = true;
     m.set_malus(PathType::UnpassableRail, 0.0);
     m.set_malus(PathType::Damaging, 8.0);
     m.set_malus(PathType::PowderSnow, 8.0);
@@ -471,10 +473,11 @@ pub(super) fn increase_anger(
         return;
     }
     warden_brain::set_dig_cooldown(m);
+    // `getTarget() instanceof Player` in vanilla: the validated target.
+    let maybe_switch = valid_brain_target(m, w) != Some(Who::Player);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
-    let maybe_switch = st.target() != Some(Who::Player);
     let new = st.anger.increase(who, amount);
     if who == Who::Player
         && maybe_switch
@@ -485,7 +488,7 @@ pub(super) fn increase_anger(
         warden_brain::mem(m).attack_target.set_opt(target);
     }
     if play_sound && pose(m) != Pose::Roaring {
-        let level = anger_level(m);
+        let level = anger_level_in(m, w);
         let pitch = voice_pitch(m);
         sound(m, level.listening_sound(), 10.0, pitch, events);
     }
@@ -493,7 +496,7 @@ pub(super) fn increase_anger(
 /// `Warden.getEntityAngryAt`.
 pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
     let st = m.extra.warden.as_ref()?;
-    if anger_level(m).is_angry() {
+    if anger_level_in(m, w).is_angry() {
         st.anger.active_entity(|e| can_target(w, m.id, e))
     } else {
         None
@@ -503,6 +506,17 @@ pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
 pub fn anger_level(m: &Mob) -> AngerLevel {
     m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
         AngerLevel::by_anger(s.anger.active_anger(s.target()))
+    })
+}
+
+/// `Warden.getAngerLevel` where the world can answer validity:
+/// `getActiveAnger(getTarget())` takes the validated target, so a stored
+/// target `canTargetEntity` refuses falls back to the highest anger
+/// (`active_anger(None)`) instead of its own. [`anger_level`] stays for
+/// readers with no world view (the control-socket description).
+pub fn anger_level_in(m: &Mob, w: &MobWorld) -> AngerLevel {
+    m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
+        AngerLevel::by_anger(s.anger.active_anger(valid_brain_target(m, w)))
     })
 }
 
@@ -517,9 +531,12 @@ pub fn hurt(m: &mut Mob, source: &Damage, attack: &Attack) {
     if m.no_ai || digging_or_emerging(m) {
         return;
     }
-    // `DamageSource.isDirect`: the direct entity is the causing one, whatever the type.
+    // `DamageSource.isDirect`: the direct entity is the causing one, whatever the type. A hit
+    // through a projectile (an arrow, a firework rocket, a thrown potion, a llama's spit) is
+    // not, and neither is a blast of something else than its causing entity (a primed TNT, an
+    // end crystal).
     let hit = mob_source(source, attack);
-    let direct = hit.direct == hit.causing;
+    let direct = hit.direct == hit.causing && !m.indirect_blast;
     if let Some(st) = m.extra.warden.as_mut() {
         st.hurt_by.push((source.attacker, direct));
     }
@@ -592,6 +609,19 @@ pub(super) fn do_hurt_target(
 /// The brain's attack target (`Warden.getTarget` before `asValidTarget`).
 pub fn brain_target(m: &Mob) -> Option<Who> {
     warden_brain::mem_ref(m).and_then(|mem| mem.attack_target.value())
+}
+
+/// `Warden.getTarget`: `Mob.getTargetFromBrain` runs the stored
+/// `ATTACK_TARGET` memory through `asValidTarget`, which for a warden is
+/// [`can_target`] (`Warden.canTargetEntity`: creative/spectator players,
+/// wardens, allies, invulnerable and dead entities are refused; an armor
+/// stand never arrives as a `Who`). A refused target reads as `None` and
+/// the memory slot is left untouched, as in vanilla: only
+/// `StopAttackingIfTargetInvalid` erases it. Behaviors that read the
+/// memory raw in vanilla (the sonic boom's start, melee, the walk/look
+/// setters) keep using [`brain_target`].
+pub fn valid_brain_target(m: &Mob, w: &MobWorld) -> Option<Who> {
+    brain_target(m).filter(|who| can_target(w, m.id, *who))
 }
 
 // ---- vibrations ----
@@ -760,7 +790,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
             events,
         );
     }
-    if !anger_level(m).is_angry() {
+    if !anger_level_in(m, w).is_angry() {
         let active = m
             .extra
             .warden
@@ -828,14 +858,19 @@ pub fn server_ai_step(
         events.push(MobEvent::Darkness {
             at: at(m),
             radius: DARKNESS_RADIUS,
+            source: Some(m.id),
         });
     }
-    if m.age.is_multiple_of(20)
-        && let Some(st) = m.extra.warden.as_mut()
-    {
-        st.anger
-            .tick(|who| can_target(w, m.id, who), |uuid| w.who_by_uuid(uuid));
-        st.client_anger = st.anger.active_anger(st.target());
+    if m.age.is_multiple_of(20) {
+        // `syncClientAngerLevel` reads `getActiveAnger`, which asks the
+        // validated `getTarget`; computing it cannot borrow the state the
+        // anger tick mutates, and `can_target` does not read anger.
+        let target = valid_brain_target(m, w);
+        if let Some(st) = m.extra.warden.as_mut() {
+            st.anger
+                .tick(|who| can_target(w, m.id, who), |uuid| w.who_by_uuid(uuid));
+            st.client_anger = st.anger.active_anger(target);
+        }
     }
     let target_change = m.extra.warden.as_ref().and_then(|st| {
         st.brain
@@ -867,7 +902,9 @@ pub(super) fn tick_sonic_boom(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEve
         return;
     }
     mm.sonic_boom_sound_cooldown.set_ttl((), 60 - 34);
-    if !can_target(w, m.id, target) {
+    // `SonicBoom.tick` filters the stored target through `canTargetEntity`
+    // for the beam (the look above reads the memory raw, as vanilla does).
+    if valid_brain_target(m, w) != Some(target) {
         return;
     }
     let Some(t) = w.target_info(target) else {
@@ -1034,11 +1071,11 @@ pub fn heart_beat_delay(client_anger: i32) -> i32 {
     40 - (anger.clamp(0.0, 1.0) * 30.0).floor() as i32
 }
 /// `Warden.getAmbientSound`: none while roaring, digging or emerging.
-pub fn ambient_sound(m: &Mob) -> Option<&'static str> {
+pub fn ambient_sound(m: &Mob, w: &MobWorld) -> Option<&'static str> {
     if pose(m) == Pose::Roaring || digging_or_emerging(m) {
         None
     } else {
-        Some(anger_level(m).ambient_sound())
+        Some(anger_level_in(m, w).ambient_sound())
     }
 }
 /// `getTendrilAnimation` / `getHeartAnimation` at the partial tick.
@@ -1096,17 +1133,16 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
     p.xrot("left_tendril", tendril);
     p.xrot("right_tendril", -tendril);
     for (slot, name) in [
-        (ATTACK, "WARDEN_ATTACK"),
-        (SONIC_BOOM, "WARDEN_SONIC_BOOM"),
-        (DIGGING, "WARDEN_DIG"),
-        (EMERGE, "WARDEN_EMERGE"),
-        (ROAR, "WARDEN_ROAR"),
-        (SNIFF, "WARDEN_SNIFF"),
+        (ATTACK, "WardenAnimation.WARDEN_ATTACK"),
+        (SONIC_BOOM, "WardenAnimation.WARDEN_SONIC_BOOM"),
+        (DIGGING, "WardenAnimation.WARDEN_DIG"),
+        (EMERGE, "WardenAnimation.WARDEN_EMERGE"),
+        (ROAR, "WardenAnimation.WARDEN_ROAR"),
+        (SNIFF, "WardenAnimation.WARDEN_SNIFF"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            m.anim.states[slot].millis(s.age),
-            animations.get(&format!("WardenAnimation.{name}")),
-        ) {
+        if let Some(ms) = m.anim.states[slot].millis(s.age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }
@@ -1208,6 +1244,79 @@ mod tests {
         hurt(&mut m, &source, &attack);
         let st = m.extra.warden.as_ref().expect("a warden's state");
         assert_eq!(st.hurt_by, [(Some(Who::Player), true)]);
+    }
+
+    /// `Warden.hurtServer` targets its attacker at once from any range only
+    /// for `DamageSource.isDirect`: a firework, a thrown potion, a llama's
+    /// spit and a blast of a TNT someone lit come through another entity, so
+    /// a far attacker is roared at first (#20736).
+    #[test]
+    fn only_a_direct_hit_is_recorded_as_direct() {
+        use crate::mobs::DamageKind;
+        let at = [0.0, 0.0, 10.0];
+        let blast = Damage {
+            kind: DamageKind::Explosion,
+            attacker: Some(Who::Player),
+            from: Some(at),
+            attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
+        };
+        let spit = Damage {
+            kind: DamageKind::Spit,
+            ..Damage::mob(2, at)
+        };
+        let cases = [
+            ("melee", Damage::player(at), false, true),
+            (
+                "arrow",
+                Damage {
+                    kind: DamageKind::Arrow,
+                    ..Damage::player(at)
+                },
+                false,
+                false,
+            ),
+            (
+                "firework",
+                Damage::fireworks(Some(Who::Player), at),
+                false,
+                false,
+            ),
+            (
+                "splash potion",
+                Damage::indirect_magic(Some(Who::Player), at),
+                false,
+                false,
+            ),
+            ("spit", spit, false, false),
+            (
+                "creeper's own blast",
+                Damage {
+                    attacker: Some(Who::Mob(2)),
+                    ..blast
+                },
+                false,
+                true,
+            ),
+            ("lit TNT's blast", blast, true, false),
+        ];
+        for (what, source, indirect_blast, direct) in cases {
+            let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+            register(&mut m);
+            m.indirect_blast = indirect_blast;
+            // Every hit here that isn't direct and isn't a blast comes through a projectile.
+            // A creeper's own blast names the creeper as its direct entity too
+            // (`damageSources().explosion(this, this)`).
+            let attack = Attack {
+                projectile: (!direct && !indirect_blast).then_some(3),
+                direct: (direct && source.kind == DamageKind::Explosion).then_some(2),
+                ..Default::default()
+            };
+            hurt(&mut m, &source, &attack);
+            let st = m.extra.warden.as_ref().unwrap();
+            assert_eq!(st.hurt_by, [(source.attacker, direct)], "{what}");
+        }
     }
 
     #[test]

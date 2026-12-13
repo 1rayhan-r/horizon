@@ -12,7 +12,7 @@ use horizon_client::{
     entities::ArmorStand,
     items::ItemStack,
     mesher::Vertex,
-    mobs::{Mob, Part, Who, anim::Poses},
+    mobs::{Mob, Part, Species, Who, anim::Poses},
     trims::{TrimOverride, TrimRegistry, TrimTexture},
 };
 use horizon_core::{
@@ -20,8 +20,14 @@ use horizon_core::{
     position::BlockPos,
     random::RandomSource,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 pub(super) const TYPE_ID: &str = "minecraft:armor_stand";
+/// `ArmorStand.handleEntityEvent` 32: a first hit, which wobbles the stand and
+/// plays its hit sound on each client.
+pub(super) const ARMOR_STAND_HIT_EVENT: i8 = 32;
 /// Build the living-drops input at the loot-source boundary, before equipment pops.
 fn armor_stand_dying_drops<'a>(
     stand: &ArmorStand,
@@ -61,6 +67,7 @@ mod death_loot_tests {
                 player: None,
                 source: None,
                 recently_hit: false,
+                mint: None,
             };
             let mut called = false;
             let (dying, stacks) = armor_stand_dying_drops(&stand, mob_drops, dying, |table| {
@@ -141,19 +148,13 @@ fn armor_stand_cart_shove(
         stand_z: za / 4.0,
     })
 }
-/// `EquipmentLayerRenderer.getColorForLayer`: a dyeable layer (one with a
-/// colour when undyed) takes the stack's `minecraft:dyed_color`, else that
-/// colour; any other layer stays white, dyed or not. The result is in the
+/// `EquipmentLayerRenderer.getColorForLayer`
+/// ([`horizon_client::mobs::render::armor_tint`]): a dyeable layer takes the
+/// stack's `minecraft:dyed_color`, else its colour when undyed; any other layer
+/// stays white, dyed or not. 0: the layer is not drawn. The result is in the
 /// renderer's byte order (R and B swapped).
 fn layer_color(undyed: Option<u32>, stack: Option<&ItemStack>) -> u32 {
-    let dyed = stack
-        .and_then(|s| s.data())
-        .and_then(|d| d.dyed_color)
-        .map(|c| c as u32 & 0xFF_FFFF);
-    undyed.map_or(0xFFFF_FFFF, |undyed| {
-        let c = dyed.unwrap_or(undyed);
-        0xFF00_0000 | (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF
-    })
+    horizon_client::mobs::render::armor_tint(undyed, stack)
 }
 
 /// Armor stand models and the humanoid layers of every equipment asset.
@@ -165,7 +166,8 @@ pub(super) struct ArmorStandAssets {
     pub layers: HashMap<(&'static str, bool), Arc<Part>>,
     /// The player's armour models by slot (helmet, chestplate, leggings, boots).
     pub player: HashMap<&'static str, Part>,
-    /// asset id -> layer kind (humanoid / humanoid_leggings) -> each layer's (texture, undyed colour), in order.
+    /// asset id -> layer kind (humanoid / humanoid_leggings / wolf_body / horse_body...) -> each
+    /// layer's (texture, colour when undyed: `None` when it isn't dyeable), in order.
     pub equipment: HashMap<String, HashMap<String, Vec<(String, Option<u32>)>>>,
     /// asset id -> `trim_overrides`.
     pub trim_overrides: HashMap<String, Vec<TrimOverride>>,
@@ -220,7 +222,14 @@ impl ArmorStandAssets {
                 let Ok(v) = v else { continue };
                 let id = format!("{namespace}:{name}");
                 let mut kinds = HashMap::new();
-                for kind in ["humanoid", "humanoid_leggings", "humanoid_baby", "wings"] {
+                for kind in [
+                    "humanoid",
+                    "humanoid_leggings",
+                    "humanoid_baby",
+                    "wings",
+                    "wolf_body",
+                    "horse_body",
+                ] {
                     // Every layer of the kind: leather's overlay is layer 1.
                     let layers: Vec<(String, Option<u32>)> = v["layers"][kind]
                         .as_array()
@@ -234,9 +243,13 @@ impl ArmorStandAssets {
                                 "minecraft" => format!("entity/equipment/{kind}/{tex}"),
                                 other => format!("{other}:entity/equipment/{kind}/{tex}"),
                             };
-                            let undyed = layer["dyeable"]["color_when_undyed"]
-                                .as_i64()
-                                .map(|c| c as u32 & 0xFF_FFFF);
+                            // `Layer.dyeable`: `color_when_undyed` made opaque,
+                            // 0 (drawn only when dyed) when it has none.
+                            let undyed = layer.get("dyeable").filter(|d| !d.is_null()).map(|d| {
+                                d["color_when_undyed"]
+                                    .as_i64()
+                                    .map_or(0, |c| c as u32 | 0xFF00_0000)
+                            });
                             (sprite, undyed)
                         })
                         .collect();
@@ -283,14 +296,29 @@ impl ArmorStandAssets {
 /// asset, in vanilla's layer type for that slot (a baby's `humanoid_baby` for
 /// every slot, leggings' `humanoid_leggings`, else `humanoid`). A stack with no
 /// asset, or worn in another slot, has none: `carved_pumpkin` and a stick in
-/// the chest slot draw no layer (`shouldRender`).
+/// the chest slot draw no layer (`shouldRender`). `EquipmentLayerRenderer.renderLayers`
+/// adds the stack's trim on every layer type but `humanoid_baby`. The body slot's stack
+/// draws its asset's `wolf_body` layers on a wolf (`WolfArmorLayer`) and
+/// `horse_body` on a horse (`SimpleEquipmentLayer`), whatever slot the asset
+/// names.
 pub(super) fn worn_equipment_layers<'a>(
     m: &Mob,
     items: &horizon_client::items::Items,
     assets: &'a ArmorStandAssets,
 ) -> horizon_client::mobs::render::WornArmor<'a> {
-    use horizon_items::equipment::{ARMOR, LEGS, SLOT_NAMES};
-    ARMOR.map(|slot| {
+    use horizon_client::mobs::Species;
+    use horizon_items::equipment::{ARMOR, BODY, LEGS, SLOT_NAMES};
+    let body_kind = match m.species() {
+        Species::Wolf => Some("wolf_body"),
+        Species::Horse | Species::ZombieHorse | Species::SkeletonHorse => Some("horse_body"),
+        _ => None,
+    };
+    let body = body_kind.and_then(|kind| {
+        let stack = m.extra.slot_stack(BODY)?;
+        let asset = horizon_client::item_sync::equippable(stack, items)?.asset_id?;
+        assets.equipment.get(&asset)?.get(kind).map(Vec::as_slice)
+    });
+    let armor = ARMOR.map(|slot| {
         let stack = m.extra.slot_stack(slot)?;
         let asset = horizon_client::item_sync::equippable(stack, items)
             .filter(|e| e.slot == SLOT_NAMES[slot])
@@ -302,8 +330,29 @@ pub(super) fn worn_equipment_layers<'a>(
         } else {
             "humanoid"
         };
-        assets.equipment.get(&asset)?.get(kind).map(Vec::as_slice)
-    })
+        let layers = assets.equipment.get(&asset)?.get(kind)?;
+        let trim = (kind != "humanoid_baby")
+            .then(|| assets.trim_texture(&asset, kind, stack))
+            .flatten()
+            .map(|t| t.sprite());
+        Some(horizon_client::mobs::render::WornPiece { layers, trim })
+    });
+    horizon_client::mobs::render::WornArmor { armor, body }
+}
+/// One armor-stand pass's shared state: the obstacle grid a stand's move
+/// collides with (built at the first travelling stand), the scratch for its
+/// neighbours, whether anything stops movers at all (asked once, by the first
+/// stand that wants it, for the rest key), the stands environment damage
+/// killed this pass, broken once the pass ends, and the stands whose
+/// `deathTime` ran out this pass, discarded once the pass ends.
+struct StandTickPass {
+    obstacles: Option<horizon_client::entities::ObstacleGrid>,
+    nearby: Vec<Aabb>,
+    obstacle_free: Option<bool>,
+    dead: Vec<(u32, &'static str)>,
+    expired: Vec<u32>,
+    /// Stands whose travel moved them this pass, by id.
+    moved: Vec<u32>,
 }
 impl Game<'_> {
     /// OptiFine CIT: the winning armour or elytra rule (`kind`) of the worn `stack`. No lookup
@@ -440,11 +489,15 @@ impl Game<'_> {
                     continue;
                 };
                 let first = if i == 0 { overlay } else { 0 };
+                let color = layer_color(*undyed, stack);
+                if color == 0 {
+                    continue;
+                }
                 let shown_layer = horizon_client::mobs::render::shown_draw(
                     &shown,
                     worn_slot,
                     Drawn::Base,
-                    layer_color(*undyed, stack),
+                    color,
                     first,
                 );
                 let Some((color, first)) = shown_layer else {
@@ -488,7 +541,8 @@ impl Game<'_> {
             self.armor
                 .iter()
                 .chain(guests.flat_map(|g| g.armor.iter()))
-                .chain(self.mobs.iter().flat_map(|m| {
+                // A baby's `humanoid_baby` layers carry no trim.
+                .chain(self.mobs.iter().filter(|m| !m.is_baby()).flat_map(|m| {
                     horizon_items::equipment::ARMOR.map(|slot| &m.extra.equipment[slot])
                 }))
                 .zip(
@@ -658,7 +712,10 @@ impl Game<'_> {
         self.next_entity += 1;
         let (_, uuid) = horizon_client::mobs::living_random();
         self.persist.uuids.insert(stand.id, uuid);
-        self.audio.play(
+        // ArmorStandItem.useOn: `level.playSound(null, stand, ARMOR_STAND_PLACE,
+        // SoundSource.BLOCKS, 0.75, 0.8)`, not the stand's own NEUTRAL.
+        self.audio.play_on(
+            mod_api::SoundSource::Blocks.index(),
             "minecraft:entity.armor_stand.place",
             Some([foot.x, foot.y, foot.z]),
             0.75,
@@ -667,10 +724,10 @@ impl Game<'_> {
         // ArmorStandItem.useOn: the stand's ENTITY_PLACE, by the player.
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", [foot.x, foot.y, foot.z], ctx);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         self.armor_stands.push(stand);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // ItemStack.useOn counts the use.
         self.award_stat("used", &stack.item, 1);
@@ -755,7 +812,7 @@ impl Game<'_> {
             let name = stand.custom_name.as_ref().map(|name| name.plain());
             if alive {
                 // `Player.interactOn` gives a creative player the count back.
-                self.consume_held();
+                self.consume_held_for_transfer();
                 if let (Some(player), Some(player_name), Some(name)) =
                     (self.lan_acting_uuid, self.lan_acting_name.clone(), name)
                 {
@@ -820,6 +877,10 @@ impl Game<'_> {
         if held.is_none() && current.is_none() {
             return false;
         }
+        // Quarantine keeps a held stack on the stand, as it refuses a click on its slot.
+        if (current.as_ref()).is_some_and(|stack| self.quarantine_holds(stack)) {
+            return true;
+        }
         // A server's mods hear the swap before it happens, and may stop it.
         // A stack of several on an occupied slot goes nowhere (below).
         let moves = held
@@ -851,21 +912,38 @@ impl Game<'_> {
                 return true;
             }
         }
+        // What the swap moves, for `armor_stand_manipulated`.
+        let heard = moves
+            && target.is_some()
+            && mod_api::__private::listened(mod_api::HookId::ArmorStandManipulated);
+        let moved = heard.then(|| {
+            let placed = held.as_ref().map(|h| ItemStack {
+                count: 1,
+                ..h.clone()
+            });
+            let taken = match &held {
+                // A copy goes on, the stack stays; nothing comes off an empty slot.
+                Some(_) if self.creative && current.is_none() => None,
+                _ => current.clone(),
+            };
+            (placed, taken)
+        });
         // ArmorStand.swapItem.
         match held {
             // A player with infinite materials puts a copy of one on an empty
             // slot and keeps the stack.
             Some(h) if self.creative && current.is_none() => {
-                self.armor_stands[i].equipment[slot] = Some(ItemStack { count: 1, ..h });
+                self.armor_stands[i].equipment[slot] = Some(ItemStack {
+                    count: 1,
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    ..h
+                });
             }
             Some(h) if h.count > 1 => {
                 if current.is_some() {
                     return true;
                 }
-                self.armor_stands[i].equipment[slot] = Some(ItemStack {
-                    count: 1,
-                    ..h.clone()
-                });
+                self.armor_stands[i].equipment[slot] = Some(Self::one_of(&h));
                 *self.held_mut() = Some(ItemStack {
                     count: h.count - 1,
                     ..h
@@ -880,6 +958,24 @@ impl Game<'_> {
         self.world
             .modified
             .insert(((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4));
+        if let Some((placed, taken)) = moved
+            && let Some(player) = self.lan_acting_uuid
+        {
+            let stand = self.armor_stands[i].id as i32;
+            let slot_name = ["mainhand", "offhand", "feet", "legs", "chest", "head"][slot];
+            let hand = match self.hand {
+                horizon_client::first_person::Hand::Main => "main_hand",
+                horizon_client::first_person::Hand::Off => "off_hand",
+            };
+            self.native_armor_stand_manipulated(
+                player,
+                stand,
+                slot_name,
+                hand,
+                placed.as_ref(),
+                taken.as_ref(),
+            );
+        }
         self.swing_arm();
         true
     }
@@ -890,6 +986,11 @@ impl Game<'_> {
         };
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
+        }
+        // Quarantine keeps a held stack on the stand, which a second punch would break.
+        let mut worn = self.armor_stands[i].equipment.iter().flatten();
+        if worn.any(|stack| self.quarantine_holds(stack)) {
+            return true;
         }
         // ArmorStand.skipAttackInteraction: `mayInteract` at its block refuses
         // the hit before any damage is worked out (so before its RNG draws).
@@ -909,7 +1010,12 @@ impl Game<'_> {
         let sweep = self.sweep_before_hit("minecraft:armor_stand", crit);
         let hurt = self.hit_armor_stand(i, |g, area, id| {
             let knockback = if admitted {
-                g.extra_knockback("minecraft:armor_stand", scale).0
+                g.extra_knockback(
+                    "minecraft:armor_stand",
+                    Some([at.x, at.y, at.z]),
+                    scale,
+                )
+                .0
             } else {
                 0.0
             };
@@ -989,8 +1095,9 @@ impl Game<'_> {
         self.lan_level_particles(&options, centre, spread, 0.05, 10, Some(state));
     }
     /// `ArmorStand.hurtServer` for a player's attack (also a sweep's): a
-    /// creative player breaks it, otherwise the first hit wobbles it and a
-    /// second within five ticks breaks it.
+    /// player who may not build is refused, a creative player breaks it,
+    /// otherwise the first hit wobbles it and a second within five ticks
+    /// breaks it.
     pub(super) fn punch_armor_stand(&mut self, i: usize) -> bool {
         // `Entity.isInvulnerableTo` before ArmorStand's own branches (arismoko/horizon#916):
         // the saved flag or window refuses the hit — past only for
@@ -1017,12 +1124,37 @@ impl Game<'_> {
         if self.armor_stands[i].invisible || self.armor_stands[i].marker {
             return false;
         }
+        // `player_attack` is in `#can_break_armor_stand`, so the next branch
+        // asks the attacker's `Abilities.mayBuild`: an adventure player's hit
+        // is refused before the creative break or the wobble.
+        if !self.may_build() {
+            return false;
+        }
         self.break_armor_stand_by_hit(
             i,
             self.creative,
             false,
             Some(super::commands::Target::Player),
         )
+    }
+    /// `ArmorStand.handleEntityEvent` 32 on a client: the hit sound, played
+    /// locally on the stand's source (`NEUTRAL`, 0.3, 1.0), and `lastHit` set
+    /// to the level's game time, which starts `ArmorStandRenderer`'s wobble.
+    pub(super) fn armor_stand_hit_event(&mut self, id: u32) {
+        let time = self.world.game_time;
+        let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        a.last_hit = time;
+        let at = [a.position.x, a.position.y, a.position.z];
+        // `Level.playLocalSound`: heard on this client.
+        self.audio.play_on(
+            horizon_client::sound_engine::NEUTRAL,
+            "minecraft:entity.armor_stand.hit",
+            Some(at),
+            0.3,
+            1.0,
+        );
     }
     /// The end of `ArmorStand.hurtServer` for a source in
     /// `#can_break_armor_stand` or `#always_kills_armor_stands`, which returns
@@ -1057,10 +1189,12 @@ impl Game<'_> {
             return true;
         }
         if time - self.armor_stands[i].last_hit > 5 && !always_kills {
-            // First hit: entity event 32, the wobble and the hit sound, then
+            // First hit: `broadcastEntityEvent(this, 32)`, whose clients play
+            // the hit sound and wobble the stand (`handleEntityEvent`); the
+            // server plays no sound itself. Then
             // gameEvent(ENTITY_DAMAGE, the causing entity).
-            self.audio
-                .play("minecraft:entity.armor_stand.hit", Some(at), 0.3, 1.0);
+            let id = self.armor_stands[i].id as i32;
+            self.lan_entity_event(id, ARMOR_STAND_HIT_EVENT, at);
             self.stand_game_event("minecraft:entity_damage", at, by);
             self.armor_stands[i].last_hit = time;
             return true;
@@ -1103,248 +1237,430 @@ impl Game<'_> {
     ) {
         self.entity_event_by(event, at, by);
     }
+    #[allow(dead_code)]
     pub(super) fn tick_armor_stands(&mut self) -> Result<()> {
-        let mut dead = Vec::new();
+        self.tick_armor_stands_if(|_| true).map(|_| ())
+    }
+    /// Ticks, in list order, the stands `take` accepts, sharing one obstacle
+    /// grid and rest-key answer across the pass (`StandTickPass`), and
+    /// returns the ids of the stands the pass moved. `tick_world` splits the
+    /// stands by [`Self::late_armor_stand_joins`]: a stand an earlier shulker
+    /// can reach ticks after the mobs, so the shulker's lid push lands before
+    /// it travels, as in vanilla's join-order tick; the rest tick before the
+    /// mobs, ahead of a later shulker's push.
+    pub(super) fn tick_armor_stands_if(
+        &mut self,
+        mut take: impl FnMut(&ArmorStand) -> bool,
+    ) -> Result<Vec<u32>> {
+        // `LivingEntity.getDefaultGravity` reads the gravity attribute: a
+        // stand whose saved gravity no map holds yet builds its map before
+        // any stand falls, so its first tick already reads it.
+        self.build_stand_gravity_maps();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
-        // EntityGetter.getEntityCollisions: the boxes that stop a stand's move
-        // (a living shulker, a boat, a happy ghast held still), gathered when
-        // the first stand travels. A server's stand rides nothing (`vehicle`
-        // is set on a server's client only), but mobs can ride it (`/ride`):
-        // `isPassengerOfSameVehicle` leaves those riders out.
-        let mut obstacles: Option<horizon_client::entities::ObstacleGrid> = None;
-        let mut nearby = Vec::new();
-        // Whether anything stops movers at all, asked once, by the first stand that wants it.
-        let mut obstacle_free: Option<bool> = None;
+        let mut pass = StandTickPass {
+            obstacles: None,
+            nearby: Vec::new(),
+            obstacle_free: None,
+            dead: Vec::new(),
+            expired: Vec::new(),
+            moved: Vec::new(),
+        };
         for i in 0..self.armor_stands.len() {
-            let at = self.armor_stands[i].position;
-            if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                // Written only if it changes: a `&mut` is a touch, and a stand out of range that
-                // rests does not need to be told again.
-                if self.armor_stands[i].previous != at
-                    || self.armor_stands[i].previous_yaw != self.armor_stands[i].yaw
-                {
-                    self.armor_stands[i].previous = at;
-                    self.armor_stands[i].previous_yaw = self.armor_stands[i].yaw;
-                }
+            if !take(&self.armor_stands[i]) {
                 continue;
             }
-            if self.armor_stands[i].first_tick {
-                self.armor_stands[i].first_tick = false;
-            }
-            // Entity.baseTick: the saved invulnerability window counts down
-            // (arismoko/horizon#916).
-            self.tick_saved_invulnerable_time(self.armor_stands[i].id);
-            self.armor_stand_location_effects(i, false);
-            // ArmorStand.travel: a marker or a NoGravity stand does not move.
-            let travels = !self.armor_stands[i].marker && !self.armor_stands[i].no_gravity;
-            if travels && obstacles.is_none() {
-                obstacles = Some(self.stand_entity_collisions());
-            }
-            // LivingEntity.baseTick: air below the max refills by 4 a tick
-            // (increaseAirSupply), in water too, as armor_stand is in the
-            // can_breathe_under_water tag. A stand's air is its loaded tag's.
-            let id = self.armor_stands[i].id;
-            if let Some(horizon_core::nbt::Tag::Compound(map)) = self.persist.raw.get_mut(&id)
-                && let Some(air) = map
-                    .get(&"Air".into())
-                    .and_then(horizon_client::nbt_path::int_value)
-                && air < 300
-            {
-                let air = (air + 4).min(300) as i16;
-                map.insert("Air".into(), horizon_core::nbt::Tag::Short(air));
-            }
-            // A stand whose last tick changed nothing, and whose surroundings are as they were,
-            // changes nothing again: see `StandRestKey`.
-            let rest_key = {
-                let free = *obstacle_free.get_or_insert_with(|| !self.stand_obstacles_exist());
-                self.stand_rest_key(i, free)
-            };
-            if rest_key.is_some() && rest_key == self.armor_stands[i].rest {
-                {
-                    let a = &self.armor_stands[i];
-                    if a.previous != a.position || a.previous_yaw != a.yaw || !a.speed_instance {
-                        let a = &mut self.armor_stands[i];
-                        a.previous = a.position;
-                        a.previous_yaw = a.yaw;
-                        a.speed_instance = true;
-                    }
-                }
-                let a = &self.armor_stands[i];
-                let (id, at) = (a.id, a.position);
-                self.entity_section_step(id, [at.x, at.y, at.z], [at.x, at.y, at.z]);
-                continue;
-            }
-            let dead_before = dead.len();
-            let mut loud = false;
-            let a = &mut self.armor_stands[i];
-            a.previous = a.position;
-            a.previous_yaw = a.yaw;
-            // aiStep's freezing step (removeFrost) makes the speed instance.
-            a.speed_instance = true;
-            // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
-            let a = &mut self.armor_stands[i];
-            super::inventory_tick::equipment_inventory_tick(
-                &self.world,
-                self.res.facts(),
-                self.dim.id(),
-                &mut a.equipment,
-            );
-            let (water_height, lava_height) =
-                a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
-            let in_water = water_height > 0.0;
-            let medium =
-                horizon_client::entities::StandMedium::from_heights(water_height, lava_height);
-            // Entity.collide asks for the entities meeting the box stretched
-            // by this tick's movement (the fluid push is already in it).
-            nearby.clear();
-            if let Some(grid) = obstacles.as_mut().filter(|_| travels) {
-                let area = a.bounds().expand_towards(a.velocity);
-                let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-                grid.near_except(area, Some(a.id), &mut nearby);
-            }
-            let (world, registry, facts, collision) = (
-                &self.world,
-                self.pack.assets.registry,
-                self.res.facts(),
-                self.collision,
-            );
-            let mut scene = horizon_client::collisions::SceneCollisions {
-                world,
-                binding: collision,
-                subject: None,
-            };
-            let mut tops: Vec<BlockPos> = Vec::new();
-            if let Some(step) = a.tick_move(
-                &mut scene,
-                facts,
-                &self.res.motion().climbing,
-                in_water,
-                Some(self.border.geometry()),
-                &nearby,
-                &self.loop_context,
-            ) {
-                // LivingEntity.aiStep: `travel` first, then the blocks' push.
-                a.tick_settle(medium, step);
-                a.push_by_bubble_column_over(world, registry, facts, collision, |pos| {
-                    tops.push(pos)
-                });
-            }
-            let section_step = (a.id, a.previous, a.position);
-            loud |= !tops.is_empty();
-            for pos in tops {
-                self.bubble_column_particles(pos);
-            }
-            let a = &mut self.armor_stands[i];
-            if in_water {
-                a.enchantment_fall_distance = 0.0;
-            } else {
-                // Entity.checkFallDamage narrows each movement before adding to the double.
-                a.enchantment_fall_distance +=
-                    f64::from((a.previous.y - a.position.y).max(0.0) as f32);
-            }
-            let landed = a.on_ground && a.enchantment_fall_distance > 0.0;
-            if a.on_ground {
-                a.enchantment_fall_distance = 0.0;
-            }
-            // LivingEntity.checkFallDamage: onChangedBlock before the block's
-            // fallOn, then aiStep's applyEffectsFromBlocks (stepOn, then the
-            // blocks it is inside).
-            loud |= landed;
-            if landed {
-                self.armor_stand_location_effects(i, true);
-            }
-            self.armor_stand_turtle_eggs(i, landed)?;
-            if landed {
-                let stand = &self.armor_stands[i];
-                let (position, bounds) = (stand.position, stand.bounds());
-                self.post_landing_event(position, bounds, true);
-            }
-            self.armor_stands[i].apply_honey_slide(&self.world, self.res.facts());
-            let a = &self.armor_stands[i];
-            if !a.marker && !a.no_gravity {
-                self.entity_powder_snow_particles(
-                    a.previous,
-                    a.position,
-                    a.bounds(),
-                    a.velocity,
-                    true,
-                );
-            }
-            // LivingEntity.aiStep calls pushEntities after travel. The stand's
-            // own doPush is empty; only this shove runs.
-            self.push_rideable_minecarts(i);
-            let id = self.armor_stands[i].id;
-            let saved = ["minecraft:on_fire", "minecraft:in_fire"]
-                .map(|damage| self.saved_refuses_damage(id, damage, false));
-            let tags = world_items!(self);
-            let registry = self.pack.assets.registry;
-            let block_registries = &self.pack.block_registries;
-            let hooks = &self.damage_hooks;
-            if let Some(damage_type) = self.armor_stands[i].environment_tick_with_hook(
-                &mut self.world,
-                self.res.facts(),
-                registry,
-                |world, damage| {
-                    let vanilla = if damage == "minecraft:on_fire" {
-                        saved[0]
-                    } else {
-                        saved[1]
-                    };
-                    let source = horizon_client::health::HurtSource {
-                        damage_type: damage,
-                        causing: 0,
-                        direct: 0,
-                        position: None,
-                    };
-                    horizon_client::health::DamageLevel::of(
-                        world,
-                        registry,
-                        Some(tags),
-                        Some(block_registries),
-                        hooks,
-                    )
-                    .invulnerability_check(
-                        horizon_client::health::Hurting::ArmorStand(id as i32, source),
-                        vanilla,
-                    )
-                },
-            ) {
-                dead.push((id, damage_type));
-            }
-            // Thawing and powder snow act on the stand whatever its key: a stand they touched
-            // is not at rest.
-            loud |= self.armor_stand_powder_snow_tick(i);
-            // This tick started from `rest_key` and, loud or not, may have left the stand at the
-            // same key: then every phase above is a fixed point there.
-            let after = if !loud && dead.len() == dead_before {
-                let free = obstacle_free.unwrap_or(false);
-                self.stand_rest_key(i, free)
-            } else {
-                None
-            };
-            self.armor_stands[i].rest = if rest_key.is_some() && rest_key == after {
-                after
-            } else {
-                None
-            };
-            let (id, from, to) = section_step;
-            self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+            self.tick_one_armor_stand(i, &mut pass, &ticking)?;
         }
         // By id: a damage listener run for an earlier death may have removed a stand.
-        for (id, damage_type) in dead {
+        for (id, damage_type) in pass.dead {
             if let Some(i) = self.armor_stands.iter().position(|a| a.id == id) {
                 self.break_armor_stand_by_anything(i, damage_type, 0);
             }
         }
+        // `LivingEntity.tickDeath` at 20: broadcast 60 (the poof) and
+        // discard, no drops.
+        for id in pass.expired {
+            if let Some(i) = self.armor_stands.iter().position(|a| a.id == id) {
+                let a = self.armor_stands.remove(i);
+                let (width, height) = stand_box(&a);
+                let at = [a.position.x, a.position.y, a.position.z];
+                self.lan_entity_event(id as i32, 60, at);
+                self.death_poof(at, f64::from(width), f64::from(height));
+                let block = [a.position.x.floor() as i32, a.position.z.floor() as i32];
+                self.world.mark_dirty((block[0] >> 4, block[1] >> 4));
+            }
+        }
+        Ok(pass.moved)
+    }
+    /// The joins of the stands `tick_world` ticks after the mobs: a stand an
+    /// earlier-joined shulker can reach with its shell or sweeping lid
+    /// (`shulker::lid_reach` meets its box), so that shulker's push lands
+    /// before it travels, as in vanilla's join-order tick. A stand none of
+    /// the earlier shulkers reaches — ones joined after it, or a distant one
+    /// that happened to join first — ticks before the mobs, ahead of a later
+    /// shulker's push.
+    ///
+    /// The box tested is the stand's swept box for this tick's travel, not
+    /// only its start-of-tick box: `travel` moves it by its velocity
+    /// (`tick_move_looking`; gravity settles after the move, in
+    /// `tick_settle`, so it moves nothing this tick), and the fluid current
+    /// added before travel (`push_by_fluid`) is at most 0.014 a tick on an
+    /// axis, which the inflate covers. A marker or `NoGravity` stand does
+    /// not travel, so its box alone is tested. A stand starting outside the
+    /// reach but travelling into it must still tick late: ticked early, it
+    /// would move into the lid's way before the shulker ticks and take the
+    /// push that tick, where vanilla ticks the earlier shulker first,
+    /// seeing the start box, and pushes nothing.
+    pub(super) fn late_armor_stand_joins(&self) -> HashSet<horizon_client::join_seq::JoinSeq> {
+        let reaches: Vec<(horizon_client::join_seq::JoinSeq, Aabb)> = self
+            .mobs
+            .iter()
+            .filter(|m| m.species() == Species::Shulker)
+            .map(|m| (m.join, horizon_client::mobs::shulker::lid_reach(m)))
+            .collect();
+        if reaches.is_empty() {
+            return HashSet::new();
+        }
+        self.armor_stands
+            .iter()
+            .filter(|a| {
+                let step = if a.marker || a.no_gravity {
+                    Vec3::ZERO
+                } else {
+                    a.velocity
+                };
+                let swept = a
+                    .bounds()
+                    .expand_towards(step)
+                    .inflate(Vec3::new(0.014, 0.014, 0.014));
+                reaches
+                    .iter()
+                    .any(|&(join, reach)| join < a.join && reach.intersects(swept))
+            })
+            .map(|a| a.join)
+            .collect()
+    }
+    /// One stand's tick (`tick_armor_stands_if`'s loop body), over the pass's
+    /// shared grid and scratch.
+    fn tick_one_armor_stand(
+        &mut self,
+        i: usize,
+        pass: &mut StandTickPass,
+        ticking: &impl Fn(i32, i32) -> bool,
+    ) -> Result<()> {
+        let at = self.armor_stands[i].position;
+        if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
+            // Written only if it changes: a `&mut` is a touch, and a stand out of range that
+            // rests does not need to be told again.
+            if self.armor_stands[i].previous != at
+                || self.armor_stands[i].previous_yaw != self.armor_stands[i].yaw
+            {
+                self.armor_stands[i].previous = at;
+                self.armor_stands[i].previous_yaw = self.armor_stands[i].yaw;
+            }
+            return Ok(());
+        }
+        if self.armor_stands[i].first_tick {
+            self.armor_stands[i].first_tick = false;
+        }
+        // Entity.baseTick: the saved invulnerability window counts down
+        // (arismoko/horizon#916).
+        self.tick_saved_invulnerable_time(self.armor_stands[i].id);
+        self.armor_stand_location_effects(i, false);
+        // The living counters, in vanilla's order (`LivingEntity.baseTick`
+        // over `Entity.baseTick`): air, then hurt time, then death.
+        // (PortalCooldown counts down in the portal pass, which owns it.)
+        // Each runs before the rest shortcut below, and `stand_rest_key`
+        // refuses a stand any of them is still counting. The `&mut` is
+        // taken only when a counter will change: an unconditional one
+        // touches the stand every tick, and a resting stand whose network
+        // state was already sent would be marked dirty again and again.
+        {
+            let a = &self.armor_stands[i];
+            if (a.health > 0.0 && a.air_supply < 300)
+                || a.hurt_time > 0
+                || a.health <= 0.0
+            {
+                let a = &mut self.armor_stands[i];
+                // Air below the max refills by 4 a tick (`increaseAirSupply`), in
+                // water too: a stand is in `#can_breathe_under_water`, so it never
+                // takes the drowning branch, and it holds no Breath of the Nautilus
+                // effect, so the water branch's refill check passes either way.
+                // Vanilla refills only while alive (`isAlive`); hurt and death
+                // counting below run regardless.
+                if a.health > 0.0 && a.air_supply < 300 {
+                    a.air_supply = (a.air_supply + 4).min(300);
+                }
+                if a.hurt_time > 0 {
+                    a.hurt_time -= 1;
+                }
+                // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
+                // (loaded or merged so; damage breaks a stand at once instead)
+                // counts its deathTime up and is discarded at 20, dropping nothing.
+                // The removal waits for the pass end (`pass.expired`).
+                if a.health <= 0.0 {
+                    a.death_time += 1;
+                    if a.death_time >= 20 {
+                        pass.expired.push(a.id);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // ArmorStand.travel: a marker or a NoGravity stand does not move.
+        // The pass's grid holds the boxes that stop a stand's move (a
+        // living shulker, a boat, a happy ghast held still), gathered at
+        // the first stand that travels; a server's stand rides nothing
+        // (`vehicle` is set on a server's client only), but mobs can ride
+        // it (`/ride`): `isPassengerOfSameVehicle` leaves those riders out.
+        let travels = !self.armor_stands[i].marker && !self.armor_stands[i].no_gravity;
+        if travels && pass.obstacles.is_none() {
+            pass.obstacles = Some(self.stand_entity_collisions());
+        }
+        // A stand whose last tick changed nothing, and whose surroundings are as they were,
+        // changes nothing again: see `StandRestKey`.
+        let rest_key = {
+            let free = *pass
+                .obstacle_free
+                .get_or_insert_with(|| !self.stand_obstacles_exist());
+            self.stand_rest_key(i, free)
+        };
+        if rest_key.is_some() && rest_key == self.armor_stands[i].rest {
+            {
+                let a = &self.armor_stands[i];
+                if a.previous != a.position || a.previous_yaw != a.yaw || !a.speed_instance {
+                    let a = &mut self.armor_stands[i];
+                    a.previous = a.position;
+                    a.previous_yaw = a.yaw;
+                    a.speed_instance = true;
+                }
+            }
+            let a = &self.armor_stands[i];
+            let (id, at) = (a.id, a.position);
+            self.entity_section_step(id, [at.x, at.y, at.z], [at.x, at.y, at.z]);
+            return Ok(());
+        }
+        let dead_before = pass.dead.len();
+        let mut loud = false;
+        let a = &mut self.armor_stands[i];
+        a.previous = a.position;
+        a.previous_yaw = a.yaw;
+        // aiStep's freezing step (removeFrost) makes the speed instance.
+        a.speed_instance = true;
+        // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
+        let a = &mut self.armor_stands[i];
+        super::inventory_tick::equipment_inventory_tick(
+            &self.world,
+            self.res.facts(),
+            self.dim.id(),
+            &mut a.equipment,
+        );
+        let (water_height, lava_height) =
+            a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
+        let in_water = water_height > 0.0;
+        let medium =
+            horizon_client::entities::StandMedium::from_heights(water_height, lava_height);
+        // Entity.collide asks for the entities meeting the box stretched
+        // by this tick's movement (the fluid push is already in it).
+        pass.nearby.clear();
+        if let Some(grid) = pass.obstacles.as_mut().filter(|_| travels) {
+            let area = a.bounds().expand_towards(a.velocity);
+            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            grid.near_except(area, Some(a.id), &mut pass.nearby);
+        }
+        let (world, registry, facts, collision, climbing) = (
+            &self.world,
+            self.pack.assets.registry,
+            self.res.facts(),
+            self.collision,
+            world_climbing!(self),
+        );
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world,
+            binding: collision,
+            subject: None,
+        };
+        let mut tops: Vec<BlockPos> = Vec::new();
+        // Entity.checkFallDamage: a stand not yet in water looks again after its move
+        // (`updateInWaterStateAndDoWaterCurrentPushing`, water alone), so the move that
+        // takes it into water resets its fall and adds that water's current, as a mob's.
+        let fluids = &self.res.motion().fluids;
+        let mut entered = false;
+        let mut look = |a: &mut horizon_client::entities::ArmorStand| {
+            if !in_water && horizon_client::entity_rules::EntityRules::is_pushed_by_fluid(a) {
+                let water = horizon_client::entities::update_entity_water(
+                    a.bounds(),
+                    a.position,
+                    a.fluid_eye_y(),
+                    &mut a.velocity,
+                    world,
+                    fluids,
+                    &self.loop_context,
+                );
+                entered = water > 0.0;
+            }
+        };
+        // `LivingEntity.aiStep` -> `updateFallFlying`, before travel: a
+        // fall-flying stand that cannot glide (on the ground, a passenger,
+        // or wearing no glider in the slot it equips to) stops this tick.
+        if a.fall_flying {
+            let items = self.res.items();
+            let glides = !a.on_ground
+                && a.vehicle.is_none()
+                && (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| {
+                    a.equipment[s].as_ref().is_some_and(|stack| {
+                        horizon_client::item_sync::can_glide_using(
+                            stack,
+                            horizon_items::equipment::SLOT_NAMES[s],
+                            items,
+                        )
+                    })
+                });
+            if !glides {
+                a.fall_flying = false;
+            }
+        }
+        if let Some(step) = a.tick_move_looking(
+            &mut scene,
+            facts,
+            climbing,
+            in_water,
+            Some(self.border.geometry()),
+            &pass.nearby,
+            &self.loop_context,
+            &mut look,
+        ) {
+            // LivingEntity.aiStep: `travel` first, then the blocks' push.
+            a.tick_settle(medium, step);
+            a.push_by_bubble_column_over(world, registry, facts, collision, |pos| {
+                tops.push(pos)
+            });
+        }
+        let section_step = (a.id, a.previous, a.position);
+        loud |= !tops.is_empty();
+        for pos in tops {
+            self.bubble_column_particles(pos);
+        }
+        let a = &mut self.armor_stands[i];
+        let in_water = in_water || entered;
+        if in_water {
+            a.enchantment_fall_distance = 0.0;
+        } else {
+            // Entity.checkFallDamage narrows each movement before adding to the double.
+            a.enchantment_fall_distance +=
+                f64::from((a.previous.y - a.position.y).max(0.0) as f32);
+        }
+        let landed = a.on_ground && a.enchantment_fall_distance > 0.0;
+        if a.on_ground {
+            a.enchantment_fall_distance = 0.0;
+        }
+        // LivingEntity.checkFallDamage: onChangedBlock before the block's
+        // fallOn, then aiStep's applyEffectsFromBlocks (stepOn, then the
+        // blocks it is inside).
+        loud |= landed;
+        if landed {
+            self.armor_stand_location_effects(i, true);
+        }
+        self.armor_stand_turtle_eggs(i, landed)?;
+        if landed {
+            let stand = &self.armor_stands[i];
+            let (position, bounds) = (stand.position, stand.bounds());
+            self.post_landing_event(position, bounds, true);
+        }
+        self.armor_stands[i].apply_honey_slide(&self.world, self.res.facts());
+        self.armor_stands[i].stick_in_blocks(&self.world, self.res.facts());
+        let a = &self.armor_stands[i];
+        if !a.marker && !a.no_gravity {
+            self.entity_powder_snow_particles(
+                a.previous,
+                a.position,
+                a.bounds(),
+                a.velocity,
+                true,
+            );
+        }
+        // LivingEntity.aiStep calls pushEntities after travel. The stand's
+        // own doPush is empty; only this shove runs.
+        self.push_rideable_minecarts(i);
+        let id = self.armor_stands[i].id;
+        let saved = ["minecraft:on_fire", "minecraft:in_fire"]
+            .map(|damage| self.saved_refuses_damage(id, damage, false));
+        let tags = world_items!(self);
+        let registry = self.pack.assets.registry;
+        let block_registries = &self.pack.block_registries;
+        let hooks = &self.damage_hooks;
+        if let Some(damage_type) = self.armor_stands[i].environment_tick_with_hook(
+            &mut self.world,
+            self.res.facts(),
+            registry,
+            |world, damage| {
+                let vanilla = if damage == "minecraft:on_fire" {
+                    saved[0]
+                } else {
+                    saved[1]
+                };
+                let source = horizon_client::health::HurtSource {
+                    damage_type: damage,
+                    causing: 0,
+                    direct: 0,
+                    position: None,
+                };
+                horizon_client::health::DamageLevel::of(
+                    world,
+                    registry,
+                    Some(tags),
+                    Some(block_registries),
+                    hooks,
+                )
+                .invulnerability_check(
+                    horizon_client::health::Hurting::ArmorStand(id as i32, source),
+                    vanilla,
+                )
+            },
+        ) {
+            pass.dead.push((id, damage_type));
+        }
+        // Thawing and powder snow act on the stand whatever its key: a stand they touched
+        // is not at rest.
+        loud |= self.armor_stand_powder_snow_tick(i);
+        // `LivingEntity.tick`, after `aiStep`: the glide count follows the flag.
+        {
+            let a = &mut self.armor_stands[i];
+            a.fall_fly_ticks = if a.fall_flying {
+                a.fall_fly_ticks + 1
+            } else {
+                0
+            };
+        }
+        // This tick started from `rest_key` and, loud or not, may have left the stand at the
+        // same key: then every phase above is a fixed point there.
+        let after = if !loud && pass.dead.len() == dead_before {
+            let free = pass.obstacle_free.unwrap_or(false);
+            self.stand_rest_key(i, free)
+        } else {
+            None
+        };
+        self.armor_stands[i].rest = if rest_key.is_some() && rest_key == after {
+            after
+        } else {
+            None
+        };
+        if self.armor_stands[i].previous != self.armor_stands[i].position {
+            pass.moved.push(self.armor_stands[i].id);
+        }
+        let (id, from, to) = section_step;
+        self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
         Ok(())
     }
     /// A lid's `Entity.move` for armor stand `i`, one with physics (vanilla's
     /// `!noPhysics`: not a marker, not `NoGravity`), from the game's one lid
-    /// push: the stand's own `shove` by `delta`. Stands tick
-    /// before mobs here, while vanilla ticks a stand that joined after the
-    /// pushing `shulker` (one placed on it) after the shulker: `shove` makes
-    /// up for the order. A shulker box's lid moves it after every entity's tick.
+    /// push: the stand's own `shove` by `delta`. Against a shulker the stand
+    /// ticks in join order (`late_armor_stand_joins` in `tick_world`): one an
+    /// earlier shulker can reach has not travelled yet when the push lands,
+    /// and one joined before its shulker (or out of its reach) has, as
+    /// vanilla's `Entity.move` runs either way. A shulker box's lid moves it
+    /// after every entity's tick.
     /// `grid` holds the stands' obstacles, built once per lid at its first stand.
     pub(super) fn lid_shoves_armor_stand(
         &mut self,
@@ -1353,7 +1669,6 @@ impl Game<'_> {
         delta: Vec3,
         grid: &mut Option<horizon_client::entities::ObstacleGrid>,
     ) {
-        let joined = shulker.and_then(|id| self.mobs.iter().find(|m| m.id == id).map(|m| m.join));
         let grid = grid.get_or_insert_with(|| self.stand_entity_collisions());
         let mut nearby = Vec::new();
         let a = &mut self.armor_stands[i];
@@ -1366,13 +1681,11 @@ impl Game<'_> {
             binding: self.collision,
             subject: None,
         };
-        let travels_after = joined.is_some_and(|joined| a.join > joined);
         a.shove(
             scene,
             delta,
             Some(self.border.geometry()),
             &nearby,
-            travels_after,
             if shulker.is_some() {
                 horizon_world::entity_move::MoverType::Shulker
             } else {
@@ -1599,6 +1912,7 @@ impl Game<'_> {
             player: None,
             source,
             recently_hit: false,
+            mint: None,
         };
         let (dying, stacks) = armor_stand_dying_drops(
             stand,
@@ -1621,8 +1935,10 @@ impl Game<'_> {
                     this: horizon_world::loot::LootEntity {
                         on_fire: stand.fire_ticks > 0,
                         baby: false,
+                        position: Some([stand.position.x, stand.position.y, stand.position.z]),
                         ..horizon_world::loot::LootEntity::new("minecraft:armor_stand")
                     },
+                    origin: Some([stand.position.x, stand.position.y, stand.position.z]),
                     ..Default::default()
                 };
                 match loot.random_sequence(table) {
@@ -1671,6 +1987,10 @@ impl Game<'_> {
         };
         let a = self.armor_stands.remove(i);
         let at = [a.position.x, a.position.y, a.position.z];
+        // `brokenByAnything` plays the break sound before its drops, as the
+        // player-break path above does.
+        self.audio
+            .play("minecraft:entity.armor_stand.break", Some(at), 1.0, 1.0);
         self.armor_stand_death_drops(&a, damage_type, causing);
         let source = self
             .level_entity(causing as i32)
@@ -1679,10 +1999,8 @@ impl Game<'_> {
         for stack in drops {
             self.pop_resource(pos, stack);
         }
-        self.audio
-            .play("minecraft:entity.armor_stand.break", Some(at), 1.0, 1.0);
         self.entity_killed_event_by(at, source);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `ArmorStand.hurtServer` for a command's damage of `damage_type` from the
     /// causing entity `causing`, up to its sources that act and still return
@@ -1852,6 +2170,12 @@ impl Game<'_> {
             this: Some("minecraft:armor_stand"),
             attacker: attacker.as_deref(),
             direct_attacker: attacker.as_deref(),
+            // `Enchantment.damageContext`: ORIGIN is the stand's position.
+            origin: Some([
+                self.armor_stands[i].position.x,
+                self.armor_stands[i].position.y,
+                self.armor_stands[i].position.z,
+            ]),
             ..Default::default()
         };
         let ench = &self.res.stations().enchantments;
@@ -2124,6 +2448,9 @@ impl Game<'_> {
                     continue;
                 };
                 let color = layer_color(*undyed, Some(stack));
+                if color == 0 {
+                    continue;
+                }
                 put(
                     &mut skin,
                     part,
@@ -2322,37 +2649,33 @@ fn swap_with_equipment_slot(
         to_inventory: current,
     }
 }
-/// `Equippable.swapWithEquipmentSlot`'s armour slot for `stack`: the stack's
-/// own `equippable` component (a saved one, or the server's patch), else its
-/// item's, and only while it is swappable.
+/// `Equippable.swapWithEquipmentSlot`'s armour slot for `stack`: the slot of
+/// the stack's own `equippable` component (a saved one, or the server's patch),
+/// else its item's, whatever else the component holds, and only while it is
+/// swappable and `canBeEquippedBy` the player. `tags` are the entity type tags
+/// a `#tag` in `allowed_entities` names, `builtin` the registries a server's
+/// patch names entity types by.
 pub(super) fn hand_equip_slot(
     stack: &ItemStack,
     items: &crate::items::Items,
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    builtin: Option<&horizon_protocol::registry::Builtin>,
 ) -> Option<(usize, &'static str)> {
     let equippable = horizon_client::item_sync::equippable(stack, items)?;
-    let actual = stack
-        .data()
-        .and_then(|data| data.other("minecraft:equippable"));
-    // Only adopt the default-allowed shape here. Restricted or otherwise
-    // shaped overrides keep their existing admission until supported.
-    let supported = actual.is_none_or(|tag| {
-        matches!(tag, horizon_core::nbt::Tag::Compound(map)
-            if map.keys().all(|key| matches!(key.to_string_lossy().as_str(), "slot" | "swappable")))
-            && matches!(tag.get("slot"), Some(horizon_core::nbt::Tag::String(_)))
-            && tag
-                .get("swappable")
-                .is_none_or(|flag| horizon_client::item_data::component_bool(flag).is_some())
-    });
-    let (slot, swappable) = if supported {
-        (equippable.slot.as_str(), equippable.swappable)
-    } else {
-        let info = items.get(&stack.item)?;
-        (info.equip_slot.as_deref()?, info.swappable)
-    };
-    if !swappable {
+    // Item.use swaps only a swappable component; Player.canUseSlot holds for
+    // every armour slot, and canBeEquippedBy reads allowed_entities.
+    if !equippable.swappable
+        || !horizon_client::item_sync::equippable_allows(
+            stack,
+            items,
+            "minecraft:player",
+            tags,
+            builtin,
+        )
+    {
         return None;
     }
-    Some(match slot {
+    Some(match equippable.slot.as_str() {
         "head" => (0, "head"),
         "chest" => (1, "chest"),
         "legs" => (2, "legs"),
@@ -2376,9 +2699,15 @@ fn stand_slot(items: &crate::items::Items, stack: &ItemStack) -> usize {
 
 #[cfg(test)]
 mod stack_equip_tests {
-    use super::{hand_equip_slot, stand_slot};
+    use super::stand_slot;
     use horizon_client::items::{ItemInfo, ItemStack, Items};
     use horizon_core::nbt::Tag;
+    use std::collections::{HashMap, HashSet};
+
+    /// `hand_equip_slot` with no entity type tags and no server.
+    fn hand_equip_slot(stack: &ItemStack, items: &Items) -> Option<(usize, &'static str)> {
+        super::hand_equip_slot(stack, items, &HashMap::new(), None)
+    }
 
     fn with_equippable(fields: Vec<(&str, Tag)>) -> ItemStack {
         let mut stack = ItemStack::new("minecraft:stick", 1);
@@ -2412,7 +2741,7 @@ mod stack_equip_tests {
 
         // The item's own component answers while the stack removes it.
         let mut items = Items::for_tests(Default::default());
-        items.items.insert(
+        std::sync::Arc::make_mut(&mut items.items).insert(
             "minecraft:iron_helmet".into(),
             ItemInfo {
                 equip_slot: Some("head".into()),
@@ -2425,6 +2754,65 @@ mod stack_equip_tests {
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
         assert_eq!(hand_equip_slot(&removed, &items), None);
+    }
+
+    /// `Equippable.swapWithEquipmentSlot` reads only the component's slot,
+    /// `swappable` and `allowed_entities`: a stick's own component with an
+    /// equip sound wears it, a helmet's moved to the chest goes there, and
+    /// `allowed_entities` leaving the player out (an id, a list, a `#tag`)
+    /// passes (#20737).
+    #[test]
+    fn a_right_click_wears_any_component_shape_the_player_is_allowed() {
+        let mut items = Items::for_tests(Default::default());
+        std::sync::Arc::make_mut(&mut items.items).insert(
+            "minecraft:diamond_helmet".into(),
+            ItemInfo {
+                equip_slot: Some("head".into()),
+                ..Default::default()
+            },
+        );
+        let hat = with_equippable(vec![
+            ("slot", Tag::String("head".into())),
+            (
+                "equip_sound",
+                Tag::String("minecraft:item.armor.equip_gold".into()),
+            ),
+        ]);
+        assert_eq!(hand_equip_slot(&hat, &items), Some((0, "head")));
+
+        let helmet = |fields: Vec<(&str, Tag)>| {
+            let mut stack = ItemStack::new("minecraft:diamond_helmet", 1);
+            stack
+                .data_mut()
+                .set_other("minecraft:equippable", Some(Tag::compound(fields)));
+            stack
+        };
+        let moved = helmet(vec![
+            ("slot", Tag::String("chest".into())),
+            ("asset_id", Tag::String("minecraft:diamond".into())),
+        ]);
+        assert_eq!(hand_equip_slot(&moved, &items), Some((1, "chest")));
+
+        let head = || ("slot", Tag::String("head".into()));
+        let only = |allowed: Tag| helmet(vec![head(), ("allowed_entities", allowed)]);
+        let zombie = || Tag::String("minecraft:zombie".into());
+        let player = || Tag::String("player".into());
+        assert_eq!(hand_equip_slot(&only(zombie()), &items), None);
+        assert_eq!(hand_equip_slot(&only(Tag::List(vec![])), &items), None);
+        assert_eq!(
+            hand_equip_slot(&only(Tag::List(vec![zombie(), player()])), &items),
+            Some((0, "head"))
+        );
+        let tags = HashMap::from([(
+            "minecraft:wearers".to_owned(),
+            HashSet::from(["minecraft:player".to_owned()]),
+        )]);
+        let wearers = only(Tag::String("#wearers".into()));
+        assert_eq!(hand_equip_slot(&wearers, &items), None);
+        assert_eq!(
+            super::hand_equip_slot(&wearers, &items, &tags, None),
+            Some((0, "head"))
+        );
     }
 
     /// `ArmorStand.interact` puts a stack in the slot its `equippable` names,
@@ -2467,7 +2855,9 @@ enum EquipUse {
 impl Game<'_> {
     /// `Equippable.swapWithEquipmentSlot`'s answer, without the swing.
     fn equip_from_hand_use(&mut self, stack: &ItemStack) -> EquipUse {
-        let Some((index, slot)) = hand_equip_slot(stack, self.items()) else {
+        let builtin = self.remote.as_ref().map(|r| &*r.builtin);
+        let tags = &world_stations!(self).enchantments.entity_tags;
+        let Some((index, slot)) = hand_equip_slot(stack, self.items(), tags, builtin) else {
             return EquipUse::Pass;
         };
         let current = self.armor[index].clone();
@@ -2683,6 +3073,87 @@ pub(super) fn skull_kind(item: &str) -> Option<&'static str> {
     })
 }
 
+impl Game<'_> {
+    /// The armor stands a mob's `getEntitiesOfClass(LivingEntity.class)` can pick
+    /// ([`horizon_client::mobs::MobWorld::armor_stands`]): `canBeSeenByAnyone` leaves out an
+    /// invisible stand and a marker, and `canBeSeenAsEnemy` an invulnerable one.
+    pub(in crate::game) fn armor_stand_targets(
+        &self,
+    ) -> Vec<(u32, horizon_client::mobs::TargetInfo)> {
+        self.armor_stands
+            .iter()
+            .filter(|a| !a.invisible && !a.marker && a.health > 0.0)
+            .map(|a| {
+                let bounds = a.bounds();
+                // `getEyeY`: the type's eye height (half size for a small stand), times its scale.
+                let eye = a.probe_dimensions().2 as f32 * a.scale;
+                let target = horizon_client::mobs::TargetInfo {
+                    position: a.position,
+                    eye_y: a.position.y + f64::from(eye),
+                    bounds,
+                    hitbox: bounds,
+                    alive: true,
+                    // `Entity.isInvulnerable`: the `Invulnerable` flag, or a hurt's window still
+                    // open (`isTemporarilyInvulnerable`, `invulnerableTime > 0`).
+                    can_be_seen_as_enemy: {
+                        let (flag, window) = self.saved_invulnerability(a.id);
+                        !flag && window <= 0
+                    },
+                    is_player: false,
+                    creative: false,
+                    passenger: a.vehicle.is_some(),
+                };
+                (a.id, target)
+            })
+            .collect()
+    }
+    /// The end of `LivingEntity.knockback` for armor stand `id`, with what the native hook
+    /// left of the push: its `knockback_resistance` (netherite it wears) scales the strength,
+    /// then the stand keeps half its motion and takes the push, upward too when on the ground.
+    pub(in crate::game) fn knock_armor_stand(
+        &mut self,
+        id: u32,
+        knock: horizon_client::health::Knock,
+    ) {
+        let catalog = self.motion.attributes.clone();
+        let Some(a) = self.armor_stands.iter().find(|a| a.id == id) else {
+            return;
+        };
+        let resistance = a
+            .live
+            .read(
+                &catalog,
+                "minecraft:armor_stand",
+                "minecraft:knockback_resistance",
+                horizon_world::attribute_map::ValueKind::Computed,
+                Vec::new,
+            )
+            .unwrap_or(0.0);
+        let power = knock.strength * (1.0 - resistance);
+        if power <= 0.0 {
+            return;
+        }
+        let (mut xd, mut zd) = (knock.x, knock.z);
+        while xd * xd + zd * zd < f64::from(1.0e-5_f32) {
+            let r = &mut self.world.random;
+            xd = (r.next_double() - r.next_double()) * 0.01;
+            zd = (r.next_double() - r.next_double()) * 0.01;
+        }
+        let len = (xd * xd + zd * zd).sqrt();
+        if let Some(s) = self.armor_stands.iter_mut().find(|s| s.id == id) {
+            s.velocity = Vec3::new(
+                s.velocity.x / 2.0 - xd / len * power,
+                if s.on_ground {
+                    (s.velocity.y / 2.0 + power).min(0.4)
+                } else {
+                    s.velocity.y
+                },
+                s.velocity.z / 2.0 - zd / len * power,
+            );
+        }
+    }
+}
+
 /// `ArmorStand.ignoreExplosion` (an invisible stand), and `hurtServer`
 /// refusing an invisible or marker stand: such a stand outlasts any blast.
 pub(super) fn spared_by_blast(a: &ArmorStand) -> bool {
@@ -2722,8 +3193,17 @@ fn usable_equipment_slot(stand: &ArmorStand, wanted: usize) -> usize {
 #[path = "armor_stands/burn_drop_tests.rs"]
 mod burn_drop_tests;
 #[cfg(test)]
+#[path = "armor_stands/hit_event_tests.rs"]
+mod hit_event_tests;
+#[cfg(test)]
 #[path = "armor_stands/swap_tests.rs"]
 mod swap_tests;
+#[cfg(test)]
+#[path = "armor_stands/death_time_tests.rs"]
+mod death_time_tests;
+#[cfg(test)]
+#[path = "armor_stands/living_counters_tests.rs"]
+mod living_counters_tests;
 #[cfg(test)]
 mod push_tests {
     use super::super::minecarts::{CartKind, Minecart};
@@ -2875,12 +3355,35 @@ mod worn_equipment_tests {
                         ),
                     ),
                     (
+                        "data/minecraft/trim_pattern/coast.json".into(),
+                        Resource::bytes(br#"{"asset_id":"minecraft:coast"}"#.to_vec()),
+                    ),
+                    (
+                        "data/minecraft/trim_material/gold.json".into(),
+                        Resource::bytes(
+                            br#"{"palette_id":"minecraft:trims/color_palettes/gold"}"#.to_vec(),
+                        ),
+                    ),
+                    (
                         "assets/minecraft/equipment/leather.json".into(),
                         json(
                             r#"{"humanoid_baby":[
                                 {"texture":"minecraft:leather",
                                  "dyeable":{"color_when_undyed":10511680}},
+                                {"texture":"minecraft:leather_overlay"}],
+                                "horse_body":[
+                                {"texture":"minecraft:leather",
+                                 "dyeable":{"color_when_undyed":-6265536}},
                                 {"texture":"minecraft:leather_overlay"}]}"#,
+                        ),
+                    ),
+                    (
+                        "assets/minecraft/equipment/armadillo_scute.json".into(),
+                        json(
+                            r#"{"wolf_body":[
+                                {"texture":"minecraft:armadillo_scute"},
+                                {"texture":"minecraft:armadillo_scute_overlay",
+                                 "dyeable":{}}]}"#,
                         ),
                     ),
                 ]),
@@ -3000,6 +3503,44 @@ mod worn_equipment_tests {
             .set(CHEST, Some(worn("minecraft:carved_pumpkin", "chest", None)));
         assert!(textures(&m, &assets).is_empty());
     }
+    /// `EquipmentLayerRenderer.renderLayers`: a mob's trimmed armour draws the
+    /// trim over its layers, white, on the slot's model; a baby's
+    /// `humanoid_baby` layers draw none (#20884).
+    #[test]
+    fn a_mobs_trimmed_armour_draws_the_trim_over_it_except_on_a_baby() {
+        use horizon_items::equipment::{CHEST, LEGS};
+        let assets = assets();
+        let mut m = husk();
+        let mut chest = worn("minecraft:iron_chestplate", "chest", Some("minecraft:iron"));
+        chest.data_mut().trim = Some(("minecraft:gold".into(), "minecraft:coast".into()));
+        let mut legs = worn("minecraft:iron_leggings", "legs", Some("minecraft:iron"));
+        legs.data_mut().trim = Some(("minecraft:gold".into(), "minecraft:coast".into()));
+        m.extra.equipment.set(CHEST, Some(chest));
+        m.extra.equipment.set(LEGS, Some(legs));
+        let gold = "minecraft:trims/color_palettes/gold";
+        assert_eq!(
+            textures(&m, &assets),
+            [
+                "entity/equipment/humanoid/iron".to_owned(),
+                format!("horizon/trim/minecraft:trims/entity/humanoid/coast/{gold}"),
+                "entity/equipment/humanoid_leggings/iron".to_owned(),
+                format!("horizon/trim/minecraft:trims/entity/humanoid_leggings/coast/{gold}"),
+            ]
+        );
+        let items = Items::for_tests(Default::default());
+        let worn = worn_equipment_layers(&m, &items, &assets);
+        let layers = horizon_client::mobs::render::layers(&m, 0.0, &worn);
+        assert_eq!(layers[1].color, 0xFFFF_FFFF);
+        assert_eq!(&*layers[1].model, "husk#chestplate");
+        m.extra.age = -24000;
+        assert_eq!(
+            textures(&m, &assets),
+            [
+                "entity/equipment/humanoid_baby/iron",
+                "entity/equipment/humanoid_baby/iron",
+            ]
+        );
+    }
     /// `HumanoidArmorLayer.renderArmorPiece`: a baby wears the `humanoid_baby`
     /// layers for every slot (leggings included), an adult the leggings' layers
     /// for its legs (#7302).
@@ -3053,6 +3594,73 @@ mod worn_equipment_tests {
         assert_eq!(
             textures(&m, &assets)[1],
             "entity/equipment/humanoid_leggings/iron"
+        );
+    }
+    /// `WolfArmorLayer` and `SimpleEquipmentLayer(HORSE_BODY)` draw every layer of
+    /// the body stack's asset (`EquipmentLayerRenderer.renderLayers`): wolf armour's
+    /// dyeable overlay has no colour when undyed, so only a dyed stack draws it, in
+    /// the dye's colour; leather horse armour's base takes the dye over its brown,
+    /// and its overlay is drawn untinted over it.
+    #[test]
+    fn body_armour_draws_its_assets_layers_in_the_dye_colour() {
+        let assets = assets();
+        let items = Items::for_tests(Default::default());
+        let body = |m: &Mob| -> Vec<(String, u32)> {
+            let worn = worn_equipment_layers(m, &items, &assets);
+            horizon_client::mobs::render::layers(m, 0.0, &worn)
+                .into_iter()
+                .filter(|l| l.worn == Some(mod_api::EquipmentRenderSlot::Body))
+                .map(|l| (l.texture.to_string(), l.color))
+                .collect()
+        };
+        let of = |species: Species, stack: ItemStack| {
+            let mut m = husk();
+            Arc::make_mut(&mut m.kind).species = species;
+            m.extra.tame = true;
+            m.extra.set_body_stack(Some(stack));
+            m
+        };
+        let scute = "entity/equipment/wolf_body/armadillo_scute";
+        let armour = worn(
+            "minecraft:wolf_armor",
+            "body",
+            Some("minecraft:armadillo_scute"),
+        );
+        let mut wolf = of(Species::Wolf, armour.clone());
+        assert_eq!(body(&wolf), [(scute.to_owned(), 0xFFFF_FFFF)]);
+        let mut red = armour;
+        red.data_mut().dyed_color = Some(0xFF_0000);
+        wolf.extra.set_body_stack(Some(red));
+        assert_eq!(
+            body(&wolf),
+            [
+                (scute.to_owned(), 0xFFFF_FFFF),
+                (format!("{scute}_overlay"), 0xFF00_00FF),
+            ]
+        );
+        let leather = "entity/equipment/horse_body/leather";
+        let armour = worn(
+            "minecraft:leather_horse_armor",
+            "body",
+            Some("minecraft:leather"),
+        );
+        let mut horse = of(Species::Horse, armour.clone());
+        assert_eq!(
+            body(&horse),
+            [
+                (leather.to_owned(), 0xFF40_65A0),
+                (format!("{leather}_overlay"), 0xFFFF_FFFF),
+            ]
+        );
+        let mut blue = armour;
+        blue.data_mut().dyed_color = Some(0x00_00FF);
+        horse.extra.set_body_stack(Some(blue));
+        assert_eq!(
+            body(&horse),
+            [
+                (leather.to_owned(), 0xFFFF_0000),
+                (format!("{leather}_overlay"), 0xFFFF_FFFF),
+            ]
         );
     }
 }
@@ -3195,6 +3803,251 @@ mod pumpkin_equippable_use_tests {
                 "actual connected UseItem Equippable adoption failures: {failures:?}"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod stand_water_fall_tests {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+
+    /// `Entity.checkFallDamage`: an entity not yet in water looks again after its move
+    /// (`updateInWaterStateAndDoWaterCurrentPushing`), so the tick a falling stand enters
+    /// water its fall is reset, not added to (vanilla 26.3: a stand dropped 10 blocks into a
+    /// water source reads `fall_distance` 0.0 on the tick it enters it).
+    #[test]
+    #[ignore = "daily"]
+    fn a_falling_stand_entering_water_has_its_fall_reset_that_tick() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap());
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 189 0 15 189 15 stone"));
+        assert!(game.run_command("setblock 4 190 4 water"));
+        assert!(game.run_command(
+            "summon armor_stand 4.5 200.0 4.5 {UUID:[I;42322,0,0,1],Motion:[0.0d,0.0d,0.0d]}"
+        ));
+        let mut entered = None;
+        for t in 1..=40 {
+            game.tick_armor_stands().unwrap();
+            let a = &game.armor_stands[0];
+            // A source's surface is 8/9 up its block: below that the stand is in it.
+            if a.position.y < 190.88 {
+                entered = Some((t, a.position.y, a.enchantment_fall_distance));
+                break;
+            }
+            assert!(a.enchantment_fall_distance >= 0.0);
+        }
+        let (t, y, fall) = entered.expect("the stand reaches the water");
+        assert_eq!(
+            fall, 0.0,
+            "tick {t}: in the water at y {y}, the fall is reset"
+        );
+    }
+
+    /// A game with a stone floor at y 189 around (4, 190, 4), commands on.
+    fn floored_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+    ) -> crate::game::Game<'a> {
+        let mut game = crate::game::game_tests::tests::server_game(resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap());
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 189 0 15 189 15 stone"));
+        game
+    }
+
+    /// The current an entity at the stand's place and box gets from still rest
+    /// (`update_entity_fluids` with no speed of its own).
+    fn current_at(game: &crate::game::Game<'_>) -> Vec3 {
+        let a = &game.armor_stands[0];
+        let mut current = Vec3::ZERO;
+        horizon_client::entities::update_entity_fluids(
+            a.bounds(),
+            a.position,
+            a.fluid_eye_y(),
+            &mut current,
+            &game.world,
+            &game.res.motion().fluids,
+            &game.loop_context,
+        );
+        current
+    }
+
+    /// `Entity.move` -> `checkFallDamage`: the current the stand meets as its move takes it
+    /// into water is added before the travel's air drag (`0.91`), as a mob's is, so a stand
+    /// dropping into water flowing east keeps the current times 0.91 that tick, not all of it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_dropping_into_flowing_water_has_that_current_dragged() {
+        let mut resources = None;
+        let mut game = floored_game(&mut resources);
+        // A source at x 3 runs east down a stone channel at z 4.
+        assert!(game.run_command("fill 2 190 3 7 190 3 stone"));
+        assert!(game.run_command("fill 2 190 5 7 190 5 stone"));
+        assert!(game.run_command("setblock 3 190 4 water"));
+        assert!(game.run_command("setblock 4 190 4 water[level=1]"));
+        assert!(game.run_command("setblock 5 190 4 water[level=2]"));
+        assert!(game.run_command(
+            "summon armor_stand 4.5 196.0 4.5 {UUID:[I;42323,0,0,1],Motion:[0.0d,0.0d,0.0d]}"
+        ));
+        for t in 1..=40 {
+            let x = game.armor_stands[0].velocity.x;
+            game.tick_armor_stands().unwrap();
+            let a = &game.armor_stands[0];
+            let current = current_at(&game);
+            if current.x != 0.0 {
+                assert_eq!(x, 0.0, "tick {t}: no current before the water");
+                let dragged = current.x * f64::from(0.91f32);
+                assert!(
+                    (a.velocity.x - dragged).abs() < 1.0e-9,
+                    "tick {t}: x speed {} after entering, the current {} dragged is {dragged}",
+                    a.velocity.x,
+                    current.x
+                );
+                return;
+            }
+        }
+        panic!("the stand never reached the current");
+    }
+
+    /// A NoGravity stand does not travel, so its move never looks at the fluids again: in
+    /// flowing lava it gets the tick's one current push (`baseTick`), not two.
+    #[test]
+    #[ignore = "daily"]
+    fn a_no_gravity_stand_in_flowing_lava_is_pushed_once_a_tick() {
+        let mut resources = None;
+        let mut game = floored_game(&mut resources);
+        assert!(game.run_command("fill 2 190 3 7 190 3 stone"));
+        assert!(game.run_command("fill 2 190 5 7 190 5 stone"));
+        assert!(game.run_command("setblock 3 190 4 lava"));
+        assert!(game.run_command("setblock 4 190 4 lava[level=2]"));
+        assert!(game.run_command("setblock 5 190 4 lava[level=4]"));
+        assert!(game.run_command(
+            "summon armor_stand 4.5 190.0 4.5 {UUID:[I;42324,0,0,1],NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}"
+        ));
+        let current = current_at(&game);
+        assert!(current.x > 0.0, "the lava runs east");
+        game.tick_armor_stands().unwrap();
+        let x = game.armor_stands[0].velocity.x;
+        assert!(
+            (x - current.x).abs() < 1.0e-12,
+            "one push: x speed {x}, the current {}",
+            current.x
+        );
+    }
+}
+
+#[cfg(test)]
+mod stand_stuck_tests {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+
+    /// A game with a stone floor at y 189, commands on, and a stand summoned at `y` over
+    /// (4.5, 4.5) after `setup`.
+    fn stand_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+        setup: &str,
+        y: f64,
+    ) -> crate::game::Game<'a> {
+        let mut game = crate::game::game_tests::tests::server_game(resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap());
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 189 0 15 189 15 stone"));
+        assert!(game.run_command(setup));
+        assert!(game.run_command(&format!(
+            "summon armor_stand 4.5 {y} 4.5 {{UUID:[I;42325,0,0,1],Motion:[0.0d,0.0d,0.0d]}}"
+        )));
+        game
+    }
+
+    /// `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for a living entity whose feet are
+    /// in powder snow: the fall is forgotten, and the next move goes 1.5 times the speed and
+    /// stops it (vanilla 26.3: a stand in powder snow sinks 0.1176 a tick, fall 0).
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_in_powder_snow_is_stuck_and_forgets_its_fall() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 190 4 powder_snow", 192.0);
+        let mut inside = false;
+        for t in 1..=40 {
+            let (y, speed) = {
+                let a = &game.armor_stands[0];
+                (a.position.y, a.velocity.y)
+            };
+            game.tick_armor_stands().unwrap();
+            let a = &game.armor_stands[0];
+            if inside {
+                assert!(
+                    (a.position.y - (y + speed * 1.5)).abs() < 1.0e-9,
+                    "tick {t}: stuck, it moves 1.5 times {speed}: from {y} to {}",
+                    a.position.y
+                );
+                assert_eq!(a.velocity.y, -0.08 * f64::from(0.98f32), "tick {t}");
+                return;
+            }
+            if a.position.y < 191.0 {
+                assert_eq!(a.enchantment_fall_distance, 0.0, "tick {t}: in the snow");
+                inside = true;
+            }
+        }
+        panic!("the stand never reached the snow");
+    }
+
+    /// `Entity.applyEffectsFromBlocks` sweeps the whole move: a stand falling 4 blocks in one
+    /// tick straight through a single cobweb is stuck by it and forgets its fall, though its
+    /// box at the end of the move is below the web.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_falling_fast_through_a_cobweb_is_stuck_by_it() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 195 4 cobweb", 197.0);
+        game.armor_stands[0].velocity = Vec3::new(0.0, -4.0, 0.0);
+        game.tick_armor_stands().unwrap();
+        let a = &game.armor_stands[0];
+        assert!(
+            a.position.y + 1.975 < 195.0,
+            "the move passed the web: y {}",
+            a.position.y
+        );
+        assert_eq!(a.enchantment_fall_distance, 0.0, "the web forgot the fall");
+        assert!(a.stuck.length_squared() > 0.0, "the web left it stuck");
+    }
+
+    /// `WebBlock.entityInside` -> `makeStuckInBlock`: a stand in a cobweb moves 0.25 of its
+    /// speed across and 0.05 of it down, and stops.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_in_a_cobweb_is_stuck() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 191 4 cobweb", 191.5);
+        game.tick_armor_stands().unwrap();
+        let (y, speed) = {
+            let a = &game.armor_stands[0];
+            (a.position.y, a.velocity.y)
+        };
+        assert!(speed < 0.0, "gravity pulls it");
+        game.tick_armor_stands().unwrap();
+        let a = &game.armor_stands[0];
+        assert!(
+            (a.position.y - (y + speed * f64::from(0.05f32))).abs() < 1.0e-9,
+            "stuck in the web: from {y} by {speed} to {}",
+            a.position.y
+        );
     }
 }
 
@@ -3534,6 +4387,348 @@ mod postbaseline_lodestone_controls {
                 .copied()
                 .collect::<std::collections::HashSet<_>>(),
             chunks
+        );
+    }
+}
+
+#[cfg(test)]
+mod stand_shulker_join_order_tests {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+
+    /// A shulker hanging from a ceiling block opens its lid downward onto an
+    /// armor stand falling toward the floor under it, the stand having joined
+    /// the level after the shulker. The fall step (0.026) alone does not
+    /// reach the floor 0.03 below the stand; the lid's first push (0.006)
+    /// makes up the difference. Vanilla ticks the stand after the shulker,
+    /// so the push lands first and the stand's own travel then lands it on
+    /// the floor that same tick, grounded. Ticking the stand first instead
+    /// leaves it short of the floor — and fallen out of the lid's swept box
+    /// — so the push never reaches it that tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_later_stand_stays_grounded_when_a_shulker_lid_push_is_stopped_by_the_floor() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command("setblock 8 203 8 stone"));
+        // The shulker joins first, hanging lid-down from the ceiling block.
+        // The stand joins after it, falling toward the floor with its head
+        // in the swept lid box (the shell's bottom face is at y 202, the
+        // stand's top just above it).
+        assert!(game
+            .run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:armor_stand 8.5 200.03 8.5 {Health:20f,Motion:[0.0d,-0.026d,0.0d]}"
+        ));
+        assert_eq!(game.armor_stands.len(), 1);
+        // Open the lid: its first step down pushes the falling stand, whose
+        // own tick then lands it on the floor.
+        let shulker = game
+            .mobs
+            .iter()
+            .position(|m| m.species() == horizon_client::mobs::Species::Shulker)
+            .expect("the shulker");
+        assert!(
+            game.armor_stands[0].join > game.mobs[shulker].join,
+            "the stand joined after the shulker"
+        );
+        game.mobs[shulker].extra.counter = 100;
+        game.tick_world(true).unwrap();
+        let a = &game.armor_stands[0];
+        assert_eq!(a.position.y, 200.0, "landed on the floor top that tick");
+        assert!(
+            a.on_ground,
+            "grounded at the end of the tick the lid pushed it: vel.y {}",
+            a.velocity.y
+        );
+        assert!(
+            a.velocity.y < 0.0,
+            "gravity's speed after its travel: {}",
+            a.velocity.y
+        );
+    }
+
+    /// Regression: a stand summoned before its shulker ticks before it, even
+    /// when an unrelated shulker joined earlier somewhere else in the world.
+    /// A ceiling shulker opens downward onto a stand resting on the floor
+    /// under it, the stand having joined before the shulker (and after an
+    /// unrelated floor shulker across the chunk). Vanilla ticks the stand
+    /// first: its travel ends, then the lid's push — stopped by the floor —
+    /// is its last move, leaving it grounded with no vertical speed. Deferring
+    /// the stand behind every mob instead (the world's first shulker is
+    /// earlier still) would travel it after the push, ending with gravity's
+    /// speed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_joined_before_its_shulker_ticks_ahead_of_the_push_despite_an_earlier_shulker() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command("setblock 8 203 8 stone"));
+        // An unrelated shulker joins first, far from the stand to come.
+        assert!(game
+            .run_command("summon minecraft:shulker 2.5 200.0 2.5 {AttachFace:0b,NoAI:1b}"));
+        // The stand joins next, resting on the floor under a ceiling block.
+        assert!(game
+            .run_command("summon minecraft:armor_stand 8.5 200.0 8.5 {Health:20f}"));
+        // Its shulker joins last, hanging lid-down over it.
+        assert!(game
+            .run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}"));
+        assert_eq!(game.armor_stands.len(), 1);
+        let stand_join = game.armor_stands[0].join;
+        let paired = game
+            .mobs
+            .iter()
+            .position(|m| {
+                m.species() == horizon_client::mobs::Species::Shulker && m.extra.variant3 == 1
+            })
+            .expect("the paired ceiling shulker");
+        assert!(
+            game.mobs.iter().filter(|m| m.species() == horizon_client::mobs::Species::Shulker)
+                .all(|m| m.extra.variant3 == 1 || m.join < stand_join),
+            "an unrelated shulker joined before the stand, its paired one after"
+        );
+        assert!(
+            !game.late_armor_stand_joins().contains(&stand_join),
+            "the stand ticks before the mobs, not behind the unrelated shulker"
+        );
+        // Open the lid: once its sweep reaches the stand's head, the push
+        // down is stopped by the floor the stand rests on.
+        game.mobs[paired].extra.counter = 100;
+        for _ in 0..4 {
+            game.tick_world(true).unwrap();
+        }
+        let a = &game.armor_stands[0];
+        assert_eq!(a.position.y, 200.0, "still resting on the floor top");
+        assert_eq!(a.position.x, 8.5);
+        assert_eq!(a.position.z, 8.5);
+        assert!(
+            a.on_ground,
+            "grounded by the floor-stopped push: vel.y {}",
+            a.velocity.y
+        );
+        assert_eq!(
+            a.velocity.y, 0.0,
+            "the push was the stand's last move this tick, so no gravity followed it"
+        );
+    }
+
+    /// Regression: a shulker riding a stand that ticks after the mobs (an
+    /// earlier shulker beside it can reach it) sits on the stand's head the
+    /// same tick, not where the stand stood when the mobs seated it. The
+    /// stand rises under its rider's seat (1.975 up) in its late tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_rider_sits_on_its_stand_the_same_tick_the_stand_ticks_after_an_earlier_shulker() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command("setblock 6 200 8 stone"));
+        // A west wall shulker joins first; its lid opens east, over where
+        // the stand will stand.
+        assert!(game
+            .run_command("summon minecraft:shulker 7.5 200.0 8.5 {AttachFace:4b,NoAI:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:armor_stand 8.5 200.0 8.5 {Health:20f,Motion:[0.0d,0.6d,0.0d]}"
+        ));
+        assert!(game.run_command(
+            "summon minecraft:shulker 8.5 201.975 8.5 {NoAI:1b,PersistenceRequired:1b}"
+        ));
+        assert_eq!(game.armor_stands.len(), 1);
+        assert_eq!(game.mobs.len(), 2);
+        // Mount the later shulker on the stand (`/ride`'s startRiding, as
+        // the passenger tests set it up; selectors need residency a bare
+        // test game has not registered yet).
+        let rider = game
+            .mobs
+            .iter()
+            .position(|m| m.position.x == 8.5)
+            .expect("the riding shulker");
+        let stand_id = game.armor_stands[0].id;
+        game.mobs[rider].extra.mount = Some(stand_id);
+        assert!(
+            game.late_armor_stand_joins()
+                .contains(&game.armor_stands[0].join),
+            "the earlier wall shulker reaches the stand, so it ticks after the mobs"
+        );
+        game.tick_world(true).unwrap();
+        let stand = &game.armor_stands[0];
+        assert!(
+            stand.position.y > 200.3,
+            "the stand rose this tick: y {}",
+            stand.position.y
+        );
+        let rider = game
+            .mobs
+            .iter()
+            .find(|m| m.extra.mount == Some(stand.id))
+            .expect("the riding shulker");
+        assert_eq!(rider.position.x, 8.5);
+        assert_eq!(rider.position.z, 8.5);
+        assert_eq!(
+            rider.position.y,
+            stand.position.y + f64::from(1.975_f32),
+            "the rider sits on the stand's head after its late move, not a tick behind"
+        );
+    }
+
+    /// Regression: re-seating a late stand's passengers must not re-run the
+    /// boat seats. `seat_boat_mobs` turns a boat rider's head by the boat's
+    /// rotation delta on every call, so a second full seating pass in the
+    /// same tick would apply that delta twice to a rider whose boat turned.
+    #[test]
+    #[ignore = "daily"]
+    fn reseating_a_moved_stand_leaves_a_turning_boats_rider_head_alone() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:oak_boat 2.5 200.0 2.5"));
+        assert!(game.run_command("summon minecraft:cow 2.5 201.0 2.5"));
+        assert!(game.run_command("summon minecraft:armor_stand 8.5 200.0 8.5"));
+        assert_eq!(game.boats.len(), 1);
+        let boat_id = game.boats[0].id;
+        let stand_id = game.armor_stands[0].id;
+        let cow = game
+            .mobs
+            .iter()
+            .position(|m| m.species() == horizon_client::mobs::Species::Cow)
+            .expect("the cow");
+        game.mobs[cow].extra.mount = Some(boat_id);
+        game.mobs[cow].head_yaw = 0.0;
+        let boat_i = game.boats.locate(game.boats[0].join).expect("the boat");
+        game.boats.update(boat_i, |b| b.delta_rotation = 7.0);
+        // The tick's seating: the boat turned 7 degrees under its rider.
+        game.position_riders();
+        assert_eq!(game.mobs[cow].head_yaw, 7.0, "the delta applied once");
+        // A stand elsewhere moved in the late pass: its passengers alone are
+        // re-seated, so the boat rider's head is not turned again.
+        game.position_stand_riders(&[stand_id]);
+        assert_eq!(
+            game.mobs[cow].head_yaw, 7.0,
+            "the late stand's re-seat must not re-apply the boat's delta"
+        );
+    }
+
+    /// Regression: a stand that joined after a shulker, starts just outside
+    /// its lid reach, and slides into the reach on its own travel this tick
+    /// ticks behind the shulker, as in vanilla's join order. There the
+    /// shulker ticks first, seeing the stand outside its reach, so its
+    /// opening lid pushes nothing that tick, and the stand travels after.
+    /// Ticking the stand first instead would carry it under the shell
+    /// before the shulker ticks, into the lid's first swept box, and the
+    /// push would land that tick.
+    ///
+    /// The ceiling shulker is pre-opened to a peek of 0.45, so its next
+    /// opening step (to 0.5) sweeps the slab its stand's head crosses: the
+    /// shell's bottom face moves from y 201.578 to y 201.5, and the swept
+    /// box is y 201.5..201.578, x/z 8..9. The stand's top (y 201.539) lies
+    /// in that slab but below the pre-tick shell, so travelling east into
+    /// the footprint is unblocked before the shulker ticks and blocked at
+    /// the shell's west face (x 8) after it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_sliding_into_a_shulkers_lid_reach_ticks_behind_it() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(14.5, 200.0, 14.5)).unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 198 0 15 198 15 stone"));
+        assert!(game.run_command("setblock 8 203 8 stone"));
+        // The shulker joins first, hanging lid-down from the ceiling block,
+        // its lid already opening (a peek of 0.45 of its counter's 100).
+        assert!(game
+            .run_command("summon minecraft:shulker 8.5 202.0 8.5 {AttachFace:1b,NoAI:1b}"));
+        // The stand joins after it, west of the lid's footprint (its box
+        // ends at x 7.85, the reach starts at x 8), its head in the slab
+        // the lid's next step sweeps, sliding east at 0.6 a tick.
+        assert!(game.run_command(
+            "summon minecraft:armor_stand 7.6 199.564 8.5 {Health:20f,Motion:[0.6d,0.0d,0.0d]}"
+        ));
+        assert_eq!(game.armor_stands.len(), 1);
+        let shulker = game
+            .mobs
+            .iter()
+            .position(|m| m.species() == horizon_client::mobs::Species::Shulker)
+            .expect("the shulker");
+        let stand_join = game.armor_stands[0].join;
+        assert!(
+            game.armor_stands[0].join > game.mobs[shulker].join,
+            "the stand joined after the shulker"
+        );
+        assert!(
+            !horizon_client::mobs::shulker::lid_reach(&game.mobs[shulker])
+                .intersects(game.armor_stands[0].bounds()),
+            "the stand starts outside the lid's reach"
+        );
+        game.mobs[shulker].extra.counter = 100;
+        game.mobs[shulker].anim.v[horizon_client::mobs::shulker::PEEK] = 0.45;
+        assert!(
+            game.late_armor_stand_joins().contains(&stand_join),
+            "the stand's travel this tick carries it into the reach, so it ticks behind the shulker"
+        );
+        game.tick_world(true).unwrap();
+        let a = &game.armor_stands[0];
+        // No push landed before its travel: the stand slid east until the
+        // opened shell's west face (x 8) stopped it, a quarter-width short,
+        // still at its travel height. Ticked first and pushed after, it
+        // would stand at x 8.2, shoved down to y 199.486.
+        assert!(
+            (a.position.x - 7.75).abs() < 1.0e-6,
+            "stopped at the opened shell's west face: x {}",
+            a.position.x
+        );
+        assert!(
+            (a.position.y - 199.564).abs() < 1.0e-9,
+            "no lid push moved it down: y {}",
+            a.position.y
+        );
+        assert!(
+            (a.velocity.y + 0.0784).abs() < 1.0e-6,
+            "gravity settled after its travel, as after any late tick: vel.y {}",
+            a.velocity.y
         );
     }
 }

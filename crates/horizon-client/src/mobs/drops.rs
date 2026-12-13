@@ -439,6 +439,7 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     use Species as S;
     let s = m.species();
     let mut e = LootEntity::new(&m.kind.id);
+    e.position = Some([m.position.x, m.position.y, m.position.z]);
     e.on_fire = m.fire_ticks > 0 && !m.kind.flags.fire_immune;
     e.baby = m.is_baby();
     e.vehicle = vehicle.map(Box::new);
@@ -547,6 +548,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
             damage: d.damage.clone(),
             player: None,
             luck: 0.0,
+            origin: this.position,
         };
         let items = roll(d, "minecraft:charged_creeper/root", &params, rolls, 0);
         skulls = items.iter().any(|i| !i.is_empty());
@@ -575,6 +577,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
             damage: d.damage.clone(),
             player: d.player.clone().filter(|_| killed_by_player),
             luck: if killed_by_player { d.luck } else { 0.0 },
+            origin: this.position,
         };
         let items = roll(d, &table, &params, rolls, m.extra.death_table_seed);
         out.extend(items.into_iter().filter(|i| !i.is_empty()).map(Drop::Item));
@@ -709,11 +712,14 @@ pub fn finish_death(
 /// The loot parameters of the damage that killed `m`, as the equipment drop
 /// chance enchantments read them (no luck, no killing player).
 fn damage_context(this: LootEntity, d: &Death) -> EntityLootParams {
+    // `Enchantment.damageContext`: ORIGIN is the victim's position.
+    let origin = this.position;
     EntityLootParams {
         this,
         damage: d.damage.clone(),
         player: None,
         luck: 0.0,
+        origin,
     }
 }
 /// `Mob.dropCustomDeathLoot`'s chance for `slot` before the roll, and whether
@@ -1335,6 +1341,34 @@ mod slot_tests {
             &mut level_random(7),
         );
         assert!(!helmet(&out), "no timer, no equipment: {out:?}");
+    }
+
+    /// The first chance a wolf stores (a helmet's guaranteed drop) keeps the 2.0 its worn body
+    /// armour had from `Equippable`, and leaves an empty slot at the default.
+    #[test]
+    fn storing_one_chance_keeps_the_worn_body_armours_guaranteed_drop() {
+        let mut wolf = mob("minecraft:wolf", Species::Wolf);
+        wolf.extra.set_body(Some("minecraft:wolf_armor".into()));
+        crate::mobs::finalize::set_drop_chance(&mut wolf, horizon_items::equipment::HEAD, 2.0);
+        assert_eq!(drop_chance(&wolf, "head"), 2.0);
+        assert_eq!(drop_chance(&wolf, "body"), 2.0);
+        assert_eq!(drop_chance(&wolf, "saddle"), DEFAULT_DROP_CHANCE);
+    }
+
+    /// A horse a dispenser saddled stores its chances, its empty body at the default; armour
+    /// a player puts on afterwards (`setItemSlotAndDropWhenKilled`) is still a guaranteed drop.
+    #[test]
+    fn armour_put_on_after_a_dispensed_saddle_stays_a_guaranteed_drop() {
+        use horizon_items::equipment::{BODY, SADDLE};
+        let mut horse = mob("minecraft:horse", Species::Horse);
+        crate::mobs::finalize::set_drop_chance(&mut horse, SADDLE, 2.0);
+        assert_eq!(drop_chance(&horse, "body"), DEFAULT_DROP_CHANCE);
+        horse
+            .extra
+            .set_body(Some("minecraft:iron_horse_armor".into()));
+        crate::mobs::finalize::guarantee_equipped_drop(&mut horse, BODY);
+        assert_eq!(drop_chance(&horse, "body"), 2.0);
+        assert_eq!(drop_chance(&horse, "saddle"), 2.0);
     }
 
     #[test]

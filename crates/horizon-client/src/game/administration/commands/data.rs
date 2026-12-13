@@ -281,7 +281,7 @@ impl Game<'_> {
                 crate::game::persist::with_raw(tag, self.persist.raw.get(&id))
             }
             Target::Dragon(id) => {
-                let d = self.dragon.as_ref().filter(|d| d.id == id)?;
+                let d = self.dragon.get(id)?;
                 let raw = self.persist_anon("minecraft:ender_dragon", d.position);
                 let uuid = self.persist.uuids.get(&id).copied();
                 let tag = d.to_nbt(uuid.unwrap_or_else(random_uuid), raw);
@@ -314,12 +314,20 @@ impl Game<'_> {
                     f.rotation,
                     uuid,
                 );
-                crate::game::persist::with_raw(tag, raw)
+                let mut tag = crate::game::persist::with_raw(tag, raw);
+                // `Entity.saveWithoutId`: the live `PortalCooldown` its own
+                // portal state ticks down, as the chunk save writes it.
+                if let Tag::Compound(fields) = &mut tag {
+                    fields.insert("PortalCooldown".into(), Tag::Int(f.portal.cooldown));
+                }
+                tag
             }
             Target::Rocket(id) => {
                 let uuid = self.uuid_for(id);
                 let r = self.rockets.iter().find(|r| r.id == id)?;
-                r.to_nbt(uuid, player_uuid, self.persist.raw.get(&id))
+                let mut tag = r.to_nbt(uuid, player_uuid, self.persist.raw.get(&id));
+                self.save_portal_cooldown(id, &mut tag);
+                tag
             }
             Target::Cloud(id) => {
                 let uuid = self.uuid_for(id);
@@ -391,7 +399,9 @@ impl Game<'_> {
             Target::Trident(id) => {
                 let uuid = self.uuid_for(id);
                 let t = self.tridents.iter().find(|t| t.id == id)?;
-                t.to_nbt(uuid, self.pack.assets.registry, self.persist.raw.get(&id))
+                let mut tag = t.to_nbt(uuid, self.pack.assets.registry, self.persist.raw.get(&id));
+                self.save_portal_cooldown(id, &mut tag);
+                tag
             }
             Target::Spawner(id) => {
                 let s = self.ominous_spawners.iter().find(|s| s.id == id)?;
@@ -468,9 +478,9 @@ impl Game<'_> {
                     c.insert("Tags".into(), Tag::List(kept));
                 }
             }
-            let bad_name = c.get(&"CustomName".into()).is_some_and(|t| {
-                !matches!(t, Tag::String(_) | Tag::Compound(_) | Tag::List(_))
-            });
+            let bad_name = c
+                .get(&"CustomName".into())
+                .is_some_and(|t| !matches!(t, Tag::String(_) | Tag::Compound(_) | Tag::List(_)));
             if bad_name {
                 c.remove(&"CustomName".into());
             }
@@ -623,11 +633,18 @@ impl Game<'_> {
                     new.join = slot.join;
                     new.bob_offset = slot.bob_offset;
                     new.random = slot.random.clone();
+                    // The item keeps its place in its section; a `Pos` into another
+                    // section files it there after the items already in it.
+                    let at = new.position;
+                    new.position = slot.position;
+                    new.section_order = slot.section_order;
+                    new.set_position(at);
                     horizon_client::join_seq::store_back(slot, new);
                 }
             }
             Target::Fangs(id) => {
                 let owner = self.loaded_fangs_owner(&tag);
+                let owner_uuid = Self::fangs_owner_uuid(&tag);
                 let at = entity_nbt::position(&tag).ok_or_else(stale)?;
                 if let Some(i) = self.fangs.list.iter().position(|e| e.id == id) {
                     self.fangs.list.update(i, |f| {
@@ -636,6 +653,7 @@ impl Game<'_> {
                         f.warmup =
                             horizon_client::save::number(tag.get("Warmup")).unwrap_or(0) as i32;
                         f.owner = owner;
+                        f.owner_uuid = owner_uuid;
                     });
                 }
             }
@@ -646,11 +664,13 @@ impl Game<'_> {
                     .flatten()
                     .for_each(|stack| self.clean_stack(stack));
                 if let Some(slot) = self.armor_stands.iter_mut().find(|a| a.id == id) {
-                    // Entity.load keeps the existing entity's firstTick state
-                    // and its place in the level's join order.
+                    // Entity.load keeps the existing entity's firstTick state,
+                    // its place in the level's join order, and its glide tick
+                    // count (not saved, so a reload would reset it to 0).
                     new.first_tick = slot.first_tick;
                     new.join = slot.join;
                     new.vehicle = slot.vehicle;
+                    new.fall_fly_ticks = slot.fall_fly_ticks;
                     horizon_client::join_seq::store_back(slot, new);
                 }
             }
@@ -748,7 +768,13 @@ impl Game<'_> {
                     falling.fall_distance = fall_distance;
                     falling.on_ground = entity_nbt::flag(&tag, "OnGround");
                     falling.damage = damage;
-                    // Keep id/join, start_pos, portal state and stuck multiplier.
+                    // `Entity.load`: the saved `PortalCooldown` is read into
+                    // the live counter; the unsaved portal process stays.
+                    falling.portal.cooldown = tag
+                        .get("PortalCooldown")
+                        .and_then(horizon_client::nbt_path::int_value)
+                        .unwrap_or(0);
+                    // Keep id/join, start_pos, portal process and stuck multiplier.
                     set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
                     set_key(
                         &mut tag,
@@ -883,26 +909,122 @@ impl Game<'_> {
                     .iter()
                     .position(|p| p.id == id)
                     .ok_or_else(stale)?;
-                self.creatures.projectiles.update(index, |p| {
-                    if let Some(pos) = entity_nbt::position(&tag) {
-                        p.position = pos;
-                        p.previous = pos;
+                // `EntityDataAccessor.setData` is `Entity.load` on the resident
+                // entity: for an arrow (or spectral arrow) that runs the whole
+                // `Projectile` + `AbstractArrow` (+ `SpectralArrow`) read, the
+                // same decode a chunk load runs. Adopt its decoded fields on
+                // the resident projectile, whose runtime id, join, random,
+                // tick counters and unsaved arrow state stay. Other
+                // projectiles keep the partial read below.
+                let is_arrow = matches!(
+                    self.creatures.projectiles[index].kind,
+                    horizon_client::projectiles::ProjectileKind::Arrow { .. }
+                ) && self.creatures.projectiles[index].arrow.is_some();
+                if is_arrow {
+                    // `Entity.load` cannot change the entity's class: a
+                    // spectral arrow (its own type, recognized by
+                    // `is_spectral_arrow` however it was fired) stays one,
+                    // and a plain arrow never becomes one, whatever `id`
+                    // the compound carries. The loader keys its spectral
+                    // reads (the flag, the `Duration` default and the
+                    // pickup-item default) off `id`, so rewrite it from
+                    // the resident class before decoding.
+                    let was_spectral = self.creatures.projectiles[index].is_spectral_arrow();
+                    set_key(
+                        &mut tag,
+                        "id",
+                        Tag::String(
+                            if was_spectral {
+                                "minecraft:spectral_arrow"
+                            } else {
+                                "minecraft:arrow"
+                            }
+                            .into(),
+                        ),
+                    );
+                    let (mut fresh, in_block) = entity_nbt::arrow_from_nbt(
+                        &tag,
+                        self.saved_player_uuid(),
+                        crate::game::dispenser::tipped_effect,
+                    )
+                    .ok_or_else(stale)?;
+                    if let Some(a) = fresh.arrow.as_mut() {
+                        self.clean_stack(&mut a.pickup_item);
                     }
-                    p.velocity = entity_nbt::motion(&tag);
-                    let [yaw, pitch] = entity_nbt::rotation(&tag);
-                    p.yaw = yaw;
-                    p.pitch = pitch;
-                    p.no_gravity = entity_nbt::flag(&tag, "NoGravity");
-                    p.on_ground = entity_nbt::flag(&tag, "OnGround");
-                    // `SpectralArrow.readAdditionalSaveData`: a load reads the glow
-                    // `Duration` again (200 when the compound has none), so a merge
-                    // restarts the glow the arrow's next hit gives.
-                    if let Some(a) = p.arrow.as_mut()
-                        && a.is_spectral_type()
-                    {
-                        a.read_spectral_duration(&tag);
-                    }
-                });
+                    self.claim_owner(&mut fresh);
+                    // An unchanged `Owner` keeps the resident binding (guest
+                    // attribution, vehicle); a changed one takes the loaded
+                    // projectile's, as `Projectile.readAdditionalSaveData`'s
+                    // `setOwner` resolves it on a fresh load. A removed
+                    // `Owner` (no UUID decoded) clears the binding even
+                    // when the resident never kept one (a live-shot arrow's
+                    // `owner` with no `owner_uuid`).
+                    let adopt_owner = fresh.owner_uuid.is_none()
+                        || fresh.owner_uuid != self.creatures.projectiles[index].owner_uuid;
+                    let last_state = in_block.and_then(|t| self.state_from_nbt(&t));
+                    self.creatures.projectiles.update(index, move |p| {
+                        p.kind = fresh.kind.clone();
+                        p.position = fresh.position;
+                        // `Entity.load`'s `setOldPosAndRot`.
+                        p.previous = fresh.position;
+                        p.velocity = fresh.velocity;
+                        p.yaw = fresh.yaw;
+                        p.pitch = fresh.pitch;
+                        p.previous_yaw = fresh.yaw;
+                        p.previous_pitch = fresh.pitch;
+                        p.stuck = fresh.stuck;
+                        p.left_owner = fresh.left_owner;
+                        p.no_gravity = fresh.no_gravity;
+                        p.on_ground = fresh.on_ground;
+                        p.air_supply = fresh.air_supply;
+                        if adopt_owner {
+                            p.owner = fresh.owner;
+                            p.guest = fresh.guest;
+                            p.owner_vehicle = fresh.owner_vehicle;
+                            p.owner_uuid = fresh.owner_uuid;
+                        }
+                        p.needs_sync = true;
+                        if let (Some(a), Some(fa)) = (p.arrow.as_mut(), fresh.arrow.as_deref()) {
+                            // `AbstractArrow.readAdditionalSaveData` (+ the
+                            // spectral `Duration`): every saved arrow field.
+                            // The unsaved state (fluids, first tick, pierced
+                            // lists, `inGroundTime`, pending events) stays.
+                            a.in_ground = fa.in_ground;
+                            a.life = fa.life;
+                            a.shake = fa.shake;
+                            a.last_state = last_state;
+                            a.pickup = fa.pickup;
+                            // The resident class, never the compound's `id`
+                            // (see `was_spectral` above); only a spectral
+                            // arrow adopts the decoded glow `Duration`.
+                            a.spectral = was_spectral;
+                            if was_spectral {
+                                a.spectral_duration = fa.spectral_duration;
+                            }
+                            a.pickup_item = fa.pickup_item.clone();
+                            a.fired_from_weapon = fa.fired_from_weapon.clone();
+                            a.crossbow_hit_sound = fa.crossbow_hit_sound;
+                            a.pierce = fa.pierce;
+                            a.fire_ticks = fa.fire_ticks;
+                            a.fall_distance = fa.fall_distance;
+                            a.has_been_shot = fa.has_been_shot;
+                            a.can_break = fa.can_break.clone();
+                        }
+                    });
+                } else {
+                    self.creatures.projectiles.update(index, |p| {
+                        if let Some(pos) = entity_nbt::position(&tag) {
+                            p.position = pos;
+                            p.previous = pos;
+                        }
+                        p.velocity = entity_nbt::motion(&tag);
+                        let [yaw, pitch] = entity_nbt::rotation(&tag);
+                        p.yaw = yaw;
+                        p.pitch = pitch;
+                        p.no_gravity = entity_nbt::flag(&tag, "NoGravity");
+                        p.on_ground = entity_nbt::flag(&tag, "OnGround");
+                    });
+                }
                 // Entity.load reads portalCooldown and leaves the portal
                 // process as it is; the read path writes the live value back.
                 if let Some(portal) = self.portals.entities.get_mut(&id) {
@@ -937,7 +1059,13 @@ impl Game<'_> {
             // counter, so an unrelated merge writes back what it just read.
             if matches!(
                 t,
-                Target::Item(_) | Target::Stand(_) | Target::Boat(_) | Target::Cart(_)
+                Target::Mob(_)
+                    | Target::Item(_)
+                    | Target::Stand(_)
+                    | Target::Boat(_)
+                    | Target::Cart(_)
+                    | Target::Rocket(_)
+                    | Target::Trident(_)
             ) {
                 self.restore_portal_cooldown(id, &tag);
             }
@@ -960,7 +1088,7 @@ impl Game<'_> {
         if let Some(changed) = self.load_comparator_output(pos, &tag) {
             let changed = changed.unwrap_or(false);
             if changed {
-                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
             }
             return changed;
         }
@@ -1009,13 +1137,16 @@ impl Game<'_> {
         self.world.block_entities.insert(key, new);
         self.update_spawner_display(key);
         self.command_block_loaded(key, was_auto);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         true
     }
     fn normalize_command_block_components(&self, pos: [i32; 3], tag: &mut Tag) {
         let key = (pos[0], pos[1], pos[2]);
         if tag.get("components").is_some()
-            && !matches!(self.world.block_entities.get(&key), Some(BlockEntity::Mod(_)))
+            && !matches!(
+                self.world.block_entities.get(&key),
+                Some(BlockEntity::Mod(_))
+            )
         {
             save::normalize_block_entity_components(tag, &self.ui.registries);
         }
@@ -1420,7 +1551,12 @@ impl Game<'_> {
     pub(in crate::game) fn block_entity_updated(&mut self, key: (i32, i32, i32)) {
         use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
         if type_for(WATER_CAULDRON).is_some()
-            && self.res.facts().get(self.world.block(key.0, key.1, key.2)).name.as_ref()
+            && self
+                .res
+                .facts()
+                .get(self.world.block(key.0, key.1, key.2))
+                .name
+                .as_ref()
                 == WATER_CAULDRON
         {
             self.after_commit(super::super::transactions::After::CauldronData(key));
@@ -1675,8 +1811,10 @@ impl Game<'_> {
         // an entity in the level holds refuses the whole tree, before any of
         // it joins (players are not looked at here).
         if self.summon_tree_uuids(&tag).into_iter().any(|u| {
-            self.target_with_uuid(u)
-                .is_some_and(|t| t != Target::Player)
+            self.target_with_uuid(u).is_some_and(|t| t != Target::Player)
+                // A live bolt holds its summon UUID too, though no command
+                // target stands for it (`Level.getEntity(UUID)` finds it).
+                || self.bolts.iter().any(|b| b.uuid == Some(u))
         }) {
             return Err(err("commands.summon.failed.uuid", &[]));
         }
@@ -2302,6 +2440,9 @@ mod mod_block_entity_tests;
 
 #[cfg(test)]
 mod spectral_merge_tests;
+
+#[cfg(test)]
+mod arrow_merge_tests;
 
 #[cfg(test)]
 mod residency_tests;

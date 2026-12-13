@@ -64,6 +64,14 @@ impl EffectInstance {
         self.show_icon = visible;
         self
     }
+    /// `MobEffectInstance.withScaledDuration`: a copy (`setDetailsFrom`: duration,
+    /// amplifier and the three flags, not the hidden chain) lasting
+    /// [`scaled_duration`].
+    pub fn with_scaled_duration(mut self, scale: f32) -> Self {
+        self.duration = scaled_duration(self.duration, scale);
+        self.hidden = None;
+        self
+    }
     fn infinite(&self) -> bool {
         self.duration == -1
     }
@@ -529,25 +537,27 @@ impl PlayerEffects {
         let effects = potion
             .and_then(potions::potion)
             .map_or(&[][..], |d| d.effects);
-        Self::contents_effects(effects, scale)
+        Self::contents_effects(
+            effects
+                .iter()
+                .map(|(id, duration, amp)| EffectInstance::new(id, *duration, *amp)),
+            scale,
+        )
     }
-    /// `PotionContents.forEachEffect`'s effects, as `potion_effects`.
+    /// `PotionContents.forEachEffect`: an instant effect acts at once, every
+    /// other one is added as `MobEffectInstance.withScaledDuration`'s copy, with
+    /// the instance's ambient, particle and icon flags.
     pub fn contents_effects(
-        effects: &[(&'static str, i32, i32)],
+        effects: impl IntoIterator<Item = EffectInstance>,
         scale: f32,
     ) -> (Vec<EffectInstance>, Vec<EffectAction>) {
         let mut lasting = Vec::new();
         let mut now = Vec::new();
-        for (id, duration, amp) in effects {
-            let id = potions::effect(id).map_or("speed", |e| e.id);
-            if potions::effect(id).is_some_and(|e| e.instant) {
-                now.extend(instant(id, *amp, 1.0));
+        for effect in effects {
+            if potions::effect(effect.id).is_some_and(|e| e.instant) {
+                now.extend(instant(effect.id, effect.amplifier, 1.0));
             } else {
-                lasting.push(EffectInstance::new(
-                    id,
-                    scaled_duration(*duration, scale),
-                    *amp,
-                ));
+                lasting.push(effect.with_scaled_duration(scale));
             }
         }
         (lasting, now)
@@ -578,6 +588,21 @@ impl PlayerEffects {
             }
         }
         out
+    }
+    /// Whether [`Self::modifiers`] is `applied`, element for element, without building the list.
+    pub fn modifiers_match(
+        &self,
+        applied: &[(&'static str, &'static str, f64, &'static str)],
+    ) -> bool {
+        let mut applied = applied.iter();
+        for e in &self.list {
+            if let Some((a, id, amount, op)) = effect_modifier(e.id)
+                && applied.next() != Some(&(a, id, amount * f64::from(e.amplifier + 1), op))
+            {
+                return false;
+            }
+        }
+        applied.next().is_none()
     }
     /// `Player.getDestroySpeed`'s haste factor: `1 + (amplifier + 1) * 0.2`
     /// for the higher of haste and conduit power
@@ -705,6 +730,35 @@ pub fn effect_modifier(effect: &str) -> Option<(&'static str, &'static str, f64,
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `modifiers_match` says what `applied == modifiers()` says: for the list itself, a changed amount, one entry
+    /// short and one entry over, with effects that give no modifier among them.
+    #[test]
+    fn modifiers_match_is_the_comparison_with_the_list() {
+        let mut fx = PlayerEffects::default();
+        assert!(fx.modifiers_match(&[]));
+        for (id, amplifier) in [
+            ("speed", 1),
+            ("regeneration", 0),
+            ("strength", 2),
+            ("slowness", 0),
+        ] {
+            fx.add(EffectInstance::new(id, 600, amplifier));
+            let applied = fx.modifiers();
+            assert!(fx.modifiers_match(&applied), "{id}");
+            let mut short = applied.clone();
+            if short.pop().is_some() {
+                assert!(!fx.modifiers_match(&short), "{id}: one short");
+            }
+            let mut over = applied.clone();
+            over.push(("minecraft:armor", "minecraft:x", 1.0, "add_value"));
+            assert!(!fx.modifiers_match(&over), "{id}: one over");
+            let mut other = applied.clone();
+            if let Some(first) = other.first_mut() {
+                first.2 += 0.5;
+                assert!(!fx.modifiers_match(&other), "{id}: another amount");
+            }
+        }
+    }
     /// `HealOrHarmMobEffect`: Java's `<<` shifts by the amplifier modulo
     /// 32 and wraps, so amplifier 32 is amplifier 0 again; a ticked heal is
     /// at least 0 (#11386).

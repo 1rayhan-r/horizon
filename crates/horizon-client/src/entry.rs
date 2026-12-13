@@ -97,7 +97,7 @@ pub fn start<G>(
     load: impl FnOnce(
         &horizon_mod_package::runtime::Runtime,
         &LaunchArguments,
-    ) -> (Vec<&'static str>, G),
+    ) -> (horizon_mod_package::selection::StartupPackages, G),
     code: CodeRuntime,
     startup: Startup,
 ) {
@@ -116,6 +116,8 @@ pub fn start<G>(
     horizon_client::pack_formats::install();
     // The controller glyphs' pictures: Horizon's own art, until a platform crate registers its own.
     horizon_client::pad_glyph::install();
+    // Splitscreen's app, until its crate registers it (spec #14206).
+    game::split::register();
     // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
     if !cfg!(feature = "horizon-extras") {
         horizon_client::options_ui::HORIZON_EXTRAS
@@ -171,7 +173,7 @@ pub fn start<G>(
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
     game::startup_progress::install(side == "server");
     // Mod loading emits refusals; both client and dedicated logs must exist first.
-    let (_ids, _loaded_code) = load(&native, &launch);
+    let (packages, _loaded_code) = load(&native, &launch);
     crash::install(home.clone(), side);
     if horizon_world::native_load_hooks::install(
         horizon_world::native_load_hooks::NativeLoadHooks {
@@ -230,9 +232,12 @@ pub fn start<G>(
     {
         log::warn!("The enchantment level hook is already installed; keeping the first");
     }
+    // Tank-only fluids a mod declared are in no registry export; the
+    // engine's fluid tag check asks here for the ids it may name (#22352).
+    horizon_items::items::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
-    if let Err(error) = game::run_with(options, native) {
+    if let Err(error) = game::run_with(options, native, packages) {
         // A bad command line is the caller's mistake, not a crash: no report.
         let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
         let usage = error.is::<game::UsageError>() || missing_mods;
@@ -272,6 +277,10 @@ pub(crate) fn install_client_hooks() {
         menu_still_valid_listens: |menu| {
             mod_api::__private::menu_listens(mod_api::HookId::MenuStillValid, menu)
         },
+        blockless_menu_still_valid: game::api_values::blockless_menu_still_valid,
+        blockless_menu_still_valid_listens: |menu| {
+            mod_api::__private::menu_listens(mod_api::HookId::BlocklessMenuStillValid, menu)
+        },
         item_stacked_on_other: |context, event, canceled| {
             game::api_values::stacked_on_other(context, event, canceled);
         },
@@ -291,19 +300,43 @@ pub(crate) fn install_client_hooks() {
             let context = reader.context();
             mod_api::dispatch_living_heal_cause(&context, entity, cause, amount);
         },
-        living_breathe: |context, entity, kind, can_breathe, consume, refill| {
+        living_breathe: |context, entity, kind, air, can_breathe, consume, refill| {
             if !mod_api::__private::listened(mod_api::HookId::LivingBreathe) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_breathe(&context, entity, kind, can_breathe, consume, refill);
+            mod_api::dispatch_living_breathe(
+                &context,
+                entity,
+                kind,
+                air,
+                can_breathe,
+                consume,
+                refill,
+            );
         },
         player_login_profile: |player, name, properties| {
             if !mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
                 return;
             }
             mod_api::dispatch_player_login_profile(player, name, properties);
+        },
+        connection_accepted: |address, cancel| {
+            if !mod_api::__private::listened(mod_api::HookId::ConnectionAccepted) {
+                return;
+            }
+            mod_api::dispatch_connection_accepted(address, cancel);
+        },
+        player_login_start: |address, name, protocol, host, cancel, reason| {
+            use game::api_values::TryIntoEngine;
+            if !mod_api::__private::listened(mod_api::HookId::PlayerLoginStart) {
+                return;
+            }
+            let mut api = None;
+            mod_api::dispatch_player_login_start(address, name, protocol, host, &mut api, cancel);
+            // A reason that cannot be an engine component leaves the plain disconnect.
+            *reason = api.and_then(|text: mod_api::Text| text.try_into_engine(&()).ok());
         },
         farmland_trample: |context, entity, pos, state, distance, cancel| {
             if !mod_api::__private::listened(mod_api::HookId::FarmlandTrample) {
@@ -378,6 +411,14 @@ pub(crate) fn install_client_hooks() {
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
             mod_api::dispatch_living_jump(&context, entity, kind);
+        },
+        living_jump_velocity: |context, entity, kind, velocity| {
+            if !mod_api::__private::listened(mod_api::HookId::LivingJumpVelocity) {
+                return;
+            }
+            let reader = horizon_client_render::api_context::LoopReader(context);
+            let context = reader.context();
+            mod_api::dispatch_living_jump_velocity(&context, entity, kind, velocity);
         },
         living_jump_power: |context, entity, kind, power| {
             if !mod_api::__private::listened(mod_api::HookId::LivingJumpPower) {
@@ -471,6 +512,7 @@ pub(crate) fn install_client_hooks() {
             crate::game::native_item_menu_parts::can_fit_inside_container_items,
         crafting_recipe_choice_listens: crate::game::native_recipe_choice::listens,
         crafting_recipe_choice: crate::game::native_recipe_choice::choose,
+        max_stack_size: crate::game::native_item_menu_parts::max_stack_size,
     }) {
         log::warn!("Native client hooks already installed; keeping the first callbacks");
     }

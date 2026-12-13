@@ -64,6 +64,7 @@ use horizon_protocol::{
     secure_chat::{self, Signature},
     text::{Language, plain},
 };
+use horizon_server_files::profiles::ServicesKeySets;
 use mod_api::InteractionKey;
 use std::{
     collections::{HashMap, VecDeque},
@@ -83,7 +84,9 @@ use {
 
 mod abilities;
 mod chat_received;
+mod chunk_batch;
 use chat_received::QueuedChat;
+use chunk_batch::ChunkBatchSizeCalculator;
 pub(in crate::game) mod client_level_tick;
 mod entity_section_steps;
 mod item_use;
@@ -242,6 +245,9 @@ impl ChunkGenerator for NoTerrain {
 /// A server entity the client tracks (position as last sent).
 pub(super) struct Tracked {
     kind: String,
+    /// The entity's UUID (`ClientboundAddEntityPacket`), as `Level.getEntity(UUID)`
+    /// resolves it for waypoint and camera identity.
+    uuid: u128,
     position: [f64; 3],
     /// `Entity.getPositionCodec`'s base: the position the server last
     /// reported (AddEntity, MoveEntity, EntityPositionSync), which a move
@@ -467,17 +473,47 @@ fn stepped_move(
     }
 }
 
-/// `Minecraft.services().profileKeySignatureValidator()`: the services' profile-key keys, which a
-/// player's chat key must be signed by. Asked for once per connection to a server, off the game
-/// thread.
+/// `Minecraft.services().profileKeySignatureValidator()` and the session
+/// service's profile-property keys: the services' keys, split as
+/// `ServicesKeySet` keeps them — the player-certificate keys a player's
+/// chat key must be signed by, and the profile-property keys a profile's
+/// `textures` property must be signed by. Asked for once per connection to
+/// a server, off the game thread.
 pub(super) enum ServicesKeys {
     Pending,
-    Ready(Vec<RsaPublicKey>),
+    Ready(ServicesKeySets),
     /// `canValidateProfileKeys()` is false: none could be had.
     Missing,
 }
-/// The signed-in account's `/minecraft/profile` fetch after joining.
-enum OwnProfile {
+
+/// `Services.canValidateProfileKeys()`: the PROFILE_KEY (player-certificate)
+/// set is non-empty — profile-property keys settling never counts here.
+/// `None` while the keys are still on their way.
+fn can_validate_profile_keys(keys: &ServicesKeys) -> Option<bool> {
+    match keys {
+        ServicesKeys::Ready(sets) => Some(!sets.player_certificate.is_empty()),
+        ServicesKeys::Missing => Some(false),
+        ServicesKeys::Pending => None,
+    }
+}
+
+/// A listed profile's unpacked `textures` property beside the raw property
+/// it came from, so its signature can be verified once the services'
+/// profile-property keys settle (`verified`): until then it is never
+/// counted signed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StoredTextures {
+    pub(super) textures: horizon_client::skins::Textures,
+    /// The property's `(value, signature)` as the server sent it, when the
+    /// entry came from a player-info property.
+    pub(super) property: Option<(String, Option<String>)>,
+    /// `textures.signed` was settled against the property keys.
+    pub(super) verified: bool,
+}
+/// The signed-in account's `/minecraft/profile` fetch.
+#[derive(Default)]
+pub(super) enum OwnProfile {
+    #[default]
     Idle,
     Fetching(std::sync::mpsc::Receiver<Option<horizon_client::skins::Textures>>),
     Done(Option<horizon_client::skins::Textures>),
@@ -489,6 +525,10 @@ pub(super) struct Remote {
     /// A network session, not the integrated server's memory connection or a replay.
     pub(super) external_server: bool,
     pub brand: String,
+    /// A `Brand` event arrived: vanilla's `serverBrand` is non-null from then on, even when the
+    /// server sent an empty brand. The `"unknown"` placeholder in `brand` before that is internal
+    /// (the debug line, the perf link), never a received brand.
+    pub(super) brand_received: bool,
     pub(super) recipe_viewer: crate::game::recipe_book::ViewerChannels,
     /// This connection's configured feature flags, carried through reconfiguration.
     pub(super) features: std::sync::Arc<[String]>,
@@ -574,6 +614,10 @@ pub(super) struct Remote {
     /// `ClientLevel.serverSimulationDistance`: from the login or the last
     /// simulation-distance packet.
     pub(super) simulation_distance: i32,
+    /// `ClientPacketListener.chunkBatchSizeCalculator`: the chunks-per-tick
+    /// ask this connection answers each finished batch with. One per
+    /// connection, fresh with the listener.
+    pub(super) chunk_batch: ChunkBatchSizeCalculator,
     /// `BlockStatePredictionHandler.currentSequenceNr`: the level's, so a new level (a login,
     /// another dimension) counts from 0 again.
     sequence: i32,
@@ -621,7 +665,8 @@ pub(super) struct Remote {
     /// The open menu's title as the server named it, with its styles.
     menu_title: Option<horizon_client::text::Text>,
     menu_title_snapshot: Option<Arc<mod_api::Text>>,
-    pub(in crate::game) state_id: i32,
+    pub(in crate::game) inventory_state_id: i32,
+    pub(in crate::game) menu_state_id: i32,
     use_target: Option<[i32; 3]>,
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`horizon:menu_extra`).
@@ -652,6 +697,9 @@ pub(super) struct Remote {
     pub(super) passenger_index: usize,
     /// Item entities waiting for their item data: where they are and their motion.
     pub(super) pending_items: HashMap<i32, ([f64; 3], Vec3)>,
+    /// The entities in view as the server's packets last said them, for a recording that starts
+    /// mid-session (`studio::entity_mirror`).
+    pub(super) entity_mirror: horizon_client::studio::entity_mirror::EntityMirror,
     pub(super) health: (f32, i32, f32),
     /// `LocalPlayer.flashOnSetHealth`: set by the first health the server
     /// sends; from then on a drop starts the hurt animation.
@@ -698,8 +746,9 @@ pub(super) struct Remote {
     players: HashMap<u128, String>,
     /// `ClientPacketListener.playerInfoMap` as player-list entries, and which of them are listed.
     tab_players: HashMap<u128, horizon_client::tab_list::TabPlayer>,
-    /// Each listed profile's unpacked `textures` property.
-    skin_textures: HashMap<u128, horizon_client::skins::Textures>,
+    /// Each listed profile's unpacked `textures` property, with its raw
+    /// property for signature verification.
+    skin_textures: HashMap<u128, StoredTextures>,
     /// Active skin and cape from the services profile when the server sent none.
     own_profile: OwnProfile,
     /// The skin texture each profile's players show, once its download is ready.
@@ -720,7 +769,7 @@ pub(super) struct Remote {
     /// The `textures` each player entity found in the player list first
     /// (`AbstractClientPlayer.getPlayerInfo` keeps that `PlayerInfo`): its skin
     /// outlives the entry, which NPC plugins remove a moment after spawning.
-    level_player_textures: HashMap<i32, horizon_client::skins::Textures>,
+    level_player_textures: HashMap<i32, StoredTextures>,
     /// `ClientPacketListener.seenPlayers`: the player-info entries of the
     /// players whose entity this connection has added. It outlives an entity's
     /// removal and a dimension change, as vanilla's does.
@@ -771,6 +820,10 @@ pub(super) struct Remote {
     /// Whether the main and off hand still wait for the server's answer to
     /// a SWAP_ITEM_WITH_OFFHAND (`remote_hand_slot_set`).
     swap_answer: [bool; 2],
+    /// Whether each hand's last `UseItem` was of an item whose `Item.use` changes nothing on
+    /// this client (a fire charge in the air): the server's next update of that slot is
+    /// a stack vanilla's client never had, so the hand re-equips (`remote_hand_slot_set`).
+    unpredicted_use: [bool; 2],
     stop_mining: bool,
     placing: Option<([i32; 3], u64)>,
     /// `CommonPlayerSpawnInfo.isFlat`: the level is a superflat one.
@@ -912,8 +965,9 @@ impl Game<'_> {
         cookies: Option<horizon_client::net::Cookies>,
         lan: bool,
         realm: bool,
+        server_name: Option<&str>,
     ) -> Result<()> {
-        self.connect_server_with_options_body(address, name, cookies, lan, realm)
+        self.connect_server_with_options_body(address, name, cookies, lan, realm, server_name)
     }
     pub(super) fn connect_remote_session(
         &mut self,
@@ -923,8 +977,9 @@ impl Game<'_> {
         cookies: Option<horizon_client::net::Cookies>,
         lan: bool,
         realm: bool,
+        server_name: Option<&str>,
     ) -> Result<()> {
-        self.connect_remote_session_body(address, name, local, cookies, lan, realm)
+        self.connect_remote_session_body(address, name, local, cookies, lan, realm, server_name)
     }
     pub(super) fn init_remote_for_replay(&mut self) -> Result<()> {
         self.init_remote_for_replay_body()
@@ -973,6 +1028,9 @@ impl Game<'_> {
     fn remote_effect(&mut self, p: &play::UpdateMobEffect) {
         self.remote_effect_body(p)
     }
+    fn remote_remove_effect(&mut self, p: &play::RemoveMobEffect) {
+        self.remote_remove_effect_body(p)
+    }
     fn item_id(&self, name: &str) -> i32 {
         self.item_id_body(name)
     }
@@ -1010,8 +1068,9 @@ impl Game<'_> {
         &mut self,
         chat_type: &play::ChatTypeBound,
         signature: Option<&Signature>,
+        sender: u128,
     ) {
-        self.handle_chat_message_error_body(chat_type, signature)
+        self.handle_chat_message_error_body(chat_type, signature, sender)
     }
     fn chat_trust(
         &self,
@@ -1073,7 +1132,7 @@ impl Game<'_> {
     }
 
     // level_state.rs
-    fn set_registries(&mut self, registries: Arc<Dynamic>) {
+    pub(super) fn set_registries(&mut self, registries: Arc<Dynamic>) {
         self.set_registries_body(registries)
     }
     pub(in crate::game) fn enter_remote_dimension(
@@ -1158,11 +1217,12 @@ impl Game<'_> {
     pub(super) fn spawn_entity(
         &mut self,
         id: i32,
+        uuid: u128,
         kind: &str,
         position: [f64; 3],
         rotation: [f32; 3],
     ) {
-        self.spawn_entity_body(id, kind, position, rotation)
+        self.spawn_entity_body(id, uuid, kind, position, rotation)
     }
     fn move_entity(
         &mut self,
@@ -1201,10 +1261,10 @@ impl Game<'_> {
     }
 
     // scoreboard.rs
-    fn remote_objective(&mut self, p: play::SetObjective) {
+    fn remote_objective(&mut self, p: play::SetObjective) -> Result<()> {
         self.remote_objective_body(p)
     }
-    fn remote_team(&mut self, p: play::SetPlayerTeam) {
+    fn remote_team(&mut self, p: play::SetPlayerTeam) -> Result<()> {
         self.remote_team_body(p)
     }
 
@@ -1252,6 +1312,14 @@ impl Game<'_> {
     }
     pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
         self.face_skin_body(uuid, skin)
+    }
+    pub(super) fn spectator_live_parts<'a>(
+        remote: Option<&'a Remote>,
+        downloads: &'a std::cell::RefCell<horizon_client::skins::Downloader>,
+        slots: &'a horizon_client::skins::SkinSlots,
+        atlas: &'a horizon_client::hud::HudAtlas,
+    ) -> skins::SpectatorLive<'a> {
+        Self::spectator_live_parts_body(remote, downloads, slots, atlas)
     }
     pub(super) fn decorate_chat(
         &self,
@@ -2163,6 +2231,9 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
     fn use_delay(&self) -> u32 {
         self.0.use_delay
     }
+    fn held_repeat_input(&mut self, attack_down: bool, use_down: bool) -> (bool, bool) {
+        self.0.remote_held_repeat_click_input(attack_down, use_down)
+    }
     fn continue_attack(&mut self, down: bool) {
         self.0.remote_continue_attack(down);
     }
@@ -2188,7 +2259,28 @@ impl ClientMenu {
     }
 }
 
+/// The menu a shown mod screen (`Screen::Mod`) was over when the server
+/// closed it: its window id and type, its title, and the title's API
+/// snapshot, detached before the live menu was cleared. It serves that
+/// screen's reads and title while the screen stays up (a `screen_opening`
+/// veto kept it); gameplay keeps treating the menu as closed, and submits
+/// against it are refused.
+pub(super) struct DetachedMenu {
+    pub(super) container: i32,
+    pub(super) menu: String,
+    pub(super) title: Option<horizon_client::text::Text>,
+    pub(super) title_snapshot: Option<Arc<mod_api::Text>>,
+}
+
 impl Remote {
+    pub(in crate::game) fn state_id_for(&self, container: i32) -> i32 {
+        if container == 0 {
+            self.inventory_state_id
+        } else {
+            self.menu_state_id
+        }
+    }
+
     pub(super) fn set_menu_title(&mut self, title: Option<horizon_client::text::Text>) {
         self.menu_title_snapshot = title.try_into_api().ok().flatten().map(Arc::new);
         self.menu_title = title;
@@ -2234,6 +2326,18 @@ impl Remote {
         self.clock_time(self.overworld_clock)
     }
 
+    /// `ClientClockManager.getTotalTicks` of the named clock (0 for one this
+    /// client has no state for, as vanilla's fresh instance starts at 0).
+    pub(super) fn clock_time_by_name(&self, clock: &str) -> i64 {
+        if clock == "minecraft:overworld" {
+            return self.overworld_clock_time();
+        }
+        self.registries
+            .id("minecraft:world_clock", clock)
+            .and_then(|id| self.clocks.get(&id))
+            .map_or(0, |state| state.total_ticks)
+    }
+
     /// `Minecraft.level != null`: from `handleLogin` until the next
     /// `handleConfigurationStart` (`clearClientLevel`). Minecraft.tick sends
     /// CLIENT_TICK_END only then, so a client waiting for the server's Login
@@ -2265,6 +2369,55 @@ impl Remote {
             .filter(|id| **id != self.profile)
             .count()
     }
+    /// The services' profile-property keys when they have settled, else
+    /// `None`: while pending or missing, no remote `textures` property
+    /// verifies — authlib's empty key set makes every signature invalid,
+    /// and a secure lookup then shows the default skin.
+    pub(super) fn settled_property_keys(&self) -> Option<Vec<RsaPublicKey>> {
+        match &*self.services_keys.lock().unwrap_or_else(|e| e.into_inner()) {
+            ServicesKeys::Ready(sets) => Some(sets.profile_property.clone()),
+            _ => None,
+        }
+    }
+    /// The profile-property keys to verify against now: the settled set, or
+    /// empty while pending or missing (which verifies nothing).
+    pub(super) fn property_keys(&self) -> Vec<RsaPublicKey> {
+        self.settled_property_keys().unwrap_or_default()
+    }
+    /// Verifies each stored `textures` property once the services' keys
+    /// have settled, so a property that arrived while they were pending
+    /// counts signed only when a property key truly vouches for it.
+    pub(super) fn settle_skin_signatures(&mut self) {
+        let Some(keys) = self.settled_property_keys() else {
+            return;
+        };
+        for stored in self
+            .skin_textures
+            .values_mut()
+            .chain(self.level_player_textures.values_mut())
+        {
+            if stored.verified {
+                continue;
+            }
+            if let Some((value, signature)) = &stored.property {
+                stored.textures.signed =
+                    horizon_client::skins::verify_property(value, signature.as_deref(), &keys)
+                        == horizon_client::skins::Signature::Signed;
+            }
+            stored.verified = true;
+        }
+    }
+    /// `ClientPacketListener.enforcesSecureChat()`: `canValidateProfileKeys() &&
+    /// serverEnforcesSecureChat`. None while the server enforces it and the services' keys are
+    /// still on their way.
+    pub(super) fn client_enforces_secure_chat(&self) -> Option<bool> {
+        if !self.enforces_secure_chat {
+            return Some(false);
+        }
+        can_validate_profile_keys(
+            &self.services_keys.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
     /// `PlayerInfo.getMessageValidator().updateAndValidate(message)` for `message.sender`.
     fn validate_chat(
         &mut self,
@@ -2289,31 +2442,43 @@ impl Remote {
     /// while the keys are not known yet.
     fn new_chat_validator(&self, sender: u128) -> (secure_chat::MessageValidator, bool) {
         let keys = self.services_keys.lock().unwrap_or_else(|e| e.into_inner());
-        let (can_validate, settled) = match &*keys {
-            ServicesKeys::Ready(_) => (true, true),
-            ServicesKeys::Missing => (false, true),
-            ServicesKeys::Pending => (false, false),
+        // `canValidateProfileKeys()` looks at the PROFILE_KEY set alone: a
+        // settled answer whose player-certificate keys are empty validates
+        // nothing (settled, like `Missing`), however many profile-property
+        // keys it carried for skin resolution.
+        let (can_validate, settled) = match can_validate_profile_keys(&keys) {
+            Some(can_validate) => (can_validate, true),
+            None => (false, false),
         };
         let fallback =
             secure_chat::MessageValidator::fallback(can_validate && self.enforces_secure_chat);
-        let (ServicesKeys::Ready(keys), Some(Some((id, expires_at, key, signature)))) =
+        let missing_certificate_keys = match &*keys {
+            ServicesKeys::Missing => true,
+            ServicesKeys::Ready(sets) => sets.player_certificate.is_empty(),
+            ServicesKeys::Pending => false,
+        };
+        if missing_certificate_keys
+            && self.chat_sessions.get(&sender).is_some_and(Option::is_some)
+        {
+            log::warn!(
+                "Ignoring chat session from {sender:032x} due to missing Services public key"
+            );
+        }
+        let (ServicesKeys::Ready(sets), Some(Some((id, expires_at, key, signature)))) =
             (&*keys, self.chat_sessions.get(&sender))
         else {
-            if matches!(&*keys, ServicesKeys::Missing)
-                && self.chat_sessions.get(&sender).is_some_and(Option::is_some)
-            {
-                log::warn!(
-                    "Ignoring chat session from {sender:032x} due to missing Services public key"
-                );
-            }
             return (fallback, settled);
         };
+        if sets.player_certificate.is_empty() {
+            return (fallback, settled);
+        }
         let profile_key = secure_chat::ProfileKey {
             expires_at: *expires_at,
             key: key.clone(),
             signature: signature.clone(),
         };
-        match secure_chat::ChatSession::validate(*id, profile_key, keys, sender) {
+        match secure_chat::ChatSession::validate(*id, profile_key, &sets.player_certificate, sender)
+        {
             Ok(session) => (secure_chat::MessageValidator::keyed(session), true),
             Err(why) => {
                 log::error!("Failed to validate profile key for player {sender:032x}: {why}");
@@ -2347,12 +2512,35 @@ impl Remote {
         let uuid = *self.level_players.get(&(id as i32))?;
         (uuid != self.profile).then_some(uuid)
     }
+    /// `AbstractClientPlayer.isSpectator` for the player of `uuid`: its
+    /// player-info entry is in spectator mode (no entry: not a spectator).
+    pub(super) fn player_is_spectator(&self, uuid: u128) -> bool {
+        self.tab_players
+            .get(&uuid)
+            .is_some_and(|t| t.game_mode == SPECTATOR)
+    }
     /// The entity id of a player in the level, by profile UUID.
     pub(super) fn player_entity(&self, uuid: u128) -> Option<u32> {
         self.level_players
             .iter()
             .find(|(_, u)| **u == uuid)
             .map(|(id, _)| *id as u32)
+    }
+    /// The entity id of a tracked entity, by the UUID its spawn carried
+    /// (`Level.getEntity(UUID)` for any entity, not only players).
+    pub(super) fn entity_id_by_uuid(&self, uuid: u128) -> Option<u32> {
+        self.entities
+            .iter()
+            .find(|(_, t)| t.uuid == uuid)
+            .map(|(id, _)| *id as u32)
+    }
+    /// A tracked entity's UUID, by entity id: a player's profile UUID, or
+    /// the UUID its spawn carried.
+    pub(super) fn tracked_uuid(&self, id: u32) -> Option<u128> {
+        self.level_players
+            .get(&(id as i32))
+            .copied()
+            .or_else(|| self.entities.get(&(id as i32)).map(|t| t.uuid))
     }
     /// The kind and last sent position of a tracked server entity.
     pub(super) fn tracked(&self, id: i32) -> Option<(&str, [f64; 3])> {
@@ -2370,9 +2558,9 @@ fn object_skin_changed(published: &HashMap<String, String>, key: &str, skin: &st
 /// looks the PlayerInfo up once and holds it, removed from the list or not).
 fn skin_entries(
     level_players: &HashMap<i32, u128>,
-    listed: &HashMap<u128, horizon_client::skins::Textures>,
-    kept: &mut HashMap<i32, horizon_client::skins::Textures>,
-) -> Vec<(u128, horizon_client::skins::Textures)> {
+    listed: &HashMap<u128, StoredTextures>,
+    kept: &mut HashMap<i32, StoredTextures>,
+) -> Vec<(u128, StoredTextures)> {
     for (id, uuid) in level_players {
         if !kept.contains_key(id)
             && let Some(textures) = listed.get(uuid)
@@ -2501,18 +2689,32 @@ mod native_entity_tests;
 
 #[cfg(test)]
 mod dimension_transition_tests;
+#[cfg(test)]
+mod previous_game_mode_tests;
+
+#[cfg(test)]
+mod respawn_cooldown_tests;
+
+#[cfg(test)]
+mod unpredicted_use_tests;
 
 #[cfg(test)]
 mod effect_blend_tests;
+#[cfg(test)]
+mod event_sound_source_tests;
 #[cfg(test)]
 mod level_sound_tests;
 
 #[cfg(test)]
 mod attachment_query_tests;
 #[cfg(test)]
+mod border_use_tests;
+#[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]
 mod passage_cross_tests;
+#[cfg(test)]
+mod relative_teleport_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -2522,3 +2724,5 @@ mod movement_input_tests;
 #[cfg(test)]
 #[path = "player_tick_tests.rs"]
 mod player_tick_tests;
+#[cfg(test)]
+mod spawner_player_tests;

@@ -8,6 +8,7 @@ use horizon_core::nbt::{JavaString, Tag};
 pub(crate) use horizon_gameplay::api_values::{
     BlockEntitySnapshotError, StackReadError, TryIntoApi, TryIntoEngine,
     TryIntoEnginePreservingCount, block_metadata_table, finish_block_entity_writeback, stack_value,
+    with_mod_held,
 };
 use horizon_items::items::{ItemStack as EngineStack, Items};
 use mod_api::item::item_stack::{ItemStack as ApiStack, StackWriteError};
@@ -537,6 +538,20 @@ pub(crate) fn menu_still_valid(
     let context = reader.context();
     mod_api::dispatch_menu_still_valid(&context, player, menu, pos, eye, valid);
 }
+/// Adapt a player's blockless mod menu `stillValid` check; the game asks only for a menu
+/// whose type has a part answering it (`blockless_menu_still_valid_listens`, when it opened).
+pub(crate) fn blockless_menu_still_valid(
+    context: &horizon_world::native_load_context::LoopContext,
+    player: u128,
+    menu: &str,
+    pos: Option<[i32; 3]>,
+    eye: [f64; 3],
+    valid: &mut bool,
+) {
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    let context = reader.context();
+    mod_api::dispatch_blockless_menu_still_valid(&context, player, menu, pos, eye, valid);
+}
 
 pub(crate) fn stacked_on_other(
     context: &horizon_world::native_load_context::LoopContext,
@@ -869,6 +884,7 @@ mod attribute_boundary_tests {
                 "minecraft:armor_stand",
                 &equipment,
                 &items,
+                &horizon_items::enchant::Enchantments::default(),
                 Vec::new,
             )
             .unwrap();
@@ -1457,8 +1473,7 @@ mod stack_limit_tests {
         removed.set_damage(0);
         assert!(removed.try_into_engine(&items).is_ok());
 
-        items
-            .items
+        std::sync::Arc::make_mut(&mut items.items)
             .get_mut("minecraft:diamond_sword")
             .unwrap()
             .max_damage = u32::MAX;
@@ -2023,6 +2038,10 @@ pub(in crate::game) fn install_test_platform() {
             profiler_stop: mod_platform::__private::profiler::stop,
             profiler_summary: mod_platform::__private::profiler::summary,
             profiler_firefox_profile: mod_platform::__private::profiler::firefox_profile,
+            profiler_rotate: mod_platform::__private::profiler::rotate,
+            profiler_trace_set: mod_platform::__private::profiler::trace_set,
+            profiler_trace_take: mod_platform::__private::profiler::trace_take,
+            profiler_set_turn: mod_platform::__private::profiler::set_turn,
         });
         assert!(
             result.is_ok()

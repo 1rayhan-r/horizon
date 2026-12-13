@@ -337,6 +337,74 @@ fn save_dir_routes_chunks_entities_and_poi_through_the_backend() {
     assert!(!root.path().join("poi").exists());
 }
 
+/// With a claim snapshot installed, a rewrite writes the live counts: a
+/// meeting point three villagers now hold saves 29 free (not the file's 7),
+/// and one nobody holds saves its max (not the file's claimed 0).
+#[test]
+fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let record = |pos: [i32; 3], tickets: Option<i32>| {
+        let mut r = vec![
+            ("pos", Tag::IntArray(pos.to_vec())),
+            ("type", string("minecraft:meeting")),
+        ];
+        if let Some(t) = tickets {
+            r.push(("free_tickets", Tag::Int(t)));
+        }
+        Tag::compound(r)
+    };
+    let old_poi = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "Sections",
+                Tag::compound([(
+                    "4",
+                    Tag::compound([(
+                        "Records",
+                        Tag::List(vec![record([1, 70, 2], Some(7)), record([2, 70, 2], None)]),
+                    )]),
+                )]),
+            ),
+        ]),
+    };
+    backend.seed_tag("poi", (0, 0), old_poi);
+    save.install_poi_claim_snapshot(Arc::new(HashMap::from([([1, 70, 2], 3)])));
+
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 70, 2, 1);
+    chunk.set(2, 70, 2, 1);
+    save.save_later(&[Arc::new(chunk)], registry(), biomes())
+        .unwrap();
+    save.flush().unwrap();
+    let poi = save.read_record("poi", 0, 0).expect("POI saved");
+    let Some(Tag::List(records)) = poi
+        .tag
+        .get("Sections")
+        .and_then(|s| s.get("4"))
+        .and_then(|s| s.get("Records"))
+    else {
+        panic!("POI records are missing");
+    };
+    let tickets = |x| {
+        let record = records
+            .iter()
+            .find(|record| record.get("pos") == Some(&Tag::IntArray(vec![x, 70, 2])))
+            .unwrap();
+        number(record.get("free_tickets"))
+    };
+    assert_eq!(tickets(1), Some(29));
+    assert_eq!(tickets(2), Some(32));
+}
+
 #[test]
 fn queued_backend_write_overrides_the_stored_chunk() {
     let root = tempfile::tempdir().unwrap();
@@ -542,4 +610,105 @@ fn a_store_that_could_not_be_opened_fails_instead_of_falling_back() {
             .get(1, 70, 2),
         1
     );
+}
+
+/// A store whose write panics, as an encoding mod can.
+struct PanickingStore;
+impl Backend for PanickingStore {
+    fn load_chunk(&self, _: i32, _: i32, _: &BackendContext<'_>) -> Result<Option<BackendChunk>> {
+        Ok(None)
+    }
+    fn read_tag(&self, _: &str, _: i32, _: i32) -> Result<Option<NamedTag>> {
+        Ok(None)
+    }
+    fn write(&self, folder: &str, _: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+        panic!("store write panic in {folder}");
+    }
+    fn region_chunks(&self, _: i32, _: i32) -> Result<Vec<(i32, i32)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A write that panics fails the flush instead of leaving it waiting forever, for its
+/// own batch and for the batches queued behind it.
+#[test]
+fn a_panicking_write_fails_the_flush_instead_of_hanging() {
+    let root = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        Arc::new(PanickingStore),
+    ));
+    let tag = || Record::Tag(Arc::new(encode(&Chunk::empty(0, 0), registry(), biomes())));
+    save.queue(Folder::Region, vec![((0, 0), tag())], false)
+        .unwrap();
+    save.queue(Folder::Entities, vec![((0, 0), tag())], false)
+        .ok();
+    let (sent, flushed) = std::sync::mpsc::channel();
+    let waiting = Arc::clone(&save);
+    std::thread::spawn(move || sent.send(waiting.flush().map_err(|e| e.to_string())));
+    let flushed = flushed
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the flush still waits after the writer panicked");
+    assert!(flushed.is_err(), "a panicked write was reported durable");
+    assert_eq!(save.active_chunk_writes(), 0);
+    // The queued chunk stays readable from the pending writes: it never reached the store.
+    assert!(
+        save.pending
+            .lock()
+            .unwrap()
+            .contains_key(&(Folder::Region, 0, 0))
+    );
+}
+
+#[test]
+fn delayed_batch_cannot_overwrite_a_completed_write() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    let tag = |value| NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("value", Tag::Int(value))]),
+    };
+    for folder in [Folder::Region, Folder::Entities, Folder::Poi] {
+        let record = || Record::Tag(Arc::new(tag(1)));
+        let older = save
+            .register(
+                folder,
+                vec![((0, 0), record()), ((1, 0), record()), ((2, 0), record())],
+            )
+            .unwrap();
+        let name = folder.name();
+        assert_eq!(save.read_record_raw(name, 0, 0), Some(tag(1)));
+
+        // Pause this producer between registration and submission. Join after the other
+        // producer's flush so its pending entries have already been removed.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    save.write_records(name, vec![((0, 0), Some(tag(2))), ((1, 0), None)], true)
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+        save.submit(older).unwrap();
+        save.flush().unwrap();
+        assert_eq!(
+            backend.read_tag(name, 0, 0).unwrap(),
+            Some(tag(2)),
+            "{name}"
+        );
+        assert_eq!(backend.read_tag(name, 1, 0).unwrap(), None, "{name}");
+        assert_eq!(
+            backend.read_tag(name, 2, 0).unwrap(),
+            Some(tag(1)),
+            "{name}"
+        );
+        assert_eq!(save.pending_writes(), 0);
+    }
 }

@@ -948,6 +948,13 @@ impl PlayerHealth {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to give a hit its own copy of the victim's status, the reference the borrowed one is
+    /// compared with.
+    pub(crate) static OWN_STATUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl PlayerMotion {
     /// Where the player stands and looks (`getViewVector`), as a hit's [`Victim`].
     pub(crate) fn victim(&self) -> Victim {
@@ -1261,7 +1268,18 @@ impl PlayerMotion {
             dead: &mut h.dead,
             sync_velocity: &mut h.sync_velocity,
             game_time: h.game_time,
-            status: self.status.clone(),
+            // Borrowed (a field of the body no other field of the hit touches).
+            status: {
+                #[cfg(test)]
+                let own = OWN_STATUS.get();
+                #[cfg(not(test))]
+                let own = false;
+                if own {
+                    std::borrow::Cow::Owned(self.status.clone())
+                } else {
+                    std::borrow::Cow::Borrowed(&self.status)
+                }
+            },
             helmet: hit.helmet,
             blocking: hit.blocking.take(),
             blocked: hit.blocked,
@@ -1299,7 +1317,31 @@ impl PlayerMotion {
         hit.dealt = environment.dealt;
         Ok(result)
     }
+    /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
+    /// (above 0, not NaN) and the maximum is current (its attribute instance is not dirty, so reading it
+    /// recomputes nothing) and no lower than `value`, so the clamp keeps `value` and the synchronized float
+    /// is set to the value it has (no update, no observer). The attribute lookups by name that
+    /// `PlayerAttributeHealth::new` makes are skipped with it.
+    fn health_settled_at(&self, value: f32) -> bool {
+        let h = &self.health;
+        let Ok(current) = h.data.get(h.ids.health) else {
+            return false;
+        };
+        current.to_bits() == value.to_bits()
+            && value > 0.0
+            && self
+                .attributes
+                .clean_value_of("minecraft:max_health")
+                .is_some_and(|max| value <= max as f32)
+    }
     pub fn set_health(&mut self, value: f32, absorption: bool) -> Result<()> {
+        if !absorption && self.health_settled_at(value) {
+            return Ok(());
+        }
+        self.set_health_full(value, absorption)
+    }
+    /// `set_health` without the settled shortcut (the reference a test compares it with).
+    pub(crate) fn set_health_full(&mut self, value: f32, absorption: bool) -> Result<()> {
         let h = &mut self.health;
         let mut observer = Updates(&mut self.events);
         let mut binding = PlayerAttributeHealth::new(
@@ -1356,8 +1398,10 @@ pub(crate) struct Environment<'a> {
     pub(crate) dead: &'a mut bool,
     pub(crate) sync_velocity: &'a mut bool,
     pub(crate) game_time: i64,
-    /// Resistance, fire resistance and armor protection (effects.rs).
-    pub(crate) status: crate::effects::StatusFlags,
+    /// Resistance, fire resistance and armor protection (effects.rs). Borrowed from the victim's body for a hit
+    /// (the table of armor protection per damage type is a `Vec` of owned strings: every step of a hit cloned
+    /// it); read only. Owned where a hit is made from a copy (the hunger tick's).
+    pub(crate) status: std::borrow::Cow<'a, crate::effects::StatusFlags>,
     /// The head slot holds something, for a hit that stops at `hurtHelmet`.
     pub(crate) helmet: bool,
     /// The raised blocking item, if any, and what it blocked.
@@ -1574,6 +1618,10 @@ impl<'a> ArmorWorld for Environment<'a> {
             attacker: Some(&weapon.attacker),
             direct_attacker: Some(&weapon.attacker),
             direct_motion: None,
+            // `Enchantment.damageContext`: ORIGIN is the victim's (the
+            // player's) position.
+            origin: Some(self.victim.position),
+            ..Default::default()
         };
         Ok(weapon.enchantments.modify_value(
             Some(&weapon.stack),
@@ -2482,6 +2530,8 @@ mod tests {
             attacker: None,
             from: Some([3.0, 0.0, 0.0]),
             attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
         };
         // Canceled: no damage, cooldown, sound or knockback.
         let mut kept = mob(9001);

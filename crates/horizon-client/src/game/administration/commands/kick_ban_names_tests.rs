@@ -9,8 +9,8 @@ use horizon_client::server::user_lists::{BanList, IpBanList, OpList, WhiteList};
 use std::sync::{Arc, Mutex};
 
 /// A hosted world with one guest, "Guest", at 1.2.3.4.
-fn host_game() -> Game<'static> {
-    let mut game = server_game();
+fn host_game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+    let mut game = server_game(resources);
     game.build_registries();
     game.set_allow_commands(true);
     let _rx = crate::game::lan::world_spawn_sync_tests::host_for(&mut game);
@@ -47,8 +47,7 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 /// One dedicated command, parsed from the dedicated tree (the process-wide one
 /// stays integrated for the other tests).
 fn run_dedicated(game: &mut Game<'_>, command: &str) -> R<i32> {
-    game.options.execution_role =
-        crate::game::execution_role::ExecutionRole::DedicatedServer;
+    game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
     let dispatcher = horizon_client::command::vanilla::build_for(false, true);
     game.ui.registries.permission = 4;
     let parsed = dispatcher.parse(command, &game.ui.registries);
@@ -66,7 +65,8 @@ fn on_a_red_team(game: &mut Game<'_>) {
 #[test]
 #[ignore = "daily"]
 fn kick_names_the_player_as_their_team_does() {
-    let mut game = host_game();
+    let mut resources = None;
+    let mut game = host_game(&mut resources);
     on_a_red_team(&mut game);
     game.chat_capture = Some(Vec::new());
     assert!(game.run_command("kick Guest"));
@@ -91,7 +91,8 @@ fn kick_names_the_player_as_their_team_does() {
 #[test]
 #[ignore = "daily"]
 fn ban_ip_names_the_players_it_kicks_as_their_team_does() {
-    let mut game = host_game();
+    let mut resources = None;
+    let mut game = host_game(&mut resources);
     let dir = scratch("ban-ip-names");
     game.server_lists = Some(lists(&dir));
     on_a_red_team(&mut game);
@@ -120,7 +121,8 @@ fn ban_ip_names_the_players_it_kicks_as_their_team_does() {
 #[test]
 #[ignore = "daily"]
 fn an_expired_ip_ban_still_bans_the_address_until_it_is_removed() {
-    let mut game = host_game();
+    let mut resources = None;
+    let mut game = host_game(&mut resources);
     let dir = scratch("ban-ip-expired");
     std::fs::write(
         dir.join("banned-ips.json"),

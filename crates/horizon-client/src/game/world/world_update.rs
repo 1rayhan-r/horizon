@@ -1,9 +1,36 @@
-//! The frame's world update (`update_world`): what arrived from the server, the chunks that
-//! streamed in and the meshes handed to the renderer, the columns that unload (their entities
-//! and block entities saved out first); and far terrain (`prepare_lod`, `clear_lod`).
+//! The frame's world update (`update_world`), in phases with one owner each, in this order:
+//! network polling and the renderer's dropped sections, far terrain's source
+//! (`prepare_lod`), the integrated handoff's edits to far terrain, the chunk
+//! lifecycle (`advance_chunk_streaming`: plan, commit, loads and unloads),
+//! the loaded chunks' fixups, the viewed levels' meshing, unload persistence
+//! (`persist_unloaded_chunks`, then `unload_chunk_contents`), far terrain's
+//! summaries of what changed, and presentation (`present_chunks`: uploads,
+//! view arrival and far tiles). The server thread and the window run the same
+//! phases; the lifecycle and persistence phases are the server's, the
+//! polling, far-terrain and presentation phases the client's, and the
+//! streamer's `remote`/`mesh` flags (set from the execution role at load)
+//! say which work each phase finds to do.
 use super::*;
 
+/// How long the unloads after a render distance shrink must stay over before the memory is released.
+const RELEASE_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a pending release (`pending`) is due at `now`: armed by an unload (`last_unload`), and
+/// [`RELEASE_QUIET`] has passed since the last one. Without an unload nothing was freed yet, so
+/// nothing is released however settled the smaller view looks.
+fn release_settled(pending: bool, last_unload: Option<Instant>, now: Instant) -> bool {
+    pending && last_unload.is_some_and(|last| now.saturating_duration_since(last) >= RELEASE_QUIET)
+}
+
+/// Meshes a streaming commit hands to the presentation phase.
+type Uploads = Vec<((i32, i32, i32), horizon_client::mesher::SectionMesh)>;
+
 impl Game<'_> {
+    /// Whether a pending release (`release_when_settled`) has seen unloads and then a quiet spell of
+    /// [`RELEASE_QUIET`] since the last one.
+    fn release_settled_now(&self, now: Instant) -> bool {
+        release_settled(self.release_when_settled, self.release_last_unload, now)
+    }
     /// A saved stack as this world takes it in (`ItemStack.CODEC`, `applyPatch`):
     /// a value equal to its item's prototype in this world's item table leaves the
     /// patch.
@@ -166,6 +193,22 @@ impl Game<'_> {
         }
     }
     pub(in crate::game) fn update_world(&mut self) {
+        self.poll_network();
+        self.handle_dropped_sections();
+        horizon_client::spans::time("prepare_lod", || self.prepare_lod());
+        self.apply_handoff_lod_edits();
+        let (uploads, unloaded) = self.advance_chunk_streaming();
+        self.finish_loaded_chunks();
+        self.mesh_viewed_levels();
+        self.persist_unloaded_chunks(&unloaded);
+        self.observe_lod_unloaded(&uploads, &unloaded);
+        self.unload_chunk_contents(&unloaded);
+        self.present_chunks(uploads, &unloaded);
+    }
+    /// Network ingress for this frame or tick: what a server sent, in order
+    /// (a no-op on the server's own `Game`, which has no `remote`), and a
+    /// studio replay's next step. Client work; nothing here simulates.
+    fn poll_network(&mut self) {
         if let Err(e) = horizon_client::spans::time("poll_remote", || self.poll_remote()) {
             log::warn!("Horizon: {e}");
         }
@@ -174,6 +217,12 @@ impl Game<'_> {
         {
             log::warn!("Horizon Studio replay: {e}");
         }
+    }
+    /// The renderer dropped every section and far tile (its looks changed
+    /// under it): the streamer meshes them again with the looks it takes now
+    /// (`shader_pack_inputs` would otherwise mesh them all again for the
+    /// looks). Client presentation; a game with no renderer skips it.
+    fn handle_dropped_sections(&mut self) {
         // The renderer laid translucent quads out again (a shader pack's flat terrain came
         // or went), or its pages couldn't take the quads' looks it turned on, and dropped every
         // section and far tile: meshed again, as for a new one, with the looks it takes now
@@ -189,9 +238,13 @@ impl Game<'_> {
             self.clear_lod();
             self.all_sections_changed();
         }
-        horizon_client::spans::time("prepare_lod", || self.prepare_lod());
-        // The columns the single-player server changed in bulk without sending them, which far terrain still drew
-        // as this window last saw them: summarized again (taken every tick, far terrain on or off, so none waits).
+    }
+    /// The integrated handoff: the columns the single-player server changed
+    /// in bulk without sending them, which far terrain still drew as this
+    /// window last saw them, summarized again. Taken every tick on a remote
+    /// client, far terrain on or off, so none waits. Client presentation of
+    /// a server-side edit; the server itself never reads the handoff.
+    fn apply_handoff_lod_edits(&mut self) {
         if self.remote.is_some() {
             let changed = horizon_client::lan::handoff::take_changed();
             if let Some(lod) = &mut self.lod {
@@ -200,10 +253,21 @@ impl Game<'_> {
                     if self.world.chunks.contains_key(&column) {
                         continue;
                     }
-                    lod.observe(chunk, self.res.facts());
+                    lod.observe(&chunk, self.res.facts());
                 }
             }
         }
+    }
+    /// The chunk lifecycle: one streaming plan and commit. Generation,
+    /// decoration, lighting and proto saves are the server's (a remote
+    /// client's streamer generates nothing and unloads only what the server
+    /// forgets); meshing, when the streamer's `mesh` is on, is the client's
+    /// and its meshes come back to upload. A late-generated column yields
+    /// the plan so its mod snapshot runs before its save job starts, and the
+    /// proto saves are snapshotted between the commit's two halves for the
+    /// same reason. Returns the finished meshes and the columns this commit
+    /// unloaded; persisting those is `persist_unloaded_chunks`' work.
+    fn advance_chunk_streaming(&mut self) -> (Uploads, Vec<Arc<horizon_client::chunk::Chunk>>) {
         self.observe_light_edits();
         self.ask_edited_light_emission();
         if let Some(p) = &self.player {
@@ -225,6 +289,7 @@ impl Game<'_> {
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
         self.streaming.upload_backlog = self.pending_uploads.len();
+        self.install_poi_claim_snapshot();
         let plan = horizon_client::spans::time("streaming_plan", || {
             let mut step = self.streaming.begin_plan_update(&mut self.world);
             loop {
@@ -244,16 +309,28 @@ impl Game<'_> {
         let (uploads, unloaded) = horizon_client::spans::time("streaming", || {
             self.streaming.complete_commit(&mut self.world, commit)
         });
+        // A render distance shrink releases its memory only once the unloads it causes are over:
+        // the smaller view is resident already, so the first update after the change has nothing
+        // left to wait for, and the unloads come later (remotely, only when the server sends them).
+        if self.release_when_settled && !unloaded.is_empty() {
+            self.release_last_unload = Some(Instant::now());
+        }
         self.streaming.extra.truncate(areas);
-        // Its saved stacks are built against this world's item prototypes as the
-        // chunk arrives: the worker that decoded it had no item table.
+        (uploads, unloaded)
+    }
+    /// The fixups a just-loaded chunk needs the game for, before anything
+    /// reads it: its saved stacks cleaned against this world's item
+    /// prototypes (the worker that decoded it had no item table) and its
+    /// lecterns' book pages resolved (`LecternBlockEntity.loadAdditional`:
+    /// the worker had no game to read a selector or a score with).
+    fn finish_loaded_chunks(&mut self) {
         self.clean_loaded_stacks();
-        // A lectern read from a save resolves its book pages as its chunk
-        // arrives (`LecternBlockEntity.loadAdditional`): the chunk was decoded
-        // on a worker, which has no game to read a selector or a score with.
         horizon_client::spans::time("resolve_loaded_lecterns", || self.resolve_loaded_lecterns());
-        // The viewed levels' meshing, queued after the player's level's (nothing while no view
-        // names one).
+    }
+    /// The viewed levels' meshing, queued after the player's level's
+    /// (nothing while no view names one). Client presentation: a server's
+    /// streamer does not mesh, and only a remote client views levels.
+    fn mesh_viewed_levels(&mut self) {
         if self.streaming.mesh
             && let Some(remote) = &mut self.remote
         {
@@ -262,6 +339,18 @@ impl Game<'_> {
                 .viewed
                 .mesh_frame(|| streaming.viewed_mesh_source(), std::time::Instant::now());
         }
+    }
+    /// Persist the columns this commit unloaded, in vanilla's order: their
+    /// entities gathered into the chunks, the chunks saved (flushed when a
+    /// provenance census is watching), fresh chunks' spawns, a jukebox
+    /// telling the players around it that its song stops, then the mods'
+    /// loaded/unloaded hooks. The chunks' contents drop afterwards
+    /// (`unload_chunk_contents`): vanilla saves the chunk before its unload
+    /// hook and drops its block entities afterwards. On a remote client the
+    /// dirty set is empty and nothing is saved; the hooks still run.
+    fn persist_unloaded_chunks(&mut self, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
+        self.sync_dirty_tick_chunks_with(unloaded);
+        let census = self.collect_chunk_provenance(unloaded.iter().map(|c| (c.x, c.z)));
         let dirty: Vec<_> = unloaded
             .iter()
             .filter(|c| self.world.modified.remove(&(c.x, c.z)))
@@ -269,37 +358,73 @@ impl Game<'_> {
             .collect();
         let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
         self.native_full_chunk_snapshots(&modified);
-        if !modified.is_empty()
-            && let Err(e) = horizon_client::spans::time("save_chunks", || {
+        let saved: Result<()> = if modified.is_empty() {
+            Ok(())
+        } else {
+            horizon_client::spans::time("save_chunks", || {
+                self.install_poi_claim_snapshot();
                 self.save
-                    .save_later(&modified, self.pack.assets.registry, world_biomes!(self))
+                    .save_later(&modified, self.pack.assets.registry, world_biomes!(self))?;
+                if census.is_some() {
+                    self.save.flush()?;
+                }
+                Ok(())
             })
-        {
+        };
+        if let Err(e) = &saved {
             log::warn!("Horizon: failed to save unloaded chunks: {e}");
+        }
+        if let Some(census) = census {
+            use horizon_core::provenance::{Pass, Place};
+            if saved.is_ok() {
+                let saved_chunks: std::collections::HashSet<_> =
+                    modified.iter().map(|chunk| (chunk.x, chunk.z)).collect();
+                for entry in &census {
+                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if saved_chunks.contains(&(cx, cz)))
+                    {
+                        self.publish_provenance_census(Pass::Save, std::slice::from_ref(entry));
+                    }
+                }
+            }
+            self.publish_provenance_census(Pass::Unload, &census);
         }
         horizon_client::spans::time("spawn_fresh_chunks", || self.spawn_fresh_chunks());
         self.ask_loaded_light_emission();
+        // `ServerLevel.unload`: the saved chunks' block entities go, a jukebox telling the
+        // players around it that its song stops.
+        if self.remote.is_none() && !unloaded.is_empty() {
+            self.server_jukeboxes_unloaded(unloaded);
+        }
         // Vanilla saves the chunk before its unload hook and drops its block entities afterwards.
         horizon_client::spans::time("mods_chunks_changed", || {
             self.native_chunks_loaded();
-            self.native_chunks_unloaded(&unloaded);
+            self.native_chunks_unloaded(unloaded);
         });
-        for chunk in &unloaded {
+        for chunk in unloaded {
             self.world.modified.unloaded(&(chunk.x, chunk.z));
         }
+    }
+    /// Far terrain summarizes what this commit changed: the uploaded
+    /// columns are queued for observation, the unloaded ones lose their
+    /// queued observation and are summarized at once (their summaries are
+    /// all that remains), then resident ones that left the full-detail area
+    /// (their sections are held until their summary is drawn), then a few
+    /// other resident ones (the snapshot shares sections, so an edit copies
+    /// only the touched section). A worker summarizes them. Client
+    /// presentation: a game with no far terrain skips it whole.
+    fn observe_lod_unloaded(
+        &mut self,
+        uploads: &Uploads,
+        unloaded: &[Arc<horizon_client::chunk::Chunk>],
+    ) {
         self.lod_observe_later(uploads.iter().map(|(key, _)| (key.0, key.2)));
         if let Some(lod) = &mut self.lod {
-            for chunk in &unloaded {
+            for chunk in unloaded {
                 self.lod_observe.remove(&(chunk.x, chunk.z));
             }
-            // Unloaded columns first (their summaries are all that remains),
-            // then resident ones that left the full-detail area (their
-            // sections are held until their summary is drawn), then a few
-            // other resident ones (an edit copies a chunk the worker still
-            // holds). The worker summarizes them.
             horizon_client::spans::time("lod_observe", || {
-                for chunk in &unloaded {
-                    lod.observe(chunk.clone(), self.res.facts());
+                for chunk in unloaded {
+                    lod.observe(chunk, self.res.facts());
                 }
                 let mut remaining =
                     horizon_client::lod::OBSERVE_AHEAD.saturating_sub(lod.observing());
@@ -311,7 +436,7 @@ impl Game<'_> {
                     for key in asks {
                         if let Some(chunk) = self.world.chunks.get(&key) {
                             self.lod_observe.remove(&key);
-                            lod.observe(chunk.clone(), self.res.facts());
+                            lod.observe(chunk, self.res.facts());
                             remaining -= 1;
                         }
                     }
@@ -321,12 +446,21 @@ impl Game<'_> {
                 {
                     self.lod_observe.remove(&key);
                     if let Some(chunk) = self.world.chunks.get(&key) {
-                        lod.observe(chunk.clone(), self.res.facts());
+                        lod.observe(chunk, self.res.facts());
                     }
                 }
             });
         }
-        horizon_client::spans::time("unload_entities", || self.unload_entities(&unloaded));
+    }
+    /// Drop what the unloaded columns held, after their save: their
+    /// entities, their block entities and block names, then register every
+    /// resident chunk's tick containers (`LevelChunk.registerTickContainerInLevel`:
+    /// a chunk that became resident has them before a command can schedule
+    /// into it, even in a frozen level that runs no world tick; the unloaded
+    /// chunks were saved with their ticks first). Server unload, plus the
+    /// same drop on a remote client whose server forgot the columns.
+    fn unload_chunk_contents(&mut self, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
+        horizon_client::spans::time("unload_entities", || self.unload_entities(unloaded));
         if !unloaded.is_empty() {
             let _span = horizon_client::spans::guard("unload_block_entities");
             let gone_chunks: Vec<(i32, i32)> = unloaded.iter().map(|c| (c.x, c.z)).collect();
@@ -339,13 +473,18 @@ impl Game<'_> {
                     .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
             }
         }
-        // LevelChunk.registerTickContainerInLevel: a chunk that became
-        // resident has its tick containers before a command can schedule into
-        // it, even in a frozen level that runs no world tick. The unloaded
-        // chunks above were saved with their ticks first.
         if self.remote.is_none() {
             horizon_client::spans::time("sync_tick_chunks", || self.sync_tick_chunks());
         }
+    }
+    /// Presentation: far terrain's choice, the view's arrival, the
+    /// uploads to the renderer (within the chunk-update and upload
+    /// budgets, nearest first), the unloaded columns' sections removed,
+    /// upload retries, terrain loading, the settled-shrink release and
+    /// far tiles. Client work, whole: a game with no renderer uploads
+    /// nothing, drops the meshes it was handed and only runs the
+    /// headless release at the end.
+    fn present_chunks(&mut self, uploads: Uploads, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
         let (far_distance, far_reduced) =
             horizon_client::spans::time("far_terrain_choice", || self.far_terrain_choice());
         // Terrain still on its way from the server (single player's integrated one
@@ -358,6 +497,7 @@ impl Game<'_> {
         let view = (self.streaming.center, radius);
         let has = |column: (i32, i32)| self.world.chunks.contains_key(&column);
         let now = Instant::now();
+        let release_due = self.release_settled_now(now);
         let view_arriving = {
             let _span = horizon_client::spans::guard("view_arrival");
             self.view_arrival.arriving(view, now, has)
@@ -450,6 +590,17 @@ impl Game<'_> {
             renderer.set_terrain_loading(
                 arriving || (meshing && self.view_arrival.recent(now)) || sampling,
             );
+            // The smaller view a render distance drop asked for has settled:
+            // give the peak's memory back once more, now the freed sections
+            // and meshes have left every thread's heap (#19332).
+            if release_due && !arriving && !meshing && !sampling {
+                self.release_when_settled = false;
+                self.release_last_unload = None;
+                self.streaming.shrink_to_fit();
+                self.pending_uploads.shrink_to_fit();
+                horizon_threads::release_everywhere();
+                log::info!("{}", horizon_threads::release_summary());
+            }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 lod.set_near_loading(self.streaming.terrain_loading());
@@ -490,6 +641,19 @@ impl Game<'_> {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
             }
+        }
+        // A headless server has no renderer block above: its own view settled
+        // after a render-distance drop (`follow_distances`), so shrink its
+        // streaming maps and collect its heap, as the window does (#19332).
+        if self.renderer.is_none()
+            && self.release_settled_now(Instant::now())
+            && !self.streaming.busy()
+        {
+            self.release_when_settled = false;
+            self.release_last_unload = None;
+            self.streaming.shrink_to_fit();
+            horizon_threads::release_everywhere();
+            log::info!("{}", horizon_threads::release_summary());
         }
     }
     /// Run `f` inside a local player block-edit scope so writes record `World::immediate_sections`.
@@ -568,6 +732,38 @@ pub(in crate::game) fn view_center(own: (i32, i32), cache: (i32, i32)) -> (i32, 
         .abs()
         .max((i64::from(cache.1) - i64::from(own.1)).abs());
     if away > 2 { cache } else { own }
+}
+
+#[cfg(test)]
+mod release_settled_tests {
+    use super::release_settled;
+    use std::time::{Duration, Instant};
+
+    /// A render distance shrink is released only after its unloads: a smaller view already
+    /// resident, with nothing unloaded yet, is not settled; an unload arms it, and the release
+    /// waits three quiet seconds after the last one (#19332).
+    #[test]
+    fn a_shrink_releases_only_after_its_unloads_go_quiet() {
+        let start = Instant::now();
+        assert!(!release_settled(
+            false,
+            Some(start),
+            start + Duration::from_secs(60)
+        ));
+        assert!(
+            !release_settled(true, None, start + Duration::from_secs(60)),
+            "nothing unloaded yet: nothing has been freed to give back"
+        );
+        assert!(
+            !release_settled(true, Some(start), start + Duration::from_millis(2999)),
+            "unloads may still be coming"
+        );
+        assert!(release_settled(
+            true,
+            Some(start),
+            start + Duration::from_secs(3)
+        ));
+    }
 }
 
 #[cfg(test)]

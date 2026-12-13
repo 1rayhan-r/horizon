@@ -329,7 +329,19 @@ fn resolve_block_tags(
         &horizon_protocol::registry::Dynamic,
     )>,
 ) -> BlockIds {
-    let tags = synced.and_then(|(builtin, dynamic)| {
+    let tags = synced_block_tags(synced);
+    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+}
+
+/// The world's block tags as a connection synced them, by name; `None` without a connection or
+/// its block tags (the world's own, `fallback` above, then hold).
+pub(in crate::game) fn synced_block_tags(
+    synced: Option<(
+        &horizon_protocol::registry::Builtin,
+        &horizon_protocol::registry::Dynamic,
+    )>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    synced.and_then(|(builtin, dynamic)| {
         let names = builtin.get("minecraft:block")?;
         let tags = dynamic.tags.get("minecraft:block")?;
         Some(
@@ -346,8 +358,7 @@ fn resolve_block_tags(
                 })
                 .collect(),
         )
-    });
-    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+    })
 }
 
 #[cfg(test)]
@@ -743,6 +754,7 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
@@ -801,7 +813,17 @@ impl Game<'_> {
             end_flash,
             end_flash_direction,
             ambient_light: dimension.map_or(0.0, |d| d.ambient_light),
+            dimension: match self.dim {
+                Dim::Overworld => 0,
+                Dim::Nether => -1,
+                Dim::End => 1,
+                Dim::Extra(_) => 2,
+            },
             mood: self.ambience.moodiness,
+            boss_battle: self.boss_overlay.boss_battle(),
+            lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
+                camera, &bolts,
+            ),
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
         }
@@ -858,6 +880,15 @@ impl Game<'_> {
     /// Tag-dependent ID tables and cached block entity IDs must be rebuilt after a
     /// world's data packs or a remote server replace their tags.
     pub(super) fn invalidate_tagged_shader_ids(&mut self) {
+        // A Horizon pack whose `[[materials]] blocks` name a tag is built again with the new tags,
+        // one still building too: the new build cancels the one that took the old tags.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_name().is_some() || r.native_pack_loading())
+        {
+            self.native_shaders.retag();
+        }
         if self
             .pack_ids
             .as_ref()
@@ -978,6 +1009,7 @@ impl Game<'_> {
     }
 
     fn mark_entity_part(&self, start: usize, name: &str, translucent: bool) {
+        self.mark_entity_material(start, name, false);
         let id = match &self.pack_ids {
             Some(ids) => ids
                 .entities
@@ -998,6 +1030,14 @@ impl Game<'_> {
 
     /// Starts a span for the block entity of block state `state`.
     pub(super) fn mark_block_entity(&self, start: usize, state: u32) {
+        let block = self
+            .pack
+            .assets
+            .registry
+            .state(horizon_world::registry::BlockStateId(state));
+        if let Some(block) = block {
+            self.mark_entity_material(start, &block.name, true);
+        }
         let Some(ids) = &self.pack_ids else {
             if native_spans() {
                 self.push_span(start, "BLOCK_ENTITIES", state as i32);

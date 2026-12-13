@@ -44,7 +44,8 @@ fn shaded_table(s: &Struct) -> String {
     input_table(s, true)
 }
 
-/// `table` with the rows of the fields a pack's files may add (`inputs::light_source`,
+/// `table` with the rows of the fields a pack's files may add (`inputs::ENTITY_MATERIAL` in
+/// `EntityInput`, `inputs::light_source`,
 /// `LIT_TINT` in `MaterialInput`, then `SHADED_TINT` where `shaded`), in the order the struct
 /// has them.
 fn input_table(s: &Struct, shaded: bool) -> String {
@@ -52,8 +53,10 @@ fn input_table(s: &Struct, shaded: bool) -> String {
     out.pop();
     let lit = (s.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
     let shaded = shaded.then_some(&SHADED_TINT);
-    for f in crate::inputs::light_source(s)
-        .iter()
+    let material = (s.name == "EntityInput").then_some(&crate::inputs::ENTITY_MATERIAL);
+    for f in material
+        .into_iter()
+        .chain(crate::inputs::light_source(s))
         .chain(lit)
         .chain(shaded)
     {
@@ -462,16 +465,19 @@ texture and the layer's opacity, or under `\"pack\"` on the returned alpha), the
 then fog (the pack's own under `[frame] fog = \"pack\"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities and block entities** (`kind` 0 and 1). Until a later
-release brings them in, Horizon lights the rest itself, exactly as without the stage: dropped and framed items and
-what a block or a display entity shows of one (`kind` 2), what flies as its item (a snowball, a potion, a fireball,
-an eye of ender), firework rockets, particles (`kind` 4), the fire on a burning entity, a guardian's beam, a lead's
-rope, name tags and text, and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
+**What the game draws through the stage so far: entities, block entities and items** (`kind` 0, 1 and 2):
+dropped items and those in item frames and item displays, translucent ones (stained glass, ice, a slime block)
+blended as Horizon blends them (Improved Transparency doesn't run under a Horizon
+pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface. Until a later release brings them in, Horizon
+lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
+items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, particles
+(`kind` 4), the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text, and the
+first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
 End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
-translucent items, and stays Horizon's until items draw through the stage. A block drawn as an entity (a falling
+translucent items, still with the entity's `kind` and `entity_material`. A block drawn as an entity (a falling
 block, primed TNT, a block display) or as a block entity (a block a piston moves) reaches the stage too. These have
 vanilla's shade already in `tint`, and `shade` 1: their vertices carry the two as one colour so far. A sign's board
 and a bed are block terrain, the material stage's.
@@ -718,6 +724,9 @@ pub fn markdown() -> String {
          R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two\n  \
          versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at\n  \
          scale 1 takes 1, `rgba32float` at scale 1 takes 4).\n\
+         - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
+         stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give\n  \
+         16); the game then refuses the pack with the device's error.\n\
          - {} KiB per WGSL file, {} MiB per pack.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
          gathers and loads, the prelude's included).\n\n\

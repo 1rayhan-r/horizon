@@ -1,16 +1,19 @@
 use super::*;
 
 impl Game<'_> {
-    /// `Level.playSound(player, ...)`: a guest's client already predicted the
-    /// fire-starter sound, so play it locally on the server and forward it to
-    /// the other guests without leaving it in the broadcast capture.
+    /// `Level.playSound(player, …, SoundSource.BLOCKS, …)`: a guest's client
+    /// already predicted the sound (a fire starter, waxing, a tool's
+    /// transform), so play it locally on the server and forward it to the
+    /// other guests on Blocks without leaving it in the broadcast capture.
     pub(super) fn play_block_use_sound(&mut self, sound: &str, at: [f64; 3], pitch: f32) {
+        let blocks = mod_api::SoundSource::Blocks;
         if self.lan_acting.is_some() {
             self.audio.play_unshared(sound, Some(at), 1.0, pitch);
-            self.guest_block_sounds
-                .push((sound.to_owned(), at, 1.0, pitch));
+            self.guest_level_sounds
+                .push((sound.to_owned(), at, 1.0, pitch, blocks));
         } else {
-            self.audio.play(sound, Some(at), 1.0, pitch);
+            self.audio
+                .play_on(blocks.index(), sound, Some(at), 1.0, pitch);
         }
     }
 
@@ -269,13 +272,13 @@ impl Game<'_> {
                     self.award_stat("used", &used.item, 1);
                     self.consume_held();
                 }
-                // FlowerPotBlock.useItemOn: the plant is potted, used up, and counted.
+                // FlowerPotBlock.useItemOn: the plant is potted and used up. Vanilla awards
+                // only POT_FLOWER here, never ITEM_USED for the plant.
                 if block_answer.is_none()
                     && pots_flower
                     && result == horizon_world::level::InteractionResult::Success
                     && let Some(used) = held.as_ref()
                 {
-                    self.award_stat("used", &used.item, 1);
                     self.award_custom_stat("pot_flower", 1);
                     self.consume_held();
                     if let (Some(player), Some(name)) =
@@ -642,6 +645,7 @@ impl Game<'_> {
         let outcome = if self.player_place_canceled(&ctx) {
             PlaceOutcome::Failed
         } else {
+            self.sculk_prepare();
             self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
         };
         let PlaceOutcome::Placed { pos, state } = outcome else {
@@ -661,7 +665,11 @@ impl Game<'_> {
         let state = self.lectern_placed(target, state, &stack, game_master)?;
         let state = self.apply_item_block_state(target, state, &stack)?;
         let key = (target[0], target[1], target[2]);
+        // `LevelChunk.setBlockState`: finish watched sculk writes before
+        // `BlockItem.updateCustomBlockEntityTag` reads the new entity. The
+        // next sculk tick must not replace the entity after it takes the item data.
         if !self.world.block_entities.stateful_entity(state.0)
+            && !self.sculk_place_entity(key, state)
             && let Some(entity) = self.new_block_entity_for_state(state)
         {
             self.world.block_entities.insert(key, entity);
@@ -679,7 +687,9 @@ impl Game<'_> {
             Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
             Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
             Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
-            Some(BlockEntity::Sign(sign)) if !sign.waxed && sign.front.has_editable_text() => {
+            Some(BlockEntity::Sign(sign))
+                if !sign.waxed && sign.front.has_editable_text(self.acting_player_text_filtering()) =>
+            {
                 self.open_text_edit(key, true)
             }
             _ => {}
@@ -706,7 +716,36 @@ impl Game<'_> {
         self.trigger_block("minecraft:placed_block", target, &stack);
         self.check_wither_spawn(target)?;
         self.check_golem_spawn(target)?;
-        self.consume_held();
+        use horizon_core::provenance::{Actor, Location};
+        if let Some(player) = self.lan_acting_uuid
+            && !self.creative
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on())
+            && super::storage::is_shulker_box(&stack.item)
+            && let Some(held) = self
+                .held()
+                .filter(|held| held.count == 1 && held.item == stack.item)
+                .cloned()
+        {
+            let slot = self.provenance_hand_slot();
+            self.consume_held_for_transfer();
+            self.provenance_place_shulker(
+                target,
+                Location::PlayerSlot { player, slot },
+                held,
+                Actor::Player {
+                    uuid: player,
+                    creative: false,
+                    op: self.ui.registries.permission,
+                },
+            );
+        } else if solid_bucket {
+            self.consume_held_for_transfer();
+        } else {
+            self.consume_held();
+        }
         // SolidBucketItem.useOn: BucketItem.getEmptySuccessItem in hand.
         if solid_bucket && !self.creative {
             *self.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
@@ -845,7 +884,8 @@ impl Game<'_> {
             return;
         };
         // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
-        let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F, widened.
+        let p = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
         let ammo = ammo.stack;
         let (power_bonus, infinity) = self.bow_enchantments(&ammo.item);
         let effect = dispenser::tipped_effect(&ammo).or_else(|| {
@@ -957,6 +997,11 @@ impl Game<'_> {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            origin: self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;
@@ -1010,3 +1055,7 @@ mod bow_enchantment_tests;
 #[cfg(test)]
 #[path = "tests/jigsaw_place_tests.rs"]
 mod jigsaw_place_tests;
+
+#[cfg(test)]
+#[path = "tests/flower_pot_stat_tests.rs"]
+mod flower_pot_stat_tests;

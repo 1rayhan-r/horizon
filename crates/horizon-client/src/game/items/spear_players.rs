@@ -21,6 +21,24 @@ pub(super) struct StabPlayer {
     pub(super) movement: Vec3,
 }
 
+/// Whether the stack a guest uses (`slot` of its inventory, or the offhand)
+/// is a spear: of all the items in use, only a spear's use tick
+/// (`KineticWeapon.damageEntities`) stabs the other players. A use goes on
+/// only with the item it began with (`isSameItem`), so a use of anything else
+/// never reaches a spear's tick.
+pub(super) fn uses_spear(
+    inventory: &[Option<horizon_client::items::ItemStack>],
+    offhand: Option<&horizon_client::items::ItemStack>,
+    slot: usize,
+) -> bool {
+    let stack = if slot == super::shield::OFFHAND_SLOT {
+        offhand
+    } else {
+        inventory.get(slot).and_then(Option::as_ref)
+    };
+    stack.is_some_and(|s| horizon_client::spear::Kinetic::of(&s.item).is_some())
+}
+
 /// One stab on a player, as the attacker worked it out.
 pub(super) struct PlayerStab {
     victim: u32,
@@ -79,7 +97,8 @@ impl Game<'_> {
     /// The players the guest `actor` could stab now: in their level, placed,
     /// alive and no spectators (`canBeHitByProjectile`), allowed by
     /// `canHarmPlayer` (the `pvp` game rule and the victim's team), and not
-    /// on the attacker's vehicle.
+    /// sharing the attacker's root vehicle
+    /// (`PiercingWeapon.canHitEntity`'s `isPassengerOfSameVehicle`).
     pub(super) fn stab_players_for(&self, actor: u32) -> Vec<StabPlayer> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
@@ -93,7 +112,7 @@ impl Game<'_> {
             return Vec::new();
         };
         let own_team = board.players_team(&attacker.name);
-        let own_vehicle = attacker.vehicle;
+        let own = (attacker.entity_id as u32, attacker.vehicle);
         host.hub
             .guests
             .iter()
@@ -104,7 +123,11 @@ impl Game<'_> {
                     && g.loaded
                     && !g.dead
                     && !g.spectator()
-                    && (own_vehicle.is_none() || g.vehicle != own_vehicle)
+                    && !super::spear::shares_root_vehicle(
+                        &self.mobs,
+                        own,
+                        (g.entity_id as u32, g.vehicle),
+                    )
                     && horizon_client::scoreboard::teams_allow_damage(
                         board.players_team(&g.name),
                         own_team,
@@ -158,7 +181,14 @@ impl Game<'_> {
         let (xd, zd) = self.extra_knockback_direction();
         let strength = if deals_knockback {
             // causeExtraKnockback: the attacker stops sprinting.
-            let (strength, _) = self.extra_knockback("minecraft:player", 0.0);
+            let (strength, _) = self.extra_knockback(
+                "minecraft:player",
+                self.lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(victim))
+                    .map(|g| g.position),
+                0.0,
+            );
             self.stop_sprint_after_extra_knockback();
             strength
         } else {
@@ -171,6 +201,9 @@ impl Game<'_> {
             self.held()
                 .map_or(0.0, |stack| self.items().weapon_disable_blocking(stack))
         };
+        // `Player.stabAttack`: `!target.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)`; the
+        // cleared outcome is what lands (`land_player_stab` reads `dismounts`).
+        let dismounts = dismounts && !self.player_cannot_be_dismounted_by_item_usage();
         Some(PlayerStab {
             victim,
             amount,
@@ -182,7 +215,12 @@ impl Game<'_> {
             knockback: (strength, xd, zd),
             disable_blocking,
             item: self.main_hand_custom_name(),
-            ignite: self.weapon_ignite_seconds(),
+            ignite: self.weapon_ignite_seconds(
+                self.lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(victim))
+                    .map(|g| g.position),
+            ),
         })
     }
 
@@ -314,7 +352,7 @@ impl Game<'_> {
             if let Some(stack) = self.held().cloned() {
                 self.award_stat("used", &stack.item, 1);
                 if l.hurt {
-                    self.post_attack_bursts(&stack, "minecraft:player");
+                    self.post_attack_bursts(&stack, "minecraft:player", Some(l.feet));
                 }
                 self.weapon_wear(&stack);
             }

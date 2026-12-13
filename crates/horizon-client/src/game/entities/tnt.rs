@@ -48,8 +48,7 @@ impl Game<'_> {
     pub(super) fn tnt_prime_allowed(&mut self, pos: BlockPos) -> bool {
         let mut cancel = false;
         self.native_tnt_primed(self.lan_acting_uuid, [pos.x, pos.y, pos.z], &mut cancel);
-        // `TntBlock.prime` leaves the block alone with `tnt_explodes` off, for
-        // redstone, fire and an unstable block breaking alike.
+        // `TntBlock.prime` lights no fuse with `tnt_explodes` off.
         !cancel
             && self
                 .ui
@@ -57,7 +56,9 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
     }
     /// Primes TNT a level event announced, or, when the mods refuse, puts
-    /// back the block the fire or signal had already taken out.
+    /// back the block the fire, signal or break had already taken out. With
+    /// `tnt_explodes` off the level announces no prime (`Sim::prime_tnt`), so
+    /// burnt or broken TNT stays gone as in vanilla.
     pub(super) fn prime_tnt_event(&mut self, pos: BlockPos, rot: f64) {
         if self.tnt_prime_allowed(pos) {
             self.add_primed_tnt(pos, rot, 80, None, None);
@@ -160,10 +161,11 @@ impl Game<'_> {
             self.non_living_fall_on(id, position, bounds, fall);
             self.post_landing_event(position, bounds, false);
         }
+        let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
         let factor = horizon_client::motion::block_speed_factor_at(
             &self.world,
-            &self.res.motion().blocks,
+            blocks,
             &self.loop_context,
             t.position,
             None,
@@ -197,6 +199,7 @@ impl Game<'_> {
     /// `i` is its place in the list; the caller has checked it is ticking.
     /// `entities` are the boxes that stop its move (`Game::item_entity_collisions`).
     pub(super) fn tick_one_tnt(&mut self, i: usize, entities: &[Aabb]) -> Result<()> {
+        let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
         let (tops, landed) = t.tick_among(
             &self.world,
@@ -206,7 +209,7 @@ impl Game<'_> {
             &self.res.motion().fluids,
             &self.loop_context,
             Some(self.border.geometry()),
-            Some(&self.res.motion().blocks),
+            Some(blocks),
             entities,
         )?;
         let (id, snow) = (t.id, (t.previous, t.position, t.bounds(), t.velocity));
@@ -2395,7 +2398,9 @@ mod entity_collision_tests {
                 .unwrap();
             assert!(game.run_command("forceload add 0 0"));
             for x in [3, 6, 9] {
-                assert!(game.run_command(&format!("summon tnt {x}.5 200 8.5 {{fuse:400,NoGravity:1b}}")));
+                assert!(game.run_command(&format!(
+                    "summon tnt {x}.5 200 8.5 {{fuse:400,NoGravity:1b}}"
+                )));
             }
             assert!(game.run_command("summon experience_orb 12.5 200 2.5 {Value:3,NoGravity:1b}"));
             game.tick_world(true).unwrap();

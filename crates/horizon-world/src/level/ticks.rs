@@ -52,6 +52,14 @@ pub struct Ticks {
     /// Worldgen shape updates collect the ticks they schedule here, for the
     /// proto chunks of their region, instead of scheduling them.
     pub(crate) capture: Option<Vec<CapturedTick>>,
+    /// How deep the level is in code vanilla runs with no entity (`onPlace`,
+    /// `affectNeighborsAfterRemoval`, `Level.destroyBlock(pos, drop)`,
+    /// `TntBlock.prime(level, pos)`): a game event posted there has no source
+    /// (`Sim::game_event`).
+    pub(crate) sourceless: u32,
+    /// Last observed `mods_switched()` count, used by the caller to wake
+    /// parked deferred ticks when a mod is switched back on.
+    pub last_mods_switched: u64,
 }
 /// A tick scheduled while `Ticks::capture` is set.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +95,20 @@ impl Ticks {
             block_event_keys: Default::default(),
             handling_tick: 0,
             capture: None,
+            sourceless: 0,
+            last_mods_switched: 0,
         }
+    }
+    /// Wake parked deferred block and fluid ticks across all loaded chunks.
+    pub fn wake_deferred(&mut self) {
+        self.blocks.wake_deferred();
+        self.fluids.wake_deferred();
+    }
+    /// Drain chunks whose block or fluid tick queues changed via insert, dequeue, or clear.
+    pub fn drain_dirty_chunks(&mut self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.blocks
+            .drain_dirty_chunks()
+            .chain(self.fluids.drain_dirty_chunks())
     }
     /// `MinecraftServer.getMaxChainedNeighborUpdates`, the limit of this level's
     /// neighbour update chains (`max-chained-neighbor-updates`); negative is no limit.

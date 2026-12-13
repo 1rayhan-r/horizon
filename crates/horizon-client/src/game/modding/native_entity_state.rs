@@ -168,9 +168,13 @@ impl Game<'_> {
     /// removal and a frame or painting that is gone are not valid.
     pub(super) fn entity_is_valid(&self, entity: EntityRef) -> bool {
         match self.native_entity_target(entity) {
-            Some(super::commands::Target::Mob(id)) => self.mobs.iter().any(|m| m.id == id && !m.removed),
+            Some(super::commands::Target::Mob(id)) => {
+                self.mobs.iter().any(|m| m.id == id && !m.removed)
+            }
             Some(super::commands::Target::Frame(id)) => self.item_frames.iter().any(|f| f.id == id),
-            Some(super::commands::Target::Painting(id)) => self.paintings.iter().any(|p| p.id == id),
+            Some(super::commands::Target::Painting(id)) => {
+                self.paintings.iter().any(|p| p.id == id)
+            }
             Some(_) => true,
             None => false,
         }
@@ -776,6 +780,7 @@ mod tests {
 
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -828,6 +833,7 @@ mod tests {
 
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -928,6 +934,7 @@ mod tests {
             // The other kinds the level carries through portals.
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -1245,7 +1252,7 @@ mod tests {
             remote.entity_id = 7;
             remote.profile = 42;
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             // A handle this client really shows, so the refusal is the client
             // side's and not a fabricated id that never resolved.
             let entity = game.entity(15).unwrap();
@@ -1267,6 +1274,7 @@ mod tests {
         with_game(|game| {
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -1419,7 +1427,7 @@ mod tests {
             assert_eq!(local.fluid_heights(host), Some(Vec::new()));
             assert_eq!(local.eye_fluid(host), Some(None));
 
-            game.spawn_entity(15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
             let zombie = game.entity(15).unwrap();
             // No water or lava in the world: these answers must come from the last
             // client fluid update, without a fresh world query or a server body.
@@ -1464,7 +1472,7 @@ mod tests {
                 assert_eq!(zombie.fluid_heights(host), Some(expected));
                 assert_eq!(zombie.eye_fluid(host), Some(eye.map(str::to_owned)));
             }
-            game.spawn_entity(16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(16, 16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
             let stand = game.entity(16).unwrap();
             let host = &*game as &dyn mod_api::ClientHost;
             assert_eq!(stand.fluid_heights(host), None);
@@ -1502,8 +1510,8 @@ mod tests {
 #[cfg(test)]
 mod detonate_tests {
     use super::super::native_entity_refs::tests::with_game;
-    use horizon_core::geometry::Vec3;
     use horizon_client::mobs::Mob;
+    use horizon_core::geometry::Vec3;
 
     #[test]
     #[ignore = "daily"]
@@ -1536,7 +1544,12 @@ mod detonate_tests {
             let entity = game.entity(id).unwrap();
             assert!(game.entity_detonate(entity));
             assert!(game.tnts.is_empty());
-            let kind = game.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
             game.mobs.push(Mob::new(42, kind, Vec3::ZERO, 0.0));
             let zombie = game.entity(42).unwrap();
             assert!(!game.entity_detonate(zombie));
@@ -1591,34 +1604,22 @@ mod fuse_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         let zombie_kind = game
             .res
             .mob_types()
             .get("minecraft:zombie")
             .unwrap()
             .clone();
-        let blaze_kind = game
-            .res
-            .mob_types()
-            .get("minecraft:blaze")
-            .unwrap()
-            .clone();
-        let mut zombie = horizon_client::mobs::Mob::new(
-            101,
-            zombie_kind,
-            Vec3::new(0.0, 64.0, 0.0),
-            0.0,
-        );
+        let blaze_kind = game.res.mob_types().get("minecraft:blaze").unwrap().clone();
+        let mut zombie =
+            horizon_client::mobs::Mob::new(101, zombie_kind, Vec3::new(0.0, 64.0, 0.0), 0.0);
         zombie.fire_ticks = 40;
         zombie.fluids.in_water = true;
         zombie.fluids.eye_in_water = false;
-        let mut blaze = horizon_client::mobs::Mob::new(
-            102,
-            blaze_kind,
-            Vec3::new(2.0, 64.0, 0.0),
-            0.0,
-        );
+        let mut blaze =
+            horizon_client::mobs::Mob::new(102, blaze_kind, Vec3::new(2.0, 64.0, 0.0), 0.0);
         blaze.fire_ticks = 40;
         blaze.fluids.in_water = true;
         blaze.fluids.eye_in_water = true;

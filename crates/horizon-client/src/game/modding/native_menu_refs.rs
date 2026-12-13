@@ -118,7 +118,10 @@ impl Game<'_> {
 
     fn container_screen_visible(&self) -> bool {
         self.screen == super::Screen::Inventory
-            && self.remote.as_ref().is_some_and(|remote| remote.has_level())
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.has_level())
             && !self.screen_over_playing()
             && !self.remote_loading()
     }
@@ -614,8 +617,8 @@ mod tests {
             let wide = HudBatch::new([800, 600], game.settings.gui_scale_inputs());
             let narrow = HudBatch::new([320, 260], game.settings.gui_scale_inputs());
             let inventory = game.screen_menu().unwrap();
-            let [x, y, _, _] = game.inventory_menu_slot_boxes("inventory", &wide).unwrap()[0]
-                .unwrap();
+            let [x, y, _, _] =
+                game.inventory_menu_slot_boxes("inventory", &wide).unwrap()[0].unwrap();
             // The screen expands its hit box past the visible slot rectangle.
             game.cursor = (x - 0.5, y + 8.0);
             assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), Some(0));
@@ -1040,6 +1043,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title.clone(),
                 a,
                 Slots::Double(a, b),
@@ -1066,6 +1070,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title,
                 vehicle,
                 Slots::Block(vehicle),
@@ -1095,6 +1100,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title.clone(),
                 a,
                 Slots::Block(a),
@@ -1119,6 +1125,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 2,
                 "minecraft:generic_9x1",
+                None,
                 title,
                 a,
                 Slots::Block(a),

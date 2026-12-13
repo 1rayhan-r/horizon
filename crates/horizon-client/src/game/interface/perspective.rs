@@ -2,8 +2,8 @@
 //! in front, cycled by F5), the detached camera (`Camera.setup` with
 //! `getMaxZoom`), and the local player drawn as a model: in third person
 //! and in the inventory (`InventoryScreen.extractEntityInInventoryFollowsMouse`).
-use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use super::{Game, Screen, native_mob_draw::PlayerRender, shoulders::shoulder_variants};
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_client::{
     blocks::BlockFacts,
     camera::{CameraEntity, CameraType, LivingCamera},
@@ -193,63 +193,84 @@ pub(super) fn player_type_with_document(
 /// `player_type` from the document: the model and its layers from one parse.
 fn load_player_type(models: &horizon_client::mobs::EntityModelDocument) -> Option<Arc<MobType>> {
     models.model("minecraft:player#main").map(|model| {
-        Arc::new(MobType {
-            shadow: None,
-            id: "minecraft:player".into(),
-            // Players render as a humanoid; the species only drives local AI.
-            species: horizon_client::mobs::Species::Zombie,
-            width: 0.6,
-            height: 1.8,
-            eye_height: 1.62,
-            category: "misc".into(),
-            max_health: 20.0,
-            speed: 0.1,
-            flying_speed: 0.02,
-            attack_damage: 1.0,
-            attack_knockback: 0.0,
-            follow_range: 0.0,
-            step_height: 0.6,
-            armor: 0.0,
-            armor_toughness: 0.0,
-            knockback_resistance: 0.0,
-            jump_strength: 0.42,
-            attributes: Default::default(),
-            item_stack_limits: Default::default(),
-            attribute_bounds: Default::default(),
-            gravity: 0.08,
-            safe_fall_distance: 3.0,
-            fall_damage_multiplier: 1.0,
-            water_efficiency: 0.0,
-            water_slowdown: 0.8,
-            air_speed: 0.02,
-            baby_scale: 0.5,
-            head_rot_speed: 10.0,
-            max_head_x_rot: 40.0,
-            max_head_y_rot: 75.0,
-            ambient_interval: 80,
-            flags: Default::default(),
-            model: Arc::new(model),
-            // PlayerModel's slim arms, for slim skins, and PlayerCapeModel.
-            layers: ["player_slim#main", "player#cape"]
-                .into_iter()
-                .filter_map(|key| {
-                    let model = models.model(&format!("minecraft:{key}"))?;
-                    Some((key.to_owned(), Arc::new(model)))
-                })
-                .collect(),
-            texture: "entity/player/wide/steve".into(),
-            brain: Brain::Passive,
-            anim: Anim::Humanoid { zombie_arms: false },
-            sounds: [
-                "entity.player.hurt",
-                "entity.player.hurt",
-                "entity.player.death",
-            ],
-            sound_overrides: Default::default(),
-            food: Arc::from([]),
-            tempt: Arc::from([]),
-            passenger_attachments: Vec::new(),
-        })
+        // PlayerModel's slim arms, for slim skins, and PlayerCapeModel.
+        let layers = ["player_slim#main", "player#cape"]
+            .into_iter()
+            .filter_map(|key| {
+                let model = models.model(&format!("minecraft:{key}"))?;
+                Some((key.to_owned(), Arc::new(model)))
+            })
+            .collect();
+        player_mob_type(model, layers)
+    })
+}
+/// The player's type on a dedicated server, which draws nothing: the same
+/// facts with an empty model and no layers, as `MobTypes::load_for_server`
+/// gives every other mob, so a start parses no `entity-models.json` for it.
+pub(super) fn server_player_type() -> Arc<MobType> {
+    player_mob_type(
+        horizon_client::mobs::Part {
+            name: "root".into(),
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            polygons: Vec::new(),
+            children: Vec::new(),
+        },
+        Default::default(),
+    )
+}
+fn player_mob_type(
+    model: horizon_client::mobs::Part,
+    layers: horizon_client::fast_hash::FxHashMap<String, Arc<horizon_client::mobs::Part>>,
+) -> Arc<MobType> {
+    Arc::new(MobType {
+        shadow: None,
+        id: "minecraft:player".into(),
+        // Players render as a humanoid; the species only drives local AI.
+        species: horizon_client::mobs::Species::Zombie,
+        width: 0.6,
+        height: 1.8,
+        eye_height: 1.62,
+        category: "misc".into(),
+        max_health: 20.0,
+        speed: 0.1,
+        flying_speed: 0.02,
+        attack_damage: 1.0,
+        attack_knockback: 0.0,
+        follow_range: 0.0,
+        step_height: 0.6,
+        armor: 0.0,
+        armor_toughness: 0.0,
+        knockback_resistance: 0.0,
+        jump_strength: 0.42,
+        attributes: Default::default(),
+        item_stack_limits: Default::default(),
+        attribute_bounds: Default::default(),
+        gravity: 0.08,
+        safe_fall_distance: 3.0,
+        fall_damage_multiplier: 1.0,
+        water_efficiency: 0.0,
+        water_slowdown: 0.8,
+        air_speed: 0.02,
+        baby_scale: 0.5,
+        head_rot_speed: 10.0,
+        max_head_x_rot: 40.0,
+        max_head_y_rot: 75.0,
+        ambient_interval: 80,
+        flags: Default::default(),
+        model: Arc::new(model),
+        layers,
+        texture: "entity/player/wide/steve".into(),
+        brain: Brain::Passive,
+        anim: Anim::Humanoid { zombie_arms: false },
+        sounds: [
+            "entity.player.hurt",
+            "entity.player.hurt",
+            "entity.player.death",
+        ],
+        sound_overrides: Default::default(),
+        food: Arc::from([]),
+        tempt: Arc::from([]),
+        passenger_attachments: Vec::new(),
     })
 }
 /// What sets the body's yaw of a player riding something (`Game::ridden_body`).
@@ -396,6 +417,11 @@ impl Game<'_> {
                 (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
             },
         );
+        let mut detached = None;
+        self.native_camera_detached(&mut detached);
+        if let Some(detached) = detached {
+            view.detached = detached;
+        }
         self.view = view;
         Some((
             glam::DVec3::from_array(view.position),
@@ -715,7 +741,18 @@ impl Game<'_> {
     /// agent's `turn`.
     /// The model's old pitch is the player's `xRotO`, which the turn moves
     /// with `xRot` (`turn_rotation`).
-    pub(super) fn turn_player(&mut self, xo: f64, yo: f64) {
+    pub(in crate::game) fn turn_player(&mut self, xo: f64, yo: f64) {
+        // `player_turn`: a mod hears the turn before the view moves and may
+        // change the deltas or cancel it; without a listener this costs nothing.
+        let mut xo = xo;
+        let mut yo = yo;
+        let mut cancel = false;
+        if mod_api::__private::listened(mod_api::HookId::PlayerTurn) {
+            self.native_player_turn(&mut xo, &mut yo, &mut cancel);
+        }
+        if cancel {
+            return;
+        }
         if self.studio.flying() {
             self.studio
                 .freecam
@@ -740,11 +777,8 @@ impl Game<'_> {
             .riding
             .and_then(|id| self.boats.iter().find(|b| b.id == id))
         {
-            let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let clamped = delta.clamp(-105.0, 105.0) - delta;
-            self.yaw += clamped;
             // clampRotation moves `yRotO` with the view.
-            self.rope_rot_old.0 += clamped;
+            self.rope_rot_old.0 += super::boats::clamp_rider_yaw(&mut self.yaw, b.yaw);
         }
     }
     /// What the player rides that sets their body's yaw: a boat's yaw, or a
@@ -768,10 +802,10 @@ impl Game<'_> {
             m.head_pitch = pitch;
         }
     }
-    /// `LevelExtractor`'s skip of the camera entity: the player's own body
-    /// is drawn unless the camera is in first person, or while it sleeps.
+    /// `LevelExtractor`'s skip of the camera entity: the body shows for
+    /// detached views, sleepers and Horizon's free camera.
     pub(super) fn own_body_in_view(&self) -> bool {
-        !self.camera_type.is_first_person() || self.sleeping.is_some() || self.studio.flying()
+        body_visible_in_view(self.view.detached, self.sleeping.is_some(), self.studio.flying())
     }
     /// Whether the player's own model shows in the world view (its body or,
     /// while invisible, only its armour and held items).
@@ -974,9 +1008,9 @@ impl Game<'_> {
         }
         // The post hooks, whether or not the layers drew (a spectator draws none).
         self.mod_render_post(m, Some(who), parts, alpha as f32, camera, packed, out);
-        // Entity.isCurrentlyGlowing on a client: shared flag 6 (`own_glowing`).
-        let vanilla = self
-            .own_glowing()
+        // Minecraft.shouldEntityAppearGlowing: shared flag 6 (`own_glowing`), or a
+        // spectator holding Highlight Players.
+        let vanilla = (self.own_glowing() || self.spectator_highlights("minecraft:player"))
             .then(|| super::glowing::team_color(self.own_team()));
         let id = u32::try_from(self.own_entity_id()).unwrap_or(0);
         if let Some(color) = self.entity_outline(id, "minecraft:player", vanilla) {
@@ -1145,6 +1179,43 @@ impl Game<'_> {
     }
 }
 
+fn body_visible_in_view(view_detached: bool, sleeping: bool, studio_flying: bool) -> bool {
+    view_detached || sleeping || studio_flying
+}
+
+/// What a `WingsLayer` reads of its wearer's render state: a player's cape
+/// texture, `isBaby`, the `elytraRot` angles and `isCrouching`.
+#[derive(Clone, Copy)]
+struct Wearer<'a> {
+    cape: Option<&'a str>,
+    baby: bool,
+    angles: [f32; 3],
+    crouching: bool,
+}
+
+/// The species whose renderer extends `HumanoidMobRenderer`, which adds a
+/// `WingsLayer`: `AbstractZombieRenderer`'s, `AbstractSkeletonRenderer`'s,
+/// `ZombieVillagerRenderer`, `PiglinRenderer` and `ZombifiedPiglinRenderer`.
+/// The illagers, villagers and other humanoid shapes draw no wings.
+fn has_wings_layer(species: horizon_client::mobs::Species) -> bool {
+    use horizon_client::mobs::Species;
+    matches!(
+        species,
+        Species::Zombie
+            | Species::Husk
+            | Species::Drowned
+            | Species::ZombieVillager
+            | Species::Skeleton
+            | Species::Stray
+            | Species::WitherSkeleton
+            | Species::Bogged
+            | Species::Parched
+            | Species::Piglin
+            | Species::PiglinBrute
+            | Species::ZombifiedPiglin
+    )
+}
+
 impl Game<'_> {
     /// `WingsLayer` for a player wearing `chest`.
     pub(super) fn player_elytra_geometry(
@@ -1160,6 +1231,57 @@ impl Game<'_> {
             .extra
             .slot_stack(horizon_items::equipment::CHEST)
             .filter(|s| chest == Some(&*s.item));
+        let base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        let wearer = Wearer {
+            cape: m.cape.as_deref(),
+            baby: false,
+            angles: m.extra.elytra.angles(partial),
+            crouching: m.extra.crouching,
+        };
+        self.worn_wings_geometry(chest, stack, wearer, base, light, out);
+    }
+    /// `HumanoidMobRenderer` adds a `WingsLayer`: a zombie, husk, drowned,
+    /// zombie villager, skeleton, stray, wither skeleton, bogged, parched,
+    /// piglin, piglin brute or zombified piglin draws the elytra its chest slot
+    /// holds, on the baby elytra model while it is a baby. A mob never glides or
+    /// crouches, so its `elytraAnimationState` rests at the standing angles.
+    pub(in crate::game) fn humanoid_mob_wings_geometry(
+        &self,
+        m: &Mob,
+        camera: glam::DVec3,
+        partial: f32,
+        light: u32,
+        out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
+    ) {
+        if !has_wings_layer(m.species()) {
+            return;
+        }
+        use horizon_client::mobs::finalize;
+        // `getEquipmentIfRenderable`'s copy of the chest stack, its
+        // enchantments included for the glint.
+        let Some(stack) = finalize::item_stack(m, finalize::CHEST) else {
+            return;
+        };
+        let base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        let wearer = Wearer {
+            cape: None,
+            baby: m.is_baby(),
+            angles: horizon_client::mobs::ElytraAnimation::RESTING,
+            crouching: false,
+        };
+        self.worn_wings_geometry(Some(&*stack.item), Some(&stack), wearer, base, light, out);
+    }
+    /// `WingsLayer` for any wearer, as a mod's `render_worn_equipment` lets it draw:
+    /// hidden, without its glint, or tinted.
+    fn worn_wings_geometry(
+        &self,
+        chest: Option<&str>,
+        stack: Option<&horizon_client::items::ItemStack>,
+        wearer: Wearer<'_>,
+        base: glam::Mat4,
+        light: u32,
+        out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
+    ) {
         // As a mod's `render_worn_equipment` lets the wings be drawn.
         let shown = horizon_client::mobs::render::shown_equipment();
         let (wings, glint) = (
@@ -1178,11 +1300,11 @@ impl Game<'_> {
         self.wings_geometry(
             chest,
             stack,
-            m.cape.as_deref(),
-            false,
-            horizon_client::mobs::render::base_transform(m, partial, camera),
-            m.extra.elytra.angles(partial),
-            m.extra.crouching,
+            wearer.cape,
+            wearer.baby,
+            base,
+            wearer.angles,
+            wearer.crouching,
             light,
             overlay,
             out,
@@ -1814,6 +1936,13 @@ fn player_walk_distance(from: Vec3, to: Vec3) -> f32 {
 mod preview_tests {
     use super::*;
     #[test]
+    fn a_detached_first_person_camera_shows_the_player_body() {
+        assert!(!body_visible_in_view(false, false, false));
+        assert!(body_visible_in_view(true, false, false));
+        assert!(body_visible_in_view(false, true, false));
+        assert!(body_visible_in_view(false, false, true));
+    }
+    #[test]
     fn a_spectators_own_model_stays_out_of_a_shader_packs_shadow_pass() {
         // First person, a shader pack whose shadow pass draws the player: a spectator's head
         // isn't in Iris's map (#8464); the other game modes keep the model, as before.
@@ -2288,3 +2417,7 @@ mod preview_tests {
         assert_eq!(body(170.0, -170.0), 190.0);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/mob_wings_tests.rs"]
+mod mob_wings_tests;

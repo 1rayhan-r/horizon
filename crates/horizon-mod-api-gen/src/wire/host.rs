@@ -149,6 +149,13 @@ fn frame(surface: &mut super::Surface<'_>) -> Result<String, String> {
                     choices.push(format!("self.{source}{filter}.map(|(p,_)| unsafe {{ (&{s}*p).{}() as &{m}dyn {path} }})", method.name));
                 }
             }
+            // Lent by some calls only: any other call reaches it through its host.
+            if !mutable
+                && let Some((_, from, expr)) =
+                    super::LENT_OR_REACHED.iter().find(|(o, ..)| o == owner)
+            {
+                choices.push(format!("unsafe {{ self.{from}() }}.ok().map(|h| {expr})"));
+            }
             let expr = choices.join(".or_else(|| ");
             let expr = format!("{expr}{}", ")".repeat(choices.len().saturating_sub(1)));
             writeln!(methods, "pub unsafe fn {name}{suffix}(&self) -> Result<&'static {m}dyn {path}, ServeError> {{ {expr}.ok_or(ServeError::Missing(\"{name}\")) }}", suffix=if mutable {"_mut"} else {""}, m=if mutable {"mut "} else {""}).unwrap();
@@ -558,6 +565,15 @@ impl Cx {
         .enumerate()
     {
         let is_held = id >= imports.len();
+        // Keep the named imports and their typed replies for existing guests, but never
+        // resolve a native host for these calls. Input dispatch is not clipboard permission.
+        if let Some((.., denied)) = super::WASM_DENIED
+            .iter()
+            .find(|(owner, name, _)| *owner == m.owner && *name == m.name)
+        {
+            writeln!(code, "{id} => out.put_owned({denied}),").unwrap();
+            continue;
+        }
         if (super::fallible_frame_accessor(m).is_none()
             && ((resource(&m.ret) && !supported_resource(&m.ret))
                 || (has_frame(&m.ret) && !resource(&m.ret))))

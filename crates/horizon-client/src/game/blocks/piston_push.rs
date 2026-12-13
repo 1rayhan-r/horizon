@@ -77,7 +77,7 @@ struct PistonIndex {
 /// `Entity.getStepHeight` of each body, read before the push.
 struct StepHeights {
     player: f32,
-    guests: std::collections::HashMap<u32, f32>,
+    guests: horizon_client::fast_hash::FxHashMap<u32, f32>,
 }
 
 /// What the push needs from one entity.
@@ -101,6 +101,12 @@ impl Game<'_> {
     /// ticks) takes each piston's new progress right after its own push: a
     /// TNT duper's TNT stops at the block that has not moved yet (#11399).
     pub(super) fn push_piston_entities(&mut self, pushes: Vec<Push>) {
+        // Nothing pushed (the tick of almost every level): there is no body to read the step height
+        // of, no push to run, and no vehicle pricked. Reading every guest's step height here cost a
+        // visit of every player each tick.
+        if pushes.is_empty() {
+            return;
+        }
         let mut accumulators = std::collections::HashMap::new();
         let mut pricked = Vec::new();
         // Where each moving piston first sits in both lists, so a clock of a
@@ -207,6 +213,10 @@ impl Game<'_> {
     /// axis, so the boxes it started and ended in cover the blocks it crossed.
     fn projectile_piston_block_effects(&mut self, i: usize, from: Vec3) {
         let p = &self.creatures.projectiles[i];
+        // `Entity.isAffectedByBlocks`: nothing acts on an arrow without physics.
+        if p.arrow.as_ref().is_some_and(|a| a.no_physics) {
+            return;
+        }
         let end = p.aabb();
         let offset = from.subtract(p.position);
         let start = end.move_by(offset);
@@ -238,16 +248,17 @@ impl Game<'_> {
                 .projectiles
                 .update(i, |p| p.stuck_speed = stuck);
         }
-        // The bubble columns it went through push it too
-        // (`Projectile.onInsideBubbleColumn` / `onAboveBubbleColumn`): every
-        // projectile, arrows and llama spit included, whatever its own tick
-        // applies. A stuck arrow isn't pushed (`AbstractArrow`'s overrides
+        // The honey (`HoneyBlock.entityInside`) and bubble columns
+        // (`Projectile.onInsideBubbleColumn` / `onAboveBubbleColumn`) it went
+        // through act on every projectile, arrows and llama spit included,
+        // whatever its own tick applies: once each, in the sweep's order. A
+        // stuck arrow isn't pushed by a column (`AbstractArrow`'s overrides
         // return when `isInGround`), as in its own tick.
         let stuck_arrow = self.creatures.projectiles[i]
             .arrow
             .as_ref()
             .is_some_and(|a| a.in_ground);
-        if !stuck_arrow {
+        {
             let (world, registry, facts, collision) = (
                 &self.world,
                 self.pack.assets.registry,
@@ -256,16 +267,24 @@ impl Game<'_> {
             );
             let tops = self.creatures.projectiles.update(i, |p| {
                 p.bubble_surfaces.clear();
-                p.bubble_columns_since(from, |at| {
-                    horizon_client::motion::bubble_column_at(
-                        world,
-                        registry,
-                        facts,
-                        collision,
-                        BlockPos::new(at[0], at[1], at[2]),
-                    )
-                    .map(|c| (c.drag, c.surface))
-                });
+                p.bubble_columns_since(
+                    from,
+                    |at| {
+                        horizon_client::motion::bubble_column_at(
+                            world,
+                            registry,
+                            facts,
+                            collision,
+                            BlockPos::new(at[0], at[1], at[2]),
+                        )
+                        .map(|c| (c.drag, c.surface))
+                    },
+                    |at| {
+                        &*facts.get(world.block(at[0], at[1], at[2])).name
+                            == "minecraft:honey_block"
+                    },
+                    !stuck_arrow,
+                );
                 std::mem::take(&mut p.bubble_surfaces)
             });
             if self.remote.is_none() {
@@ -810,16 +829,18 @@ impl Game<'_> {
             .as_mut()
             .and_then(|p| p.attribute("minecraft:step_height").ok())
             .map_or(0.6, |v| v as f32);
-        let mut guests = std::collections::HashMap::new();
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.guests.update_all(|g| {
+        let mut guests = horizon_client::fast_hash::FxHashMap::default();
+        if let Some(host) = self.lan.as_ref() {
+            guests.reserve(host.hub.guests.len());
+            // A read: `PlayerMotion::attribute` takes `&self`, so no row is edited or noted written.
+            for g in host.hub.guests.iter() {
                 let step = g
                     .motion
-                    .as_mut()
+                    .as_ref()
                     .and_then(|m| m.attribute("minecraft:step_height").ok())
                     .map_or(0.6, |v| v as f32);
                 guests.insert(g.conn, step);
-            });
+            }
         }
         StepHeights { player, guests }
     }
@@ -885,18 +906,29 @@ impl Game<'_> {
                         .is_some_and(|m| pos.is_some() && m.ground.supporting_block == pos),
                 })
             }
-            MoveWho::Entity(handle) => with_entity!(self, handle, entity => {
-                if !entity.is_alive() || entity.get_piston_push_reaction() == IgnoreEntity {
-                    return None;
-                }
-                Some(Body {
-                    bounds: Entity::bounds(entity),
-                    position: entity.position(),
-                    on_ground: entity.on_ground(),
-                    step_height: entity.get_step_height(),
-                    supported: pos.is_some_and(|pos| entity.is_supported_by(pos)),
+            MoveWho::Entity(handle) => {
+                // A mob's `maxUpStep` reads its attribute map, which the
+                // entity trait has no catalog for.
+                let mob_step = match handle {
+                    EntityHandle::Mob(i) => self
+                        .mobs
+                        .get(i)
+                        .map(|m| m.max_up_step(&self.motion.attributes)),
+                    _ => None,
+                };
+                with_entity!(self, handle, entity => {
+                    if !entity.is_alive() || entity.get_piston_push_reaction() == IgnoreEntity {
+                        return None;
+                    }
+                    Some(Body {
+                        bounds: Entity::bounds(entity),
+                        position: entity.position(),
+                        on_ground: entity.on_ground(),
+                        step_height: mob_step.unwrap_or_else(|| entity.get_step_height()),
+                        supported: pos.is_some_and(|pos| entity.is_supported_by(pos)),
+                    })
                 })
-            }),
+            }
         }
     }
 
@@ -956,6 +988,10 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // An armor stand: the same, through its own move's multiplier step.
+        if let MoveWho::Entity(EntityHandle::ArmorStand(i)) = target {
+            self.armor_stands[i].unstick(limited, MoverType::Piston);
+        }
         // Primed TNT: a `PISTON` move uses up a pending stuck multiplier
         // without scaling the push, and powder snow reads its fall.
         let tnt = match target {
@@ -1888,6 +1924,108 @@ mod h255_mob_piston_ground_tests {
             .unwrap();
         game.mobs.iter().position(|m| m.id == id).unwrap()
     }
+    /// `ServerLevel.tickPassenger`: the pig was pushed west out of its lazy
+    /// cart's chunk into a ticking one (#18069). Vanilla neither reseats it
+    /// (`positionRider` runs in the cart's tick, which does not run) nor
+    /// ticks it on its own, and the riding link survives until the cart's
+    /// chunk ticks again.
+    #[test]
+    #[ignore = "daily"]
+    fn displaced_pig_stays_linked_to_a_lazy_minecart() {
+        with_game(|game| {
+            game.player = None;
+            game.load_ticking_neighbourhood(1, 0);
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(15, 4));
+            assert!(!game.entity_ticking_area()(16, 4));
+            assert!(game.tickets.levels().block_ticking(1, 0));
+
+            assert!(game.run_command(
+                r#"summon minecart 16.5 200 4.5 {Passengers:[{id:"minecraft:pig",UUID:[I;255,1,0,3],NoAI:1b}]}"#
+            ));
+            let pig = mob_index(game, 3);
+            let cart = game.carts[0].id;
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // The pig has just been pushed across the boundary by a piston.
+            let displaced = Vec3::new(15.5, 200.1875, 4.5);
+            let velocity = Vec3::new(-1.0, 0.0, 0.0);
+            game.mobs[pig].position = displaced;
+            game.mobs[pig].velocity = velocity;
+            let age = game.mobs[pig].age;
+            game.tick_creature_entities().unwrap();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].age, age, "the lazy cart's passenger does not tick");
+            assert_eq!(game.mobs[pig].position, displaced);
+            assert_eq!(game.mobs[pig].velocity, velocity);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // Once the cart's chunk entity-ticks again, it seats the pig.
+            assert!(game.run_command("forceload add 16 0"));
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(16, 4));
+            game.sync_riders();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].position.x, 16.5);
+            assert_eq!(game.mobs[pig].velocity, Vec3::ZERO);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // A cart moving under its own tick can seat its rider on the
+            // lazy side on the way out, before both stop ticking.
+            assert!(game.run_command("forceload remove 16 0"));
+            game.update_chunk_tickets();
+            game.carts.update(0, |cart| {
+                cart.position = Vec3::new(15.9, 200.0, 4.5);
+                cart.velocity = Vec3::new(0.4, 0.0, 0.0);
+            });
+            let pig = mob_index(game, 3);
+            game.mobs[pig].position = displaced;
+            game.tick_carts();
+            let crossed = game.carts[0].position;
+            assert!(crossed.x >= 16.0, "{crossed:?}");
+            game.sync_riders();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].position.x, crossed.x);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+        });
+    }
+    #[test]
+    #[ignore = "daily"]
+    fn displaced_rider_stays_linked_to_a_lazy_mob_vehicle() {
+        with_game(|game| {
+            game.player = None;
+            game.load_ticking_neighbourhood(1, 0);
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(15, 4));
+            assert!(!game.entity_ticking_area()(16, 4));
+
+            assert!(game.run_command(
+                r#"summon horse 16.5 200 4.5 {UUID:[I;255,1,0,4],NoAI:1b,Tame:1b,Passengers:[{id:"minecraft:zombie",UUID:[I;255,1,0,5],NoAI:1b}]}"#
+            ));
+            let rider = mob_index(game, 5);
+            let horse = game.mobs[mob_index(game, 4)].id;
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+
+            let displaced = Vec3::new(15.5, 201.0, 4.5);
+            let velocity = Vec3::new(-1.0, 0.0, 0.0);
+            game.mobs[rider].position = displaced;
+            game.mobs[rider].velocity = velocity;
+            let age = game.mobs[rider].age;
+            game.tick_creature_entities().unwrap();
+            let rider = mob_index(game, 5);
+            assert_eq!(game.mobs[rider].age, age, "a lazy mount's rider does not tick");
+            assert_eq!(game.mobs[rider].position, displaced);
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+
+            assert!(game.run_command("forceload add 16 0"));
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(16, 4));
+            game.sync_riders();
+            let rider = mob_index(game, 5);
+            assert_eq!(game.mobs[rider].position.x, 16.5);
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+        });
+    }
     #[test]
     #[ignore = "daily"]
     fn h255_real_honey_piston_lifecycle_clears_mob_ground_before_second_drag() {
@@ -1999,7 +2137,7 @@ mod h255_mob_piston_ground_tests {
         let (bounds, at, step, ground) = (
             m.bounds(),
             [m.position.x, m.position.z],
-            m.kind.step_height as f32,
+            m.max_up_step(&game.motion.attributes),
             m.on_ground,
         );
         // Mob owns its actual piston budget; the map is for other entity kinds.
@@ -2014,6 +2152,43 @@ mod h255_mob_piston_ground_tests {
             &mut std::collections::HashMap::new(),
             &mut Vec::new(),
         );
+    }
+    /// `Entity.move(PISTON, …)` of a stand a cobweb holds: the push is not scaled, but it
+    /// uses up the multiplier and stops the stand, so its next own move is free.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piston_push_of_a_stuck_stand_is_whole_and_clears_the_multiplier() {
+        with_game(|game| {
+            assert!(game.run_command("summon armor_stand 8.5 202 4.5 {Motion:[0d,0d,0d]}"));
+            let web = Vec3::new(0.25, f64::from(0.05_f32), 0.25);
+            let stand = &mut game.armor_stands[0];
+            stand.stuck = web;
+            stand.velocity = Vec3::new(0.1, 0.0, 0.0);
+            let (bounds, at, ground) = (
+                stand.bounds(),
+                [stand.position.x, stand.position.z],
+                stand.on_ground,
+            );
+            game.move_pushed(
+                MoveWho::Entity(EntityHandle::ArmorStand(0)),
+                bounds,
+                at,
+                0.0,
+                ground,
+                Vec3::new(0.3, 0.0, 0.0),
+                Direction::East,
+                &mut std::collections::HashMap::new(),
+                &mut Vec::new(),
+            );
+            let stand = &game.armor_stands[0];
+            assert!(
+                (stand.position.x - 8.8).abs() < 1.0e-9,
+                "the whole push: x {}",
+                stand.position.x
+            );
+            assert_eq!(stand.stuck, Vec3::ZERO, "the push used the multiplier");
+            assert_eq!(stand.velocity, Vec3::ZERO, "and stopped the stand");
+        });
     }
     /// `AbstractArrow.move` after a push the collisions cut to nothing: a stuck
     /// arrow with nothing within 0.06 of it starts falling all the same.
@@ -2055,6 +2230,46 @@ mod h255_mob_piston_ground_tests {
                 !p.arrow.as_ref().unwrap().in_ground,
                 "nothing holds it, so it falls"
             );
+        });
+    }
+    /// `moveEntityByPiston`'s `applyEffectsFromBlocks` returns for an entity
+    /// without physics (`Entity.isAffectedByBlocks`): honey beside the push
+    /// slides a falling arrow, not one with `noPhysics`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pushed_arrow_without_physics_ignores_the_honey_beside_it() {
+        with_game(|game| {
+            assert!(game.run_command("setblock 6 202 4 minecraft:honey_block"));
+            let mut pushed = |no_physics: bool| {
+                game.creatures.projectiles.clear();
+                assert!(game.run_command("summon minecraft:arrow 7.22 202.3 4.4"));
+                let i = game
+                    .creatures
+                    .projectiles
+                    .iter()
+                    .position(|p| p.arrow.is_some())
+                    .expect("the arrow");
+                game.creatures.projectiles.update(i, |p| {
+                    p.velocity = Vec3::new(0.0, -0.5, 0.0);
+                    p.arrow.as_mut().unwrap().no_physics = no_physics;
+                });
+                let p = &game.creatures.projectiles[i];
+                let (bounds, at) = (p.bounds(), [p.position.x, p.position.z]);
+                game.move_pushed(
+                    MoveWho::Entity(EntityHandle::Projectile(i)),
+                    bounds,
+                    at,
+                    0.0,
+                    false,
+                    Vec3::new(0.0, 0.0, 0.1),
+                    Direction::South,
+                    &mut std::collections::HashMap::new(),
+                    &mut Vec::new(),
+                );
+                game.creatures.projectiles[i].velocity
+            };
+            assert_eq!(pushed(false), Vec3::new(0.0, -0.12740000247955321, 0.0));
+            assert_eq!(pushed(true), Vec3::new(0.0, -0.5, 0.0));
         });
     }
     #[test]
@@ -2433,5 +2648,69 @@ mod lid_push_tests {
                 "a box's lid moves the stand"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod idle_pass_tests {
+    use super::h255_mob_piston_ground_tests::with_game;
+
+    /// What the moving pistons and the blocks of a piston's row look like after each of 14 ticks of a piston that
+    /// is powered on tick 2 and unpowered on tick 8, with the level pass of `tick_moving_pistons` skipped while no
+    /// piston moves (`full` false) or always built (`full` true). Each run has a thread of its own, so its game
+    /// directory is its own.
+    fn run(full: bool) -> Vec<String> {
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            with_game(|game| {
+                for cmd in [
+                    "gamerule spawn_mobs false",
+                    "gamerule random_tick_speed 0",
+                    "gamerule advance_time false",
+                    "setblock 3 201 4 piston[facing=east]",
+                    "setblock 4 201 4 stone",
+                ] {
+                    assert!(game.run_command(cmd), "{cmd}");
+                }
+                for tick in 0..14 {
+                    match tick {
+                        2 => assert!(game.run_command("setblock 3 201 5 redstone_block")),
+                        8 => assert!(game.run_command("setblock 3 201 5 air")),
+                        _ => {}
+                    }
+                    game.world.game_time += 1;
+                    game.update_chunk_tickets();
+                    game.tick_blocks().unwrap();
+                    if full {
+                        game.tick_moving_pistons_full().unwrap();
+                    } else {
+                        game.tick_moving_pistons().unwrap();
+                    }
+                    let moving: Vec<_> = game
+                        .block_ticks
+                        .moving_pistons
+                        .iter()
+                        .map(|(p, m)| (p.x, p.y, p.z, m.progress.to_bits()))
+                        .collect();
+                    let row: Vec<_> = (3..=6).map(|x| game.world.block(x, 201, 4)).collect();
+                    seen.push(format!("moving {moving:?} row {row:?}"));
+                }
+            });
+            seen
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_pass_skipped_for_idle_pistons_leaves_what_the_full_pass_leaves() {
+        let skipped = run(false);
+        assert_eq!(skipped, run(true));
+        assert!(skipped[0].contains("moving []"), "{}", skipped[0]);
+        assert!(
+            skipped.iter().any(|tick| tick.contains("moving [(")),
+            "the piston moved"
+        );
     }
 }

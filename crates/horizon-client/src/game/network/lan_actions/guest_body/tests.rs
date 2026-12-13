@@ -9,6 +9,8 @@ use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
 #[path = "tests/fall_reset.rs"]
 mod fall_reset;
+#[path = "tests/travel_marks_saved.rs"]
+mod travel_marks_saved;
 
 fn guest(entity_id: i32) -> Guest {
     let (sender, _) = mpsc::channel();
@@ -54,6 +56,7 @@ fn co_located_guests_own_distinct_streams_and_restore_the_saved_body() {
             reset_grace_time: 12,
             impact_position: Some(Vec3::new(0.5, 80.0, 0.5)),
         },
+        spawn_extra_particles_on_fall: false,
     };
     first.loaded_body = Some(saved);
     initialize(&resources, &mut first);

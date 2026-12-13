@@ -143,18 +143,23 @@ impl Game<'_> {
         let amount = amount as u32;
         let name = source.damage_type;
         // The pieces that may wear (`doHurtEquipment`'s checks).
+        // A piece is cloned only when it may wear (a hit on a player in full armour used to clone all four before
+        // the first check).
         let mut eligible: [Option<ItemStack>; 4] = std::array::from_fn(|i| {
-            let stack = self.armor[i].clone().filter(|_| slots.contains(&i))?;
+            if !slots.contains(&i) {
+                return None;
+            }
+            let stack = self.armor[i].as_ref()?;
             let info = world_items!(self).get(&stack.item)?;
             let component = |id| stack.data().and_then(|data| data.other(id));
             // ItemStack.isDamageableItem: component removal and
             // unbreakable are checked before enchantment RNG or hooks.
             if stack.count == 0
-                || !horizon_client::item_sync::damage_on_hurt(&stack, info.equip_damage_on_hurt)
+                || !horizon_client::item_sync::damage_on_hurt(stack, info.equip_damage_on_hurt)
                 || component("minecraft:unbreakable").is_some()
                 || component("!minecraft:max_damage").is_some()
                 || component("!minecraft:damage").is_some()
-                || !self.stack_can_be_hurt_by(&stack, name).unwrap_or(true)
+                || !self.stack_can_be_hurt_by(stack, name).unwrap_or(true)
             {
                 return None;
             }
@@ -165,7 +170,7 @@ impl Game<'_> {
             if max == 0 {
                 return None;
             }
-            Some(stack)
+            Some(stack.clone())
         });
         // No equipment can wear: there is no armor damage event to dispatch.
         if eligible.iter().all(Option::is_none) {
@@ -223,11 +228,11 @@ impl Game<'_> {
             }
         }
     }
+    /// `ItemStack.hurtAndBreak(amount, player, hand.asEquipmentSlot())` of the
+    /// acting hand, whose stack `damage_held_in_slot` wears.
     pub(super) fn damage_held(&mut self, amount: u32) {
-        self.damage_held_in_slot(
-            amount,
-            horizon_core::equipment_slot::EquipmentSlot::MainHand,
-        );
+        let slot = self.acting_hand_slot();
+        self.damage_held_in_slot(amount, slot);
     }
     /// `InteractionHand.asEquipmentSlot`: the slot of the hand that acts, whose
     /// break (`LivingEntity.onEquippedItemBroken`) the caller reports.
@@ -270,6 +275,16 @@ impl Game<'_> {
             }
         });
         if let Some(broken) = broken {
+            if broken.stack_id.is_tracked()
+                && self.provenance_player_destruction_on()
+                && break_slot != self.acting_hand_slot()
+            {
+                self.provenance_record_gone(
+                    self.provenance_hand_slot(),
+                    broken.clone(),
+                    horizon_core::provenance::Destroy::Broke,
+                );
+            }
             self.player_equipment_broke(break_slot, &broken);
         }
     }

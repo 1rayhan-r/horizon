@@ -1,5 +1,5 @@
 use super::*;
-use crate::game::remote_vehicles::PickKind;
+use crate::game::remote_vehicles::{EntityPick, PickKind};
 
 impl Game<'_> {
     /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
@@ -15,6 +15,15 @@ impl Game<'_> {
         let Some(pick) = self.crosshair_entity(false) else {
             return false;
         };
+        // Minecraft.startUseItem: an entity outside the world border ends the
+        // click before MultiPlayerGameMode.interact (no Interact, no swing, no
+        // other hand, no Item.use).
+        if self
+            .remote_pick_block_pos(&pick)
+            .is_some_and(|pos| !self.border.contains(f64::from(pos[0]), f64::from(pos[2])))
+        {
+            return true;
+        }
         // A boat, minecart, item frame, armor stand or painting: the server uses it
         // (AbstractBoat.interact boards it).
         if pick.kind == PickKind::Object {
@@ -149,6 +158,76 @@ impl Game<'_> {
         self.send_interact(&pick, hand_id(hand), sneaking);
         false
     }
+    /// `Entity.blockPosition` of the entity `pick` names, on this client's
+    /// level: None when this client has no position for it.
+    fn remote_pick_block_pos(&self, pick: &EntityPick) -> Option<[i32; 3]> {
+        let position = match pick.kind {
+            PickKind::Mob(i) => self
+                .mobs
+                .get(i)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+            PickKind::Projectile(i) => self
+                .creatures
+                .projectiles
+                .get(i)
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            _ => {
+                let id = pick.id;
+                self.level_dragon_part(id as u32)
+                    .or_else(|| self.level_entity(id))
+                    .and_then(|target| self.target_position(target))
+                    .or_else(|| self.object_target(id).map(|(_, _, at)| at))
+                    .or_else(|| {
+                        self.remote_knots
+                            .get(&(id as u32))
+                            .map(|&fence| horizon_client::mobs::leash::knot_state(fence).position)
+                            .map(|p| [p.x, p.y, p.z])
+                    })
+            }
+        }?;
+        Some(position.map(|v| v.floor() as i32))
+    }
+    /// A synthetic empty-hand click on the block at `pos` (the control
+    /// socket's `signedit` on a remote server): the server uses the block
+    /// as a real click would — for a sign it reserves the editor for this
+    /// player and answers with `OpenSignEditor`. The face is the one
+    /// toward the player's eyes; the server derives the sign's side from
+    /// the player's position.
+    pub(in crate::game) fn remote_click_block(&mut self, pos: [i32; 3]) {
+        let centre = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        let eye = self.eye_position().unwrap_or(centre);
+        let d = [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]];
+        let axis = (0..3)
+            .max_by(|&a, &b| {
+                d[a]
+                    .abs()
+                    .partial_cmp(&d[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(2);
+        let (face, cursor) = match axis {
+            0 if d[0] >= 0.0 => (5, [1.0, 0.5, 0.5]),
+            0 => (4, [0.0, 0.5, 0.5]),
+            1 if d[1] >= 0.0 => (1, [0.5, 1.0, 0.5]),
+            1 => (0, [0.5, 0.0, 0.5]),
+            _ if d[2] >= 0.0 => (3, [0.5, 0.5, 1.0]),
+            _ => (2, [0.5, 0.5, 0.0]),
+        };
+        let sequence = self.next_sequence();
+        self.send(S::UseItemOn(play::UseItemOn {
+            hand: hand_id(Hand::Main),
+            pos,
+            face,
+            cursor,
+            inside: false,
+            world_border: false,
+            sequence,
+        }));
+    }
     /// MultiPlayerGameMode.useItemOn for `hand`: whether the click ends there
     /// (the block reacts, or a block item is placed).
     pub(super) fn remote_use_item_on(&mut self, hand: Hand) -> bool {
@@ -164,6 +243,16 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|stack| &*stack.item == "minecraft:debug_stick");
         if let Some(hit) = self.pick() {
+            // MultiPlayerGameMode.useItemOn: a block outside the world border
+            // answers FAIL before startPrediction, so nothing is predicted or
+            // sent (no sequence either), and Minecraft.startUseItem ends the
+            // click there: no swing, no other hand, no Item.use.
+            if !self
+                .border
+                .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]))
+            {
+                return true;
+            }
             use mod_api::InteractionResult as Answer;
             use mod_api::TriState;
             let spectator = self.spectator();
@@ -368,7 +457,26 @@ impl Game<'_> {
                 return true;
             }
             if reacts {
+                // BeehiveBlock.useItemOn's glass-bottle branch runs on this
+                // client too: the bottle shrinks (unconditionally, creative
+                // included) and a honey bottle takes its place at once (the
+                // server's copy confirms it by inventory sync). Asked before
+                // `predict_use` applies the predicted honey reset. The shears
+                // branch is server-only and swaps nothing here. Overflow is
+                // not dropped locally: the server drops the honey bottle
+                // with its own entity id, and a local drop would stand
+                // beside it as a phantom second item.
+                let beehive_bottle = vanilla_block
+                    && held
+                        .as_ref()
+                        .is_some_and(|s| &*s.item == "minecraft:glass_bottle")
+                    && self
+                        .hive_state(hit.pos)
+                        .is_some_and(|(honey, _)| honey == Some(5));
                 self.predict_use(&changes, seq);
+                if beehive_bottle {
+                    self.with_hand(hand, Game::beehive_bottle_result);
+                }
                 // LeverBlock.useWithoutItem on the client: the predicted pull puffs.
                 if vanilla_block || block_answer == Some(Answer::TryWithEmptyHand) {
                     if &*self.block_name(hit.pos) == "minecraft:lever" {
@@ -412,7 +520,7 @@ impl Game<'_> {
                 // Either way no UseItem follows, so the server does not spawn
                 // a second mob from the fluid ray. ItemStack.useOn's adventure
                 // predicate was checked before selecting this phase.
-                if self.spawn_egg_allowed(&stack.item) {
+                if self.spawn_egg_allowed(stack) {
                     self.with_hand(hand, Game::swing_arm);
                 }
                 return true;

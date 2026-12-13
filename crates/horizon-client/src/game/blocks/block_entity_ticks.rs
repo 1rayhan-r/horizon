@@ -11,7 +11,7 @@ use horizon_client::{
     block_entities::{Pos, Ticking},
     block_entity_anim::Ticker,
     containers::{BlockEntity, FurnaceKind, HOPPER_SLOTS},
-    furnace::FurnaceCooking,
+    furnace::{Cooked, FurnaceCooking},
 };
 use horizon_core::position::BlockPos;
 use horizon_gameplay::block_entity_ticks::{block_ticking_at, ticker_name};
@@ -396,14 +396,40 @@ impl Game<'_> {
             {
                 continue;
             }
-            let Some((kind, mod_type)) = this
+            let ticked = this
                 .world
                 .block_entities
                 .get(&pos)
-                .and_then(TickedKind::with_type)
-            else {
+                .and_then(TickedKind::with_type);
+            let Some((kind, mod_type)) = ticked else {
+                // `BoundTickingBlockEntity.tick`: a block entity whose type
+                // is invalid for the block state at its position is skipped
+                // with one warning per ticker; a removed one (no entity
+                // here) stays silent, as vanilla's `isRemoved` check does.
+                if this.world.block_entities.get(&pos).is_some()
+                    && this.world.block_entities.warn_invalid_once(ticker)
+                {
+                    let kind_name = this
+                        .world
+                        .block_entities
+                        .get(&pos)
+                        .map_or("?", ticker_name);
+                    let state = this.world.block(pos.0, pos.1, pos.2);
+                    let state_name = this
+                        .pack
+                        .assets
+                        .registry
+                        .state(state)
+                        .map_or("?", |definition| &*definition.name);
+                    log::warn!(
+                        "Horizon: Block entity {kind_name} @ ({}, {}, {}) state {state_name} invalid for ticking:",
+                        pos.0, pos.1, pos.2
+                    );
+                }
                 continue;
             };
+            // A valid tick resets the invalid-state warning.
+            this.world.block_entities.clear_invalid_warned(ticker);
             match slot.before(&mut BlockEntityTick {
                 game: this,
                 pos,
@@ -437,6 +463,7 @@ impl Game<'_> {
                     this.pack.assets.registry,
                     this.world.block(pos.0, pos.1, pos.2),
                 );
+            let timer = crate::game::native_profile_session::block_entity_timer();
             match kind {
                 // A mod block's template ticker (a furnace burning its fuel and input) is the
                 // template's own: it waits while the block's mod is off. The slots still run.
@@ -471,6 +498,12 @@ impl Game<'_> {
                     }
                 }
             }
+            crate::game::native_profile_session::block_entity_done(
+                timer,
+                || this.world.block_entities.get(&pos).map_or("", ticker_name),
+                this.dim.id(),
+                chunk,
+            );
             slot.after(&mut BlockEntityTick {
                 game: this,
                 pos,
@@ -637,9 +670,15 @@ impl Game<'_> {
     /// `AbstractFurnaceBlockEntity.serverTick` of the furnace at `pos`, and
     /// its block's `lit` following it.
     pub(super) fn tick_furnace(&mut self, pos: Pos) -> Result<()> {
+        if matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Furnace(f))
+            if f.items[..2].iter().flatten().any(|stack| self.quarantine_holds(stack)))
+        {
+            return Ok(());
+        }
         // What the hooks need from before the tick, without cloning stacks: the
         // fuel's id only while the furnace is out (it can light this tick), the
-        // input's id (a last item is gone after it smelts) and the result count.
+        // input's id (a last item is gone after it smelts), the fuel left and
+        // the output count (the provenance mint counts only what this smelt added).
         let before = match self.world.block_entities.get(&pos) {
             Some(BlockEntity::Furnace(f)) => (
                 f.cooking_timer,
@@ -658,13 +697,13 @@ impl Game<'_> {
                 && matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Furnace(f))
                     if f.lit_remaining <= 1 && f.items[1].as_ref().is_some_and(|s|
                         mod_api::__private::item_listens(mod_api::HookId::CraftingRemainder, &s.item)));
-            let lit = if needs_part {
+            let (lit, cooked) = if needs_part {
                 let Some(BlockEntity::Furnace(original)) = self.world.block_entities.get(&pos)
                 else {
                     return Ok(());
                 };
                 let mut furnace = original.clone();
-                let lit = furnace.tick(
+                let ticked = furnace.tick_to_burn(
                     &self.loop_context,
                     world_recipes!(self),
                     world_items!(self),
@@ -675,14 +714,14 @@ impl Game<'_> {
                 self.world
                     .block_entities
                     .insert(pos, BlockEntity::Furnace(furnace));
-                lit
+                ticked
             } else {
                 let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
                 else {
                     return Ok(());
                 };
                 let items = world_items!(self);
-                furnace.tick(
+                furnace.tick_to_burn(
                     &self.loop_context,
                     world_recipes!(self),
                     items,
@@ -691,13 +730,21 @@ impl Game<'_> {
                     &|s| crate::crafting::CraftingRemainder::crafting_remainder(items, s),
                 )
             };
+            // Whether `burn` made the result: a listener that edits the output slot
+            // can't fake or hide the smelt.
+            let made = cooked.is_some_and(|cooked| self.make_furnace_result(pos, cooked));
             let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&pos) else {
+                // A mod's `prepare_block_craft` took the furnace away: what fell from it
+                // this tick still falls.
+                for stack in drops {
+                    self.campfire_drop(pos, stack);
+                }
                 return Ok(());
             };
             let burning = before.1.filter(|_| f.lit_remaining > 0);
             let smelted = f.items[2]
                 .as_ref()
-                .filter(|after| after.count > before.3)
+                .filter(|_| made)
                 .map(|after| (before.2.clone(), after.item.clone()));
             let started = before.0 == 0 && f.cooking_timer > 0;
             let smelting = started
@@ -722,6 +769,14 @@ impl Game<'_> {
         }
         if let Some((Some(item), result)) = smelted {
             self.native_furnace_smelt([pos.0, pos.1, pos.2], &item, &result);
+            if let Some(mint) = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)
+                && let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
+                && let Some(stack) = &mut furnace.items[2]
+                && stack.item == result
+                && stack.count > before.3
+            {
+                mint.furnace_result(world_items!(self), stack, [pos.0, pos.1, pos.2], before.3);
+            }
         }
         for stack in drops {
             self.campfire_drop(pos, stack);
@@ -743,6 +798,34 @@ impl Game<'_> {
             }
         }
         Ok(())
+    }
+    /// `AbstractFurnaceBlockEntity.burn` of the cook the furnace at `pos` finished this
+    /// tick, after the mods had their say on its result (`prepare_block_craft`). With no
+    /// result left, or one the output can't take, nothing is made: the input stays, as in
+    /// vanilla's tick when the recipe's result is empty, and the cook starts again.
+    /// Whether the result was made.
+    fn make_furnace_result(&mut self, pos: Pos, cooked: Cooked) -> bool {
+        let Cooked { recipe, result } = cooked;
+        let recipe_result = result.clone();
+        let mut result = Some(result);
+        if mod_api::__private::listened(mod_api::HookId::PrepareBlockCraft) {
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            let kind = self.res.facts().get(state).name.clone();
+            self.native_prepare_block_craft(
+                [pos.0, pos.1, pos.2],
+                &kind,
+                Some(recipe.as_str()),
+                &mut result,
+            );
+        }
+        // Only a result a mod changed is turned away for passing the stack size
+        // into an empty output; the recipe's own follows vanilla `canBurn`.
+        let replaced = result.as_ref().is_some_and(|r| r != &recipe_result);
+        let items = world_items!(self);
+        match self.world.block_entities.get_mut(&pos) {
+            Some(BlockEntity::Furnace(furnace)) => furnace.burn(items, recipe, result, replaced),
+            _ => false,
+        }
     }
 }
 

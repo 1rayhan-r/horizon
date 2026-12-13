@@ -81,6 +81,18 @@ impl DirtySections {
         self.columns.values().map(SectionMask::len).sum()
     }
 }
+/// The most writes [`World::recorder_writes`] holds between two takes.
+pub const RECORDER_WRITES_KEPT: usize = 1 << 16;
+
+/// The order of the anticheat recorder's writes and chunks put in whole, which it is told of in
+/// two lists ([`World::recorder_writes`], `ChunkMap::recorder_loads`) and must read as one.
+static RECORDER_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The next place in [`RECORDER_ORDER`].
+pub fn recorder_order() -> u64 {
+    RECORDER_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
@@ -182,6 +194,10 @@ pub struct World {
     /// for `ServerLevel.sendBlockUpdated`'s path recomputing; kept only while
     /// the mobs of this world tick (`game/mobs/creatures/mod.rs`).
     pub path_writes: Option<Vec<((i32, i32, i32), u32, u32)>>,
+    /// Every write since the anticheat's recorder last took them (position, old and new state,
+    /// [`recorder_order`]), at most [`RECORDER_WRITES_KEPT`]; kept only while it runs
+    /// (`lan::recorder`).
+    pub recorder_writes: Option<Vec<((i32, i32, i32), u32, u32, u64)>>,
     /// The chunks changed in bulk (`edit_runs`) since the log was last
     /// drained, kept while `block_log` is: sent to the players whole.
     pub bulk_log: FxHashSet<(i32, i32)>,
@@ -391,6 +407,7 @@ impl World {
             block_log_held: Vec::new(),
             block_previous: None,
             path_writes: None,
+            recorder_writes: None,
             bulk_log: Default::default(),
             light_log: None,
             moving_piston_fallback: Vec::new(),
@@ -488,15 +505,25 @@ impl World {
     /// write, which `set` makes real at the root commit or which this takes back on an abort,
     /// so nothing outside sees it. False outside the resident chunks or the world's height.
     pub fn set_stored(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> bool {
-        self.chunks
+        let Some(previous) = self
+            .chunks
             .mutate_chunk((x >> 4, z >> 4), |chunk| {
-                if chunk.section_index(y).is_none() {
-                    return false;
-                }
-                Arc::make_mut(chunk).set(x & 15, y, z & 15, state.0);
-                true
+                chunk.section_index(y)?;
+                Some(Arc::make_mut(chunk).set(x & 15, y, z & 15, state.0))
             })
-            .unwrap_or(false)
+            .flatten()
+        else {
+            return false;
+        };
+        // Players move against the stored blocks, so the anticheat's recorder hears it; the
+        // commit's `set` then finds the state already there and adds nothing.
+        if previous != state.0
+            && let Some(writes) = &mut self.recorder_writes
+            && writes.len() < RECORDER_WRITES_KEPT
+        {
+            writes.push(((x, y, z), previous, state.0, recorder_order()));
+        }
+        true
     }
     /// Enter a local player block-edit scope so writes mark `immediate_sections`.
     pub fn begin_player_edit(&mut self) {
@@ -596,7 +623,12 @@ impl World {
             if let Some(writes) = &mut self.path_writes {
                 writes.push(((x, y, z), previous, state.0));
             }
-            self.modified.insert((x >> 4, z >> 4));
+            if let Some(writes) = &mut self.recorder_writes
+                && writes.len() < RECORDER_WRITES_KEPT
+            {
+                writes.push(((x, y, z), previous, state.0, recorder_order()));
+            }
+            self.mark_dirty((x >> 4, z >> 4));
             // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
             // the sections it can reach: this section, the one above/below
             // only on a section face, and a neighbour column only on a chunk
@@ -803,6 +835,16 @@ impl World {
     pub fn loaded(&self, x: i32, z: i32) -> bool {
         self.chunks.contains_key(&(x >> 4, z >> 4))
     }
+    /// `SectionStorage.setDirty`: mark the chunk column dirty for the next
+    /// save when its data is loaded; with no data loaded for the position
+    /// the mark is dropped with vanilla's warning instead of queued.
+    pub fn mark_dirty(&mut self, key: (i32, i32)) {
+        if self.chunks.contains_key(&key) {
+            self.modified.insert(key);
+        } else {
+            log::warn!("No data for position: chunk ({}, {})", key.0, key.1);
+        }
+    }
     /// Takes chunk `key` out of the level as it unloads, with the capability generations its
     /// positions held.
     pub fn unload_chunk(&mut self, key: (i32, i32)) -> Option<Arc<Chunk>> {
@@ -962,6 +1004,33 @@ impl World {
             pending_loot: saved.and_then(|s| s.pending_loot.get(&key).cloned()),
         }
     }
+    pub fn block_stack_id(&self, key: (i32, i32, i32)) -> horizon_core::provenance::StackId {
+        self.chunks
+            .get_chunk(key.0 >> 4, key.2 >> 4)
+            .and_then(|chunk| chunk.saved.as_ref())
+            .and_then(|extras| extras.block_stack_ids.iter().find(|(pos, _)| *pos == key))
+            .map_or(horizon_core::provenance::StackId::NONE, |(_, id)| *id)
+    }
+
+    pub fn set_block_stack_id(
+        &mut self,
+        key: (i32, i32, i32),
+        id: horizon_core::provenance::StackId,
+    ) {
+        self.with_chunk_extras(key, |extras| {
+            extras.block_stack_ids.retain(|(pos, _)| *pos != key);
+            if id.is_tracked() {
+                extras.block_stack_ids.push((key, id));
+            }
+        });
+    }
+
+    pub fn clear_block_stack_id(&mut self, key: (i32, i32, i32)) {
+        if self.block_stack_id(key).is_tracked() {
+            self.set_block_stack_id(key, horizon_core::provenance::StackId::NONE);
+        }
+    }
+
     /// Puts back what [`World::block_entity_extras`] kept.
     pub fn set_block_entity_extras(&mut self, key: (i32, i32, i32), kept: BlockEntityExtras) {
         self.with_chunk_extras(key, |extras| {
@@ -978,10 +1047,26 @@ impl World {
     /// `LevelChunk.removeBlockEntity`: the tag a block entity was loaded or set
     /// with goes with it, so a container placed there later starts unlocked.
     pub fn forget_block_entity_source(&mut self, key: (i32, i32, i32)) {
+        self.take_block_entity_source_stack_id(key);
+    }
+
+    pub fn take_block_entity_source_stack_id(
+        &mut self,
+        key: (i32, i32, i32),
+    ) -> horizon_core::provenance::StackId {
+        let mut id = horizon_core::provenance::StackId::NONE;
         self.with_chunk_extras(key, |extras| {
+            if let Some(index) = extras
+                .block_stack_ids
+                .iter()
+                .position(|(pos, _)| *pos == key)
+            {
+                id = extras.block_stack_ids.swap_remove(index).1;
+            }
             extras.block_entity_sources.retain(|(p, _)| *p != key);
             extras.pending_loot.remove(&key);
         });
+        id
     }
     /// Run `f` on the keep-as-loaded data of the chunk holding `key`, put back
     /// for the next save (`block_entity_sources` is where Horizon restores the
@@ -1023,7 +1108,7 @@ impl World {
             })
             .is_some()
         {
-            self.modified.insert(chunk_key);
+            self.mark_dirty(chunk_key);
         }
     }
 }
@@ -1060,6 +1145,18 @@ mod tests {
     use crate::chunk::{Chunk, MIN_Y, SECTIONS};
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    /// `SectionStorage.setDirty`: a loaded column is marked, a column with
+    /// no data loaded is dropped (and warned) instead of queued.
+    #[test]
+    fn mark_dirty_drops_a_column_with_no_data_loaded() {
+        let mut world = World::new(BlockStateId(0), 0);
+        world.mark_dirty((4, -2));
+        assert!(!world.modified.contains(&(4, -2)));
+        world.chunks.insert((4, -2), Arc::new(Chunk::empty(4, -2)));
+        world.mark_dirty((4, -2));
+        assert!(world.modified.contains(&(4, -2)));
+    }
 
     #[test]
     fn block_entity_neighbor_far_read_keeps_chunk_unloaded() {

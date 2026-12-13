@@ -10,10 +10,7 @@ use crate::{
     http::{self, Request, Response},
     panel, settings, update,
 };
-use horizon_server_launch::{
-    Install,
-    config::{self, Config},
-};
+use horizon_server_launch::{Install, config::Config};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -74,9 +71,9 @@ pub const ROUTES: [Route; 32] = [
     Route {
         method: "GET",
         path: "/api/v1/events",
-        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default)",
+        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default; `chat_filtered` is still accepted but no longer sent: chat filtering is the chat_guard server mod's)",
         answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{\"next\": N, \"events\": [...]}`",
-        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat, messages the chat filter refused (`chat_filtered`, without their text) and deaths (the last 2000 kept)",
+        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept)",
     },
     Route {
         method: "POST",
@@ -306,6 +303,11 @@ pub struct State {
     pub engine_started: Option<Instant>,
     pub crashes: u32,
     pub last_crash: Option<String>,
+    /// The current engine logged vanilla's `Done (...)` line but has not passed the readiness probe yet:
+    /// it is inside the post-`Done` initial save / startup-control handover, answering only the startup
+    /// stub. Management dispatch in this window waits for the phase to flip (management.rs); before
+    /// `Done` it is refused at once. Set by the supervisor's log pump, cleared on every phase change.
+    pub done_seen: bool,
     /// The latest sample (`sample`): the game's status, RAM and CPU.
     pub sample: Value,
 }
@@ -379,6 +381,10 @@ pub struct Shared {
     /// The event stream's events (events.rs), and the streams' wake-up.
     pub events: Mutex<crate::events::Events>,
     pub event_added: std::sync::Condvar,
+    /// Woken whenever `state.phase` changes (and notified by `set_phase` / `mark_running`), so a
+    /// management dispatch waiting out the post-`Done` startup window proceeds the moment the game
+    /// is ready instead of polling. Guarded by `state`.
+    pub phase_changed: std::sync::Condvar,
     /// The management protocol's connections, which its notifications go to (management.rs).
     pub management: crate::management::Clients,
     /// `[proxy]`'s listener, when it is on (proxy/mod.rs).
@@ -399,6 +405,7 @@ impl Shared {
                 engine_started: None,
                 crashes: 0,
                 last_crash: None,
+                done_seen: false,
                 sample: Value::Null,
             }),
             log: Mutex::new(Log::default()),
@@ -414,6 +421,7 @@ impl Shared {
             update: Mutex::new(Updates::default()),
             events: Mutex::default(),
             event_added: std::sync::Condvar::new(),
+            phase_changed: std::sync::Condvar::new(),
             management: crate::management::Clients::default(),
             proxy: Mutex::new(None),
         })
@@ -489,7 +497,7 @@ impl Shared {
             .spawn(move || {
                 let fetched = (|| {
                     let current = install.current().unwrap_or_default();
-                    let release = update::release(None)?;
+                    let release = update::release(&install, None)?;
                     if !update::update_available(&release.tag, &current) {
                         return Ok(None);
                     }
@@ -518,8 +526,23 @@ impl Shared {
         metrics.push_back(sample);
     }
     pub fn set_phase(&self, phase: Phase) {
-        self.state.lock().unwrap().phase = phase;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.phase = phase;
+            // A new startup (or leaving `Starting`) starts a run that has not logged `Done` yet.
+            state.done_seen = false;
+        }
         self.emit("phase", json!({ "phase": phase.name() }));
+        self.phase_changed.notify_all();
+    }
+    /// The engine `pid` logged `Done (...)`: the back half of startup (the initial save, then the
+    /// startup-control handover) is still ahead of it, so a management dispatch from here waits for
+    /// readiness instead of failing pre-initialization (management.rs).
+    pub fn note_done_seen(&self, pid: u32) {
+        let mut state = self.state.lock().unwrap();
+        if state.engine_pid == Some(pid) && state.phase == Phase::Starting {
+            state.done_seen = true;
+        }
     }
     pub(crate) fn phase(&self) -> Phase {
         self.state.lock().unwrap().phase
@@ -669,17 +692,8 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         "" => random_token(),
         token => token.to_owned(),
     };
-    let public = !config::private(address.ip());
-    if public {
-        crate::supervisor::note(
-            &shared,
-            "WARN",
-            &format!(
-                "The control API listens on {address}, beyond this computer and the tailnet (api.allow_public): \
-                 only its token guards the server"
-            ),
-        );
-    }
+    // `settings.address()` has already refused every bind beyond loopback/tailnet: the API is plain
+    // HTTP, so its token never travels a public interface with no override left.
     let path = shared.dir.join(ENDPOINT);
     write_private(
         &path,
@@ -696,10 +710,9 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         if !authorised {
             return Response::error(401, "missing or wrong token (see .horizon/api.json)");
         }
-        if !public
-            && !request
-                .header("host")
-                .is_some_and(|h| panel::host_allowed(h, address))
+        if !request
+            .header("host")
+            .is_some_and(|h| panel::host_allowed(h, address))
         {
             return Response::error(403, "wrong Host");
         }
@@ -1088,6 +1101,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_server_launch::config;
 
     #[cfg(unix)]
     #[test]

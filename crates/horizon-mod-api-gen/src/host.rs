@@ -516,6 +516,16 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 } else {
                     call
                 };
+                let call = if matches!(
+                    &entry.sig.output,
+                    syn::ReturnType::Type(_, ty) if contains_value(ty, &["ItemStack", "ItemResource"])
+                ) {
+                    format!(
+                        "{{ let held = self.native_provenance_held(); crate::game::api_values::with_mod_held(held, || {{ {call} }}) }}"
+                    )
+                } else {
+                    call
+                };
                 let typed_access_error = result_error(&entry.sig.output).filter(|error| {
                     outer_type(error, "LevelReadError") || outer_type(error, "LevelWriteError")
                 });
@@ -1240,6 +1250,85 @@ mod tests {
     }
 
     #[test]
+    fn the_client_entity_methods_are_player_handle_methods() {
+        let handles = handles("pub struct PlayerRef;");
+        for (source, short) in [
+            (
+                "fn player_spawn_client_entity(&mut self, viewer: PlayerRef, spec: ClientEntitySpec) -> Result<i32, ClientEntityRefusal>;",
+                "spawn_client_entity",
+            ),
+            (
+                "fn player_move_client_entity(&mut self, viewer: PlayerRef, id: i32, position: [f64; 3], yaw: f32, pitch: f32) -> Result<(), ClientEntityRefusal>;",
+                "move_client_entity",
+            ),
+            (
+                "fn player_remove_client_entity(&mut self, viewer: PlayerRef, id: i32) -> Result<(), ClientEntityRefusal>;",
+                "remove_client_entity",
+            ),
+        ] {
+            let (handle, code) = handle_method(&entry(source), Tier::BackendMut, &handles)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{short} is not a handle method"));
+            assert_eq!(handle, "PlayerRef");
+            assert!(code.contains(&format!(
+                "pub fn {short} (self , host : & mut dyn ServerHost"
+            )));
+        }
+        // The old names carried no handle prefix, so no method was generated for them.
+        let old = entry(
+            "fn client_entity_spawn(&mut self, viewer: PlayerRef, spec: ClientEntitySpec) -> Result<i32, ClientEntityRefusal>;",
+        );
+        assert!(
+            handle_method(&old, Tier::BackendMut, &handles)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_npc_viewer_methods_are_handle_methods() {
+        let handles = handles("pub struct EntityRef; pub struct PlayerRef;");
+        for (source, handle, short) in [
+            (
+                "fn player_set_client_entity_equipment(&mut self, viewer: PlayerRef, id: i32, slots: Vec<EquipmentSlot>, stacks: Vec<Option<ItemStack>>) -> Result<(), ClientEntityRefusal>;",
+                "PlayerRef",
+                "set_client_entity_equipment",
+            ),
+            (
+                "fn entity_set_rotation_for(&mut self, entity: EntityRef, viewer: PlayerRef, yaw: f32, pitch: f32, head_yaw: f32) -> bool;",
+                "EntityRef",
+                "set_rotation_for",
+            ),
+            (
+                "fn entity_launch_fishing_hook(&mut self, entity: EntityRef, velocity: [f64; 3]) -> Option<i32>;",
+                "EntityRef",
+                "launch_fishing_hook",
+            ),
+            (
+                "fn entity_reel_in_fishing_hook(&mut self, entity: EntityRef) -> bool;",
+                "EntityRef",
+                "reel_in_fishing_hook",
+            ),
+            (
+                "fn player_open_mount_inventory(&mut self, player: PlayerRef, entity: EntityRef) -> bool;",
+                "PlayerRef",
+                "open_mount_inventory",
+            ),
+        ] {
+            let (found, code) = handle_method(&entry(source), Tier::BackendMut, &handles)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{short} is not a handle method"));
+            assert_eq!(found, handle, "{short}");
+            assert!(
+                code.contains(&format!(
+                    "pub fn {short} (self , host : & mut dyn ServerHost"
+                )),
+                "{short}"
+            );
+        }
+    }
+
+    #[test]
     fn a_method_is_a_handles_when_it_takes_one_first_and_is_named_for_it() {
         let handles = handles("pub struct EntityRef; pub struct LevelRef; pub struct BlockKey;");
         let read = entry(
@@ -1309,7 +1398,7 @@ mod tests {
             "fn entity_x(&self) -> Option<()>;",
         ] {
             assert!(
-                handle_method(&entry(source), Tier::Backend, &handles)
+                handle_method(&entry(source), Tier::BackendMut, &handles)
                     .unwrap()
                     .is_none(),
                 "{source}"

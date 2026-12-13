@@ -236,6 +236,9 @@ pub struct BlockEntityDraw {
     records: Vec<PreparedRecord>,
     /// What is drawn shows the enchanted armour glint (`native_draw_set_glint`).
     glint: bool,
+    /// In an entity layer's draw: the step from its first pose to vanilla's model frame of the
+    /// entity (`native_draw_model_frame`). None in every other draw.
+    model_frame: Option<Mat4>,
 }
 
 struct PreparedRecord {
@@ -377,6 +380,7 @@ impl BlockEntityDraw {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            model_frame: None,
         }
     }
 
@@ -385,6 +389,23 @@ impl BlockEntityDraw {
     pub(super) fn animated(mut self, time: f64) -> Self {
         self.animation = time;
         self
+    }
+    /// An entity layer's frame: `step` takes its first pose to vanilla's model frame of the
+    /// entity, for `native_draw_model_frame`.
+    pub(super) fn with_model_frame(mut self, step: Option<Mat4>) -> Self {
+        self.model_frame = step;
+        self
+    }
+    /// Multiplies the current pose by the step to the entity's model frame (`with_model_frame`):
+    /// true. False, with the pose unchanged, when this draw has none.
+    fn model_frame(&mut self) -> bool {
+        match self.model_frame {
+            Some(step) => {
+                self.apply(step);
+                true
+            }
+            None => false,
+        }
     }
     /// The frame's time on the animation clock (`native_draw_animation_time`).
     pub(super) fn animation(&self) -> f64 {
@@ -725,6 +746,14 @@ impl KeptGeometry {
     fn forget(&mut self, pos: [i32; 3]) {
         self.entries.remove(&pos);
     }
+    /// Whether anything is kept at `pos`, whatever it was drawn with: enough to say the block
+    /// still draws (its kept entry is then matched on its key, as before).
+    fn contains(&self, pos: [i32; 3]) -> bool {
+        self.entries.contains_key(&pos)
+    }
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     /// Forgets everything: the atlas's sprites moved.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
@@ -748,11 +777,28 @@ impl Game<'_> {
         self.texture_ticks as f64 + self.clock.fraction()
     }
     pub(super) fn untemplated_mod_block_entities(&self, camera: DVec3) -> Vec<([i32; 3], u32)> {
+        // No part draws any mod block entity and nothing is kept: nothing to collect, and
+        // the view distances need not be asked for.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return Vec::new();
+        }
+        let kept = self.kept_block_entities.borrow();
         self.world
             .block_entities
             .mods_near(camera.x, camera.z, self.view_distances().furthest)
             .map(|p| ([p.0, p.1, p.2], self.world.block(p.0, p.1, p.2).0))
-            .filter(|&(_, state)| !self.res.facts().get(BlockStateId(state)).block_entity)
+            .filter(|&(pos, state)| {
+                let facts = self.res.facts().get(BlockStateId(state));
+                // A block no part draws for is not collected; kept geometry still is.
+                !facts.block_entity
+                    && (kept.contains(pos)
+                        || mod_api::__private::block_entity_listens(
+                            mod_api::HookId::BlockEntitySubmit,
+                            &facts.name,
+                        ))
+            })
             .collect()
     }
     /// The mod block entities' view distances: the parts are asked once for each mod block
@@ -777,7 +823,8 @@ impl Game<'_> {
     /// `BlockEntityRenderer.getViewDistance` to the camera (`shouldRender`)
     /// and with its bounds (`native_block_entity_render_bounding_box`) in the
     /// frustum. Entity occlusion culling is for ordinary entities; block
-    /// entities use these renderer-provided bounds instead.
+    /// entities use these renderer-provided bounds instead. A block no part draws for
+    /// (and with nothing kept) is skipped before any of that work.
     pub(super) fn mod_block_entity_geometry<'a>(
         &self,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
@@ -785,6 +832,13 @@ impl Game<'_> {
         partial: f32,
         out: &mut Vec<Vertex>,
     ) {
+        // No part draws any mod block entity and nothing is kept: the whole pass (its
+        // distance, cache, bounds and frustum work) has nothing to draw.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return;
+        }
         let mut draw = BlockEntityDraw {
             partial,
             game_time: self.world.game_time,
@@ -806,12 +860,24 @@ impl Game<'_> {
             ),
             records: Vec::new(),
             glint: false,
+            model_frame: None,
         };
         let now = self.world.game_time;
         let mut kept = self.kept_block_entities.borrow_mut();
         kept.sweep(now);
         let distances = self.view_distances();
         for &(pos, state) in blocks {
+            // `block_entity_submit` is scoped by block: parts attached by type are expanded
+            // to the type's blocks and there is no wildcard listener, so a block no part
+            // draws for skips the distance, kept-cache, bounds and frustum work below.
+            // Kept geometry still draws, matched on its key below as before.
+            let id = BlockStateId(state);
+            let block = &*self.res.facts().get(id).name;
+            if !mod_api::__private::block_entity_listens(mod_api::HookId::BlockEntitySubmit, block)
+                && !kept.contains(pos)
+            {
+                continue;
+            }
             let corner = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
             // Vec3.closerThan: strictly closer.
             let distance = distances.of(state);
@@ -852,8 +918,6 @@ impl Game<'_> {
                 }
                 continue;
             }
-            let id = BlockStateId(state);
-            let block = &*self.res.facts().get(id).name;
             let mut bounds = DEFAULT_BOUNDS;
             self.api_block_entity_render_bounding_box(pos, block, id, entity, &mut bounds);
             if !in_frustum(self.view_frustum.as_ref(), origin, bounds) {
@@ -1030,6 +1094,12 @@ impl Game<'_> {
     /// models and model parts, not items (an item's own foil), text, terrain models or fluids.
     pub(super) fn native_draw_set_glint(&self, draw: &mut BlockEntityDraw, glint: bool) {
         draw.glint = glint;
+    }
+    /// In an entity layer's draw, multiplies the current pose by the step to vanilla's model
+    /// frame of the entity (`LivingEntityRenderer`'s pose for the model and its layers): true.
+    /// False, with the pose unchanged, in a draw that has no such step.
+    pub(super) fn native_draw_model_frame(&self, draw: &mut BlockEntityDraw) -> bool {
+        draw.model_frame()
     }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
@@ -1426,6 +1496,7 @@ mod tests {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            model_frame: None,
         }
     }
 
@@ -1468,6 +1539,28 @@ mod tests {
         place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
         assert!(out[..4].iter().all(|v| v.normal == [0; 4]));
         assert!(out[4..].iter().all(|v| v.normal == [0, 0, 127, 127]));
+    }
+
+    /// `model_frame` multiplies the current pose by an entity layer's step and says so; a draw
+    /// with no step (a block entity, a render hook, an entity renderer) keeps its pose and says
+    /// false.
+    #[test]
+    fn model_frame_applies_a_layers_step_and_nothing_elsewhere() {
+        let mut plain = draw();
+        let before = plain.pose();
+        assert!(!plain.model_frame(), "no step: not an entity layer's draw");
+        assert_eq!(plain.pose(), before);
+        let step = Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
+            * Mat4::from_translation(Vec3::new(0.0, -1.501, 0.0));
+        let mut layer = draw().with_model_frame(Some(step));
+        layer.translate([0.0, 1.0, 0.0]);
+        let moved = layer.pose();
+        assert!(layer.model_frame());
+        assert_eq!(
+            layer.pose(),
+            moved * step,
+            "after the pose the layer has, as mulPose"
+        );
     }
 
     /// `set_glint` marks what is drawn while it is on with the armour glint at the vertices' own
@@ -3127,5 +3220,130 @@ mod tests {
         kept.sweep(200);
         assert!(!kept.entries.contains_key(&gone));
         assert!(kept.get(seen, KEY, m, 200).is_some());
+    }
+
+    /// A mod block entity whose block no part draws for is skipped before its bounds and
+    /// submit calls (and not collected at all), while the block a part draws for collects
+    /// and draws as before, kept geometry included.
+    #[test]
+    #[ignore = "daily"]
+    fn unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_client::chunk::Chunk;
+        use mod_api::{
+            BlockEntityPart, BlockEntityRenderBoundingBoxEvent, BlockEntitySubmitEvent, BlockPart,
+            BlocksEvent, ClientHost, Hooks, Registrar, RegistrationContext,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const BLOCK: &str = "draw_skip_machine:casing";
+        const KIND: &str = "draw_skip_machine:rotor";
+        static SUBMITS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+        static BOUNDS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+
+        struct Rotor;
+        #[mod_api::horizon_part]
+        impl BlockPart for Rotor {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for Rotor {
+            fn block_entity_submit(&self, _: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+                SUBMITS.lock().unwrap().push(event.pos);
+                let draw = &mut *event.draw;
+                assert!(draw.quad(
+                    "block/stone",
+                    [
+                        [0.0, 0.75, 0.0],
+                        [0.0, 0.25, 0.0],
+                        [0.125, 0.25, 0.0],
+                        [0.125, 0.75, 0.0],
+                    ],
+                    [0.0, 0.0, 16.0, 16.0],
+                    0xFF_0000,
+                ));
+                draw.keep();
+            }
+            fn block_entity_render_bounding_box(
+                &self,
+                _: &dyn ClientHost,
+                event: &mut BlockEntityRenderBoundingBoxEvent<'_>,
+            ) {
+                BOUNDS.lock().unwrap().push(event.pos);
+            }
+        }
+        struct Machine;
+        #[mod_api::__subscriptions]
+        impl Hooks for Machine {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = r.block_entity_type("rotor").blocks(&[BLOCK]).build();
+                r.block_entity_part(&kind, Rotor).unwrap();
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .blocks
+                    .push(mod_api::Block::new(BLOCK, "minecraft:stone"));
+            }
+        }
+
+        if super::super::native_entity_refs::tests::run_fresh_cases(
+            "game::native_block_entity_draw::tests::unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw",
+            "HORIZON_BE_DRAW_SKIP_CHILD",
+            &["game"],
+        ) {
+            return;
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("draw_skip_machine", Box::new(Machine))].into();
+        mod_platform::__private::install(mods.clone());
+        crate::game::api_values::install_parts(&mods).unwrap();
+        let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let root = crate::game::mods::content_root(&base, &Default::default())
+            .unwrap()
+            .prepared()
+            .to_path_buf();
+        super::super::native_entity_refs::tests::with_game_role(
+            root,
+            ExecutionRole::Client,
+            |game| {
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.world.set(0, 64, 0, state).unwrap();
+                game.world.set(2, 64, 0, stone).unwrap();
+                for pos in [[0, 64, 0], [2, 64, 0]] {
+                    game.world.block_entities.insert(
+                        (pos[0], pos[1], pos[2]),
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            KIND.into(),
+                            Default::default(),
+                        ))),
+                    );
+                }
+                let camera = DVec3::new(0.5, 64.5, 0.5);
+                // Both blocks' templates have no block entity, so both would be collected
+                // for drawing; only the handled one's block has a draw part.
+                assert_eq!(
+                    game.untemplated_mod_block_entities(camera),
+                    vec![([0, 64, 0], state.0)]
+                );
+                let blocks = [([0, 64, 0], state.0), ([2, 64, 0], stone.0)];
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4, "the handled block's quad");
+                assert_eq!(*SUBMITS.lock().unwrap(), [[0, 64, 0]]);
+                assert_eq!(*BOUNDS.lock().unwrap(), [[0, 64, 0]]);
+                // Kept: the next pass draws the kept quad with no new submit or bounds call.
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4);
+                assert_eq!(SUBMITS.lock().unwrap().len(), 1);
+                assert_eq!(BOUNDS.lock().unwrap().len(), 1);
+            },
+        );
     }
 }

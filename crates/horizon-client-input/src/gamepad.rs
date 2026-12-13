@@ -14,6 +14,8 @@ use std::{
 use crate::mouse::SmoothDouble;
 
 pub const FILE: &str = "horizon-controller.txt";
+/// The widest dead zone a stick takes, from the file and from its slider alike.
+pub const DEADZONE_MAX: f32 = 0.9;
 
 /// A button by its position on the pad (gilrs' and SDL's layout): `South`
 /// is Xbox A, PlayStation ✕, Nintendo B.
@@ -628,13 +630,27 @@ impl TextKeyboard {
 
 /// Whether A on a text field asks Steam for its keyboard
 /// (`steam://open/keyboard`) instead of opening Horizon's: chosen, or `Auto`
-/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts).
+/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts). Only
+/// when Steam started the game: otherwise nothing may answer the link, and
+/// the player would get no keyboard at all.
 pub fn steam_keyboard(choice: TextKeyboard) -> bool {
-    match choice {
-        TextKeyboard::Steam => true,
-        TextKeyboard::Horizon => false,
-        TextKeyboard::Auto => std::env::var("SteamDeck").is_ok_and(|v| v == "1"),
-    }
+    steam_keyboard_in(choice, |name| std::env::var(name).ok())
+}
+
+/// [`steam_keyboard`] with the environment given.
+fn steam_keyboard_in(choice: TextKeyboard, var: impl Fn(&str) -> Option<String>) -> bool {
+    // Steam sets these for the games it starts, a non-Steam shortcut's too. A heuristic: a
+    // game started some other way can inherit them, so `pad_steam_keyboard_answer` still falls
+    // back to Horizon's keyboard when the link fails.
+    let under_steam = ["SteamGameId", "SteamAppId"]
+        .iter()
+        .any(|name| var(name).is_some_and(|v| !v.is_empty()));
+    under_steam
+        && match choice {
+            TextKeyboard::Steam => true,
+            TextKeyboard::Horizon => false,
+            TextKeyboard::Auto => var("SteamDeck").is_some_and(|v| v == "1"),
+        }
 }
 
 /// The controller settings (`horizon-controller.txt`).
@@ -744,9 +760,11 @@ fn bool_text(v: bool) -> &'static str {
     if v { "true" } else { "false" }
 }
 impl PadSettings {
-    /// A pad of `family` goes by its letters: only a Nintendo pad has letters to go by.
+    /// A pad of `family` goes by its letters: a pad detected as Nintendo, or any pad while the
+    /// player chose Nintendo glyphs (a third-party Switch-layout pad is seldom detected as one).
     pub fn by_letter(&self, family: GlyphStyle) -> bool {
-        self.nintendo_letters && family == GlyphStyle::Nintendo
+        self.nintendo_letters
+            && (family == GlyphStyle::Nintendo || self.glyphs == GlyphStyle::Nintendo)
     }
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
@@ -790,8 +808,8 @@ impl PadSettings {
                 "lookSensitivity" => s.look_sensitivity = unit(s.look_sensitivity),
                 "invertX" => s.invert_x = flag(s.invert_x),
                 "invertY" => s.invert_y = flag(s.invert_y),
-                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(0.9),
-                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(0.9),
+                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(DEADZONE_MAX),
+                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(DEADZONE_MAX),
                 "triggerThreshold" => {
                     s.trigger_threshold = unit(s.trigger_threshold).clamp(0.1, 0.9)
                 }
@@ -1058,10 +1076,15 @@ const SECTOR_EDGE: f32 = 0.414_213_57;
 /// The movement keys (forward, backward, left, right) a move vector (`[left, forward]`) holds: the
 /// one of the 8 headings it is nearest, so it is at most 22.5 degrees off. An edge goes to the
 /// straight heading.
-pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
-    if length([left, forward]) < KEY_TILT {
+pub fn eight_direction_keys(v: [f32; 2]) -> [bool; 4] {
+    if length(v) < KEY_TILT {
         return [false; 4];
     }
+    sector_keys(v)
+}
+
+/// The keys of the one of the 8 headings `[left, forward]` is nearest, whatever its tilt.
+fn sector_keys([left, forward]: [f32; 2]) -> [bool; 4] {
     let along = forward.abs() > SECTOR_EDGE * left.abs();
     let across = left.abs() > SECTOR_EDGE * forward.abs();
     [
@@ -1070,6 +1093,46 @@ pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
         across && left > 0.0,
         across && left < 0.0,
     ]
+}
+
+/// How far below [`KEY_TILT`] a stick already holding keys keeps them, so a tilt resting near it
+/// doesn't pulse between standing still and full speed.
+const KEY_TILT_MARGIN: f32 = 0.05;
+/// cos(25.5 degrees): how far off a heading a stick keeps that heading's keys, the 22.5 degrees to
+/// its sector's edge and a margin of 3, so a stick resting on an edge doesn't flicker a key (two
+/// rising edges of forward are vanilla's double-tap sprint, `sprint.rs`).
+const SECTOR_KEEP_COS: f32 = 0.902_585_3;
+
+/// [`eight_direction_keys`] for a stick that held `previous` last tick (`[false; 4]` from rest):
+/// within the margins above it keeps them, so a stick resting on a threshold or a sector's edge
+/// doesn't flicker a key. A held stick lets go only under the lower tilt, also when it turns into
+/// another sector, so a light turn never drops every key for a tick (and then presses forward
+/// again, a double-tap).
+pub fn eight_direction_keys_held(v: [f32; 2], previous: [bool; 4]) -> [bool; 4] {
+    let tilt = length(v);
+    if previous == [false; 4] {
+        return eight_direction_keys(v);
+    }
+    if tilt < KEY_TILT - KEY_TILT_MARGIN {
+        return [false; 4];
+    }
+    let Some(heading) = heading(previous) else {
+        return eight_direction_keys(v);
+    };
+    let along = (v[0] * heading[0] + v[1] * heading[1]) / tilt;
+    if along >= SECTOR_KEEP_COS {
+        return previous;
+    }
+    // Past the margin in angle: the keys of the sector it is in.
+    sector_keys(v)
+}
+
+/// The unit move vector (`[left, forward]`) of the heading movement keys hold, as
+/// `KeyboardInput` turns them into one; none when they cancel out.
+pub fn heading([forward, backward, left, right]: [bool; 4]) -> Option<[f32; 2]> {
+    let v = crate::input::keyboard_direction(forward, backward, left, right);
+    let len = length(v);
+    (len > 0.0).then(|| [v[0] / len, v[1] / len])
 }
 
 /// A radial deadzone: inside it the stick is centred; beyond it the rest of
@@ -2289,6 +2352,38 @@ bind_key.hotbar.2:north
     }
 
     #[test]
+    fn steams_keyboard_only_when_steam_started_the_game() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let steam = env(&[("SteamGameId", "123")]);
+        let deck = env(&[("SteamAppId", "123"), ("SteamDeck", "1")]);
+        let outside = env(&[]);
+        assert!(steam_keyboard_in(TextKeyboard::Steam, steam));
+        assert!(!steam_keyboard_in(TextKeyboard::Auto, steam));
+        assert!(steam_keyboard_in(TextKeyboard::Auto, deck));
+        assert!(!steam_keyboard_in(TextKeyboard::Horizon, deck));
+        // Chosen outside Steam, nothing would answer: Horizon's keyboard opens instead.
+        assert!(!steam_keyboard_in(TextKeyboard::Steam, outside));
+    }
+
+    #[test]
+    fn letters_follow_a_nintendo_pad_or_the_nintendo_glyphs_chosen() {
+        let s = |text: &str| PadSettings::parse(text);
+        // A Switch-layout pad detected as an Xbox one goes by letters once Nintendo glyphs are chosen.
+        assert!(s("glyphs:nintendo\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+        // A real Nintendo pad does on any glyphs, as before.
+        assert!(s("glyphs:xbox\nnintendoLetters:true\n").by_letter(GlyphStyle::Nintendo));
+        // Neither the glyphs nor a Nintendo pad alone turn letters on.
+        assert!(!s("glyphs:nintendo\nnintendoLetters:false\n").by_letter(GlyphStyle::Xbox));
+        assert!(!s("glyphs:auto\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+    }
+
+    #[test]
     fn a_stick_holds_the_keys_of_its_nearest_heading() {
         // Forward, backward, left, right, by the heading counted from forward toward left.
         let headings = [
@@ -2333,6 +2428,83 @@ bind_key.hotbar.2:north
             eight_direction_keys([1.0, 0.414_213_57]),
             [false, false, true, false]
         );
+    }
+
+    /// A stick `degrees` from forward, towards the left.
+    fn at(degrees: f32, tilt: f32) -> [f32; 2] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        [tilt * s, tilt * c]
+    }
+
+    #[test]
+    fn a_stick_resting_on_a_sector_edge_or_the_key_tilt_keeps_its_keys() {
+        // Each edge from either side: 2 degrees across it the keys stay, 4 across they change.
+        for edge in (0..8).map(|i| 22.5 + 45.0 * i as f32) {
+            for side in [-1.0, 1.0] {
+                let start = eight_direction_keys(at(edge + side * 10.0, 1.0));
+                assert_eq!(
+                    eight_direction_keys_held(at(edge - side * 2.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+                assert_ne!(
+                    eight_direction_keys_held(at(edge - side * 4.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+            }
+        }
+        // Around the tilt that starts walking: on at 0.31, kept at 0.29, off at 0.24.
+        let walking = eight_direction_keys_held(at(0.0, 0.31), [false; 4]);
+        assert_eq!(walking, [true, false, false, false]);
+        assert_eq!(eight_direction_keys_held(at(0.0, 0.29), walking), walking);
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.24), walking),
+            [false; 4]
+        );
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.29), [false; 4]),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn a_diagonal_tilt_past_the_key_tilt_holds_both_keys() {
+        // Per axis each part of 0.41 at 45 degrees is 0.29, under 0.3: it used to stand still.
+        assert_eq!(
+            eight_direction_keys_held(at(45.0, 0.41), [false; 4]),
+            [true, false, true, false]
+        );
+        let [left, forward] = heading([true, false, true, false]).unwrap();
+        assert!(
+            (left - forward).abs() < 1e-6 && (left * left + forward * forward - 1.0).abs() < 1e-5
+        );
+        assert_eq!(heading([true, true, false, false]), None);
+    }
+
+    #[test]
+    fn a_light_turn_keeps_moving_through_a_sector_change() {
+        // (degrees from forward, tilt) a tick apart: forward, then past the edge's margin under
+        // the starting tilt, then back above it. No tick drops every key.
+        let mut keys = [false; 4];
+        let mut seen = Vec::new();
+        for (degrees, tilt) in [(20.0, 0.31), (27.0, 0.29), (27.0, 0.31)] {
+            keys = eight_direction_keys_held(at(degrees, tilt), keys);
+            seen.push(keys);
+        }
+        let forward_left = [true, false, true, false];
+        assert_eq!(
+            seen,
+            [[true, false, false, false], forward_left, forward_left]
+        );
+        // A strafe that swings near the forward-left edge keeps one heading: 60, 71, 67 degrees.
+        let mut keys = [false; 4];
+        let mut forward = Vec::new();
+        for degrees in [60.0, 71.0, 67.0] {
+            keys = eight_direction_keys_held(at(degrees, 0.6), keys);
+            forward.push(keys[0]);
+        }
+        assert_eq!(forward, [true, false, false]);
     }
 
     #[test]
@@ -2616,7 +2788,6 @@ bind_key.hotbar.2:north
             PadSettings::parse(&s.serialize()).keyboard,
             TextKeyboard::Horizon
         );
-        assert!(steam_keyboard(TextKeyboard::Steam) && !steam_keyboard(TextKeyboard::Horizon));
     }
 
     #[test]

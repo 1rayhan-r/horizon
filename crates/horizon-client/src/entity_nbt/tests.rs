@@ -895,6 +895,36 @@ fn a_compound_mob_name_flattens_and_a_bucket_keeps_its_style() {
     assert_eq!(saved, Some(name_text(&styled)));
 }
 
+/// `WanderingTrader.readAdditionalSaveData` ends with
+/// `setAge(Math.max(0, getAge()))`: a trader saved as a baby loads as an
+/// adult, unlike a villager's negative age.
+#[test]
+fn a_wandering_trader_loads_as_an_adult() {
+    // `Math.max(0, getAge())`: a negative age clamps to an adult, zero
+    // and positive ages load unchanged.
+    for (age, adult) in [(-100, 0), (0, 0), (250, 250)] {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = "minecraft:wandering_trader".into();
+        def.species = crate::mobs::Species::WanderingTrader;
+        let types = [("minecraft:wandering_trader".into(), kind)].into();
+        let tag = Tag::compound([
+            ("id", string("minecraft:wandering_trader")),
+            (
+                "Pos",
+                Tag::List(
+                    [4.5_f64, 220.0, 6.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            ("Age", Tag::Int(age)),
+        ]);
+        let mob = mob_from_nbt(&tag, &types, 7, None).unwrap();
+        assert_eq!(mob.extra.age, adult, "saved Age {age}");
+    }
+}
+
 #[test]
 fn other_mob_command_names_keep_their_type_and_custom_name() {
     use crate::mobs::Species;
@@ -991,6 +1021,7 @@ fn rocket_and_trident_round_trip() {
             life: 9,
             shake: 3,
             dealt_damage: true,
+            critical: true,
             pickup: Pickup::CreativeOnly,
             left_owner: true,
             has_been_shot: true,
@@ -1014,6 +1045,9 @@ fn rocket_and_trident_round_trip() {
     assert_eq!(tag.get("OnGround"), Some(&Tag::Byte(1)));
     assert_eq!((t.in_ground, t.life, t.shake), (true, 9, 3));
     assert_eq!((t.dealt_damage, t.pickup), (true, Pickup::CreativeOnly));
+    // `AbstractArrow`: the crit flag round-trips through `crit`.
+    assert!(t.critical);
+    assert_eq!(tag.get("crit"), Some(&Tag::Byte(1)));
     assert!(t.left_owner && t.has_been_shot);
     assert_eq!(t.owner, Some([5, 6, 7, 8]));
     assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
@@ -1024,6 +1058,7 @@ fn rocket_and_trident_round_trip() {
 #[test]
 fn ominous_item_spawner_round_trip() {
     let item = ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: Arc::from("minecraft:ominous_trial_key"),
         count: 1,
         damage: 0,
@@ -1113,6 +1148,107 @@ fn armor_stand_keeps_no_gravity_through_a_save() {
     assert!(!armor_stand_from_nbt(&cleared, 7).unwrap().no_gravity);
 }
 
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData`: the short
+/// `DeathTime` loads and saves live (a zero-health stand's death count
+/// survives a save), and `setHealth` clamps a negative health to 0.
+#[test]
+fn armor_stand_death_time_and_zero_health_round_trip() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float(0.0f32.to_bits())),
+        ("DeathTime", Tag::Short(7)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!((a.health, a.death_time), (0.0, 7));
+    a.death_time = 19;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("DeathTime"), Some(&Tag::Short(19)));
+    assert_eq!(saved.get("Health"), Some(&Tag::Float(0.0f32.to_bits())));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!((restored.health, restored.death_time), (0.0, 19));
+    // A negative saved health loads as 0, and DeathTime narrows to a short.
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float((-3.0f32).to_bits())),
+        ("DeathTime", Tag::Int(70000)),
+    ]);
+    let a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.health, 0.0);
+    assert_eq!(a.death_time, 4464, "70000 narrowed to a short");
+}
+
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData` and
+/// `Entity.load`/`saveWithoutId`: `HurtTime` narrows to a short,
+/// `AbsorptionAmount` loads unclamped and saves live, `Air` defaults
+/// to the max supply, and `FallFlying` carries the stand's live counter
+/// over whatever the loaded tag held. (`PortalCooldown` is the game
+/// layer's portal state, not this writer's.)
+#[test]
+fn armor_stand_living_counters_round_trip_live() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("HurtTime", Tag::Int(70000)),
+        ("AbsorptionAmount", Tag::Float(6.5f32.to_bits())),
+        ("Air", Tag::Short(100)),
+        ("FallFlying", Tag::Byte(1)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.hurt_time, 4464, "70000 narrowed to a short");
+    assert_eq!(
+        a.absorption_amount, 6.5,
+        "loaded unclamped, above the 0 max"
+    );
+    assert_eq!(a.air_supply, 100);
+    assert!(a.fall_flying);
+    assert_eq!(a.fall_fly_ticks, 0, "the glide count is not saved");
+    a.hurt_time = 3;
+    a.absorption_amount = 2.5;
+    a.air_supply = 288;
+    a.fall_flying = false;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(3)));
+    assert_eq!(
+        saved.get("AbsorptionAmount"),
+        Some(&Tag::Float(2.5f32.to_bits()))
+    );
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(288)));
+    assert_eq!(saved.get("FallFlying"), Some(&Tag::Byte(0)));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!(
+        (
+            restored.hurt_time,
+            restored.absorption_amount,
+            restored.air_supply,
+            restored.fall_flying
+        ),
+        (3, 2.5, 288, false)
+    );
+    // A stand saved without the counters loads the defaults and saves them.
+    let bare = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+    ]);
+    let a = armor_stand_from_nbt(&bare, 7).unwrap();
+    assert_eq!(
+        (
+            a.hurt_time,
+            a.absorption_amount,
+            a.air_supply,
+            a.fall_flying
+        ),
+        (0, 0.0, 300, false)
+    );
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&bare));
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(300)));
+    assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(0)));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(0)));
+}
+
 /// `Entity.load`: a Motion component past 10 blocks a tick loads as 0,
 /// the others as saved.
 #[test]
@@ -1135,23 +1271,37 @@ fn armor_stand_drops_a_motion_component_past_ten() {
 }
 
 fn falling_decode_registry() -> BlockRegistry {
+    let door = |facing: &str, open: &str| {
+        Tag::compound([
+            ("id", string("test:door")),
+            (
+                "properties",
+                Tag::compound([("facing", string(facing)), ("open", string(open))]),
+            ),
+        ])
+    };
+    let mut states: Vec<Tag> = ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
+        .into_iter()
+        .map(string)
+        .collect();
+    // Door states 3..=6: the default is north/false (3); east/false is 4,
+    // north/true is 5 and east/true is 6.
+    states.extend([
+        door("north", "false"),
+        door("east", "false"),
+        door("north", "true"),
+        door("east", "true"),
+    ]);
     BlockRegistry::from_nbt(&Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        (
-            "states",
-            Tag::List(
-                ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
-                    .into_iter()
-                    .map(string)
-                    .collect(),
-            ),
-        ),
+        ("states", Tag::List(states)),
         (
             "defaults",
             Tag::compound([
                 ("minecraft:air", Tag::Int(0)),
                 ("minecraft:sand", Tag::Int(1)),
                 ("minecraft:gravel", Tag::Int(2)),
+                ("test:door", Tag::Int(3)),
             ]),
         ),
     ]))
@@ -1221,6 +1371,62 @@ fn falling_decode_modern_boundary_keeps_shared_legacy_reader() {
         let saved = falling_decode_save(&registry, &input);
         assert_eq!(saved.get("BlockState"), Some(&string(expected)));
     }
+}
+
+#[test]
+fn block_state_readers_keep_valid_properties_beside_invalid_ones() {
+    let registry = falling_decode_registry();
+    let modern =
+        |properties: Tag| Tag::compound([("id", string("test:door")), ("properties", properties)]);
+    // East/false (4): `facing` is valid and applies, `open` is invalid and
+    // keeps its default `false`, and the unknown key is ignored.
+    let invalid_beside_valid = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", string("bogus")),
+        ("bogus", string("x")),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    assert_eq!(
+        falling_state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    // A non-string value is an invalid value for its property only.
+    let non_string = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", Tag::Int(1)),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &non_string).map(|id| id.0),
+        Some(4)
+    );
+    // The legacy form resolves the same way.
+    let legacy = Tag::compound([
+        ("Name", string("test:door")),
+        (
+            "Properties",
+            Tag::compound([("facing", string("east")), ("open", string("bogus"))]),
+        ),
+    ]);
+    assert_eq!(state_from_nbt(&registry, &legacy).map(|id| id.0), Some(4));
+    // A missing property keeps its default while a valid sibling applies:
+    // north/true (5).
+    let missing = modern(Tag::compound([("open", string("true"))]));
+    assert_eq!(state_from_nbt(&registry, &missing).map(|id| id.0), Some(5));
+    assert_eq!(
+        falling_state_from_nbt(&registry, &missing).map(|id| id.0),
+        Some(5)
+    );
+    // An unknown block name reads as no state, and a falling block falls
+    // back to sand (1).
+    let unknown = Tag::compound([("id", string("minecraft:nope"))]);
+    assert_eq!(state_from_nbt(&registry, &unknown), None);
+    assert_eq!(
+        falling_state_from_nbt(&registry, &unknown).map(|id| id.0),
+        Some(1)
+    );
 }
 
 #[test]
@@ -1557,6 +1763,7 @@ fn item_entities_round_trip() {
         ..ItemEntity::new(
             7,
             ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: Arc::from("minecraft:diamond_pickaxe"),
                 count: 1,
                 damage: 5,
@@ -2109,6 +2316,8 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
         ("LeftOwner", Tag::Byte(0)),
     ]);
     let loaded = trident_from_nbt(&raw).unwrap();
+    // `getBooleanOr("crit", false)`: absent is not critical.
+    assert!(!loaded.critical);
     assert_eq!(loaded.pickup, Pickup::Disallowed);
     assert!(!loaded.left_owner && !loaded.has_been_shot);
     let trident = ItemStack::new("minecraft:trident", 1);
@@ -2122,6 +2331,7 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
             life: 0,
             shake: 0,
             dealt_damage: false,
+            critical: loaded.critical,
             pickup: loaded.pickup,
             left_owner: loaded.left_owner,
             has_been_shot: loaded.has_been_shot,

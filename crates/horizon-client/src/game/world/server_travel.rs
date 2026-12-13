@@ -17,6 +17,12 @@ use horizon_client::{lan::hub::TickCtx, world_spawn::PlayerSpawnFinder};
 use horizon_core::{geometry::Vec3, position::BlockPos};
 use horizon_protocol::packets::play::{self, Clientbound as C};
 
+#[cfg(test)]
+thread_local! {
+    /// The guests `tick_server_travel` of this thread passed by without a look (a level with no portal state).
+    static TRAVEL_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Why an entity changes level (`entity_travel_to_dimension`'s `cause`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TravelCause {
@@ -96,6 +102,9 @@ pub(super) struct Trip {
     /// The teleport cause the producer names (`end_portal`, `nether_portal`, `end_gateway`), or
     /// none for a respawn, a command teleport and the credits, which are not these.
     cause: Option<&'static str>,
+    /// A spectator taken along by the entity it watched (`Entity.teleportSpectators`):
+    /// it lands where that traveller lands.
+    with: Option<spectators::With>,
 }
 
 /// A vehicle a player rides: an animal, a boat or a minecart. It travels
@@ -236,10 +245,6 @@ pub(super) struct TeleportNote {
     pub dimension: String,
 }
 
-/// A player's box: Player's standing dimensions.
-const WIDTH: f64 = 0.6;
-const HEIGHT: f64 = 1.8;
-
 impl Game<'_> {
     /// Where the guest `conn` stands now, else `fallback`.
     fn guest_position_or(&self, conn: u32, fallback: [f64; 3]) -> [f64; 3] {
@@ -308,6 +313,7 @@ impl Game<'_> {
             left: None,
             origin: self.guest_position_or(conn, [target.x, target.y, target.z]),
             cause: None,
+            with: None,
         });
     }
     /// A command hold follows the player where a mod sent them (`native_player_teleport` may
@@ -385,11 +391,12 @@ impl Game<'_> {
         if self.lan.is_none() {
             return;
         }
-        // Outside a server only the respawns at the world spawn wait for chunks.
+        // Pending arrivals first (command, respawn and portal trips whose
+        // destination has loaded), then portal progression: both are this
+        // host's server pass, on the integrated server thread, a dedicated
+        // server and a lan host alike. The host's presence above is already
+        // the server check; dedicated launch arguments no longer gate it.
         self.arrive_server_trips();
-        if self.options.dedicated.is_none() {
-            return;
-        }
         self.carry_riders_through_portals();
         let Some(host) = self.lan.as_ref() else {
             return;
@@ -406,6 +413,54 @@ impl Game<'_> {
                 continue;
             }
             // `Entity.portalProcess` and `portalCooldown` are the player's own.
+            let Some(host) = self.lan.as_mut() else {
+                return;
+            };
+            // A player standing where the last tick left it, in no portal process or cooldown and not on the
+            // credits, with no portal or gateway block in its box, has nothing for `handle_server_portal`:
+            // its block lookups find nothing, `PortalState::handle` of the idle state changes nothing, and the
+            // sweep of a box that did not move is the box itself.
+            let play = host.play.entry(conn).or_default();
+            let idle = play.portal.cooldown == 0 && play.portal.process.is_none() && !play.won_game;
+            // A level with no portal, End portal or End gateway state in any palette has no block of them for any
+            // guest to be in or to sweep: an idle guest has nothing to find in it. Asked again for each idle guest:
+            // a write to the level in between (a mod's callback in an earlier guest's trip) moves the chunk map's
+            // cursor, and the ask is that compare while nothing was written.
+            if idle && !self.level_may_hold_travel_portal() {
+                debug_assert!(
+                    self.travel_skip_is_exact(conn),
+                    "a portal block stands where a guest was passed by"
+                );
+                #[cfg(test)]
+                TRAVEL_SKIPPED.set(TRAVEL_SKIPPED.get() + 1);
+                continue;
+            }
+            let Some(host) = self.lan.as_mut() else {
+                return;
+            };
+            let standing = idle
+                .then(|| host.hub.guest(conn))
+                .flatten()
+                .filter(|g| g.previous_position == g.position)
+                .map(|g| {
+                    let dims = g.dimensions();
+                    (
+                        Vec3::new(g.position[0], g.position[1], g.position[2]),
+                        f64::from(dims.width),
+                        f64::from(dims.height),
+                    )
+                });
+            if let Some((at, width, height)) = standing {
+                // The box of a guest that stood here with no portal block in it has had no block written since:
+                // the answer is the same, whatever the blocks are made of.
+                let kept = self.portal_quiet_holds(conn, at, width, height);
+                if kept || !self.portal_blocks_near(at, width, height) {
+                    if !kept {
+                        self.keep_portal_quiet(conn, at, width, height);
+                    }
+                    continue;
+                }
+            }
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
@@ -437,6 +492,10 @@ impl Game<'_> {
             return false;
         };
         let at = Vec3::new(g.position[0], g.position[1], g.position[2]);
+        // `NetherPortalBlock.getPortalDestination` plans with
+        // `Entity.getDimensions(Entity.getPose())`: the spectator's box in
+        // its current pose (crouching, swimming, ...), not standing's.
+        let dims = g.dimensions();
         let seen_credits = g.seen_credits;
         // EndGatewayBlock.getPortalDestination: none without its block entity,
         // and outside the End only the exit the block entity saved (its
@@ -467,8 +526,8 @@ impl Game<'_> {
                 let plan = self.portal_plan(
                     BlockPos::new(pos[0], pos[1], pos[2]),
                     at,
-                    WIDTH as f32,
-                    HEIGHT as f32,
+                    dims.width,
+                    dims.height,
                     true,
                 );
                 // Entity.teleportToPortalDestination: isAllowedToEnterPortal.
@@ -665,6 +724,10 @@ impl Game<'_> {
         let Some(g) = host.hub.guest(conn) else {
             return;
         };
+        // `Entity.getDimensions(Entity.getPose())`: the box the portal
+        // blocks are checked against and the plan is made with, in the
+        // pose the player is in now (1.5 high crouching, 0.6 swimming).
+        let dims = g.dimensions();
         let (at, previous, first_good, invulnerable, sleeping, riding) = (
             Vec3::new(g.position[0], g.position[1], g.position[2]),
             g.previous_position,
@@ -677,10 +740,12 @@ impl Game<'_> {
         // `LivingEntity.canUsePortal` (arismoko/horizon#943): not a passenger — its vehicle
         // goes through and carries it (`carry_riders_through_portals`) — and
         // not asleep.
-        if g.motion
-            .as_deref()
-            .is_some_and(|p| self.can_use_portal_of(p, riding, sleeping))
-            && let Some(pos) = self.nether_portal_inside(at)
+        // The block lookup comes first: it is the cheaper of the two (no health read) and both are pure.
+        if let Some(pos) =
+            self.nether_portal_inside(at, f64::from(dims.width), f64::from(dims.height))
+            && g.motion
+                .as_deref()
+                .is_some_and(|p| self.can_use_portal_of(p, riding, sleeping))
         {
             self.portals.player.set_inside(pos, PLAYER_DELAY);
         }
@@ -709,9 +774,11 @@ impl Game<'_> {
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
+                // The new `ServerPlayer` keeps no item cooldown (`restoreFrom` copies none).
                 if let Some(play) = host.play.get_mut(&conn) {
                     play.respawn_requested = false;
                     play.won_game = false;
+                    play.forget_item_cooldowns();
                 }
                 // PlayerList.respawn(keepAllPlayerData = true), CHANGED_DIMENSION:
                 // PlayerEvent.Clone with `wasDeath` false.
@@ -741,9 +808,9 @@ impl Game<'_> {
         let (end_portal, gateway) = horizon_client::end_gateway::end_portals_inside(
             from,
             at,
-            WIDTH,
-            HEIGHT,
-            |p| self.block_name([p.x, p.y, p.z]),
+            f64::from(dims.width),
+            f64::from(dims.height),
+            |p| self.block_name_ref([p.x, p.y, p.z]),
         );
         let gateway = gateway.map(|p| [p.x, p.y, p.z]);
         if end_portal && !riding {
@@ -830,7 +897,7 @@ impl Game<'_> {
         else {
             return;
         };
-        let plan = self.portal_plan(entry, at, WIDTH as f32, HEIGHT as f32, true);
+        let plan = self.portal_plan(entry, at, dims.width, dims.height, true);
         if !self.may_enter(plan.dim) {
             return;
         }
@@ -904,21 +971,134 @@ impl Game<'_> {
         }
     }
 
-    /// A Nether portal block a player's box is in.
-    fn nether_portal_inside(&self, at: Vec3) -> Option<BlockPos> {
-        let w = WIDTH / 2.0 - 1.0e-5;
+    /// Whether a loaded section of this level has a Nether portal, End portal or End gateway state in its palette
+    /// (`portal_sections`, read again only for the chunks written since the last ask): without one,
+    /// `portal_blocks_near` finds nothing for any guest.
+    pub(in crate::game) fn level_may_hold_travel_portal(&mut self) -> bool {
+        let mut sections = std::mem::take(&mut self.portals.travel_sections);
+        let facts = self.res.facts();
+        let may = sections.any(&self.world.chunks, |v| {
+            matches!(
+                &*facts.get(horizon_world::registry::BlockStateId(v)).name,
+                "minecraft:nether_portal" | "minecraft:end_portal" | "minecraft:end_gateway"
+            )
+        });
+        self.portals.travel_sections = sections;
+        may
+    }
+
+    /// What a debug build checks for each guest passed by without a look: no portal, End portal or End gateway block
+    /// in the box it stands in, nor in the box it started the tick in.
+    fn travel_skip_is_exact(&self, conn: u32) -> bool {
+        let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
+            return true;
+        };
+        let at = Vec3::new(g.position[0], g.position[1], g.position[2]);
+        let from = Vec3::new(g.first_good[0], g.first_good[1], g.first_good[2]);
+        let dims = g.dimensions();
+        let (width, height) = (f64::from(dims.width), f64::from(dims.height));
+        !self.portal_blocks_near(at, width, height) && !self.portal_blocks_near(from, width, height)
+    }
+
+    /// The cells `portal_blocks_near` reads for a `width` by `height` box at `at`, as block coordinates.
+    fn portal_box(at: Vec3, width: f64, height: f64) -> ([i32; 3], [i32; 3]) {
+        let w = width / 2.0;
+        (
+            [
+                (at.x - w).floor() as i32,
+                at.y.floor() as i32,
+                (at.z - w).floor() as i32,
+            ],
+            [
+                (at.x + w).floor() as i32,
+                (at.y + height).floor() as i32,
+                (at.z + w).floor() as i32,
+            ],
+        )
+    }
+
+    /// The block table's identity for a [`horizon_client::lan::box_memo::BoxMemo`]: where it is and how many
+    /// states it has.
+    fn portal_facts(&self) -> (usize, usize) {
+        let facts = self.res.facts();
+        (std::ptr::from_ref(facts) as usize, facts.states.len())
+    }
+
+    /// Whether the answer kept for the guest `conn` (no portal block in its `width` by `height` box at `at`) still
+    /// holds: the same place, box and block table, and no block of the box written since.
+    fn portal_quiet_holds(&mut self, conn: u32, at: Vec3, width: f64, height: f64) -> bool {
+        let facts = self.portal_facts();
+        let key = [at.x, at.y, at.z].map(f64::to_bits);
+        let dims = [width.to_bits(), height.to_bits()];
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        match host
+            .play
+            .get_mut(&conn)
+            .and_then(|play| play.portal_quiet.as_mut())
+        {
+            Some((kept_dims, memo)) => *kept_dims == dims && memo.holds(&self.world, key, facts),
+            None => false,
+        }
+    }
+
+    /// Keeps that no portal block was in the `width` by `height` box of the guest `conn` at `at`.
+    fn keep_portal_quiet(&mut self, conn: u32, at: Vec3, width: f64, height: f64) {
+        let facts = self.portal_facts();
+        let key = [at.x, at.y, at.z].map(f64::to_bits);
+        let (lo, hi) = Self::portal_box(at, width, height);
+        let memo = horizon_client::lan::box_memo::BoxMemo::keep(&self.world, key, facts, lo, hi);
+        if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
+            play.portal_quiet = memo.map(|memo| ([width.to_bits(), height.to_bits()], memo));
+        }
+    }
+
+    /// A Nether portal block the `width` by `height` box at `at` is in.
+    fn nether_portal_inside(&self, at: Vec3, width: f64, height: f64) -> Option<BlockPos> {
+        let w = width / 2.0 - 1.0e-5;
         let lo = [at.x - w, at.y + 1.0e-5, at.z - w];
-        let hi = [at.x + w, at.y + HEIGHT - 1.0e-5, at.z + w];
+        let hi = [at.x + w, at.y + height - 1.0e-5, at.z + w];
         for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
             for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
                 for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
-                    if &*self.block_name([x, y, z]) == "minecraft:nether_portal" {
+                    if self.block_name_ref([x, y, z]) == "minecraft:nether_portal" {
                         return Some(BlockPos::new(x, y, z));
                     }
                 }
             }
         }
         None
+    }
+
+    /// Whether a Nether portal, End portal or End gateway block is among the blocks the `width` by `height` box
+    /// of a player at `at` reaches. The range is the one `end_portals_inside` scans, and it holds the ones
+    /// `nether_portal_inside` scans (a narrower box) and, for a box that did not move, the blocks `swept_gateway`
+    /// visits (the deflated box): with none of the three there, those three find nothing.
+    fn portal_blocks_near(&self, at: Vec3, width: f64, height: f64) -> bool {
+        let w = width / 2.0;
+        let lo = [at.x - w, at.y, at.z - w];
+        let hi = [at.x + w, at.y + height, at.z + w];
+        for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+            for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+                for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                    let state = self.world.block(x, y, z);
+                    // Air is no portal: most of a player's box.
+                    if self.world.is_air(state) {
+                        continue;
+                    }
+                    if matches!(
+                        &*self.res.facts().get(state).name,
+                        "minecraft:nether_portal"
+                            | "minecraft:end_portal"
+                            | "minecraft:end_gateway"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The player moves to `target`'s level (opened if nobody was there)
@@ -943,6 +1123,7 @@ impl Game<'_> {
         let g = &host.hub.guests[i];
         let from = Vec3::new(g.position[0], g.position[1], g.position[2]);
         let yaw = g.yaw;
+        let entity_id = g.entity_id;
         // The vehicle the player rides travels with it: the player is its
         // passenger, and the vehicle is recreated in the other dimension,
         // where they ride it again (`Entity.teleportCrossDimension`). It
@@ -985,14 +1166,28 @@ impl Game<'_> {
             None => scaled,
         };
         let at = [destination.x, destination.y, destination.z];
+        let defer = self.defers_command_tree();
         let ctx = server_ctx!(self);
         // Through a portal: the client waits on its loading screen until
         // the exit is found (`arrive_server_trips`). The cooldown is the one
         // Entity.handlePortal set before the teleport.
         if let Some(host) = self.lan.as_mut() {
             host.hub
-                .change_level(i, at, yaw, None, true, PLAYER_DELAY, &ctx);
+                .change_level_with(i, at, yaw, None, true, PLAYER_DELAY, &ctx, !defer);
         }
+        // A deferred tree: the permission nodes are asked with the player in the new level, then
+        // its tree is sent.
+        if defer {
+            self.send_tree_with_fresh_nodes(conn);
+        }
+        // A handler may have changed the guest list: the guest's index is found again.
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         if credits_respawn && let Some(host) = self.lan.as_mut() {
             host.hub.guests.update(i, |g| {
                 g.load_timeout = horizon_client::lan::guest::CLIENT_LOADED_TIMEOUT;
@@ -1042,9 +1237,34 @@ impl Game<'_> {
             } else {
                 Some("nether_portal")
             },
+            with: None,
         });
         if let Err(e) = self.enter_level(source) {
             log::error!("could not reopen {}: {e}", source.id());
+            return;
+        }
+        // ServerPlayer.teleport: the spectators watching through the player, or through the
+        // vehicle it carries along or that vehicle's passengers, go through the same portal
+        // and land where it lands. The credits are no teleport (`PlayerList.respawn` makes a
+        // new player).
+        if !credits_respawn {
+            let along = Along {
+                to: target,
+                at: Some(at),
+                rotation: None,
+                portal: Some(spectators::Portal {
+                    leader: spectators::With::Player(conn),
+                    end,
+                    plan,
+                }),
+            };
+            self.teleport_spectators(entity_id, &along);
+            // The vehicle and every passenger it carries along (`arrive_vehicle` moves the
+            // whole tree), each with its own spectators.
+            if let Some(vehicle) = vehicle {
+                let tree = self.passenger_tree(vehicle);
+                self.teleport_spectators_of(&tree, &along);
+            }
         }
     }
 
@@ -1071,6 +1291,7 @@ impl Game<'_> {
             left: None,
             origin: self.guest_position_or(conn, [x as f64 + 0.5, y as f64, z as f64 + 0.5]),
             cause: None,
+            with: None,
         });
     }
 
@@ -1145,6 +1366,7 @@ impl Game<'_> {
             left: None,
             origin: self.guest_position_or(conn, [x as f64 + 0.5, y as f64, z as f64 + 0.5]),
             cause: None,
+            with: None,
         });
     }
 
@@ -1210,6 +1432,7 @@ impl Game<'_> {
             left: None,
             origin,
             cause: Some("end_gateway"),
+            with: None,
         });
     }
 
@@ -1245,6 +1468,7 @@ impl Game<'_> {
                     .gateway
                     .and_then(GatewayJob::source_chunk)
                     .is_some_and(|c| !self.world.chunks.contains_key(&c))
+                || self.spectator_waits(trip)
             {
                 k += 1;
                 continue;
@@ -1261,7 +1485,15 @@ impl Game<'_> {
                 return;
             };
             let yaw = host.hub.guests[i].yaw;
-            let (position, yaw) = if let Some(config) = trip.respawn {
+            let (position, yaw) = if let Some(with) = trip.with {
+                let (at, yaw, pitch) = self.spectator_landing(with, trip.target, yaw);
+                if let Some(pitch) = pitch
+                    && let Some(host) = self.lan.as_mut()
+                {
+                    host.hub.guests.update(i, |guest| guest.pitch = pitch);
+                }
+                (at, yaw)
+            } else if let Some(config) = trip.respawn {
                 let (conn, consume) = (trip.conn, trip.consume);
                 let found = self.as_guest(conn, |g| g.resolve_server_respawn(config, consume));
                 match found {
@@ -1422,7 +1654,8 @@ impl Game<'_> {
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
-            if !trip.hold {
+            // A spectator taken along used no portal itself.
+            if !trip.hold && trip.with.is_none() {
                 host.play.entry(trip.conn).or_default().portal.cooldown = 10;
             }
             let (uuid, name) = {
@@ -1580,6 +1813,16 @@ impl Game<'_> {
                 continue;
             };
             let source = self.dim;
+            // ServerPlayer.teleportTo wakes a sleeper before the move, in the
+            // level they leave (`stopSleepInBed(true, true)`): their own sleep
+            // counter stays 0 and their client fades from the animate packet
+            // `Hub::wake` sends, so a command into another level wakes them too.
+            if host.hub.guests[i].bed.is_some() {
+                self.wake_guest(i, true, true);
+            }
+            let Some(host) = self.lan.as_mut() else {
+                return;
+            };
             if t.dim != source {
                 drop_hook(host, t.conn);
             }
@@ -1589,6 +1832,16 @@ impl Game<'_> {
             }
             let Some(host) = self.lan.as_mut() else {
                 return;
+            };
+            // The wake and the level opening run mod listeners, and one may
+            // have removed a guest (`player.remove_fake`): this connection's
+            // index is found again, and a connection that left has nothing
+            // left to move.
+            let Some(i) = host.hub.guests.iter().position(|g| g.conn == t.conn) else {
+                if let Err(e) = self.enter_level(source) {
+                    log::error!("could not reopen {}: {e}", source.id());
+                }
+                continue;
             };
             let (uuid, name) = (host.hub.guests[i].uuid, host.hub.guests[i].name.clone());
             let (yaw, pitch, origin, passenger_body) = host.hub.guests.update(i, |g| {
@@ -1605,10 +1858,19 @@ impl Game<'_> {
                 (yaw, pitch, origin, passenger_body)
             });
             let cooldown = host.play.get(&t.conn).map_or(0, |p| p.portal.cooldown);
+            let defer = self.defers_command_tree();
             let ctx = server_ctx!(self);
             if let Some(host) = self.lan.as_mut() {
-                host.hub
-                    .change_level(i, t.at, yaw, Some(pitch), false, cooldown, &ctx);
+                host.hub.change_level_with(
+                    i,
+                    t.at,
+                    yaw,
+                    Some(pitch),
+                    false,
+                    cooldown,
+                    &ctx,
+                    !defer,
+                );
                 host.hub.guests.update(i, |g| {
                     g.vehicle = t.vehicle;
                     if let Some(mut body) = passenger_body {
@@ -1617,9 +1879,17 @@ impl Game<'_> {
                     }
                 });
             }
+            // A deferred tree: the permission nodes are asked with the player in the new level,
+            // then its tree is sent.
+            if defer {
+                self.send_tree_with_fresh_nodes(t.conn);
+            }
             self.bind_player_attachments(t.conn, false);
             self.as_guest(t.conn, |g| {
                 g.trigger_dimension(source, t.dim, origin);
+                // ServerPlayer.teleport: stopUsingItem after the dimension change
+                // triggers (the portal path does the same).
+                g.stop_active_item_use();
                 // The mods hear the teleport into another level, with the
                 // player's state swapped in.
                 g.teleported_because(uuid, &name, origin, t.at, t.dim.id(), "command");
@@ -1648,9 +1918,27 @@ impl Game<'_> {
                 left: Some(source),
                 origin,
                 cause: None,
+                with: None,
             });
             if let Err(e) = self.enter_level(source) {
                 log::error!("could not reopen {}: {e}", source.id());
+                continue;
+            }
+            // ServerPlayer.teleport: the spectators watching through the player come along, to
+            // the same point with the rotation the command sets.
+            let own = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.iter().find(|g| g.conn == t.conn))
+                .map(|g| g.entity_id);
+            if let Some(own) = own {
+                let along = Along {
+                    to: t.dim,
+                    at: Some(t.at),
+                    rotation: t.rotation,
+                    portal: None,
+                };
+                self.teleport_spectators(own, &along);
             }
         }
     }
@@ -2423,12 +2711,17 @@ pub(super) mod credits_respawn_tests {
         let play = host.play.entry(2).or_default();
         play.won_game = true;
         play.respawn_requested = true;
+        play.cooldowns.add("minecraft:ender_pearl".into(), 20);
         assert!(host.hub.guests[0].client_loaded());
 
         game.lan = Some(host);
         game.handle_server_portal(2);
         let host = game.lan.take().unwrap();
         assert!(!host.play[&2].won_game, "the credits are over");
+        assert!(
+            host.play[&2].cooldowns.is_empty(),
+            "PlayerList.respawn's new player keeps no item cooldown"
+        );
         let guest = &host.hub.guests[0];
         assert_eq!(guest.load_timeout, 60);
         assert!(guest.loading);
@@ -2623,10 +2916,26 @@ pub(super) mod credits_respawn_tests {
     }
 }
 
+#[path = "server_travel/spectators.rs"]
+mod spectators;
+pub(super) use spectators::{Along, CameraTravel};
+
+#[cfg(test)]
+#[path = "server_travel/spectator_tests.rs"]
+mod spectator_tests;
+
 #[cfg(test)]
 #[path = "server_travel/hold_tests.rs"]
 mod hold_tests;
 
 #[cfg(test)]
+#[path = "server_travel/idle_tests.rs"]
+mod idle_tests;
+
+#[cfg(test)]
 #[path = "server_travel/changed_dimension_tests.rs"]
 mod changed_dimension_tests;
+
+#[cfg(test)]
+#[path = "server_travel/pose_tests.rs"]
+mod pose_tests;

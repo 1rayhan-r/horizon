@@ -407,7 +407,7 @@ struct TrueType {
     shift: (f32, f32),
 }
 enum Provider {
-    Space(HashMap<char, f32>),
+    Space(Filter, HashMap<char, f32>),
     Bitmap(Filter, HashMap<char, BitmapGlyph>),
     /// The filter, cache key while unloaded (cleared once read), and the
     /// shared compact glyph table once read.
@@ -839,16 +839,6 @@ fn load_bitmap(
     } else {
         format!("{ns}:{name}")
     };
-    // Checked with the whole file (`font_file_error`): rows of one length, none empty.
-    let rows: Vec<Vec<char>> = p["chars"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_str().map(|s| s.chars().collect()))
-        .collect();
-    let Some(width) = rows.first().map(Vec::len).filter(|w| *w > 0) else {
-        return out;
-    };
     let in_atlas = sheets.get(&atlas_name).copied();
     // The sheet: its size, and its pixels when they are not in the atlas.
     let (sw, sh, sheet) = match in_atlas {
@@ -868,8 +858,25 @@ fn load_bitmap(
             }
         },
     };
+    // The grid against the sheet, before any row is copied into chars: a
+    // file naming more cells than the sheet has pixels costs the scan of
+    // its strings, not a char per cell. (Checked with the whole file
+    // (`font_file_error`): rows of one length, none empty.)
+    let row_strs: Vec<&str> = p["chars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str())
+        .collect();
+    let Some(width) = row_strs
+        .first()
+        .map(|r| r.chars().count())
+        .filter(|w| *w > 0)
+    else {
+        return out;
+    };
     let cell_w = sw / width as u32;
-    let cell_h = sh / rows.len() as u32;
+    let cell_h = sh / row_strs.len() as u32;
     // Checked with the whole file (`font_file_error`).
     let (height, ascent) = bitmap_height_ascent(p).unwrap_or((8, 7));
     let (height, ascent) = (height as f32, ascent as f32);
@@ -878,8 +885,12 @@ fn load_bitmap(
     // character is an empty glyph of advance 1, as vanilla's arithmetic ends
     // there, and still kept from later providers.
     if cell_w == 0 || cell_h == 0 {
-        for ch in rows.iter().flatten().filter(|c| **c != '\0') {
-            out.entry(*ch).or_insert(BitmapGlyph::Atlas(Glyph {
+        for ch in row_strs
+            .iter()
+            .flat_map(|r| r.chars())
+            .filter(|c| *c != '\0')
+        {
+            out.entry(ch).or_insert(BitmapGlyph::Atlas(Glyph {
                 rect: None,
                 left: 0.0,
                 top,
@@ -891,6 +902,7 @@ fn load_bitmap(
         }
         return out;
     }
+    let rows: Vec<Vec<char>> = row_strs.iter().map(|r| r.chars().collect()).collect();
     let scale = height / cell_h as f32;
     let origin = in_atlas.map_or((0, 0), |rect| {
         (
@@ -1320,8 +1332,36 @@ fn font_ids(source: &ResourceSource) -> Vec<String> {
 }
 
 impl Region {
-    /// Place `w x h` pixels in the region (rows left to right); their atlas
-    /// position, or none when it is full.
+    /// Where `w x h` pixels go next (rows left to right, 1 apart), checked
+    /// before they are made: none when no region could hold them, as no font
+    /// texture holds a glyph larger than itself (`FontTexture.add`), or when
+    /// this one has no room left for them now, which notes it full.
+    fn spot(
+        &mut self,
+        w: u32,
+        h: u32,
+        atlas: (u32, u32),
+        region: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        // Not full: emptying the region would not make room either.
+        if w > atlas.0 || h > region.1 {
+            return None;
+        }
+        let (mut x, mut y) = self.cursor;
+        // The pixel between glyphs, none past the atlas edge: an exact fit is
+        // taken (`DynamicAtlasTree.insert`, from `FontTexture.add`).
+        if x + w > atlas.0 {
+            x = 0;
+            y += self.row + 1;
+        }
+        if y + h > region.1 {
+            self.full = true;
+            return None;
+        }
+        Some((x, y))
+    }
+    /// Place `w x h` pixels in the region at their [`Region::spot`]; their
+    /// atlas position, or none when they don't fit.
     fn place(
         &mut self,
         w: u32,
@@ -1330,15 +1370,9 @@ impl Region {
         atlas: (u32, u32),
         region: (u32, u32),
     ) -> Option<(u32, u32)> {
-        let (mut x, mut y) = self.cursor;
-        if x + w + 1 > atlas.0 {
-            x = 0;
-            y += self.row + 1;
+        let (x, y) = self.spot(w, h, atlas, region)?;
+        if y != self.cursor.1 {
             self.row = 0;
-        }
-        if y + h > region.1 {
-            self.full = true;
-            return None;
         }
         let (ax, ay) = (x, region.0 + y);
         self.pending.push(Patch {
@@ -1500,6 +1534,7 @@ impl Font {
         all.iter()
             .filter_map(|p| match p["type"].as_str()? {
                 "space" => Some(Provider::Space(
+                    Filter::of(p),
                     p["advances"]
                         .as_object()
                         .into_iter()
@@ -1759,7 +1794,7 @@ impl Font {
         let (uniform, japanese) = (self.uniform, self.japanese);
         for provider in &mut set.providers {
             match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
                     if let Some(a) = advances.get(&c)
                         && !(non_fishy && fishy_advance(*a))
                     {
@@ -1782,6 +1817,9 @@ impl Font {
                         Some(BitmapGlyph::Sheet(cell))
                             if !(non_fishy && fishy_advance(cell.glyph.advance)) =>
                         {
+                            // Checked against the region before the cell is copied: a glyph is
+                            // uploaded once its slot is found (`FontTexture.add`).
+                            region.spot(cell.w, cell.h, self.atlas, self.region)?;
                             let Some(rgba) = cell.pixels(strips) else {
                                 continue;
                             };
@@ -1842,11 +1880,12 @@ impl Font {
         if self.metrics_only {
             return Some(hex_glyph(&h, width));
         }
-        let rgba = hex_pixels(&h, width);
-        let (x, y) = region.place(width, 16, rgba, self.atlas, self.region)?;
+        let cols = width.min(32);
+        let rgba = hex_pixels(&h, cols);
+        let (x, y) = region.place(cols, 16, rgba, self.atlas, self.region)?;
         Some(Glyph {
-            rect: Some(glyph_rect(x, y, width, 16, self.atlas)),
-            ..hex_glyph(&h, width)
+            rect: Some(glyph_rect(x, y, cols, 16, self.atlas)),
+            ..hex_glyph(&h, cols)
         })
     }
     /// Starts the random `random_glyph` draws on over from `seed`.
@@ -1916,7 +1955,9 @@ impl Font {
         let mut in_atlas = false;
         for provider in &set.providers {
             match provider {
-                Provider::Space(advances) => chars.extend(advances.keys().copied()),
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
+                    chars.extend(advances.keys().copied())
+                }
                 Provider::Bitmap(filter, glyphs) if filter.passes(uniform, japanese) => {
                     for (c, g) in glyphs {
                         if matches!(g, BitmapGlyph::Atlas(_)) {
@@ -1951,7 +1992,7 @@ impl Font {
         let (uniform, japanese) = (self.uniform, self.japanese);
         for provider in &mut set.providers {
             match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
                     if let Some(a) = advances.get(&c) {
                         return Some(*a);
                     }
@@ -2284,9 +2325,15 @@ fn hex_glyph(h: &HexGlyph, width: u32) -> Glyph {
 }
 
 fn hex_pixels(h: &HexGlyph, width: u32) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((width * 16 * 4) as usize);
+    // Columns past the glyph's first thirty-two are always clear (rows
+    // hold 32 bits): a malformed override naming a huge right bound must
+    // not iterate or allocate for them. The advance keeps the exact
+    // bounds; only the drawn bitmap is truncated to real columns.
+    let cols = width.min(32);
+    let mut rgba = Vec::with_capacity((cols * 16 * 4) as usize);
     for row in h.rows {
-        for bit in h.left..=h.right {
+        for i in 0..cols {
+            let bit = h.left.saturating_add(i);
             let set = bit < 32 && (row >> (31 - bit)) & 1 != 0;
             rgba.extend(if set { [255; 4] } else { [0; 4] });
         }

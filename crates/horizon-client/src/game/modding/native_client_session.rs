@@ -47,6 +47,13 @@ impl Game<'_> {
         Some(u32::try_from(latency).unwrap_or(0))
     }
 
+    /// `ClientPacketListener.serverBrand`: the brand the server sent on `minecraft:brand`;
+    /// None outside a logged-in client world or before it arrives.
+    pub(super) fn native_client_server_brand(&self) -> Option<String> {
+        let remote = self.native_session()?;
+        remote.brand_received.then(|| remote.brand.clone())
+    }
+
     /// The player list as the Tab overlay draws it ([`tab_list`]); None outside a logged-in
     /// client world.
     pub(super) fn native_client_tab_list(&self) -> Option<mod_api::ClientTabList> {
@@ -65,6 +72,16 @@ impl Game<'_> {
         self.native_session()?;
         Some(waypoints(&self.waypoints))
     }
+    /// The local player's fishing hook: its position and whether a fish is biting. None
+    /// when no hook is out or outside a logged-in client world.
+    pub(super) fn native_client_fishing_hook(&self) -> Option<mod_api::ClientFishingHook> {
+        self.native_session()?;
+        let (position, biting) = self.local_fishing_hook()?;
+        Some(mod_api::ClientFishingHook::new(
+            mod_api::Vec3::new(position.x, position.y, position.z),
+            biting,
+        ))
+    }
 
     /// The title, subtitle and action bar on screen now: a title or action bar whose time has
     /// run out reads as None, and a subtitle shows only with its title. None outside a
@@ -82,8 +99,8 @@ impl Game<'_> {
         let subtitle = title.as_ref().and(t.subtitle.clone());
         let action_bar = t.overlay.clone().filter(|_| t.overlay_time > 0);
         Some(mod_api::ClientTitles::new(
-            title.as_ref().map(&text),
-            subtitle.as_ref().map(&text),
+            title.as_ref().map(text),
+            subtitle.as_ref().map(text),
             action_bar.as_ref().map(text),
         ))
     }
@@ -123,6 +140,97 @@ impl Game<'_> {
             ticks_used,
             self.use_duration.saturating_sub(ticks_used),
         ))
+    }
+
+    fn native_local_player_present(&self) -> Option<()> {
+        self.native_session()?;
+        self.player.as_ref()?;
+        Some(())
+    }
+
+    pub(super) fn local_attack_strength_scale(&self, partial: f32) -> Option<f32> {
+        self.native_local_player_present()?;
+        partial.is_finite().then(|| {
+            self.hand_strength
+                .scale(partial, self.main_hand_attack_speed())
+        })
+    }
+
+    /// `Player.getCurrentItemAttackStrengthDelay`, with the same speed and conversion as the HUD.
+    pub(super) fn local_attack_strength_delay(&self) -> Option<f32> {
+        self.native_local_player_present()?;
+        Some(horizon_client::attack_strength::delay(
+            self.main_hand_attack_speed(),
+        ))
+    }
+
+    /// `Player.getSleepTimer`, including the wake fade.
+    pub(super) fn local_sleep_timer(&self) -> Option<u32> {
+        self.native_local_player_present()?;
+        Some(self.sleep_timer)
+    }
+
+    fn local_held(&self, hand: mod_api::Hand) -> Option<&horizon_client::items::ItemStack> {
+        match hand {
+            mod_api::Hand::Main => self.stack_in(self.selected),
+            mod_api::Hand::Off => self.offhand.as_ref(),
+        }
+        .filter(|stack| stack.count > 0 && &*stack.item != "minecraft:air")
+    }
+
+    pub(super) fn local_held_stack(
+        &self,
+        hand: mod_api::Hand,
+    ) -> Option<&horizon_client::items::ItemStack> {
+        self.native_local_player_present()?;
+        self.local_held(hand)
+    }
+
+    /// `ItemCooldowns.getCooldownPercent(stack, 0)` on the client.
+    pub(super) fn local_held_cooldown_percent(&self, hand: mod_api::Hand) -> Option<f32> {
+        self.native_local_player_present()?;
+        if self.cooldowns.is_empty() {
+            return Some(0.0);
+        }
+        let Some(stack) = self.local_held(hand) else {
+            return Some(0.0);
+        };
+        let default = self
+            .items()
+            .get(&stack.item)
+            .and_then(|item| item.use_cooldown.as_ref());
+        let group = horizon_client::cooldowns::group(stack, default);
+        Some(self.cooldowns.percent(&group, 0.0))
+    }
+
+    /// `Item.getDescriptionId`: the item identity, independent of its stack's name.
+    pub(super) fn local_held_item_translation_key(&self, hand: mod_api::Hand) -> Option<String> {
+        let stack = self.local_held_stack(hand)?;
+        if let Some(key) = self.res.core.item_data.description_id(&stack.item) {
+            return Some(key.to_owned());
+        }
+        let item = self.items().get(&stack.item)?;
+        let prefix = if item.block.is_some() {
+            "block"
+        } else {
+            "item"
+        };
+        let (namespace, path) = item.id.split_once(':')?;
+        let mut key = String::with_capacity(prefix.len() + namespace.len() + path.len() + 2);
+        key.push_str(prefix);
+        key.push('.');
+        key.push_str(namespace);
+        key.push('.');
+        key.extend(path.chars().map(|ch| if ch == '/' { '.' } else { ch }));
+        Some(key)
+    }
+
+    /// `LivingEntity.getUseItem`: the captured slot, not the hand currently acting.
+    pub(super) fn local_item_in_use(&self) -> Option<&horizon_client::items::ItemStack> {
+        self.native_local_player_present()?;
+        let (slot, _) = self.using?;
+        self.stack_in(slot)
+            .filter(|stack| stack.count > 0 && &*stack.item != "minecraft:air")
     }
 
     /// `setYRot` / `setXRot` of the local player by a client mod: yaw as given, pitch `% 360`
@@ -434,8 +542,8 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn title_and_boss_bar_reads_follow_what_the_server_sent() {
-        use horizon_protocol::packets::play::{self, Clientbound as C};
         use horizon_core::nbt::Tag;
+        use horizon_protocol::packets::play::{self, Clientbound as C};
 
         fn s(text: &str) -> Tag {
             Tag::String(text.into())
@@ -479,14 +587,8 @@ pub(super) mod tests {
             game.handle_packet(C::SetActionBarText(play::Text { text: s("bar") }))
                 .unwrap();
             let titles = game.client_session().client_titles().unwrap();
-            assert_eq!(
-                titles.title.as_ref().map(plain).as_deref(),
-                Some("big")
-            );
-            assert_eq!(
-                titles.subtitle.as_ref().map(plain).as_deref(),
-                Some("sub")
-            );
+            assert_eq!(titles.title.as_ref().map(plain).as_deref(), Some("big"));
+            assert_eq!(titles.subtitle.as_ref().map(plain).as_deref(), Some("sub"));
             assert_eq!(
                 titles.action_bar.as_ref().map(plain).as_deref(),
                 Some("bar")
@@ -513,6 +615,86 @@ pub(super) mod tests {
             let bars = game.client_session().client_boss_bars().unwrap();
             assert_eq!(bars.len(), 1);
             assert_eq!(plain(&bars[0].name), "Dragon");
+        });
+    }
+
+    /// The fishing hook a client reads is the local player's own, and its bite follows
+    /// what the server sent.
+    #[test]
+    #[ignore = "daily"]
+    fn fishing_hook_read_follows_the_local_players_bobber() {
+        use horizon_protocol::{
+            entity_data::{Value, serializer},
+            packets::play::{self, Clientbound as C},
+        };
+
+        with_client_game(|game| {
+            assert_eq!(game.client_session().client_fishing_hook(), None);
+            let _server = logged_client(game);
+            // No hook out yet.
+            assert_eq!(game.client_session().client_fishing_hook(), None);
+
+            let kind = game
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:entity_type")
+                .and_then(|ids| ids.id("minecraft:fishing_bobber"))
+                .expect("the builtin registries list the fishing bobber");
+            // The server's add packet for the local player's bobber: the owner's id
+            // is the data, and the local player's entity id is 7 here.
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 11,
+                uuid: 1,
+                kind,
+                position: [4.0, 5.0, 6.0],
+                velocity: [0.0, 0.0, 0.0],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 7,
+            }))
+            .unwrap();
+            let hook = game.client_session().client_fishing_hook().unwrap();
+            assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
+            assert!(!hook.biting, "no bite yet");
+
+            // DATA_BITING from the server.
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 11,
+                values: vec![(9, serializer::BOOLEAN, Value::Bool(true))],
+            }))
+            .unwrap();
+            assert!(
+                game.client_session().client_fishing_hook().unwrap().biting,
+                "the server's bite shows"
+            );
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 11,
+                values: vec![(9, serializer::BOOLEAN, Value::Bool(false))],
+            }))
+            .unwrap();
+            assert!(
+                !game.client_session().client_fishing_hook().unwrap().biting,
+                "the bite ends"
+            );
+
+            // Another player's bobber does not move the read.
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 12,
+                uuid: 2,
+                kind,
+                position: [40.0, 50.0, 60.0],
+                velocity: [0.0, 0.0, 0.0],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 8,
+            }))
+            .unwrap();
+            let hook = game.client_session().client_fishing_hook().unwrap();
+            assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
         });
     }
 
@@ -628,6 +810,35 @@ pub(super) mod tests {
             // A reconnect target must not be mistaken for the current session.
             game.extras_connecting("stale.example:25565", "OldPlayer", false);
             assert_eq!(game.client_session().client_server(), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_server_brand_reads_what_the_server_sent() {
+        with_client_game(|game| {
+            assert_eq!(game.client_session().client_server_brand(), None);
+            let _server = logged_client(game);
+            assert_eq!(
+                game.client_session().client_server_brand(),
+                None,
+                "not sent yet: the internal placeholder is not a received brand"
+            );
+            let remote = game.remote.as_mut().unwrap();
+            remote.brand = "Paper".into();
+            remote.brand_received = true;
+            assert_eq!(
+                game.client_session().client_server_brand().as_deref(),
+                Some("Paper")
+            );
+            game.remote.as_mut().unwrap().brand = String::new();
+            assert_eq!(
+                game.client_session().client_server_brand().as_deref(),
+                Some(""),
+                "an empty brand was still sent"
+            );
+            game.remote.as_mut().unwrap().logged_in = false;
+            assert_eq!(game.client_session().client_server_brand(), None);
         });
     }
 

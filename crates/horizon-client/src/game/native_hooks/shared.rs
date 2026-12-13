@@ -165,9 +165,44 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
         self.screen = screen;
+        if leaving_mod_screen || owner.is_some() {
+            // The mod screen is removed, or a new mod screen takes
+            // ownership (`ModScreen` replacing a shown one): the menu
+            // detached for the old screen at a server close drops with
+            // it, so the new screen cannot inherit it. The hooks already
+            // ran, with the snapshot still serving their views.
+            self.mod_screen_detached_menu = None;
+        }
+        if screen == Screen::Playing {
+            // `Gui.setScreen(null)`: `SoundManager.resume` (the grab below
+            // is its other half). A non-null screen never resumes here, so
+            // a pausing screen swapped for a non-pausing one stays paused.
+            self.audio.resume();
+            // `pause` still holds the value the last redraw computed: a
+            // screen closed before its first paused sound tick would leave
+            // `pause != sound_paused`, and the next tick's rising edge would
+            // pause again with no later resume. Vanilla's rising-edge check
+            // runs after the close, when the pause has already fallen.
+            self.sound_paused = self.pause;
+        }
         if let Some(owner) = owner {
             self.native_mod_screen = Some(owner.to_owned());
+        }
+        let had_grab = self.native_screen_pointer.grab;
+        self.native_screen_pointer.screen_changed(screen);
+        if had_grab && !matches!(screen, Screen::Mod | Screen::Playing) {
+            // Another screen replaced a grabbing mod screen: it takes a free pointer.
+            self.capture(false);
+        } else if had_grab
+            && screen == Screen::Playing
+            && self.captured
+            && !cfg!(target_os = "macos")
+        {
+            // Back to the world with the pointer still grabbed: `capture(true)` sees it held
+            // and skips MouseHandler.grabMouse's KeyMapping.setAll, so restore the keys here.
+            self.restore_held_keys();
         }
         if screen == Screen::Mod {
             self.keys.clear();
@@ -225,6 +260,10 @@ impl Game<'_> {
                 .remote
                 .as_ref()
                 .and_then(|r| r.menu_title_snapshot())
+                .or_else(|| {
+                    self.detached_menu()
+                        .and_then(|detached| detached.title_snapshot.as_deref())
+                })
                 .filter(|_| !none),
             rect,
             slots: if none { 0 } else { self.slot_count() },
@@ -322,9 +361,15 @@ impl Game<'_> {
             id: view.id,
             overlay: self.screen == Screen::Playing,
             menu: view.menu.map(str::to_owned),
-            title: view
-                .title
-                .and_then(|_| self.remote.as_ref()?.shared_menu_title_snapshot()),
+            title: view.title.and_then(|_| {
+                self.remote
+                    .as_ref()
+                    .and_then(|r| r.shared_menu_title_snapshot())
+                    .or_else(|| {
+                        self.detached_menu()
+                            .and_then(|detached| detached.title_snapshot.clone())
+                    })
+            }),
             rect: view.rect,
             slots: view.slots,
             mouse: view.mouse,
@@ -838,6 +883,10 @@ impl Game<'_> {
     }
 
     pub(super) fn settle_title_toasts(&mut self) {
+        // The account fetch may land after the title closed (the player
+        // joined first): its social properties apply from here too, not only
+        // while a title exists to poll them.
+        crate::title::apply_fetched_account_properties();
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
             title.take_pending_toast()
@@ -944,7 +993,14 @@ impl Game<'_> {
         ScreenView::from(mod_api::__private::built::ScreenView {
             id: screen.id(),
             menu: self.screen_menu_name(screen),
-            title: self.remote.as_ref().and_then(|r| r.menu_title_snapshot()),
+            title: self
+                .remote
+                .as_ref()
+                .and_then(|r| r.menu_title_snapshot())
+                .or_else(|| {
+                    self.detached_menu()
+                        .and_then(|detached| detached.title_snapshot.as_deref())
+                }),
             rect,
             slots: self.slot_count(),
             mouse: self.cursor(),
@@ -1920,6 +1976,7 @@ impl GameLevel<'_> {
                 speed: [speed; 3],
                 count,
                 randomization: 0,
+                force: false,
             });
         true
     }
@@ -2156,6 +2213,19 @@ impl Game<'_> {
         state: BlockStateId,
         flags: i32,
     ) -> bool {
+        // A mod's write is the mod's (`block_changed_by`).
+        horizon_world::level::change_cause::scope(super::block_change_cause::mod_cause, || {
+            self.native_set_block_caused(dimension, pos, state, flags)
+        })
+    }
+
+    fn native_set_block_caused(
+        &mut self,
+        dimension: &str,
+        pos: [i32; 3],
+        state: BlockStateId,
+        flags: i32,
+    ) -> bool {
         if (self.serving.is_none() && self.options.dedicated.is_none())
             || dimension != self.dim.id()
             || self.pack.assets.registry.state(state).is_none()
@@ -2220,7 +2290,7 @@ impl Game<'_> {
         let items = m.items.clone();
         let out = change(m);
         let moved = m.items != items;
-        self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+        self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
         if moved {
             self.container_changed(key);
         }
@@ -2256,7 +2326,7 @@ impl Game<'_> {
     /// Draws one vanilla HUD layer between the mods' hooks: first the mods' layers
     /// placed below it (`draw_mod_gui_layers`), then `native_gui_layer_pre` (which
     /// may hide it), the layer, then `native_gui_layer_post`. `None` when a mod hid
-    /// the layer.
+    /// the layer. Where the layer itself drew is kept for `hud_layer_bounds`.
     pub(super) fn gui_layer<R>(
         &mut self,
         layer: &str,
@@ -2266,7 +2336,10 @@ impl Game<'_> {
         self.draw_mod_gui_layers(Some(layer), batch);
         let mut canceled = false;
         self.native_gui_layer_pre(layer, batch, &mut canceled);
+        let start = batch.vertices.len();
         let drawn = (!canceled).then(|| draw(self, batch));
+        let vertices = batch.vertices.get(start..).unwrap_or_default();
+        self.hud_layers_drawn.record(layer, vertices);
         self.native_gui_layer_post(layer, batch);
         drawn
     }
@@ -2296,7 +2369,10 @@ impl Game<'_> {
             let mut canceled = false;
             self.native_gui_layer_pre(layer, batch, &mut canceled);
             if !canceled {
+                let start = batch.vertices.len();
                 self.native_gui_layer_draw(layer, batch);
+                let vertices = batch.vertices.get(start..).unwrap_or_default();
+                self.hud_layers_drawn.record(layer, vertices);
             }
             self.native_gui_layer_post(layer, batch);
         }
@@ -2321,6 +2397,10 @@ impl Game<'_> {
             self.capture(true);
         }
         self.native_mod_screen = None;
+        // Removed now (or never up): the detached menu drops with the
+        // screen. Kept by a veto, the early return above leaves it up
+        // until a later close removes the screen.
+        self.mod_screen_detached_menu = None;
     }
     /// A data file of the game's resources, content mods' included
     /// (`data/mymod/machines.json`), when there is one: what a mod's content
@@ -2809,6 +2889,10 @@ impl Game<'_> {
                 loaded.iter().map(|&(x, z, _)| (x, z)).chain(lit),
             );
         }
+        if let Some(census) = self.collect_chunk_provenance(loaded.iter().map(|&(x, z, _)| (x, z)))
+        {
+            self.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+        }
         for (x, z, new) in loaded {
             self.native_chunk_load(dimension, [x, z], new);
         }
@@ -2849,7 +2933,7 @@ impl Game<'_> {
                     g.conn,
                     g.uuid,
                     g.name.clone(),
-                    crate::game::Dim::from_id(&g.dimension),
+                    crate::game::Dim::from_name(g.dimension),
                 )
             })
             .collect();
@@ -2998,6 +3082,11 @@ impl Game<'_> {
             let container = by_block.entry(state.name.clone()).or_insert_with(|| {
                 let mut container = None;
                 self.native_block_entity_container(&state.name, &mut container);
+                // A content mod's block names its menu in `block/<name>.json`;
+                // no native hook answers for it.
+                if container.is_none() {
+                    container = content_container(&state.name);
+                }
                 container.map(|mut c| {
                     c.slots = c.slots.min(256);
                     let n = c.slots;
@@ -3094,8 +3183,24 @@ impl Game<'_> {
             return false;
         };
         let slots = c.slots;
-        if c.menu.is_none() {
+        let Some(menu) = c.menu.clone() else {
             return false;
+        };
+        // A content mod's block keeps no block entity until its menu is first opened.
+        if !matches!(
+            self.world.block_entities.get(&key),
+            Some(BlockEntity::Mod(_))
+        ) {
+            self.world.block_entities.insert(
+                key,
+                BlockEntity::Mod(Box::new(crate::containers::ModBlockEntity::new(
+                    menu,
+                    crate::containers::ModBlockEntityFields {
+                        items: vec![None; slots],
+                        ..Default::default()
+                    },
+                ))),
+            );
         }
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key) else {
             return false;
@@ -3271,7 +3376,7 @@ impl Game<'_> {
             **m = taken;
             // BlockEntity.setChanged: the next save writes its chunk, and
             // comparators read a container whose items changed.
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             if moved {
                 self.container_changed(pos);
             }
@@ -3448,6 +3553,8 @@ impl Game<'_> {
                     label: spec.label.clone(),
                     tooltip: spec.tooltip.clone(),
                     value,
+                    category: mod_api::__private::setting_category(mod_id, &spec.key)
+                        .map(str::to_owned),
                 }
             })
             .collect()
@@ -3541,11 +3648,11 @@ impl Game<'_> {
         let (mut position, mut yaw, mut pitch) = (view.0.to_array(), view.1, view.2);
         self.native_camera_pose(partial, &mut position, &mut yaw, &mut pitch);
         let posed = posed_camera(view, position, yaw, pitch);
-        if self.apply_requested_camera_type()
+        let posed = if self.apply_requested_camera_type()
             && let Some(refreshed) = self.camera_view(partial)
         {
             // Refresh vanilla components, not the listener's explicit overrides.
-            return (
+            (
                 if posed.0 == view.0 {
                     refreshed.0
                 } else {
@@ -3561,6 +3668,15 @@ impl Game<'_> {
                 } else {
                     posed.2
                 },
+            )
+        } else {
+            posed
+        };
+        if let Some(camera) = self.control_camera {
+            return (
+                glam::DVec3::new(camera.position.x, camera.position.y, camera.position.z),
+                camera.yaw,
+                camera.pitch,
             );
         }
         posed
@@ -3622,6 +3738,19 @@ fn mod_menu(name: &str) -> Option<(&'static str, usize)> {
         .into_iter()
         .find(|(menu, _)| *menu == name)
         .or_else(|| horizon_client::containers::mod_menu_type(name).map(|m| (m.id, m.slots)))
+}
+
+/// The container a content mod's block names in `block/<name>.json`; a vanilla
+/// block has none.
+fn content_container(block: &str) -> Option<ModContainer> {
+    let (id, size) = mod_menu(horizon_client::containers::mod_block_menu(block)?)?;
+    Some(ModContainer {
+        slots: size,
+        faces: [const { Vec::new() }; 6],
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        menu: Some(id.to_owned()),
+    })
 }
 
 /// `state` with its property `key` set to `value`; none when the block has
@@ -3747,6 +3876,43 @@ fn mod_screen_opens(
     None
 }
 
+/// The pointer of a mod's own screen: whether its mod asked for it grabbed
+/// (`mod_screen_grab_pointer`), and the raw motion the grabbed pointer made
+/// since the screen opened (`mod_screen_mouse_motion`).
+#[derive(Default)]
+pub(in crate::game) struct ModScreenPointer {
+    pub(in crate::game) grab: bool,
+    motion: [f64; 2],
+}
+
+impl ModScreenPointer {
+    /// The screen became `screen`: a mod screen opening starts with a free
+    /// pointer and no motion, and any other screen ends the grab.
+    pub(in crate::game) fn screen_changed(&mut self, screen: Screen) {
+        self.grab = false;
+        if screen == Screen::Mod {
+            self.motion = [0.0; 2];
+        }
+    }
+    /// A grabbed pointer moved by `(x, y)` device units; motion with the
+    /// pointer free is the cursor's, not this.
+    pub(in crate::game) fn moved(&mut self, x: f64, y: f64) {
+        if self.grab {
+            self.motion[0] += x;
+            self.motion[1] += y;
+        }
+    }
+    pub(in crate::game) fn motion(&self) -> [f64; 2] {
+        self.motion
+    }
+}
+
+/// Whether a window that gets the focus back takes the pointer again: in the
+/// world where it held it, and on a mod's screen whose mod still asks for it.
+pub(in crate::game) fn refocus_regrabs(held: bool, screen: Screen, mod_grab: bool) -> bool {
+    held && (screen == Screen::Playing || (screen == Screen::Mod && mod_grab))
+}
+
 fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
     use horizon_protocol::packets::play::Clientbound;
     use mod_api::Identifier;
@@ -3761,8 +3927,35 @@ fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> 
     packet_view(&TYPES, packet.id(), payload)
 }
 
-/// `client_packet_send`'s view of a packet the game sends: as `client_packet_view`.
-fn serverbound_packet_view(packet: &horizon_protocol::packets::play::Serverbound) -> ClientPacket {
+/// `server_packet`'s view of a clientbound play packet already encoded: its type by `id`, and for a
+/// custom payload (`payload` is the bytes after the id) its channel and bytes. A custom payload whose
+/// channel does not read is shown as a plain packet.
+pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientPacket {
+    use horizon_protocol::packets::configuration::CustomPayload;
+    use mod_api::Identifier;
+    use std::sync::LazyLock;
+
+    static TYPES: LazyLock<Vec<Identifier>> =
+        LazyLock::new(|| packet_types(horizon_protocol::ids::play::clientbound::NAMES));
+    let custom = (id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD)
+        .then(|| {
+            let mut reader = horizon_protocol::buf::Reader::new(payload);
+            use horizon_protocol::buf::{Codec, Ident};
+            let channel = Ident::read(&mut reader).ok()?;
+            Some(CustomPayload {
+                channel,
+                data: reader.rest().to_vec(),
+            })
+        })
+        .flatten();
+    packet_view(&TYPES, id, custom.as_ref())
+}
+
+/// `client_packet_send`'s view of a packet the game sends, and `serverbound_packet`'s of one a player
+/// sent: as `client_packet_view`.
+pub(in crate::game) fn serverbound_packet_view(
+    packet: &horizon_protocol::packets::play::Serverbound,
+) -> ClientPacket {
     use horizon_protocol::packets::play::Serverbound;
     use mod_api::Identifier;
     use std::sync::LazyLock;
@@ -3806,6 +3999,19 @@ fn packet_view(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_content_blocks_named_menu_becomes_a_container() {
+        assert!(horizon_client::containers::register_mod_block_menus([(
+            "ruby:press".to_owned(),
+            "minecraft:generic_9x3".to_owned(),
+        )]));
+        let container = super::content_container("ruby:press").unwrap();
+        assert_eq!(container.slots, 27);
+        assert_eq!(container.menu.as_deref(), Some("minecraft:generic_9x3"));
+        assert_eq!(super::content_container("minecraft:chest"), None);
+        assert_eq!(super::content_container("ruby:unknown"), None);
+    }
+
     #[test]
     fn client_packet_view_exposes_the_type_and_custom_payload_only() {
         use horizon_protocol::packets::{
@@ -4639,6 +4845,42 @@ mod tests {
         );
     }
 
+    /// A mod screen's pointer motion counts only while grabbed, adds up from
+    /// the screen's opening, and the grab ends with any change of screen.
+    #[test]
+    fn a_mod_screen_counts_grabbed_motion_from_its_opening() {
+        use super::{ModScreenPointer, Screen};
+        let mut pointer = ModScreenPointer::default();
+        pointer.screen_changed(Screen::Mod);
+        pointer.moved(5.0, 5.0);
+        assert_eq!(
+            pointer.motion(),
+            [0.0, 0.0],
+            "a free pointer moves the cursor"
+        );
+        pointer.grab = true;
+        pointer.moved(3.0, -2.0);
+        pointer.moved(1.5, 4.0);
+        assert_eq!(pointer.motion(), [4.5, 2.0]);
+        pointer.screen_changed(Screen::Inventory);
+        assert!(!pointer.grab);
+        assert_eq!(pointer.motion(), [4.5, 2.0], "kept until a screen opens");
+        pointer.screen_changed(Screen::Mod);
+        assert_eq!(pointer.motion(), [0.0, 0.0]);
+    }
+
+    /// The focus coming back grabs the pointer in the world, and on a mod's
+    /// screen only while its mod asks for the grab.
+    #[test]
+    fn refocus_regrabs_the_world_and_a_grabbing_mod_screen() {
+        use super::{Screen, refocus_regrabs};
+        assert!(refocus_regrabs(true, Screen::Playing, false));
+        assert!(refocus_regrabs(true, Screen::Mod, true));
+        assert!(!refocus_regrabs(true, Screen::Mod, false));
+        assert!(!refocus_regrabs(true, Screen::Inventory, true));
+        assert!(!refocus_regrabs(false, Screen::Mod, true));
+    }
+
     /// The characters a `ScreenEvent.CharacterTyped.Pre` sees are the
     /// printable ones of a text: a cancelled one leaves that text and a
     /// control character (a key, not text) is never offered a hook.
@@ -4711,7 +4953,14 @@ mod tests {
         assert_eq!(posed_roll(-382.5), -22.5);
         assert_eq!(posed_roll(1_000_000_000.0), 1_000_000_000.0 % 360.0);
         assert!(posed_roll(1_000_000_000.0).abs() < 360.0);
-        for roll in [720.0, -720.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for roll in [
+            720.0,
+            -720.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
             assert_eq!(posed_roll(roll).to_bits(), 0.0f32.to_bits(), "{roll}");
         }
     }
@@ -5023,6 +5272,8 @@ mod tests {
                     attacker,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 },
                 &Attack {
                     attacker: 7,
@@ -5050,6 +5301,8 @@ mod tests {
                     attacker: zombie,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 },
                 &Attack {
                     attacker: 7,
