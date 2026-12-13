@@ -13,12 +13,14 @@ use std::fmt;
 pub enum HealthError<E, A = LookupError> {
     Attribute(A),
     Observer(E),
+    InvalidHealthClamp,
 }
 impl<E: fmt::Display, A: fmt::Debug> fmt::Display for HealthError<E, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Attribute(e) => write!(f, "health attribute lookup: {e:?}"),
             Self::Observer(e) => e.fmt(f),
+            Self::InvalidHealthClamp => write!(f, "invalid health clamp range"),
         }
     }
 }
@@ -138,5 +140,8 @@ impl<O: HealthObserver, A: HealthAttributes> HealthWorld for AttributeHealth<'_,
     }
     fn dispatch_set_health(&mut self, value: f32) -> Result<(), Self::Error> {
         living_health::set_health(self, value)
+    }
+    fn invalid_health_clamp(&mut self) -> Self::Error {
+        HealthError::InvalidHealthClamp
     }
 }

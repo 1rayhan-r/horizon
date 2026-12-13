@@ -75,6 +75,9 @@ impl HealthWorld for World<'_> {
         self.ctx.query(&format!("set {:08x}", f32_bits(v)))?;
         living_health::set_health(self, v)
     }
+    fn invalid_health_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid health clamp range")
+    }
 }
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).unwrap();

@@ -33,12 +33,14 @@ pub struct PlayerFloatIds {
 pub enum PlayerHealthError<E, A = LookupError> {
     Attribute(A),
     Data(DataError<E>),
+    InvalidHealthClamp,
 }
 impl<E: fmt::Display, A: fmt::Debug> fmt::Display for PlayerHealthError<E, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Attribute(e) => write!(f, "player health attribute lookup: {e:?}"),
             Self::Data(e) => e.fmt(f),
+            Self::InvalidHealthClamp => write!(f, "invalid health clamp range"),
         }
     }
 }
@@ -144,6 +146,9 @@ impl<O: Observer, A: HealthAttributes> HealthWorld for PlayerAttributeHealth<'_,
     }
     fn dispatch_set_health(&mut self, value: f32) -> Result<(), Self::Error> {
         living_health::set_health(self, value)
+    }
+    fn invalid_health_clamp(&mut self) -> Self::Error {
+        PlayerHealthError::InvalidHealthClamp
     }
 }
 impl<O: Observer, A: HealthAttributes> PlayerHealthWorld for PlayerAttributeHealth<'_, O, A> {

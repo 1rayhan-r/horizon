@@ -11,19 +11,19 @@ pub trait HealthWorld {
     fn store_absorption(&mut self, value: f32) -> Result<(), Self::Error>;
     fn dead_flag(&self) -> bool;
     fn dispatch_set_health(&mut self, value: f32) -> Result<(), Self::Error>;
+    /// Vanilla 26.4 `Math.clamp` throws when the limit bound is NaN or the
+    /// range `[0.0, max]` is inverted; implementations surface that failure.
+    fn invalid_health_clamp(&mut self) -> Self::Error;
 }
 /// `Math.clamp(value, 0.0, max)` (26.4's `setHealth`/`setAbsorptionAmount`):
 /// `Math.min(Math.max(value, 0.0), max)`, so `-0.0` becomes `+0.0`. Math.clamp
 /// throws on a NaN bound or `0.0 > max` (`Float.compare`, so `max = -0.0`
-/// throws too); mirrored here.
-fn clamp(value: f32, max: f32) -> f32 {
-    if max.is_nan() {
-        panic!("max is NaN");
+/// throws too); mirrors the throw as [`HealthWorld::invalid_health_clamp`].
+fn clamp<W: HealthWorld>(world: &mut W, value: f32, max: f32) -> Result<f32, W::Error> {
+    if max.is_nan() || 0.0f32.total_cmp(&max) == std::cmp::Ordering::Greater {
+        return Err(world.invalid_health_clamp());
     }
-    if 0.0f32.total_cmp(&max) == std::cmp::Ordering::Greater {
-        panic!("0.0 > {max}");
-    }
-    java_min(java_max(value, 0.0), max)
+    Ok(java_min(java_max(value, 0.0), max))
 }
 
 /// Java's `Math.max(float, float)`: NaN wins, and `+0.0` is above `-0.0`.
@@ -54,11 +54,13 @@ fn java_min(a: f32, b: f32) -> f32 {
 pub fn set_health<W: HealthWorld>(world: &mut W, value: f32) -> Result<(), W::Error> {
     let data = world.health_data();
     let maximum = world.max_health_attribute()? as f32;
-    world.store_health(data, clamp(value, maximum))
+    let value = clamp(world, value, maximum)?;
+    world.store_health(data, value)
 }
 pub fn set_absorption<W: HealthWorld>(world: &mut W, value: f32) -> Result<(), W::Error> {
     let maximum = world.max_absorption_attribute()? as f32;
-    world.store_absorption(clamp(value, maximum))
+    let value = clamp(world, value, maximum)?;
+    world.store_absorption(value)
 }
 pub fn heal<W: HealthWorld>(world: &mut W, amount: f32) -> Result<(), W::Error> {
     let health = world.health()?;

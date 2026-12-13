@@ -449,6 +449,9 @@ impl HealthWorld for Update<'_, '_> {
             .event(self.s, format!("set-health {}", bits(value)))?;
         living_health::set_health(self, value)
     }
+    fn invalid_health_clamp(&mut self) -> Self::Error {
+        "invalid health clamp range"
+    }
 }
 impl UpdateWorld<i32> for Update<'_, '_> {
     type Level = i32;

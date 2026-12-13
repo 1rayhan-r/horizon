@@ -34,7 +34,7 @@ public final class VanillaLivingHealthOracle {
                 case "hurt":out.println("bool "+d.actor.canHealNaturally());break;case "dead":out.println("bool "+d.actor.isDeadOrDying());break;
                 case "sync":d.stores[d.active].set(healthKey,v,op.get("force").getAsBoolean());break;
                 case "pack":{var packed=d.stores[d.active].packDirty();out.println("packed "+(packed==null?"none":bits((Float)packed.getFirst().value())));break;}
-                default:throw new AssertionError();}out.println("result ok");}catch(Stop e){out.println("result error");}
+                default:throw new AssertionError();}out.println("result ok");}catch(Stop|IllegalArgumentException e){out.println("result error");}
                 for(int s=0;s<2;s++)out.println("data "+s+" "+bits(d.items[s].getValue())+" "+d.stores[s].isDirty()+" "+d.items[s].isDirty()+" "+d.items[s].isSetToDefault());
                 out.println("state "+d.active+" "+bits(absorption.getFloat(d.actor))+" "+dead.getBoolean(d.actor)+" "+d.calls);
             }
