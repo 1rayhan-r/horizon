@@ -287,7 +287,17 @@ public final class VanillaScreenBuildOracle {
                     var icons = new JsonArray();
                     for (var child : pause.children()) {
                         if (!(child instanceof AbstractButton button)) continue;
-                        if (button instanceof SpriteIconButton) {
+                        // 26.4: the disconnect row is a DraftIconButton (a
+                        // SpriteIconButton with a label and full width), not an
+                        // icon: report it with the labelled buttons.
+                        if (button instanceof net.minecraft.client.gui.screens.reporting.DraftIconButton) {
+                            var rect = new JsonArray();
+                            rect.add(button.getX());
+                            rect.add(button.getY());
+                            rect.add(button.getWidth());
+                            rect.add(button.getMessage().getString());
+                            buttons.add(rect);
+                        } else if (button instanceof SpriteIconButton) {
                             icons.add(pair(button.getX(), button.getY()));
                         } else {
                             var rect = new JsonArray();
