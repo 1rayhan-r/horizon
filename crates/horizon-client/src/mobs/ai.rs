@@ -8074,11 +8074,15 @@ mod flight_effect_fall_tests {
                                 &mut Vec::new()
                             ));
                             // The pinned Java aiStep resets before travel. A
-                            // downward move then adds 0.2F of NEW fall distance;
+                            // downward move then adds NEW fall distance from the
+                            // recorded position delta: 26.4 `fallDistance` is a
+                            // double and `applyEffectsFromBlocks` sums
+                            // `to.y - from.y`, so from y=64 a -0.2 move adds
+                            // 0.20000000000000284 (not 26.3's float 0.2F).
                             // NoAI skips movement but must still erase the old fall.
                             let expected = match (effect.is_some(), no_ai, velocity_y < 0.0) {
-                                (false, false, true) => 12.200000002980232,
-                                (true, false, true) => 0.20000000298023224,
+                                (false, false, true) => 12.200000000000003,
+                                (true, false, true) => 0.20000000000000284,
                                 (false, _, _) => 12.0,
                                 (true, _, _) => 0.0,
                             };
