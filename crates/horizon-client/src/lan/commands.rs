@@ -108,7 +108,7 @@ struct Node {
     children: Vec<usize>,
     redirect: Option<Vec<String>>,
     parser: Option<(String, Value)>,
-    suggestions: Option<String>,
+    suggestions: Option<NodeSuggestions>,
 }
 
 /// PermissionLevel names in the report's requirements.
@@ -187,7 +187,10 @@ impl CommandTree {
             parser: None,
             suggestions: None,
         }];
-        let suggestions: HashMap<&str, &'static str> = SUGGESTIONS.iter().copied().collect();
+        let suggestions: HashMap<&str, (&'static str, &'static [&'static str])> = SUGGESTIONS
+            .iter()
+            .map(|&(path, name, values)| (path, (name, values)))
+            .collect();
         let mut paths: HashMap<Vec<String>, usize> = HashMap::new();
         paths.insert(Vec::new(), 0);
         let horizon = if crate::command::vanilla::game_dispatcher()
@@ -304,7 +307,7 @@ impl CommandTree {
                             };
                         (id, bytes)
                     }),
-                    suggestions: node.suggestions.clone().map(NodeSuggestions::Provider),
+                    suggestions: node.suggestions.clone(),
                 }
             })
             .collect();
@@ -323,7 +326,7 @@ fn fill(
     path: &mut Vec<String>,
     level: u8,
     dedicated: bool,
-    suggestions: &HashMap<&str, &'static str>,
+    suggestions: &HashMap<&str, (&'static str, &'static [&'static str])>,
     nodes: &mut Vec<Node>,
     paths: &mut HashMap<Vec<String>, usize>,
 ) {
@@ -385,15 +388,23 @@ fn fill(
                 // static table by path.
                 child["suggestions"]
                     .as_str()
-                    .map(str::to_owned)
+                    .map(|name| NodeSuggestions::Provider(name.to_owned()))
                     .or_else(|| {
                         (child["parser"] == "minecraft:resource_key")
-                            .then(|| "minecraft:ask_server".to_owned())
+                            .then_some(NodeSuggestions::ask_server())
                     })
                     .or_else(|| {
                         suggestions
                             .get(path.join(" ").as_str())
-                            .map(|s| (*s).to_owned())
+                            .map(|&(name, values)| {
+                                if name == "minecraft:literal" {
+                                    NodeSuggestions::Literal(
+                                        values.iter().map(|v| (*v).to_owned()).collect(),
+                                    )
+                                } else {
+                                    NodeSuggestions::Provider(name.to_owned())
+                                }
+                            })
                     })
             } else {
                 None
