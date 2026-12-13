@@ -3,6 +3,7 @@
 //! powder snow's block-inside effects and freezing. Entity lifecycle, other
 //! block-inside effects and audiovisual event consumers remain separate work.
 mod player_init;
+mod position_observer;
 use crate::{
     Result, assets::Assets, collisions::SceneCollisions, living_attributes::attribute_error,
     world::World,
@@ -23,7 +24,6 @@ use horizon_world::{
     collision_exclusions,
     edge_backoff::{self, EdgeBackoffInput, EdgeBackoffWorld},
     entity_move::{self, CollisionFlags, EntityMoveWorld, MovementHistory, MoverType},
-    entity_obstruction::EntityIdentity,
     ground_support::{GroundState, find_supporting_block},
     living_air::{self, LivingAirWorld},
     living_fall::ImpulseContext,
@@ -43,6 +43,7 @@ use horizon_world::{
     world_movement::MovementRequest,
     worldgen::tags::TagDefinitions,
 };
+pub use position_observer::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -1093,7 +1094,7 @@ impl MotionWorld<'_, '_, '_> {
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
             CollisionEntity {
-                identity: EntityIdentity(0),
+                identity: self.entity_identity(),
                 kind: horizon_world::collision_context::EntityContextKind::Player,
                 y: self.player.position.y,
                 descending: self.player.shift_key_down,
@@ -2704,25 +2705,6 @@ impl MotionWorld<'_, '_, '_> {
         }
         Ok(())
     }
-    /// `Entity.move(MoverType.SHULKER_BOX or SHULKER, movement)`: a shulker
-    /// box's or a shulker's lid pushed the player. An ordinary move — the
-    /// collision scan steps and reads the ground flag — whose end writes the
-    /// ground state (`Entity.setOnGroundWithMovement`): a lid lifting the body
-    /// off the ground leaves it airborne, and the next tick's gravity lands it
-    /// on the lid again instead of the client holding it on a stale ground.
-    pub fn lid_push(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
-        let gate = crate::move_gate::armed(
-            self.loop_context,
-            self.player.entity_id as u32,
-            "minecraft:player",
-            mover,
-            movement,
-        );
-        if gate.skipped() {
-            return Ok(());
-        }
-        entity_move::move_entity(self, mover, gate.delta())
-    }
     /// `LocalPlayer.move`: the move, then `updateAutoJump` with the float
     /// horizontal displacement. The gate is this invocation's (arismoko/horizon#2414), armed
     /// here before the move's own handling, no-physics included.
@@ -2858,7 +2840,8 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         self.player.position
     }
     fn set_position(&mut self, p: Vec3) -> Result<()> {
-        self.player.position = p;
+        let from = std::mem::replace(&mut self.player.position, p);
+        position_observer::notify_position_written(from, p, self.player);
         Ok(())
     }
     fn record_movement(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
@@ -2930,7 +2913,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             &mut self.movement_collisions(),
             &self.player.collision_exclusions,
             MovementRequest {
-                entity: EntityIdentity(0),
+                entity: self.entity_identity(),
                 context: self.context(),
                 bounds,
                 movement,

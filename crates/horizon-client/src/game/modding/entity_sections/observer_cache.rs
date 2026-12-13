@@ -1,15 +1,18 @@
-//! Retain the live observer's two allocations across borrowed creature passes.
-use super::{EntitySections, LiveSectionObserver, Scope};
+//! Retain the live observer's allocations across borrowed creature and player motion passes.
+use super::{EntitySections, LivePlayerSectionObserver, LiveSectionObserver, Scope};
 use crate::mobs::living::section_writes::Observer;
+use horizon_client::motion::PositionObserver;
 use std::{cell::RefCell, rc::Rc};
 
 type SharedSections = Rc<RefCell<EntitySections>>;
 type SharedObserver = Rc<RefCell<LiveSectionObserver>>;
+type SharedPlayerObserver = Rc<RefCell<LivePlayerSectionObserver>>;
 
 #[derive(Default)]
 pub(crate) struct ObserverCache {
     sections: Option<SharedSections>,
     observer: Option<SharedObserver>,
+    player_observer: Option<SharedPlayerObserver>,
 }
 
 impl ObserverCache {
@@ -35,6 +38,35 @@ impl ObserverCache {
             Rc::clone(observer) as Observer
         });
         (Some(Rc::clone(shared)), observer)
+    }
+
+    pub(in crate::game) fn begin_player(
+        &mut self,
+        sections: &mut EntitySections,
+        scope: Scope,
+        player_id: u32,
+        client_side: bool,
+        local_player: Option<mod_api::PlayerRef>,
+    ) -> (SharedSections, PositionObserver) {
+        let shared = self.sections.get_or_insert_with(Default::default);
+        std::mem::swap(sections, &mut shared.borrow_mut());
+        let observer = self.player_observer.get_or_insert_with(|| {
+            Rc::new(RefCell::new(LivePlayerSectionObserver::new(
+                Rc::clone(shared),
+                scope,
+                player_id,
+                client_side,
+                local_player,
+            )))
+        });
+        {
+            let mut observer = observer.borrow_mut();
+            observer.scope = scope;
+            observer.player_id = player_id;
+            observer.client_side = client_side;
+            observer.local_player = local_player;
+        }
+        (Rc::clone(shared), Rc::clone(observer) as PositionObserver)
     }
 }
 

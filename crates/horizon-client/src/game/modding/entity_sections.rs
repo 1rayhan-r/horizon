@@ -176,25 +176,56 @@ impl EntitySections {
     }
 }
 
-/// The lightweight host used while a mob's world view is borrowed.  Entity
-/// reads are answered from the write that is currently being delivered; all
+/// Snapshot of the moving entity at the position write boundary.
+#[derive(Clone, Copy)]
+struct LiveEntitySnapshot {
+    id: u32,
+    position: [f64; 3],
+    on_ground: Option<bool>,
+    velocity: Option<[f64; 3]>,
+}
+
+/// The lightweight host used while a mob's or player's world view is borrowed.
+/// Entity reads are answered from the write that is currently being delivered; all
 /// other host operations retain their normal typed refusal instead of trying
-/// to borrow the game through the live mob view.
+/// to borrow the game through the live view.
 struct LiveSectionHost {
     epoch: WorldEpoch,
-    current: Option<(u32, [f64; 3])>,
+    local_player: Option<mod_api::PlayerRef>,
+    current: Option<LiveEntitySnapshot>,
 }
 
 mod_api::impl_host_areas!(LiveSectionHost);
 mod_api::impl_server_host_areas!(LiveSectionHost);
+mod_api::impl_client_host_areas!(LiveSectionHost, except(menus));
 mod_api::impl_backend_areas!(LiveSectionHost, except(entities));
+
+impl mod_api::prelude::MenusClientHost for LiveSectionHost {
+    fn local_player(&self) -> Option<mod_api::PlayerRef> {
+        self.local_player
+    }
+}
 
 impl mod_api::prelude::EntitiesBackend for LiveSectionHost {
     fn entity_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
         (entity.epoch() == self.epoch)
             .then_some(self.current)
             .flatten()
-            .and_then(|(id, position)| (id == entity.id()).then_some(position))
+            .and_then(|snap| (snap.id == entity.id()).then_some(snap.position))
+    }
+
+    fn entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
+        (entity.epoch() == self.epoch)
+            .then_some(self.current)
+            .flatten()
+            .and_then(|snap| (snap.id == entity.id()).then_some(snap.on_ground).flatten())
+    }
+
+    fn entity_velocity(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        (entity.epoch() == self.epoch)
+            .then_some(self.current)
+            .flatten()
+            .and_then(|snap| (snap.id == entity.id()).then_some(snap.velocity).flatten())
     }
 }
 
@@ -207,6 +238,7 @@ impl mod_api::Host for LiveSectionHost {
 }
 
 impl mod_api::ServerHost for LiveSectionHost {}
+impl mod_api::ClientHost for LiveSectionHost {}
 
 /// Delivers a mob's captured teleport at the write boundary.  The observer
 /// owns only the section table, so it can run while the mob's borrowed world
@@ -235,14 +267,101 @@ impl LiveSectionObserver {
         };
         let mut host = LiveSectionHost {
             epoch: self.scope.epoch,
-            current: self.current,
+            local_player: None,
+            current: None,
         };
         for crossing in &batch {
-            host.current = self.current.filter(|(id, _)| *id == crossing.id);
+            host.current =
+                self.current
+                    .filter(|(id, _)| *id == crossing.id)
+                    .map(|(id, position)| LiveEntitySnapshot {
+                        id,
+                        position,
+                        on_ground: None,
+                        velocity: None,
+                    });
             let chunk_changed =
                 crossing.old[0] != crossing.new[0] || crossing.old[2] != crossing.new[2];
             mod_api::dispatch_entity_entering_section(
                 mod_api::HostSide::Server(&mut host),
+                EntityRef::new(self.scope.epoch, crossing.id),
+                crossing.old,
+                crossing.new,
+                chunk_changed,
+            );
+        }
+        batch.clear();
+        let mut sections = self.sections.borrow_mut();
+        sections.telling = batch;
+        sections.busy = false;
+    }
+}
+
+/// Delivers the local player's section crossings right at `MotionWorld::set_position`,
+/// before `Entity.move` updates collision flags, ground, fall, and velocity.
+pub(crate) struct LivePlayerSectionObserver {
+    sections: std::rc::Rc<std::cell::RefCell<EntitySections>>,
+    pub(super) scope: Scope,
+    pub(super) player_id: u32,
+    pub(super) client_side: bool,
+    pub(super) local_player: Option<mod_api::PlayerRef>,
+}
+
+impl LivePlayerSectionObserver {
+    pub(crate) fn new(
+        sections: std::rc::Rc<std::cell::RefCell<EntitySections>>,
+        scope: Scope,
+        player_id: u32,
+        client_side: bool,
+        local_player: Option<mod_api::PlayerRef>,
+    ) -> Self {
+        Self {
+            sections,
+            scope,
+            player_id,
+            client_side,
+            local_player,
+        }
+    }
+}
+
+impl horizon_client::motion::PlayerPositionObserver for LivePlayerSectionObserver {
+    fn on_position_write(&mut self, write: horizon_client::motion::PlayerPositionWrite) {
+        if self.player_id == 0 {
+            return;
+        }
+        let from = [write.from.x, write.from.y, write.from.z];
+        let to = [write.to.x, write.to.y, write.to.z];
+        let batch = {
+            let mut sections = self.sections.borrow_mut();
+            sections.moved(self.scope, self.player_id, Some(from), to);
+            sections.begin_telling()
+        };
+        let Some(mut batch) = batch else {
+            return;
+        };
+        let snap = LiveEntitySnapshot {
+            id: self.player_id,
+            position: to,
+            on_ground: Some(write.on_ground),
+            velocity: Some([write.velocity.x, write.velocity.y, write.velocity.z]),
+        };
+        let mut host = LiveSectionHost {
+            epoch: self.scope.epoch,
+            local_player: self.local_player,
+            current: None,
+        };
+        for crossing in &batch {
+            host.current = (crossing.id == self.player_id).then_some(snap);
+            let chunk_changed =
+                crossing.old[0] != crossing.new[0] || crossing.old[2] != crossing.new[2];
+            let side = if self.client_side {
+                mod_api::HostSide::Client(&mut host)
+            } else {
+                mod_api::HostSide::Server(&mut host)
+            };
+            mod_api::dispatch_entity_entering_section(
+                side,
                 EntityRef::new(self.scope.epoch, crossing.id),
                 crossing.old,
                 crossing.new,
@@ -536,6 +655,45 @@ impl Game<'_> {
             self.entity_section_forget(self.own_entity_id() as u32);
         }
         result
+    }
+
+    /// Run `f` while `MotionWorld::set_position` reports local-player section crossings
+    /// synchronously at the position write (before ground, fall, and velocity update).
+    /// When no mod listens to `entity_entering_section`, this is a single check with zero
+    /// allocation or table swap.
+    pub(in crate::game) fn with_local_player_section_observer<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(scope) = self.entity_section_scope() else {
+            return f(self);
+        };
+        let Ok(player_id) = u32::try_from(self.own_entity_id()) else {
+            return f(self);
+        };
+        if player_id == 0 {
+            return f(self);
+        }
+        let client_side = !self.native_authoritative();
+        let local_player = self.local_player();
+        let (table, observer) = self.native_lifecycle.section_observer.begin_player(
+            &mut self.native_lifecycle.entity_sections,
+            scope,
+            player_id,
+            client_side,
+            local_player,
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            horizon_client::motion::with_position_observer(observer, || f(self))
+        }));
+        std::mem::swap(
+            &mut self.native_lifecycle.entity_sections,
+            &mut table.borrow_mut(),
+        );
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Tells `entity_entering_section` each crossing queued by a nested write, in order. Called
