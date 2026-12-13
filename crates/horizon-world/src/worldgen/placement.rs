@@ -243,6 +243,9 @@ impl PlacementModifier {
             "minecraft:fixed_placement" => {
                 let values: Vec<Box<RawValue>> =
                     serde_json::from_str(required(&object, "positions")?.get())?;
+                if values.is_empty() {
+                    return Err(DecodeError::Field("fixed positions"));
+                }
                 if values.len() > 8192 {
                     return Err(DecodeError::Field("fixed positions"));
                 }
