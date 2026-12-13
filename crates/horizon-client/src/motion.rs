@@ -1839,7 +1839,14 @@ impl MotionWorld<'_, '_, '_> {
                 || self.fluid_at(near_surface).kind() != horizon_world::fluid::FluidKind::Empty
             {
                 let blend = if look_y < -0.2 { 0.085 } else { 0.06 };
-                self.player.velocity.y += (look_y - self.player.velocity.y) * blend;
+                // addDeltaMovement(0, (lookY - y) * blend, 0): a nonfinite
+                // delta or sum leaves the velocity standing.
+                let v = self.player.velocity;
+                let delta = Vec3::new(0.0, (look_y - v.y) * blend, 0.0);
+                let sum = Vec3::new(v.x + delta.x, v.y + delta.y, v.z + delta.z);
+                if delta.is_finite() && sum.is_finite() {
+                    self.player.velocity = sum;
+                }
             }
         }
         let flying_y = self.player.flying.then_some(self.player.velocity.y);
