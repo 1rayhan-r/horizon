@@ -1094,6 +1094,10 @@ pub struct Entities {
     /// ChunkMap.addEntity pairs at join time and sendEntityChanges then
     /// sends the tick's changes.
     pub joined: crate::fast_hash::FxHashMap<i32, EntityState>,
+    /// Falling blocks and primed TNT paired last pass without an update,
+    /// as they were after their first tick: this pass's first update for
+    /// them reads these states instead of this tick's own.
+    pub deferred_first: std::collections::HashMap<i32, EntityState>,
     states: slab::ServerEntities,
     /// The level tick, stamped on every entity still in the level.
     tick: u32,
@@ -1399,6 +1403,16 @@ impl Entities {
         self.joined.get(&e.id).unwrap_or(e)
     }
 
+    /// A falling block or primed TNT that has not moved yet at its pairing
+    /// pass: it ticks after this pass (the late ordered pass), so its first
+    /// update waits for the next pass, whose state is after that first tick,
+    /// as vanilla's sendEntityChanges runs after the entity pass.
+    fn deferred_first(s: &ServerEntity, e: &EntityState) -> bool {
+        (e.kind == "minecraft:falling_block" || e.kind == "minecraft:tnt")
+            && e.position == s.base
+            && e.velocity.iter().all(|v| *v == 0.0)
+    }
+
     /// One tick of ChunkMap.tick for the entities in the level now and the
     /// clients in it: each client first loses the entities that left its
     /// range or the level (one ClientboundRemoveEntitiesPacket), then each
@@ -1425,6 +1439,7 @@ impl Entities {
             .collect();
         self.track(entities, riding, viewers, kind);
         self.joined.clear();
+        self.deferred_first.clear();
         for (v, mark) in viewers.iter_mut().zip(marks) {
             if mark != usize::MAX {
                 apply_watches(v, mark);
@@ -1786,6 +1801,7 @@ impl Entities {
             let synced = s.added
                 && e.kind != "minecraft:player"
                 && !s.arrow
+                && !Self::deferred_first(s, e)
                 && self
                     .synced
                     .iter()
@@ -1794,10 +1810,11 @@ impl Entities {
                 // ChunkMap.tick: sendChanges for an entity that changed
                 // section, needs sync or is in entity-ticking range. An idle
                 // one's update clock stands still and its changes wait.
+                let first = self.deferred_first.get(&e.id).unwrap_or(e);
                 if e.idle && !self.is_moved[index] && !e.needs_sync {
                     s.send_leash(e, &mut self.packets);
                 } else {
-                    s.send_changes(e, riding, &mut self.packets);
+                    s.send_changes(first, riding, &mut self.packets);
                 }
             }
             s.added = false;
@@ -1878,6 +1895,7 @@ impl Entities {
             synced: synced_ranges,
             flags,
             joined,
+            deferred_first,
             ..
         } = self;
         let mut made: Vec<Made> = states
@@ -1892,8 +1910,8 @@ impl Entities {
                 synced: false,
             })
             .collect();
-        let (pairs, is_moved, synced_ranges, joined) =
-            (&*pairs, &*is_moved, &*synced_ranges, &*joined);
+        let (pairs, is_moved, synced_ranges, joined, deferred_first) =
+            (&*pairs, &*is_moved, &*synced_ranges, &*joined, &*deferred_first);
         let lanes = crate::parallel::worker_lanes();
         crate::parallel::par_chunks_mut_on(&mut made, 64, lanes, |part| {
             let mut packets = Vec::new();
@@ -1905,6 +1923,7 @@ impl Entities {
                 m.synced = s.added
                     && e.kind != "minecraft:player"
                     && !s.arrow
+                    && !Self::deferred_first(s, e)
                     && synced_ranges
                         .iter()
                         .any(|&(after, through)| e.id > after && e.id <= through);
@@ -1912,7 +1931,11 @@ impl Entities {
                     if e.idle && !is_moved[m.index] && !e.needs_sync {
                         s.send_leash(e, &mut packets);
                     } else {
-                        s.send_changes(e, riding, &mut packets);
+                        s.send_changes(
+                            deferred_first.get(&e.id).unwrap_or(e),
+                            riding,
+                            &mut packets,
+                        );
                     }
                 }
                 s.added = false;
@@ -3086,9 +3109,11 @@ mod tests {
     /// falling block from a block tick, a naturally spawned mob) has its
     /// first update in the pass that pairs it: tick 0 of its interval,
     /// after that tick's own move, which the client just paired with gets
-    /// too (`tickCount % 60 == 0`). A falling block that lands within
-    /// 20 ticks is never sent another move. One added by the entities' ticks has
-    /// its first update in the next pass.
+    /// too (`tickCount % 60 == 0`). A falling block that has not moved yet
+    /// at pairing (it ticks in the late pass, after this pass) waits for
+    /// the next pass, whose state is after that first tick; a falling
+    /// block that lands within 20 ticks is never sent another move. One
+    /// added by the entities' ticks has its first update in the next pass.
     #[test]
     fn an_entity_joined_before_the_chunk_map_tick_is_updated_as_it_is_paired() {
         let mut sand = state(0.5);
@@ -3103,6 +3128,10 @@ mod tests {
                 },
             )))
         };
+        let motion = body(play::Clientbound::SetEntityMotion(SetEntityMotion {
+            id: 7,
+            velocity: [0.0, -0.04, 0.0],
+        }));
         let passes = |synced: Vec<(i32, i32)>| {
             let mut level = Entities {
                 synced,
@@ -3113,16 +3142,21 @@ mod tests {
             let paired = c.out[0][1..].to_vec();
             let mut fallen = sand.clone();
             fallen.position[1] -= 0.04;
+            fallen.velocity = [0.0, -0.04, 0.0];
             c.tick(&mut level, &[&fallen]);
             (paired, c.out[0].clone())
         };
-        // Updated as it was paired (unchanged here); its fall waits for tick 20.
+        // Not yet fallen at pairing: its first update is the next pass's,
+        // with its first tick's move and motion; then tick 20 waits.
         for synced in [vec![(i32::MIN, 7)], vec![(i32::MIN, 3), (5, 9)]] {
-            assert_eq!(passes(synced), (vec![move_by(0)], vec![]));
+            assert_eq!(passes(synced), (vec![], vec![motion.clone(), move_by(-164)]));
         }
         // Its first update is the next pass's, after it fell.
         for synced in [vec![], vec![(i32::MIN, 6)], vec![(7, 9)]] {
-            assert_eq!(passes(synced), (vec![], vec![move_by(-164)]));
+            assert_eq!(
+                passes(synced),
+                (vec![], vec![motion.clone(), move_by(-164)])
+            );
         }
     }
 

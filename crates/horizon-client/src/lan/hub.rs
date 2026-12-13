@@ -523,6 +523,10 @@ pub struct Hub {
     /// tracking pass (arrows shot by players or dispensers): paired as they
     /// joined (IN_GROUND false), then updated in the next pass.
     fresh_joined: std::collections::HashMap<String, Vec<EntityState>>,
+    /// Each level's falling blocks and primed TNT that joined this tick,
+    /// as they were after their first (late-pass) tick: the next tracking
+    /// pass sends their first update from these states.
+    deferred_first: std::collections::HashMap<String, std::collections::HashMap<i32, EntityState>>,
     /// The ranges of entity ids taken this tick in the phases vanilla runs
     /// before the level's ChunkMap.tick (`Entities::synced`).
     pub synced: Vec<(i32, i32)>,
@@ -924,6 +928,7 @@ impl Hub {
             entities: Default::default(),
             joined: Default::default(),
             fresh_joined: Default::default(),
+            deferred_first: Default::default(),
             synced: Vec::new(),
             entity_out: Vec::new(),
             entity_gone: Vec::new(),
@@ -4114,6 +4119,11 @@ impl Hub {
         }
         let joined = level.joined_states(&entities, joined);
         level.joined = joined;
+        level.deferred_first = self
+            .deferred_first
+            .remove(&self.config.dimension)
+            .unwrap_or_default();
+
         level.synced.clone_from(&self.synced);
         let mut outs = std::mem::take(&mut self.entity_out);
         let dimension = &self.config.dimension;

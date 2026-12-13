@@ -459,8 +459,8 @@ public final class VanillaProtocolClient {
     }
 
     private static final String[] REPLIES = {"random value 7..7", "random value x", "trigger nope"};
-    // RecipeManager's display id for the pinned 26.3 minecraft:crafting_table recipe.
-    private static final int CRAFTING_TABLE_DISPLAY = 339;
+    // RecipeManager's display id for the pinned 26.4 minecraft:crafting_table recipe.
+    private static final int CRAFTING_TABLE_DISPLAY = 350;
 
     private void play() throws Exception {
         state = "play";
