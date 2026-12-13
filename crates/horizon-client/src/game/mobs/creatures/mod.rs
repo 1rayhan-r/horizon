@@ -318,19 +318,20 @@ pub(super) fn pickable_projectile_hit(id: u32) -> Option<usize> {
         .then(|| (id - PICKABLE_PROJECTILE_IDS) as usize)
 }
 
-fn pickable_projectile_hitboxes_into(
+fn pickable_projectile_hitboxes_with_tags_into(
     projectiles: &[Projectile],
     alive: &[bool],
     skip: usize,
+    redirectable: &std::collections::HashSet<String>,
     out: &mut Vec<(Who, Aabb)>,
 ) {
     out.clear();
     out.extend(
-        projectiles
-            .iter()
-            .enumerate()
-            .filter(|(j, q)| *j != skip && alive[*j] && super::deflect::redirectable(q))
-            .map(|(j, q)| (Who::Mob(PICKABLE_PROJECTILE_IDS + j as u32), q.aabb())),
+        projectiles.iter().enumerate().filter(|(j, q)| {
+            *j != skip
+                && alive[*j]
+                && super::deflect::redirectable_in(q, redirectable)
+        }).map(|(j, q)| (Who::Mob(PICKABLE_PROJECTILE_IDS + j as u32), q.aabb())),
     );
 }
 
@@ -339,9 +340,10 @@ fn pickable_projectile_hitboxes(
     projectiles: &[Projectile],
     alive: &[bool],
     skip: usize,
+    redirectable: &std::collections::HashSet<String>,
 ) -> Vec<(Who, Aabb)> {
     let mut out = Vec::new();
-    pickable_projectile_hitboxes_into(projectiles, alive, skip, &mut out);
+    pickable_projectile_hitboxes_with_tags_into(projectiles, alive, skip, redirectable, &mut out);
     out
 }
 
@@ -3026,6 +3028,7 @@ impl Game<'_> {
                                 from: Some(from),
                                 attacker_species: Some(Species::Warden),
                                 direct: true,
+                                direct_on_fire: false,
                             };
                             let hurt = self.mob_hits_mob(id, 10.0, source);
                             let resistance = self
@@ -4864,6 +4867,9 @@ impl Game<'_> {
         // tick's entity pass (a mob's shot) first ticks on the next one; a
         // player's or a dispenser's, which join before the pass, tick now.
         let through = self.ticked_entities_through;
+        // `#minecraft:redirectable_projectile`'s members this tick: what a
+        // pearl, arrow or trident may strike (`Projectile.isPickable`).
+        let redirectable_types = self.redirectable_types();
         for i in 0..projectiles.len() {
             if projectiles[i].id > through {
                 continue;
@@ -4884,7 +4890,13 @@ impl Game<'_> {
                 || projectiles[i].arrow.is_some()
                     && horizon_client::arrows::reads_targets(&projectiles[i])
             {
-                pickable_projectile_hitboxes_into(&projectiles, &keep_flags, i, &mut winds);
+                pickable_projectile_hitboxes_with_tags_into(
+                    &projectiles,
+                    &keep_flags,
+                    i,
+                    &redirectable_types,
+                    &mut winds,
+                );
             }
             let mut redirect = None;
             {
@@ -5287,6 +5299,7 @@ impl Game<'_> {
             from: None,
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         });
         if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             let kind = self.boats[i].entity_type();
@@ -5941,12 +5954,21 @@ impl Game<'_> {
             Some(Who::Mob(id)) => self.mobs.iter().find(|m| m.id == id).map(|m| m.species()),
             _ => None,
         };
+        // `SulfurCube.hurtServer`: a direct hit by a burning `AbstractArrow`
+        // (an arrow or a thrown trident on fire) lights an explosive cube
+        // inside the hurt, without making the damage type fire. The flag
+        // reads the projectile's own on-fire state and its arrow state.
+        let direct_on_fire = matches!(
+            p.kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
+        ) && (p.on_fire() || p.arrow.as_ref().is_some_and(|a| a.on_fire()));
         let source = Damage {
             kind: source_kind,
             attacker: p.owner,
             from: Some([p.previous.x, p.previous.y, p.previous.z]),
             attacker_species,
             direct: true,
+            direct_on_fire,
         };
         let aim = self.attacker_aim(source.attacker);
         match (&p.kind, hit) {
@@ -5977,7 +5999,6 @@ impl Game<'_> {
                 } else {
                     EntityHit::Refused
                 };
-                self.burning_arrow_primes(p, who);
                 self.finish_arrow_hit(trident, outcome);
             }
             // AbstractArrow.onHitBlock plays its sound itself (ArrowEvent).
@@ -6087,7 +6108,6 @@ impl Game<'_> {
                         hurt
                     }
                 };
-                self.burning_arrow_primes(p, who);
                 // doKnockback: Punch pushes along the flight, less the target's
                 // knockback resistance.
                 let flight = (p.velocity.x * p.velocity.x + p.velocity.z * p.velocity.z).sqrt();
@@ -7069,7 +7089,7 @@ impl Game<'_> {
             self.swing_arm();
             return Ok(true);
         }
-        if self.interact_sulfur_cube(index, &item) {
+        if self.interact_sulfur_cube(index, &item)? {
             if let Some(stack) = &held {
                 let target = self.mob_entity(&self.mobs[index]);
                 self.trigger_item_entity("minecraft:player_interacted_with_entity", stack, &target);
@@ -10360,6 +10380,7 @@ mod damage_type_tests {
                     from: None,
                     attacker_species: None,
                     direct: false,
+                    direct_on_fire: false,
                 }),
                 "example:fan_fire"
             );
@@ -10383,6 +10404,7 @@ mod damage_type_tests {
                     from: None,
                     attacker_species: None,
                     direct: false,
+                    direct_on_fire: false,
                 }),
                 ty
             );
@@ -10412,6 +10434,7 @@ mod damage_type_tests {
                         from,
                         attacker_species: None,
                         direct: false,
+                        direct_on_fire: false,
                     },
                 ));
                 assert_eq!(mob.health, 8.0, "the source still bypasses armor");
@@ -10504,6 +10527,7 @@ mod damage_type_tests {
             from: Some([0.0; 3]),
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         let creeper = blast(Some(Who::Mob(7)));
         assert_eq!(source_damage_type(creeper), "minecraft:player_explosion");
@@ -11074,10 +11098,14 @@ mod pickable_projectile_tests {
         }
     }
 
+    fn members(names: &[&str]) -> std::collections::HashSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
     /// Which of `list` another projectile (the one at 0) can strike.
-    fn struck(list: &[Projectile]) -> Vec<usize> {
+    fn struck(list: &[Projectile], redirectable: &std::collections::HashSet<String>) -> Vec<usize> {
         let alive = vec![true; list.len()];
-        pickable_projectile_hitboxes(list, &alive, 0)
+        pickable_projectile_hitboxes(list, &alive, 0, redirectable)
             .iter()
             .map(|(who, _)| match who {
                 Who::Mob(id) => pickable_projectile_hit(*id).expect("a pickable projectile id"),
@@ -11104,7 +11132,26 @@ mod pickable_projectile_tests {
             fired(ProjectileKind::SmallFireball),
             stuck,
         ];
-        assert_eq!(struck(&list), vec![1, 2, 3]);
+        let vanilla = members(&[
+            "minecraft:fireball",
+            "minecraft:wind_charge",
+            "minecraft:breeze_wind_charge",
+        ]);
+        assert_eq!(struck(&list, &vanilla), vec![1, 2, 3]);
+        // A pack's tag decides: with the wind charges dropped and an arrow
+        // added, only the fireball and the arrow are struck.
+        let mut list = list;
+        list.push(Projectile::new(
+            ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect: None,
+            },
+            at,
+            None,
+        ));
+        let packed = members(&["minecraft:arrow", "minecraft:fireball"]);
+        assert_eq!(struck(&list, &packed), vec![1, 6]);
     }
 
     /// A pearl thrown through a ghast's fireball strikes it (`Projectile.onHit`
@@ -11125,7 +11172,8 @@ mod pickable_projectile_tests {
         );
         let list = vec![pearl, fireball];
         let alive = vec![true; list.len()];
-        let world = Open(pickable_projectile_hitboxes(&list, &alive, 0));
+        let vanilla = members(&["minecraft:fireball"]);
+        let world = Open(pickable_projectile_hitboxes(&list, &alive, 0, &vanilla));
         let mut pearl = list[0].clone();
         let (keep, hit) = pearl.tick(&world);
         assert!(!keep, "the pearl is spent on the hit");

@@ -2135,6 +2135,78 @@ fn write_completion_polls_without_waiting_and_keeps_latest_snapshot() {
 }
 
 #[test]
+fn a_failed_entity_read_preserves_the_stored_record_while_terrain_and_neighbours_save() {
+    use super::section_nbt::tests::{test_biomes, test_registry};
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let registry = test_registry(&["minecraft:air", "minecraft:stone"], false);
+    let biomes = test_biomes(&["plains"]);
+    // Terrain for the chunk whose entities will fail to read, and its neighbour.
+    let chunks: Vec<Arc<Chunk>> = [0, 1]
+        .iter()
+        .map(|&x| Arc::new(Chunk::empty(x, 0)))
+        .collect();
+    save.save(&chunks, &registry, &biomes).unwrap();
+    let kept = Tag::compound([("id", string("minecraft:pig"))]);
+    save.save_entities(vec![
+        ((0, 0), vec![kept.clone()]),
+        ((1, 0), vec![kept.clone()]),
+    ])
+    .unwrap();
+    // Corrupt (0, 0)'s entity record in its region file: its bytes no longer decode.
+    let path = save.region_path("entities", 0, 0);
+    let region = super::cached_region(&save.entity_regions, (0, 0), &path, true)
+        .unwrap()
+        .unwrap();
+    {
+        let mut region = region.lock().unwrap();
+        region
+            .write(
+                ChunkPos::new(0, 0),
+                &horizon_world::region::ChunkRecord {
+                    compression: Compression::Gzip,
+                    compressed: vec![0xff; 16],
+                    timestamp: 7,
+                },
+            )
+            .unwrap();
+        region.flush().unwrap();
+    }
+    let stored = |save: &SaveDir| {
+        let region = super::cached_region(
+            &save.entity_regions,
+            (0, 0),
+            &save.region_path("entities", 0, 0),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let record = region
+            .lock()
+            .unwrap()
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .expect("the stored record stays");
+        (record.compression, record.compressed)
+    };
+    let before = stored(&save);
+    // The terrain still loads; the entity read fails and reads as no entities.
+    assert!(save.load(0, 0, &registry, &biomes).is_some());
+    assert!(save.load_entities(0, 0).is_empty());
+    // A later entity save in one batch writes nothing for (0, 0) — the
+    // empty-list delete that would erase the unread record — leaves its
+    // stored bytes untouched, and still saves the healthy neighbour.
+    let moved = Tag::compound([("id", string("minecraft:cow"))]);
+    save.save_entities(vec![((0, 0), vec![]), ((1, 0), vec![moved.clone()])])
+        .unwrap();
+    save.flush().unwrap();
+    assert_eq!(stored(&save), before);
+    assert_eq!(save.load_entities(1, 0), vec![moved]);
+    assert_eq!(stored(&save), before);
+}
+
+#[test]
 fn failed_async_writes_are_readable_and_never_reported_durable() {
     let dir = std::env::temp_dir().join(format!("horizon-save-failure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2426,6 +2498,104 @@ fn a_lecterns_page_loads_within_its_book() {
         "minecraft:lectern",
     );
     assert_eq!(number(saved.get("Page")), Some(1));
+}
+/// `LecternBlockEntity.saveAdditional` after `loadAdditional`: the load-faithful
+/// save (a chunk save, and `data get block` through `full_block_entity_data`)
+/// writes the page the load clamped to, not the raw stored one, and no `Page`
+/// at all without a book. A page turned since loading saves as turned.
+#[test]
+fn a_loaded_lecterns_page_saves_clamped() {
+    let book = |pages: &str| {
+        format!(
+            r#"id:"minecraft:written_book",count:1,components:{{
+                    "minecraft:written_book_content":{{title:"t",author:"a",pages:[{pages}]}}
+                }}"#
+        )
+    };
+    let saved_page = |snbt: &str, flip: Option<i32>| {
+        let source = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+        let (pos, mut entity) = decode_block_entity(&source).expect("lectern");
+        if let Some(page) = flip {
+            let crate::containers::BlockEntity::Lectern(l) = &mut entity else {
+                panic!("not a lectern");
+            };
+            l.page = page;
+        }
+        let saved = saved_block_entity(pos, &entity, "minecraft:lectern", None, Some(&source));
+        number(saved.get("Page"))
+    };
+    let stored = |page: i32, pages: &str| {
+        format!(
+            r#"{{id:"minecraft:lectern",x:1,y:64,z:2,Page:{page},Book:{{{}}}}}"#,
+            book(pages)
+        )
+    };
+    // Past the last page and before the first: the clamped page saves.
+    assert_eq!(saved_page(&stored(7, r#""one","two""#), None), Some(1));
+    assert_eq!(saved_page(&stored(-3, r#""one","two""#), None), Some(0));
+    // An in-range page saves as it was loaded.
+    assert_eq!(
+        saved_page(&stored(1, r#""one","two","three""#), None),
+        Some(1)
+    );
+    // Turned back since loading (the load clamped 7 to 1): saves the turned
+    // page, not the raw stored one.
+    assert_eq!(saved_page(&stored(7, r#""one","two""#), Some(0)), Some(0));
+    // No book: `saveAdditional` writes neither `Book` nor `Page`.
+    assert_eq!(
+        saved_page(r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:4}"#, None),
+        None
+    );
+    // `data get block` shares the merge: it shows the clamped page too.
+    let source = horizon_core::nbt::parse_snbt(&stored(7, r#""one","two""#))
+        .unwrap()
+        .0;
+    let (pos, entity) = decode_block_entity(&source).expect("lectern");
+    let full = full_block_entity_data(pos, &entity, "minecraft:lectern", Some(&source), None, None);
+    assert_eq!(number(full.get("Page")), Some(1));
+    // A loaded pageless book counts 0 pages, so `loadAdditional`'s clamp loads
+    // page -1 and the save writes -1; a freshly placed pageless book starts at
+    // page 0 (`setBook`) and saves 0. The encode writes the field as it stands.
+    let pageless = r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:3,Book:{id:"minecraft:writable_book",count:1}}"#;
+    assert_eq!(saved_page(pageless, None), Some(-1));
+    let source = horizon_core::nbt::parse_snbt(pageless).unwrap().0;
+    let (pos, entity) = decode_block_entity(&source).expect("lectern");
+    let encoded = block_entity_encode::encode(pos, &entity, "minecraft:lectern");
+    assert_eq!(number(encoded.get("Page")), Some(-1));
+    let crate::containers::BlockEntity::Lectern(mut l) = entity else {
+        panic!("not a lectern");
+    };
+    l.page = 0;
+    let encoded = block_entity_encode::encode(
+        pos,
+        &crate::containers::BlockEntity::Lectern(l),
+        "minecraft:lectern",
+    );
+    assert_eq!(number(encoded.get("Page")), Some(0));
+}
+/// `BeaconBlockEntity.loadAdditional` never reads `Levels`: a load-faithful
+/// save before the first tick writes 0, not the stored levels, and once the
+/// tick recomputes the pyramid the live levels save.
+#[test]
+fn a_loaded_beacon_saves_zero_levels_until_ticked() {
+    let source = horizon_core::nbt::parse_snbt(
+        r#"{id:"minecraft:beacon",x:1,y:64,z:2,Levels:4,primary_effect:"minecraft:speed"}"#,
+    )
+    .unwrap()
+    .0;
+    let (pos, mut entity) = decode_block_entity(&source).expect("beacon");
+    // Saved before any tick: `Levels: 0`, in a chunk save and in `data get block`.
+    let saved = saved_block_entity(pos, &entity, "minecraft:beacon", None, Some(&source));
+    assert_eq!(number(saved.get("Levels")), Some(0));
+    let full = full_block_entity_data(pos, &entity, "minecraft:beacon", Some(&source), None, None);
+    assert_eq!(number(full.get("Levels")), Some(0));
+    // The tick recomputed the pyramid to two levels: those save now.
+    let crate::containers::BlockEntity::Beacon(b) = &mut entity else {
+        panic!("not a beacon");
+    };
+    b.levels = 2;
+    let saved = saved_block_entity(pos, &entity, "minecraft:beacon", None, Some(&source));
+    assert_eq!(number(saved.get("Levels")), Some(2));
 }
 #[test]
 fn a_chest_loot_table_takes_precedence_over_saved_items() {
