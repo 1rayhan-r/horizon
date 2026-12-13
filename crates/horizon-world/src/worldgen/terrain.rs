@@ -347,6 +347,10 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     pub fn block_properties(&self, state: BlockStateId) -> B::State {
         self.blocks.properties.heightmap_state(state)
     }
+    /// The chunk's default air state (`Blocks.AIR.defaultBlockState`).
+    pub fn air_state(&self) -> BlockStateId {
+        self.blocks.air
+    }
     pub fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool {
         self.blocks
             .registry

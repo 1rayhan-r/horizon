@@ -32,7 +32,10 @@ use super::{
         MaterialRule, MaterialRuleError, MaterialRuleLibrary, MaterialSurfaceQueries,
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
-    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
+    material_stage::{
+        FusedTerrainInputs, SurfaceInputs, TopMaterialInputs, build_surface_shared,
+        build_terrain_fused,
+    },
     material_surface::{ClayBandBlocks, MaterialSurface, SurfaceGrid},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
@@ -1333,6 +1336,81 @@ where
             }
         }
         context.set_lattice(lattice);
+        let generation = self.generation();
+        // The surface rule, compiled by this worker's first chunk.
+        let mut shared = worker
+            .surface_rule
+            .take()
+            .and_then(|cache| cache.downcast::<CompiledSurfaceRule<R>>().ok())
+            .map(|cache| *cache);
+        let stages = self
+            .mod_terrain
+            .as_ref()
+            .map(|terrain| terrain.stages_at(pos));
+        let mod_owned = self
+            .mod_terrain
+            .as_ref()
+            .is_some_and(|terrain| terrain.owns(pos));
+        if !mod_owned && !self.identity_end_surface(pos) {
+            // Vanilla 26.4 `buildTerrain`: the carving mask is generated
+            // before `ChunkTerrainBuilder.fillChunk`'s fused per-column
+            // fill, surface and carving. A mod's own terrain (and the End
+            // identity shortcut) keeps the separate stages below.
+            worker.timings.noise += lap(&mut clock);
+            let carvers = &data.biome_carvers;
+            let mask = generate_carving_mask(self.seed, pos, generation, false, |origin| {
+                self.carver_biome(worker, origin)
+                    .map(|id| carvers[id.0 as usize].as_slice())
+            })
+            .map_err(stage("carvers"))?;
+            worker.timings.carvers += lap(&mut clock);
+            worker
+                .uniform_biomes
+                .reset(pos, self.settings.level_min_y, self.settings.level_height);
+            let water_block = data
+                .registry
+                .default_state("minecraft:water")
+                .ok_or_else(|| stage("surface")("missing minecraft:water"))?;
+            build_terrain_fused(
+                &mut chunk,
+                &self.rule,
+                &mut shared,
+                FusedTerrainInputs::<R, _> {
+                    generation,
+                    noise_volume: volume,
+                    root: self.root.clone(),
+                    surface: SurfaceQueries {
+                        pipeline: self,
+                        temperatures: &mut worker.temperatures,
+                        biome: Biomes::Region(&biomes),
+                        uniform_biomes: Some(&mut worker.uniform_biomes),
+                        grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
+                        possible_ids: Some(possible_ids),
+                    },
+                    preliminary_surface: self.preliminary.clone(),
+                    density_context: context,
+                },
+                &self.extensions,
+                water_block,
+                self.router.get(RouterField::FinalDensity).as_ref(),
+                aquifer.as_mut(),
+                &mask,
+                &data.carving_blocks,
+                |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
+            )
+            .map_err(stage("noise"))?;
+            context.clear_lattice();
+            worker.timings.noise += lap(&mut clock);
+            // The fused walk writes sections directly and never updates the
+            // worldgen heightmaps; prime them from the finished terrain, as
+            // a lazy prime on first read would.
+            chunk
+                .prime_heightmaps(&[
+                    HeightmapType::WorldSurfaceWg,
+                    HeightmapType::OceanFloorWg,
+                ])
+                .map_err(stage("heightmaps"))?;
+        } else {
         let filled = match &self.mod_terrain {
             Some(terrain) if terrain.owns(pos) => terrain.fill(
                 &mut chunk,
@@ -1353,18 +1431,7 @@ where
         };
         context.clear_lattice();
         filled.map_err(stage("noise"))?;
-        let generation = self.generation();
         worker.timings.noise += lap(&mut clock);
-        // The surface rule, compiled by this worker's first chunk.
-        let mut shared = worker
-            .surface_rule
-            .take()
-            .and_then(|cache| cache.downcast::<CompiledSurfaceRule<R>>().ok())
-            .map(|cache| *cache);
-        let stages = self
-            .mod_terrain
-            .as_ref()
-            .map(|terrain| terrain.stages_at(pos));
         if stages.is_none_or(|stages| stages.surface) && !self.identity_end_surface(pos) {
             worker
                 .uniform_biomes
@@ -1436,6 +1503,7 @@ where
                 |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
             )
             .map_err(stage("carvers"))?;
+        }
         }
         worker.surface_rule = shared.map(|rule| Box::new(rule) as Box<dyn Any + Send>);
         worker.timings.carvers += lap(&mut clock);
