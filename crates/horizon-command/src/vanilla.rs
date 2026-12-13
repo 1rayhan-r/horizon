@@ -387,7 +387,7 @@ fn registered_with_features(
     let a = d.argument(
         s,
         "structure",
-        ArgType::ResOrTagKey("minecraft:worldgen/structure"),
+        ArgType::ResOrTag("minecraft:worldgen/structure"),
     );
     d.executes(a, "locate.structure");
     let b = d.literal(locate, "biome");

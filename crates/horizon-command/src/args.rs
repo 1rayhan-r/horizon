@@ -1660,7 +1660,8 @@ impl ArgType {
             // DimensionArgument: checked when the command runs.
             ArgType::Dimension => Arg::Resource(read_id(reader)?),
             ArgType::Time { min, max } => {
-                let v = reader.read_float()?;
+                // TimeArgument (26.4): readDouble, then Math.round(amount * unit).
+                let v = reader.read_double()?;
                 let unit = reader.read_unquoted_string();
                 let Some(m) = time_unit(unit) else {
                     return Err(CommandError::tr_at(
@@ -1669,22 +1670,22 @@ impl ArgType {
                         reader,
                     ));
                 };
-                let ticks = horizon_core::jmath::round_f32(v * m as f32);
-                if ticks < *min {
+                let ticks = horizon_core::jmath::round(v * f64::from(m));
+                if ticks < i64::from(*min) {
                     return Err(CommandError::tr_at(
                         "argument.time.tick_count_too_low",
                         &[min, &ticks],
                         reader,
                     ));
                 }
-                if ticks > *max {
+                if ticks > i64::from(*max) {
                     return Err(CommandError::tr_at(
                         "argument.time.tick_count_too_high",
                         &[max, &ticks],
                         reader,
                     ));
                 }
-                Arg::Int(ticks)
+                Arg::Int(ticks as i32)
             }
             ArgType::GameMode => {
                 let name = reader.read_unquoted_string();
@@ -2074,7 +2075,7 @@ impl ArgType {
             }
             ArgType::Time { .. } => {
                 let mut r = Reader::new(builder.remaining());
-                if r.read_float().is_ok() {
+                if r.read_double().is_ok() {
                     let mut b = builder.offset(builder.start + r.cursor);
                     b.suggest_matching(["d", "s", "t", ""]);
                     builder.out.extend(b.out);
