@@ -873,14 +873,14 @@ where
         density_context
             .sample_terrain(final_density, &mut density[..size], volume, limit)
             .map_err(|e| SurfaceError::from(TerrainError::from(e)))?;
-        let index = |x: usize, y: usize, z: usize| (x + z * sx as usize) * sy as usize + y;
+        let index = |x: usize, y: usize, z: usize| (x + z * sx) * sy + y;
         // NoiseChunk's constructor: every column's top index, Z-major,
         // scanning down to the first cell whose substance is not air.
         let mut column_tops = [-1i32; 256];
-        for z in 0..sz as usize {
-            for x in 0..sx as usize {
+        for z in 0..sz {
+            for x in 0..sx {
                 let mut top = -1i32;
-                for i in (0..sy as usize).rev() {
+                for i in (0..sy).rev() {
                     let y = by0.wrapping_add(i as i32);
                     let value = density[index(x, i, z)];
                     if value > 0.0 {
@@ -928,12 +928,12 @@ where
                 }
             }
         }
-        let mut cells = vec![NoiseCellView::Air; sy as usize];
-        let mut fluid_updates = vec![false; sy as usize];
+        let mut cells = vec![NoiseCellView::Air; sy];
+        let mut fluid_updates = vec![false; sy];
         let result = (|| -> Result<(), SurfaceError> {
-            for xi in 0..sx as usize {
+            for xi in 0..sx {
                 let bx = bx0.wrapping_add(xi as i32);
-                for zi in 0..sz as usize {
+                for zi in 0..sz {
                     let bz = bz0.wrapping_add(zi as i32);
                     let col_top = column_tops[xi + zi * 16];
                     // NoiseChunk.prepareColumn: aquifer substances bottom-up
