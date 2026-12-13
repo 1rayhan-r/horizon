@@ -487,6 +487,7 @@ tags! {
     copper = "copper",
     copper_chests = "copper_chests",
     copper_golem_statues = "copper_golem_statues",
+    jukebox_containers = "jukebox_containers",
 }
 
 /// Property keys interned at load.
@@ -574,6 +575,7 @@ props! {
     cracked = "cracked",
     has_book = "has_book",
     has_record = "has_record",
+    playlist_mode = "playlist_mode",
     signal_fire = "signal_fire",
     orientation = "orientation",
     crafting = "crafting",

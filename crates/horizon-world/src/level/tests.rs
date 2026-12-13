@@ -102,6 +102,8 @@ pub(crate) struct TestLevel {
     pub border: horizon_core::geometry::border::BorderGeometry,
     /// `Level.getGameRules`.
     pub rules: GameRules,
+    /// Positions whose block entity is a container (`block_entity_is_container`).
+    pub containers: HashSet<BlockPos>,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -155,6 +157,7 @@ impl TestLevel {
             )
             .unwrap(),
             rules: GameRules::default(),
+            containers: HashSet::new(),
         }
     }
 }
@@ -179,6 +182,9 @@ impl LevelAccess for TestLevel {
     }
     fn container_open(&self, pos: BlockPos) -> bool {
         self.opened.contains(&pos)
+    }
+    fn block_entity_is_container(&self, pos: BlockPos) -> bool {
+        self.containers.contains(&pos)
     }
     fn recheck_container_openers(&mut self, pos: BlockPos) -> Option<(i32, i32)> {
         self.opener_rechecks.push(pos);
@@ -3951,6 +3957,62 @@ fn using_storage_and_interactable_blocks_succeeds() {
         w.use_block(pos),
         InteractionResult::Pass,
         "an empty jukebox passes"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn jukebox_update_shape_syncs_playlist_mode() {
+    // `JukeboxBlock.updateShape`: playlist_mode follows the block above.
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let above = BlockPos::new(0, 2, 0);
+    let playing = w.id(
+        "jukebox",
+        &[("has_record", "false"), ("playlist_mode", "true")],
+    );
+    let plain = w.id(
+        "jukebox",
+        &[("has_record", "false"), ("playlist_mode", "false")],
+    );
+    let shape = |w: &mut World<'_>| {
+        let neighbour = w.get(above);
+        w.b().update_shape(
+            &mut w.level,
+            &mut w.ticks,
+            playing,
+            pos,
+            Direction::Up,
+            above,
+            neighbour,
+        )
+    };
+    w.put(pos, playing);
+    assert_eq!(shape(&mut w), plain, "no container above: playlist off");
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    w.level.containers.insert(above);
+    assert_eq!(
+        shape(&mut w),
+        playing,
+        "single chest container: playlist on"
+    );
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "left")]),
+    );
+    assert_eq!(shape(&mut w), plain, "a double chest half: playlist off");
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    w.level.containers.remove(&above);
+    assert_eq!(
+        shape(&mut w),
+        plain,
+        "no container block entity above: playlist off"
     );
 }
 
