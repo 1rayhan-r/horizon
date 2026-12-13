@@ -78,8 +78,13 @@ public final class VanillaMaterialStageOracle {
     private static Holder<Biome> noiseBiome(ProtoChunk chunk,int x,int y,int z){
         return chunk.getNoiseBiomeChunk().getNoiseBiome(x,y,z);
     }
+    private static final java.util.Set<ChunkAccess> PRIMED_HEIGHTMAPS=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private static int firstAvailable(ProtoChunk chunk,int lx,int lz){
-        if(chunk.getHeightmap(Heightmap.Types.WORLD_SURFACE_WG)==null)Heightmap.primeHeightmaps(chunk,EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG));
+        // 26.4 ChunkAccess creates an (unprimed) heightmap instance eagerly
+        // and hasPrimedHeightmap only reports its presence, so prime once
+        // per chunk here; later writes go through setBlockState, which
+        // maintains the primed heightmap.
+        if(PRIMED_HEIGHTMAPS.add(chunk))Heightmap.primeHeightmaps(chunk,EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG));
         return chunk.getHeightmap(Heightmap.Types.WORLD_SURFACE_WG).getFirstAvailable(lx,lz);
     }
     private static final int KIND_AIR=0,KIND_FLUID=1,KIND_SOLID=2;
@@ -107,20 +112,19 @@ public final class VanillaMaterialStageOracle {
             }
         }
     }
-    private static void badlandsExtension(ProtoChunk chunk,int x,int z,int originalTop,BlockState defaultBlock,int writeMin,RandomState random){
-        int min=chunk.getMinY();
-        if(originalTop<min)return;
-        var column=new NoiseColumn(min,originalTop-min+1);
-        for(int y=min;y<=originalTop;y++){
+    private static void badlandsExtension(ProtoChunk chunk,int x,int z,int originalTop,BlockState defaultBlock,int writeMin,int writeMax,RandomState random){
+        int min=chunk.getMinY(),max=min+chunk.getHeight()-1;
+        var column=new NoiseColumn(min,chunk.getHeight());
+        for(int y=min;y<=max;y++){
             var state=chunk.getBlockState(new BlockPos(x,y,z));
             int k=kind(state);
             if(k==KIND_FLUID)column.setFluid(y,state);
             else if(k==KIND_SOLID)column.setSolid(y);
         }
-        boolean[] wasEmpty=new boolean[originalTop-min+1];
-        for(int y=min;y<=originalTop;y++)wasEmpty[y-min]=column.isEmpty(y);
+        boolean[] wasEmpty=new boolean[chunk.getHeight()];
+        for(int y=min;y<=max;y++)wasEmpty[y-min]=column.isEmpty(y);
         random.materialSystem().surfaceExtensions().extendErodedBadlands(column,x,z);
-        for(int y=Math.max(writeMin,min);y<=originalTop;y++)if(wasEmpty[y-min]&&!column.isEmpty(y))writeBlock(chunk,x,y,z,defaultBlock);
+        for(int y=Math.max(writeMin,min);y<=Math.min(writeMax,max);y++)if(wasEmpty[y-min]&&!column.isEmpty(y))writeBlock(chunk,x,y,z,defaultBlock);
     }
     private static void frozenExtension(ProtoChunk chunk,int x,int z,int surface,int minimum,int writeMin,int writeMax,Holder<Biome> biome,RandomState random){
         int min=chunk.getMinY(),max=min+chunk.getHeight()-1;
@@ -142,7 +146,7 @@ public final class VanillaMaterialStageOracle {
             int originalTop=tops[lx][lz];
             Holder<Biome> biomeHolder=manager.getBiome(new BlockPos(x,originalTop,z));
             if(biomeHolder.is(Biomes.ERODED_BADLANDS)){
-                badlandsExtension(chunk,x,z,originalTop,defaultBlock,writeMin,random);
+                badlandsExtension(chunk,x,z,originalTop,defaultBlock,writeMin,writeMax,random);
                 tops[lx][lz]=firstAvailable(chunk,lx,lz);
             }
             int top=tops[lx][lz];
@@ -214,7 +218,7 @@ public final class VanillaMaterialStageOracle {
                 for(int yy=hi;yy>=lo;yy--){
                     boolean keep;
                     if(mode==0)keep=true;
-                    else {keep=mode==1&&Math.floorMod(x*31+yy+z*17,5)!=0;out.println("filter "+x+" "+yy+" "+z+" "+keep);}
+                    else {keep=mode==1&&Math.floorMod(x*31+yy*7+z*17,5)!=0;out.println("filter "+x+" "+yy+" "+z+" "+keep);}
                     if(!keep)continue;
                     var pos=new BlockPos(cx+x,yy,cz+z);
                     var state=chunk.getBlockState(pos);
@@ -270,7 +274,7 @@ public final class VanillaMaterialStageOracle {
                 int x=cx+dx,z=cz+dz;var neighbor=dx==0&&dz==0?chunk:new ProtoChunk(new ChunkPos(x,z),UpgradeData.EMPTY,LevelHeightAccessor.create(min,height),factory,null);
                 neighbor.setPersistedStatus(ChunkStatus.BIOMES);create.invoke(generator,Blender.empty(),random,neighbor,factory);
                 out.println("biomechunk "+x+" "+z);
-                for(int section=0;section<height/16;section++){var data=neighbor.getNoiseBiomeChunk().getSection(section);for(int y=0;y<4;y++)for(int lz=0;lz<4;lz++)for(int lx=0;lx<4;lx++)out.println("stored "+biomes.getKey(data.get(lx,y,lz).value()));}
+                for(int section=0;section<height/16;section++){var data=neighbor.getNoiseBiomeChunk().getSection((min>>4)+section);for(int y=0;y<4;y++)for(int lz=0;lz<4;lz++)for(int lx=0;lx<4;lx++)out.println("stored "+biomes.getKey(data.get(lx,y,lz).value()));}
                 neighborhood.put(ChunkPos.pack(x,z),neighbor);
             }
         }
