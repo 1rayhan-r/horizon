@@ -205,6 +205,8 @@ public final class VanillaDispenserOracle {
         abilities.invulnerable = abilities.instabuild = abilities.mayfly = player.creative;
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "abilities", abilities);
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "foodData", new net.minecraft.world.food.FoodData());
+        VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
+        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
         VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
@@ -346,6 +348,8 @@ public final class VanillaDispenserOracle {
         var player = (BlockingWearer) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, BlockingWearer.class);
         player.world = world;
         player.creative = op.has("creative") && op.get("creative").getAsBoolean();
+        VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
+        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(
             VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
         VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
@@ -597,6 +601,8 @@ public final class VanillaDispenserOracle {
         player.creative = use.has("creative") && use.get("creative").getAsBoolean();
         player.hand = stack(use.get("item").getAsString());
         player.stats = new ArrayList<>();
+        VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
+        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
         var hit = new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(pos).add(0, 0.5, 0),
             net.minecraft.core.Direction.UP, pos, false);
         BlockState state = w.getBlockState(pos);
@@ -714,6 +720,7 @@ public final class VanillaDispenserOracle {
         food.setFoodLevel(use.get("food").getAsInt());
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "foodData", food);
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
+        VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
         VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
@@ -959,6 +966,8 @@ public final class VanillaDispenserOracle {
         // Entity's constructor gives every entity an (empty) fluid interaction;
         // 26.4's isInWater/isInLava and the fall multiplier read it directly.
         VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
+        // And a player its item cooldowns, which Player.interactOn reads.
+        VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
         defineData(player);
         player.setId(w.getNextEntityId());
         VanillaBlockUpdateOracle.set(LivingEntity.class, player, "attributes",

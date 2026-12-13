@@ -611,7 +611,9 @@ fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
 fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
-        name: value.get("name")?.as_str()?.into(),
+        // 26.4's BlockSetType record has no name component (a blockSoundSet
+        // key instead); nothing reads the name.
+        name: value.get("name").and_then(Value::as_str).unwrap_or("").into(),
         can_open_by_hand: value.get("canOpenByHand")?.as_bool()?,
         can_open_by_wind_charge: value.get("canOpenByWindCharge")?.as_bool()?,
         arrows: value.get("canButtonBeActivatedByArrows")?.as_bool()?,

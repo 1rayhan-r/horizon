@@ -444,6 +444,20 @@ impl Game<'_> {
             b.set_block(level, ticks, pos, air, level_flags::UPDATE_ALL_IMMEDIATE)
         });
         self.process_level_events()?;
+        // TntBlock.useItemOn: the fire starter's own sound, drawn after the prime.
+        let fire_charge = item == "minecraft:fire_charge";
+        let sound = horizon_client::items::fire_starter_sound(fire_charge);
+        let pitch =
+            horizon_client::items::fire_starter_pitch(fire_charge, &mut self.world.random);
+        self.play_block_use_sound(
+            sound,
+            [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ],
+            pitch,
+        );
         self.swing_arm();
         if item == "minecraft:flint_and_steel" {
             self.damage_held(1);
