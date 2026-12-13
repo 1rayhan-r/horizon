@@ -1238,15 +1238,22 @@ where
                     }
                 }
             }
+            // Unlike the noise fill below, which writes sections directly and never primes the
+            // `*_WG` maps (the first decoration read primes them over the blocks then present),
+            // `FlatLevelSource.buildTerrain` writes through `ChunkAccess.setBlockState` while the
+            // chunk is still at `BIOMES`, whose `heightmapsAfter` is the `*_WG` set: vanilla
+            // maintains the `*_WG` maps over the layers as they are written and freezes them
+            // for decoration. Prime them here, over the finished layers, as that leaves them.
             chunk
                 .prime_heightmaps(&[
                     HeightmapType::MotionBlocking,
                     HeightmapType::MotionBlockingNoLeaves,
                     HeightmapType::OceanFloor,
                     HeightmapType::WorldSurface,
+                    HeightmapType::OceanFloorWg,
+                    HeightmapType::WorldSurfaceWg,
                 ])
                 .map_err(stage("heightmaps"))?;
-            chunk.drop_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg]);
             chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
             chunk.set_generation_stage(PreLightChunkStage::Terrain);
             return Ok(ProtoChunk {
@@ -5046,6 +5053,73 @@ mod tests {
         // `getBaseColumn` has no cap: the grass on top is still there.
         let column = pipeline.base_column(&mut worker.state, 3, -7, HeightmapType::WorldSurfaceWg);
         assert_eq!(column.iter().rposition(|&opaque| opaque), Some(330));
+    }
+
+    /// A superflat world's `*_WG` heightmaps stand primed over its layers when
+    /// the terrain stage ends (`FlatLevelSource.buildTerrain` writes through
+    /// `ChunkAccess.setBlockState` at `BIOMES`, whose `heightmapsAfter` is the
+    /// `*_WG` set), unlike a noise world's, which the section-writing fill
+    /// leaves unprimed for the first decoration read. A decoration-stage write
+    /// above the layers therefore leaves the `*_WG` maps (but not the final
+    /// maps) at the layer top.
+    #[test]
+    #[ignore = "daily"]
+    fn a_superflat_worldgen_heightmaps_are_primed_over_the_layers() {
+        let root = test_root();
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let data = GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
+        let settings = FlatSettings {
+            layers: vec![
+                ("minecraft:bedrock".into(), 1),
+                ("minecraft:stone".into(), 3),
+                ("minecraft:grass_block".into(), 1),
+            ],
+            biome: "minecraft:plains".into(),
+            structure_overrides: None,
+            features: false,
+            lakes: false,
+        };
+        let pipeline =
+            Arc::new(OverworldGenerator::flat_pipeline(data, 0, &settings, false).expect("flat"));
+        let mut worker = OverworldGenerator {
+            pipeline,
+            noise_clamped: None,
+            chunk_shaper: None,
+        }
+        .worker();
+        let mut chunk = worker
+            .generate_proto(ChunkPos::new(0, 0))
+            .expect("flat proto chunk generates");
+        // Bedrock, three stone and the grass top occupy -64..=-60.
+        let top = chunk
+            .terrain
+            .heightmap(HeightmapType::WorldSurfaceWg)
+            .expect("superflat terrain primes the worldgen heightmaps")
+            .first_available(0, 0)
+            .unwrap();
+        assert_eq!(top, -59);
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        chunk.terrain.set_block_worldgen(0, -59, 0, stone).unwrap();
+        assert_eq!(
+            chunk
+                .terrain
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .first_available(0, 0)
+                .unwrap(),
+            -59
+        );
+        assert_eq!(
+            chunk
+                .terrain
+                .heightmap(HeightmapType::WorldSurface)
+                .unwrap()
+                .first_available(0, 0)
+                .unwrap(),
+            -58
+        );
     }
 
     /// Seed 1234's strongholds where vanilla 26.3 puts them
