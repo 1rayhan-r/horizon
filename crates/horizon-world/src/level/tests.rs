@@ -3834,7 +3834,9 @@ fn composter_extract_posts_the_emptied_state() {
 
 #[test]
 #[ignore = "daily"]
-fn player_breaks_fire_with_extinguish_not_generic_break_event() {
+fn player_breaks_fire_with_generic_break_event_like_any_block() {
+    // 26.4 dropped `BaseFireBlock.playerWillDestroy`, so fire takes the
+    // generic 2001 from `Block.playerWillDestroy`, not the 1009 extinguish.
     for name in ["fire", "soul_fire", "white_wool"] {
         let mut w = world!();
         let pos = BlockPos::new(0, 1, 0);
@@ -3852,28 +3854,17 @@ fn player_breaks_fire_with_extinguish_not_generic_break_event() {
             true,
             Some(player)
         ));
-        let is_fire = name != "white_wool";
-        let expected_source = if is_fire { None } else { Some(player) };
         assert!(w.level.events.iter().any(|event| matches!(
             event,
-            LevelEvent::LevelEvent { id: 1009 | 2001, pos: at, source, .. }
-                if *at == pos && *source == expected_source
+            LevelEvent::LevelEvent { id: 2001, pos: at, source, .. }
+                if *at == pos && *source == Some(player)
         )));
-        assert_eq!(
-            w.level
+        assert!(
+            !w.level
                 .events
                 .iter()
                 .any(|e| matches!(e,LevelEvent::LevelEvent {id:1009,pos:p,..} if *p==pos)),
-            is_fire,
-            "extinguish for {name}"
-        );
-        assert_eq!(
-            w.level
-                .events
-                .iter()
-                .any(|e| matches!(e,LevelEvent::LevelEvent {id:2001,pos:p,..} if *p==pos)),
-            !is_fire,
-            "generic break for {name}"
+            "no extinguish for {name}"
         );
         assert_eq!(w.get(pos), w.b().air());
     }

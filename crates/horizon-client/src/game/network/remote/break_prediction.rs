@@ -28,12 +28,10 @@ impl Game<'_> {
                 });
         }
         // Block.playerWillDestroy's destroy event (particles and the break
-        // sound), which BaseFireBlock skips: the server's extinguish sound
-        // is all a player hears.
-        if !self.res.facts().get(state).has_class("BaseFireBlock") {
-            self.play_break_sound(pos, state);
-            self.destroy_particles(pos, state);
-        }
+        // sound). 26.4 dropped BaseFireBlock's override, so fire predicts
+        // them too.
+        self.play_break_sound(pos, state);
+        self.destroy_particles(pos, state);
         // `level.setBlock(pos, fluidState.createLegacyBlock(), 11)`: a waterlogged block,
         // kelp or seagrass leaves its water, the state the server's update will carry.
         let behaviours = self.res.behaviours();
