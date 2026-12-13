@@ -1719,7 +1719,13 @@ impl Game<'_> {
                     && m.alive()
                     && !sulfur_cube::primed(m))
                 .then_some(i)
-                .and_then(|i| sulfur_cube::adopted_explosion(m).map(|e| (i, e.0)))
+                .and_then(|i| {
+                    // The cached `explosionData` when equipment changes were
+                    // collected; a body not yet collected has the live one's.
+                    sulfur_cube::adopted_explosion(m)
+                        .or_else(|| sulfur_cube::archetype(m).and_then(|a| a.explosion))
+                        .map(|e| (i, e.0))
+                })
             }
             _ => None,
         });
