@@ -97,6 +97,10 @@ public final class VanillaGameLoopOracle {
 
         @Override public PlayerList getPlayerList() { return stubPlayers; }
         @Override public CommandSourceStack createCommandSourceStack() { return stubStack; }
+        @Override public void sendSystemMessage(Component component) {
+            var contents = (TranslatableContents) component.getContents();
+            reports.add(contents.getArgs()[0] + " " + contents.getArgs()[1]);
+        }
         @Override public void onTickRateChanged() { }
         @Override protected boolean initServer() { return false; }
         @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
@@ -220,7 +224,7 @@ public final class VanillaGameLoopOracle {
                     m.endTickWork();
                     spend.setLong(m, before + (op.get(1).getAsLong() - startTime.getLong(m)));
                 }
-                case "stopsprint" -> result = " " + m.stopSprinting();
+                case "stopsprint" -> result = " " + m.stopSprinting(stubStack);
                 case "tick" -> m.tick();
                 default -> throw new IllegalArgumentException(name);
             }

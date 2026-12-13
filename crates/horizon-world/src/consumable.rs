@@ -62,15 +62,6 @@ impl<S: Clone, E> Consumable<S, E> {
         stack: W::Stack,
         count: i32,
     ) -> Result<(), W::Error> {
-        let source = world.random_source(random);
-        let eat_volume = if source.next_boolean() { 0.5 } else { 1.0 };
-        let eat_pitch = source.triangle_float(1.0, 0.2);
-        let drink_pitch = 0.9f32 + source.next_float() * (1.0f32 - 0.9f32);
-        let (volume, pitch) = if self.animation == UseAnimation::Drink {
-            (0.5, drink_pitch)
-        } else {
-            (eat_volume, eat_pitch)
-        };
         if self.particles {
             world.spawn_item_particles(stack.clone(), count)?;
         }
@@ -78,6 +69,15 @@ impl<S: Clone, E> Consumable<S, E> {
             world.consume_sound(stack)?
         } else {
             self.sound.clone()
+        };
+        let source = world.random_source(random);
+        let (volume, pitch) = if self.animation == UseAnimation::Drink {
+            (0.5, 0.9f32 + source.next_float() * (1.0f32 - 0.9f32))
+        } else {
+            (
+                if source.next_boolean() { 0.5 } else { 1.0 },
+                source.triangle_float(1.0, 0.2),
+            )
         };
         world.play_sound(sound, volume, pitch)
     }

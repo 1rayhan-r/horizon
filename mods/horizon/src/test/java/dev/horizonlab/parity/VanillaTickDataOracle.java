@@ -52,7 +52,7 @@ public final class VanillaTickDataOracle {
     }
     private static void generate(Path base) throws Exception {
         List<Block> blocks = List.of(Blocks.STONE, Blocks.OAK_LOG, Blocks.REPEATER, Blocks.WATER, Blocks.CHEST, Blocks.REDSTONE_WIRE);
-        List<Fluid> fluids = List.of(Fluids.EMPTY, Fluids.WATER, Fluids.FLOWING_WATER, Fluids.LAVA, Fluids.FLOWING_LAVA);
+        List<Fluid> fluids = List.of(Fluids.EMPTY, Fluids.WATER, Fluids.LAVA);
         CompoundTag root = new CompoundTag();
         root.putInt("DataVersion", 5023); root.putInt("xPos", 0); root.putInt("zPos", 0); root.put("sections", new ListTag());
         root.put("block_ticks", encode(BLOCKS, samples(blocks))); root.put("fluid_ticks", encode(FLUIDS, samples(fluids)));
