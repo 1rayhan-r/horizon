@@ -511,10 +511,14 @@ public final class VanillaTradingOracle {
                     tag.remove("Xp");
                     tag.remove("LastRestock");
                     v.load(net.minecraft.world.level.storage.TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), tag));
+                    // No Offers key: the reader leaves the field null (offers
+                    // are made lazily by getOffers), which the Rust side
+                    // models as unset with an empty offer list: both count 0.
+                    Object offers = field(AbstractVillager.class, "offers").get(v);
                     out.println(name + " rt " + field(Villager.class, "numberOfRestocksToday").getInt(v)
                         + " xp " + v.getVillagerXp()
                         + " lr " + field(Villager.class, "lastRestockGameTime").getLong(v)
-                        + " offers " + ((MerchantOffers) field(AbstractVillager.class, "offers").get(v)).size());
+                        + " offers " + (offers == null ? 0 : ((MerchantOffers) offers).size()));
                 }
                 case "trade" -> trade(name, kv, level, at);
                 default -> throw new IllegalArgumentException(kind);
