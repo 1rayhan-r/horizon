@@ -53,7 +53,13 @@ fn registry(output: &mut String) -> std::fmt::Result {
             ),
             _ => "-".into(),
         };
-        let default = default.map_or("unported".into(), |v| format(&v));
+        // `Other` kinds have no ported codec, so the oracle prints their
+        // default as `unported` even when Rust knows a serialized name.
+        let default = if a.kind == Kind::Other {
+            "unported".into()
+        } else {
+            default.map_or("unported".into(), |v| format(&v))
+        };
         writeln!(output, "minecraft:{}\t{kind}\t{default}\t{range}", a.id)?;
     }
     Ok(())
