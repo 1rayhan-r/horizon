@@ -285,7 +285,7 @@ pub fn drowned_wants_to_swim(m: &Mob, w: &super::MobWorld) -> bool {
 /// holds `isSwimming`, which clients take from the entity's shared flags.
 pub fn drowned_update_swimming(m: &mut Mob, w: &super::MobWorld) {
     m.extra.flag =
-        !m.no_ai && m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
+        !m.no_ai && m.fluids.eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
@@ -335,8 +335,9 @@ pub fn drowned_travel(
     input: Vec3,
     events: &mut Vec<MobEvent>,
 ) -> bool {
-    // isUnderWater: wasEyeInWater && isInWater.
-    if !(m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w)) {
+    // isUnderWater: the eye is in water (26.4 reads the fluid state this
+    // tick updated, where 26.3 lagged a tick in `wasEyeInWater`).
+    if !(m.fluids.eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w)) {
         return false;
     }
     m.move_relative(0.01, input);
