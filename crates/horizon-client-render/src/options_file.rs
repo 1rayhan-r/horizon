@@ -1,4 +1,4 @@
-//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 26.3:
+//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 26.4:
 //! the processing order, per-option codecs and validation (`OptionInstance`),
 //! plain fields, key mappings, sound volumes and model parts. Typed access for
 //! the game lives in `settings`.
@@ -143,6 +143,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         u("glintSpeed", 0.5),
         u("glintStrength", 0.75),
         n("preferredGraphicsBackend", GRAPHICS_BACKEND, 0),
+        b("preferDXGIPresent", false),
         n("graphicsPreset", GRAPHICS_PRESET, 1),
         id("prioritizeChunkUpdates", 3, 0),
         b("fullscreen", false),
@@ -154,6 +155,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         i("maxAnisotropyBit", 1, 3, 2),
         id("textureFiltering", 3, 0),
         def("maxFps", O(FrameLimit), V::Int(120)),
+        b("improvedFog", true),
         b("improvedTransparency", false),
         n("inactivityFpsLimit", INACTIVITY, 1),
         i("mipmapLevels", 0, 4, 4),
@@ -249,7 +251,6 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         pb("startedCleanly", true),
         n("musicToast", MUSIC_TOAST, 0),
         n("musicFrequency", MUSIC_FREQUENCY, 0),
-        n("horizonBetterGrass", &["auto", "off", "fast", "fancy"], 0),
     ];
     for (name, key, _) in crate::keybinds::MAPPINGS {
         t.push(def(
@@ -492,7 +493,14 @@ pub struct OptionsFile {
     pub fullscreen_resolution: Option<String>,
     /// Startup-only wasm compile setting, preserved verbatim, validated by the mod host.
     pub wasm_compile_timeout_secs: Option<String>,
+    /// Horizon's Better Grass mode (`horizonBetterGrass`), preserved verbatim
+    /// like `wasm_compile_timeout_secs`: vanilla has no such key, so it is
+    /// written only when a file (or `Settings`) carries it, never by default.
+    pub horizon_better_grass: Option<String>,
 }
+
+/// The `horizonBetterGrass` values `Settings` writes.
+pub const BETTER_GRASS_NAMES: [&str; 4] = ["auto", "off", "fast", "fancy"];
 
 impl Default for OptionsFile {
     fn default() -> Self {
@@ -500,6 +508,7 @@ impl Default for OptionsFile {
             values: TABLE.iter().map(|d| d.default.clone()).collect(),
             fullscreen_resolution: None,
             wasm_compile_timeout_secs: None,
+            horizon_better_grass: None,
         }
     }
 }
@@ -540,6 +549,12 @@ impl OptionsFile {
     }
     /// The serialized name of an enum-valued option.
     pub fn name(&self, key: &str) -> String {
+        if key == "horizonBetterGrass" {
+            return self
+                .horizon_better_grass
+                .clone()
+                .unwrap_or_else(|| "auto".to_owned());
+        }
         let Some(i) = Self::index(key) else {
             return String::new();
         };
@@ -567,6 +582,12 @@ impl OptionsFile {
     }
     /// Select an enum option by serialized name.
     pub fn set_name(&mut self, key: &str, name: &str) {
+        if key == "horizonBetterGrass" {
+            if BETTER_GRASS_NAMES.contains(&name) {
+                self.horizon_better_grass = Some(name.to_owned());
+            }
+            return;
+        }
         let Some(i) = Self::index(key) else { return };
         let names: &[&str] = match TABLE[i].kind {
             Kind::Option(Spec::Named(names)) => names,
@@ -601,6 +622,7 @@ impl OptionsFile {
             }
         }
         file.wasm_compile_timeout_secs = raw.get("wasm.compile_timeout_secs").cloned();
+        file.horizon_better_grass = raw.get("horizonBetterGrass").cloned();
         let version = raw
             .get("version")
             .and_then(|v| crate::options_fixes::java_parse_int(v))
@@ -696,6 +718,14 @@ impl OptionsFile {
             out.push(':');
             out.push_str(&rendered);
             out.push('\n');
+            // Horizon's own key sits where the table entry was, after musicFrequency.
+            if d.key == "musicFrequency"
+                && let Some(value) = &self.horizon_better_grass
+            {
+                out.push_str("horizonBetterGrass:");
+                out.push_str(value);
+                out.push('\n');
+            }
         }
         if let Some(r) = &self.fullscreen_resolution {
             out.push_str("fullscreenResolution:");
@@ -788,6 +818,13 @@ impl OptionsFile {
     /// An option for the control socket: `{"value", "type", ...}` with what
     /// it accepts (range, choices); enum values by name. None when unknown.
     pub fn describe(&self, key: &str) -> Option<serde_json::Value> {
+        if key == "horizonBetterGrass" {
+            return Some(serde_json::json!({
+                "type": "enum",
+                "choices": BETTER_GRASS_NAMES,
+                "value": self.name(key),
+            }));
+        }
         let i = Self::index(key)?;
         let kind = TABLE[i].kind;
         let value = match (choices(kind), &self.values[i]) {
@@ -811,6 +848,16 @@ impl OptionsFile {
     /// JSON. Unlike loading `options.txt`, a value the option refuses is an
     /// error naming what it accepts, and the option keeps its value.
     pub fn set_text(&mut self, key: &str, text: &str) -> Result<(), String> {
+        if key == "horizonBetterGrass" {
+            if BETTER_GRASS_NAMES.contains(&text) {
+                self.horizon_better_grass = Some(text.to_owned());
+                return Ok(());
+            }
+            return Err(format!(
+                "{key} refuses {text:?}; it accepts {}",
+                serde_json::json!({ "type": "enum", "choices": BETTER_GRASS_NAMES })
+            ));
+        }
         let i = Self::index(key).ok_or_else(|| format!("unknown option {key}"))?;
         let d = &TABLE[i];
         let refused = || format!("{key} refuses {text:?}; it accepts {}", accepts(d.kind));

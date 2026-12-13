@@ -320,5 +320,14 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
     if version < 4892 {
         raw.insert("preferredGraphicsBackend".into(), "default".into());
     }
+    if version < 5121 {
+        // `OptionsRenameFieldFix`: "Rename socialInteractions setting".
+        rename(
+            raw,
+            "key_key.socialInteractions",
+            "key_key.otherPlayers",
+            |v| v.to_owned(),
+        );
+    }
     Ok(())
 }

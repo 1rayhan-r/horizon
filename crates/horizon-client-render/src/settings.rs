@@ -546,10 +546,10 @@ impl Settings {
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
-            better_grass: match f.name("horizonBetterGrass").as_str() {
-                "off" => BetterGrassMode::Off,
-                "fast" => BetterGrassMode::Fast,
-                "fancy" => BetterGrassMode::Fancy,
+            better_grass: match f.horizon_better_grass.as_deref() {
+                Some("off") => BetterGrassMode::Off,
+                Some("fast") => BetterGrassMode::Fast,
+                Some("fancy") => BetterGrassMode::Fancy,
                 _ => BetterGrassMode::Auto,
             },
             biome_blend: f.int("biomeBlendRadius"),
@@ -668,15 +668,14 @@ impl Settings {
         put_i(&mut f, "particles", i32::from(self.particles));
         put_f(&mut f, "entityDistanceScaling", self.entity_distance);
         put_b(&mut f, "entityShadows", self.entity_shadows);
-        put_name(
-            &mut f,
-            "horizonBetterGrass",
+        f.horizon_better_grass = Some(
             match self.better_grass {
                 BetterGrassMode::Auto => "auto",
                 BetterGrassMode::Off => "off",
                 BetterGrassMode::Fast => "fast",
                 BetterGrassMode::Fancy => "fancy",
-            },
+            }
+            .to_owned(),
         );
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
         put_name(&mut f, "graphicsPreset", &self.graphics_preset);
@@ -1226,7 +1225,7 @@ mod tests {
         let out = Settings::default().serialize();
         assert!(!out.contains("emote"), "{out}");
         assert!(out.contains(
-            "\nkey_key.friends:key.keyboard.o\nkey_key.socialInteractions:key.keyboard.p\n"
+            "\nkey_key.friends:key.keyboard.o\nkey_key.otherPlayers:key.keyboard.p\n"
         ));
         let mut s = Settings::default();
         s.keys.set("key.emote", "key.keyboard.g");

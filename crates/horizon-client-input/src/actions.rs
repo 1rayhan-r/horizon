@@ -49,7 +49,7 @@ actions! {
     PickItem, "key.pickItem", None;
     Command, "key.command", Some(KeyCode::Slash);
     Friends, "key.friends", Some(KeyCode::KeyO);
-    SocialInteractions, "key.socialInteractions", Some(KeyCode::KeyP);
+    SocialInteractions, "key.otherPlayers", Some(KeyCode::KeyP);
     ToggleGui, "key.toggleGui", Some(KeyCode::F1);
     ToggleSpectatorShaderEffects, "key.toggleSpectatorShaderEffects", Some(KeyCode::F4);
     Screenshot, "key.screenshot", Some(KeyCode::F2);
