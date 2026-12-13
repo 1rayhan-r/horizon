@@ -42,6 +42,10 @@ public final class VanillaSheepDyeOracle {
         Subject() { super(null, null); }
         @Override public Level level() { return world; }
         @Override public boolean isAlive() { return alive; }
+        // 26.4 Sheep.mobInteract falls through to AgeableMob.mobInteract, whose
+        // client path calls final isBaby() -> getAge() -> entityData.get(...);
+        // the allocated fixture sheep has no entityData, and it is an adult.
+        @Override public int getAge() { return 0; }
         @Override public boolean isSheared() { return sheared; }
         @Override public DyeColor getColor() { return color; }
         @Override public void setColor(DyeColor color) { this.color = color; }
@@ -55,6 +59,12 @@ public final class VanillaSheepDyeOracle {
         for (int i = 0; i < items.length; i++) {
             items[i].builtInRegistryHolder().bindComponents(DataComponentMap.builder().set(DataComponents.DYE, defaults[i]).build());
         }
+        // 26.4 Sheep.mobInteract gates dyeing on ItemTags.SHEEP_WOOL_DYES, which
+        // bare Bootstrap never binds (datapack tags are not loaded), so bind it
+        // for the fixture dye items the way the Allay oracle binds its tag.
+        var bindTags = net.minecraft.core.Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+        bindTags.setAccessible(true);
+        for (var item : items) bindTags.invoke(item.builtInRegistryHolder(), List.of(net.minecraft.tags.ItemTags.SHEEP_WOOL_DYES));
         world = make(World.class); var actor = make(Actor.class);
         try (var out = new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(java.nio.file.Path.of(args[0])))) {
             for (var initial : new DyeColor[]{DyeColor.WHITE, DyeColor.GRAY, DyeColor.RED, DyeColor.BLACK})
