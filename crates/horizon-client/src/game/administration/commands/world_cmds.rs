@@ -5,7 +5,7 @@ use crate::game::living_attributes::AttributeWrite;
 use crate::game::minecarts::CartHit;
 use crate::game::vehicle_teleport::TeleportMotion;
 use horizon_client::{
-    mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize},
+    mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize, spawn_rules},
     text::{self, Text},
 };
 use horizon_core::nbt::Tag;
@@ -49,6 +49,63 @@ fn name_uuid_from_bytes(bytes: &[u8]) -> u128 {
 /// `ChatFormatting`-free float text as `Component.translatable` prints a `double`.
 fn java_double_text(v: f64) -> Text {
     Text::literal(horizon_core::java_number::double_to_string(v))
+}
+/// `SpawnArmorTrimsCommand.VANILLA_TRIM_PATTERNS`.
+const VANILLA_TRIM_PATTERNS: [&str; 18] = [
+    "minecraft:sentry",
+    "minecraft:dune",
+    "minecraft:coast",
+    "minecraft:wild",
+    "minecraft:ward",
+    "minecraft:eye",
+    "minecraft:vex",
+    "minecraft:tide",
+    "minecraft:snout",
+    "minecraft:rib",
+    "minecraft:spire",
+    "minecraft:wayfinder",
+    "minecraft:shaper",
+    "minecraft:silence",
+    "minecraft:raiser",
+    "minecraft:host",
+    "minecraft:flow",
+    "minecraft:bolt",
+];
+/// `SpawnArmorTrimsCommand.VANILLA_TRIM_MATERIALS`.
+const VANILLA_TRIM_MATERIALS: [&str; 11] = [
+    "minecraft:quartz",
+    "minecraft:iron",
+    "minecraft:netherite",
+    "minecraft:redstone",
+    "minecraft:copper",
+    "minecraft:gold",
+    "minecraft:emerald",
+    "minecraft:diamond",
+    "minecraft:lapis",
+    "minecraft:amethyst",
+    "minecraft:resin",
+];
+/// `Util.createIndexLookup(order)`: a name's place in `order`, -1 outside it.
+fn trim_order(order: &[&str], name: &str) -> i32 {
+    order
+        .iter()
+        .position(|&n| n == name)
+        .map_or(-1, |at| at as i32)
+}
+/// Every `.json` under `dir`, recursively: a trim id may be nested, as in
+/// `example:armor/coast` under `trim_pattern/armor/`.
+fn trim_json_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            trim_json_files(&path, out);
+        } else if path.extension().is_some_and(|x| x == "json") {
+            out.push(path);
+        }
+    }
 }
 
 impl Game<'_> {
@@ -326,6 +383,10 @@ impl Game<'_> {
                     attacker,
                     from,
                     attacker_species,
+                    // The command's cause/by entities are its causing and
+                    // direct entities.
+                    direct: cause.is_some() || by.is_some(),
+                    direct_on_fire: false,
                 };
                 // `Shulker.hurtServer`: damage tagged `is_projectile` whose direct entity is a shulker
                 // bullet is a hit by one, whatever sent it.
@@ -643,6 +704,169 @@ impl Game<'_> {
             }
         }
         Ok(0)
+    }
+
+    // ---- /spawn_armor_trims (development builds) ------------------------------------
+
+    /// The `trim_pattern` or `trim_material` entries under the resources
+    /// root, in namespace and file order: each id with its description.
+    fn trim_registry_entries(&self, dir: &str) -> Vec<(String, Text)> {
+        let mut out = Vec::new();
+        let data = self.options.resources.join("data");
+        let Ok(namespaces) = std::fs::read_dir(&data) else {
+            return out;
+        };
+        let mut namespaces: Vec<_> = namespaces
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .collect();
+        namespaces.sort_by_key(|e| e.file_name());
+        for ns in namespaces {
+            let ns = ns.file_name().to_string_lossy().into_owned();
+            let dir_path = data.join(&ns).join(dir);
+            let mut files = Vec::new();
+            trim_json_files(&dir_path, &mut files);
+            files.sort();
+            for path in files {
+                let Ok(rel) = path.strip_prefix(&dir_path) else {
+                    continue;
+                };
+                let rel_lossy = rel.to_string_lossy();
+                let Some(rel) = rel_lossy.strip_suffix(".json") else {
+                    continue;
+                };
+                let id = format!("{ns}:{}", rel.replace('\\', "/"));
+                let description = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|v| v.get("description").cloned())
+                    .map(|v| horizon_client::scoreboard::comp_text(&v))
+                    .unwrap_or_else(|| Text::literal(id.clone()));
+                out.push((id, description));
+            }
+        }
+        out
+    }
+
+    /// `SpawnArmorTrimsCommand.spawnArmorTrims`: a grid of armor stands
+    /// around the executing player, each wearing one equippable item with
+    /// one trim material and pattern. The stands wearing the first
+    /// equippable item are named for their trim and stay visible; the rest
+    /// are invisible.
+    pub(super) fn cmd_spawn_armor_trims(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        use horizon_items::equipment::{CHEST, FEET, HEAD, LEGS};
+        use horizon_items::item_data::trim::Holder;
+
+        // `getPlayerOrException`, evaluated before the pattern lookup.
+        self.implied(true)?;
+        let mut materials = self.trim_registry_entries("trim_material");
+        materials.sort_by_key(|(name, _)| trim_order(&VANILLA_TRIM_MATERIALS, name));
+        let mut patterns = self.trim_registry_entries("trim_pattern");
+        patterns.sort_by_key(|(name, _)| trim_order(&VANILLA_TRIM_PATTERNS, name));
+        if id == "spawn_armor_trims.pattern" {
+            let wanted = match ctx.get("pattern") {
+                Some(Arg::Resource(name)) => name.clone(),
+                _ => String::new(),
+            };
+            // `ResourceKeyArgument.getRegistryKey`: an unregistered pattern fails.
+            let Some(at) = patterns.iter().position(|(name, _)| name == &wanted) else {
+                return Err(horizon_client::command::CommandError::new(Text::literal(
+                    format!("Invalid pattern {wanted}"),
+                )));
+            };
+            let only = patterns.remove(at);
+            patterns = vec![only];
+        }
+        // `findEquippableItemsWithAssets`: a humanoid-armor slot and an
+        // equipment asset, in the item registry's order.
+        let equippable: Vec<(String, usize)> = {
+            let items = self.items();
+            let mut out = Vec::new();
+            for item in &items.registry_order {
+                let Some(info) = items.get(item) else {
+                    continue;
+                };
+                let Some(slot) = info.equip_slot.as_deref() else {
+                    continue;
+                };
+                if !info
+                    .equip_asset
+                    .as_deref()
+                    .is_some_and(|asset| !asset.is_empty())
+                {
+                    continue;
+                }
+                let slot = match slot {
+                    "head" => HEAD,
+                    "chest" => CHEST,
+                    "legs" => LEGS,
+                    "feet" => FEET,
+                    _ => continue,
+                };
+                out.push((item.to_string(), slot));
+            }
+            out
+        };
+        let pos = self.source_position();
+        let yaw = self.source_rotation()[0];
+        // `Direction.getNearest(yRot)`: BY_2D south, west, north, east.
+        let (dx, dz) = match ((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) {
+            0 => (0, 1),
+            1 => (-1, 0),
+            2 => (0, -1),
+            _ => (1, 0),
+        };
+        let origin = [
+            pos[0].floor() as i32 + dx * 5,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32 + dz * 5,
+        ];
+        for (material_index, (material, material_desc)) in materials.iter().enumerate() {
+            let material_style = material_desc
+                .spans
+                .first()
+                .map(|s| s.style.clone())
+                .unwrap_or_default();
+            for (pattern_index, (pattern, pattern_desc)) in patterns.iter().enumerate() {
+                let trim = (
+                    Holder::Named(material.as_str().into()),
+                    Holder::Named(pattern.as_str().into()),
+                );
+                for (item_index, (item, slot)) in equippable.iter().enumerate() {
+                    let at = horizon_core::geometry::Vec3::new(
+                        f64::from(origin[0]) + 0.5 - item_index as f64 * 3.0,
+                        f64::from(origin[1]) + 0.5 + material_index as f64 * 3.0,
+                        f64::from(origin[2]) + 0.5 + pattern_index as f64 * 10.0,
+                    );
+                    self.next_entity += 1;
+                    let (_, uuid) = horizon_client::mobs::living_random();
+                    self.persist.uuids.insert(self.next_entity, uuid);
+                    let mut stand =
+                        horizon_client::entities::ArmorStand::new(self.next_entity, at, 180.0);
+                    stand.no_gravity = true;
+                    let mut stack = horizon_client::items::ItemStack::new(item, 1);
+                    stack.data_mut().trim = Some(trim.clone());
+                    stand.equipment.set(*slot, Some(stack));
+                    if item_index == 0 {
+                        stand.custom_name = Some(
+                            pattern_desc
+                                .clone()
+                                .with_style(&material_style)
+                                .append(Text::literal(" & "))
+                                .append(material_desc.clone()),
+                        );
+                        stand.name_visible = true;
+                    } else {
+                        stand.invisible = true;
+                    }
+                    self.armor_stands.push(stand);
+                }
+            }
+        }
+        self.feedback(Text::literal(
+            "Armorstands with trimmed armor spawned around you",
+        ));
+        Ok(1)
     }
 
     // ---- sounds -----------------------------------------------------------------------
@@ -1595,7 +1819,12 @@ impl Game<'_> {
                 Target::Mob(rider) => self.dismount_mob(rider),
                 _ => {
                     if let Some(id) = super::super::native_entities::target_id(target) {
+                        let vehicle = super::super::native_entities::target_id(v);
                         self.unlink_passenger(id);
+                        // `HappyGhast.removePassenger` for the rider getting off.
+                        if let Some(vehicle) = vehicle {
+                            self.happy_ghast_passenger_left(vehicle);
+                        }
                     }
                 }
             }
@@ -1716,6 +1945,8 @@ impl Game<'_> {
             if !self.native_mob_may_ride(id, parent, true) {
                 return Err(generic());
             }
+            // `HappyGhast.addPassenger`: goggles down for the first rider.
+            self.happy_ghast_goggles_down(parent);
             self.link_loaded_passenger(id, parent);
             self.note_started_riding(parent);
             return Ok(());
@@ -1815,6 +2046,8 @@ impl Game<'_> {
             mob.extra.mount = None;
         }
         self.unlink_passenger(rider);
+        // `HappyGhast.removePassenger` for a mob rider getting off.
+        self.happy_ghast_passenger_left(v);
         let remaining = self
             .mob_objects()
             .filter(|m| m.extra.mount == Some(v))
@@ -1823,13 +2056,16 @@ impl Game<'_> {
         if let Some(vehicle) = self.mob_object_mut(v) {
             vehicle.extra.rider = remaining;
         }
-        let at = if let Some(y) = removed_y {
+        let setdown = if let Some(y) = removed_y {
             self.mob_object(rider).map(|mob| {
-                self.removed_vehicle_dismount_point(
-                    mob.position,
-                    f64::from(mob.width()),
-                    f64::from(mob.height()),
-                    y,
+                (
+                    self.removed_vehicle_dismount_point(
+                        mob.position,
+                        f64::from(mob.width()),
+                        f64::from(mob.height()),
+                        y,
+                    ),
+                    None,
                 )
             })
         } else {
@@ -1837,8 +2073,12 @@ impl Game<'_> {
                 Some(cart) => self
                     .mob_object(rider)
                     .and_then(|rider| self.cart_dismount_point_from(cart, rider)),
-                None => self.mob_dismount_point(v, rider),
+                None => self.mob_dismount_setdown(v, rider),
             }
+        };
+        let (at, pose) = match setdown {
+            Some((at, pose)) => (Some(at), pose),
+            None => (None, None),
         };
         let Some(m) = self.mob_object_mut(rider) else {
             return;
@@ -1846,8 +2086,14 @@ impl Game<'_> {
         let at = at.unwrap_or(m.position);
         m.extra.passenger = false;
         m.extra.boarding_cooldown = super::super::boat_passengers::BOARDING_COOLDOWN;
+        // `setPos` after `removePassenger`: a shulker lands centred on its block.
+        let at = horizon_client::mobs::shulker::server_dismount_pos(m, at);
         m.position = at;
         m.previous = at;
+        // `setPose`: the dismount pose the vehicle's search fit.
+        if let Some(pose) = pose {
+            horizon_client::mobs::riders::apply_dismount_pose(m, pose.into());
+        }
         self.snap_mob_passengers(rider);
         self.release_removed_vehicle(v);
     }
@@ -1858,13 +2104,28 @@ impl Game<'_> {
         v: u32,
         rider: u32,
     ) -> Option<horizon_core::geometry::Vec3> {
+        self.mob_dismount_setdown(v, rider).map(|(at, _)| at)
+    }
+
+    /// The same setdown with the pose the rider takes there (`setPose`):
+    /// each vehicle's own search — a boat's, a cart's, a mob vehicle's
+    /// (a strider's lava-avoiding search, a horse's sides, an animal's
+    /// blocks, else on top) — standing only for a mob.
+    pub(in crate::game) fn mob_dismount_setdown(
+        &self,
+        v: u32,
+        rider: u32,
+    ) -> Option<(horizon_core::geometry::Vec3, Option<crate::pose::Pose>)> {
         let mob = self.mob_object(rider)?;
         if let Some(vehicle) = self.mob_object(v).filter(|vehicle| vehicle.removed) {
-            return Some(self.removed_vehicle_dismount_point(
-                mob.position,
-                f64::from(mob.width()),
-                f64::from(mob.height()),
-                vehicle.position.y,
+            return Some((
+                self.removed_vehicle_dismount_point(
+                    mob.position,
+                    f64::from(mob.width()),
+                    f64::from(mob.height()),
+                    vehicle.position.y,
+                ),
+                None,
             ));
         }
         let removed_y = self
@@ -1888,23 +2149,24 @@ impl Game<'_> {
                     })
             });
         if let Some(y) = removed_y {
-            return Some(self.removed_vehicle_dismount_point(
-                mob.position,
-                f64::from(mob.width()),
-                f64::from(mob.height()),
-                y,
+            return Some((
+                self.removed_vehicle_dismount_point(
+                    mob.position,
+                    f64::from(mob.width()),
+                    f64::from(mob.height()),
+                    y,
+                ),
+                None,
             ));
         }
         if let Some(b) = self.boat_object(v) {
-            return Some(self.boat_mob_dismount(b, mob));
+            return Some(self.boat_mob_dismount_full(b, mob));
         }
-        self.horse_dismount_point(v, rider)
-            .or_else(|| self.cart_dismount_point(v, rider))
-            .or_else(|| {
-                // Entity.getDismountLocationForPassenger: on top of the vehicle.
-                let vehicle = self.mob_object(v)?;
-                Some(super::super::mounts::on_top(vehicle))
-            })
+        if let Some(cart) = self.cart_object(v) {
+            return self.cart_dismount_point_from(cart, mob);
+        }
+        let vehicle = self.mob_object(v)?;
+        Some(self.mount_mob_dismount(vehicle, mob))
     }
 
     // ---- /spreadplayers -----------------------------------------------------------------------
@@ -2196,7 +2458,6 @@ impl Game<'_> {
         let y = spawn_y - 1;
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
         let name = self.res.facts().get(self.world.block(x, y, z)).name.clone();
-        let liquid = matches!(&*name, "minecraft:water" | "minecraft:lava");
         let teleportable = self
             .res
             .items()
@@ -2211,8 +2472,16 @@ impl Game<'_> {
             .is_some_and(|set| {
                 set.contains(&*name) || set.contains(name.trim_start_matches("minecraft:"))
             });
-        y < max_y && !liquid && teleportable
+        spread_position_safe(&name, y, max_y, teleportable)
     }
+}
+
+/// `SpreadPlayersCommand.Position.isSafe`'s ground test: the spawn is below
+/// `max_y`, the ground is not `liquid()` (water, lava and the bubble column,
+/// `spawn_rules::liquid_block`), and it is in `entities_can_teleport_to`.
+/// A data pack may add a liquid to that tag; vanilla still rejects it.
+fn spread_position_safe(ground: &str, y: i32, max_y: i32, teleportable: bool) -> bool {
+    y < max_y && !spawn_rules::liquid_block(ground) && teleportable
 }
 
 /// A `CommandError` whose message is a translation with component arguments.
@@ -2261,6 +2530,10 @@ mod swing_command_tests;
 #[cfg(test)]
 #[path = "serverpack_command_tests.rs"]
 mod serverpack_command_tests;
+
+#[cfg(test)]
+#[path = "spawn_armor_trims_command_tests.rs"]
+mod spawn_armor_trims_command_tests;
 
 #[cfg(test)]
 mod allay_owner_damage_tests {
@@ -2332,7 +2605,7 @@ mod allay_owner_damage_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{look_at, take_new_reinforcements};
+    use super::{look_at, spread_position_safe, take_new_reinforcements};
     use horizon_client::mobs::{MobEvent, Who};
     use horizon_gameplay::commands::sound::playsound_placement;
 
@@ -2374,6 +2647,20 @@ mod tests {
 
     fn assert_angle(got: f32, want: f32) {
         assert!((got - want).abs() < 1.0e-4, "{got} is not {want}");
+    }
+
+    /// `SpreadPlayersCommand.Position.isSafe` is `y < maxHeight && !liquid() &&
+    /// in entities_can_teleport_to`: even with a liquid in that tag (a data pack
+    /// can put one there; the shipped tag holds none of the three), water, lava
+    /// and a bubble column are unsafe ground, and a solid in the tag is safe.
+    #[test]
+    fn a_liquid_ground_is_unsafe_for_spreadplayers_even_in_the_teleport_tag() {
+        assert!(!spread_position_safe("minecraft:water", 63, 64, true));
+        assert!(!spread_position_safe("minecraft:lava", 63, 64, true));
+        assert!(!spread_position_safe("minecraft:bubble_column", 63, 64, true));
+        assert!(spread_position_safe("minecraft:stone", 63, 64, true));
+        assert!(!spread_position_safe("minecraft:stone", 63, 64, false));
+        assert!(!spread_position_safe("minecraft:stone", 64, 64, true));
     }
 
     /// `Entity.lookAt` wraps the yaw with `Mth.wrapDegrees`, so a target to

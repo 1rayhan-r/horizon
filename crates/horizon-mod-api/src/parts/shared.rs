@@ -77,11 +77,13 @@ pub struct PartRegistrar {
     pub(crate) arm_poses: Vec<PoseInfo>,
     pub(crate) structure_types: Vec<StructureTypeInfo>,
     pub(crate) dimensions: Vec<DimensionInfo>,
+    pub(crate) preset_spawn_centers: Vec<(Box<str>, Arc<dyn crate::PresetSpawnCenter>)>,
     pub(crate) dimension_shape: fn(&crate::DimensionSettings) -> bool,
     pub(crate) chunk_generators: Vec<ChunkGeneratorInfo>,
     /// `(level, generator, mod)` of each `replace_level_generator`.
     pub(crate) level_generators: Vec<(Box<str>, Box<str>, &'static str)>,
     pub(crate) biome_sources: Vec<BiomeSourceInfo>,
+    pub(crate) biome_mapper_types: Vec<BiomeMapperTypeInfo>,
     pub(crate) density_function_types: Vec<DensityFunctionTypeInfo>,
     pub(crate) feature_types: Vec<FeatureTypeInfo>,
     pub(crate) refused: Vec<String>,
@@ -127,10 +129,12 @@ impl PartRegistrar {
             arm_poses: Vec::new(),
             structure_types: Vec::new(),
             dimensions: Vec::new(),
+            preset_spawn_centers: Vec::new(),
             dimension_shape: |_| false,
             chunk_generators: Vec::new(),
             level_generators: Vec::new(),
             biome_sources: Vec::new(),
+            biome_mapper_types: Vec::new(),
             density_function_types: Vec::new(),
             feature_types: Vec::new(),
             refused: Vec::new(),
@@ -323,6 +327,7 @@ pub(crate) fn install_registrar(
         arm_poses: registrar.arm_poses,
         structure_types: registrar.structure_types,
         dimensions: registrar.dimensions,
+        preset_spawn_centers: registrar.preset_spawn_centers,
         chunk_generators: registrar.chunk_generators,
         level_generators: registrar
             .level_generators
@@ -330,6 +335,7 @@ pub(crate) fn install_registrar(
             .map(|(level, generator, _)| (level, generator))
             .collect(),
         biome_sources: registrar.biome_sources,
+        biome_mapper_types: registrar.biome_mapper_types,
         density_function_types: registrar.density_function_types,
         feature_types: registrar.feature_types,
         warnings: registrar.warnings,

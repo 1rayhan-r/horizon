@@ -1700,7 +1700,7 @@ impl Menu {
     }
 
     fn is_fuel(env: &Env, stack: &ItemStack) -> bool {
-        env.items.get(&stack.item).is_some_and(|i| i.fuel.is_some())
+        crate::providers::cooking_fuel(env.items, stack).is_some()
     }
 
     // ---- Slot ----
@@ -3464,6 +3464,79 @@ pub(crate) mod tests {
         assert!(!menu.may_place(&env, 4, &ordinary));
         menu.set_slot(&env, 5, Some(ordinary));
         assert!(!menu.quick_move_landing(&env, 5).contains(&4));
+    }
+
+    /// `AbstractFurnaceMenu.isFuel` is `stack.has(COOKING_FUEL)`: a patched-in
+    /// component admits a non-fuel item to the fuel slot (and quick-move sends
+    /// it there), a patched-out one refuses a fuel item.
+    #[test]
+    fn furnace_fuel_slot_and_quick_move_use_stack_components() {
+        let root = std::env::temp_dir().join(format!("horizon-menu-fuel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:coal": {"minecraft:cooking_fuel": {"burn_time": 1600, "speed_multiplier": 1.0}}, "minecraft:stone": {}}"#,
+        )
+        .unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let recipes = Recipes::empty();
+        let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
+        let banners = Banners::default();
+        let station_recipes = crate::stations::StationRecipes::default();
+        let enchantments = crate::enchant::Enchantments::default();
+        let names = crate::creative::Names::default();
+        let env = Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: None,
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            can_equip: None,
+            known_recipes: None,
+            slot_rules: None,
+        };
+        let mut menu = Menu::new(Kind::Furnace("smelting"));
+        menu.creative = false;
+        let mut added = ItemStack::new("minecraft:stone", 2);
+        added.data_mut().set_loot_component(
+            "minecraft:cooking_fuel",
+            &Some(
+                horizon_core::json_nbt::json_to_tag(
+                    &serde_json::json!({"burn_time": 20, "speed_multiplier": 1.0}),
+                )
+                .unwrap(),
+            ),
+        );
+        assert!(menu.may_place(&env, 1, &added));
+        menu.set_slot(&env, 30, Some(added));
+        assert_eq!(menu.quick_move_landing(&env, 30), vec![1]);
+        menu.set_slot(&env, 30, None);
+
+        let mut removed = ItemStack::new("minecraft:coal", 2);
+        removed.data_mut().set_other(
+            "!minecraft:cooking_fuel",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
+        assert!(!menu.may_place(&env, 1, &removed));
+        menu.set_slot(&env, 30, Some(removed));
+        assert!(!menu.quick_move_landing(&env, 30).contains(&1));
+        menu.set_slot(&env, 30, None);
+
+        assert!(menu.may_place(&env, 1, &ItemStack::new("minecraft:coal", 1)));
+        assert!(!menu.may_place(&env, 1, &ItemStack::new("minecraft:stone", 1)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// MerchantResultSlot's removal tally and quick-craft check reset before onTake.
@@ -5551,10 +5624,28 @@ pub(crate) mod tests {
 
     /// `RecipeCraftingHolder.setRecipeUsed`: special recipes bypass the `known_recipes` check
     /// (`recipe.value().isSpecial()`) and craft even when limited crafting is enabled.
+    /// A transmuting recipe is a normal crafting recipe (`TransmuteRecipe`
+    /// extends `NormalCraftingRecipe`, with a book display), so limited
+    /// crafting gates it like any other recipe until it is known.
     #[test]
     fn limited_crafting_enabled_allows_special_recipe() {
         use crate::crafting::{Ingredient, Recipe, Special, Template};
         let mut recipes = Recipes::empty();
+        recipes.crafting.push((
+            "firework_rocket".into(),
+            Recipe::Special(Special::FireworkRocket {
+                shell: Ingredient::of(vec!["minecraft:paper".into()]),
+                fuel: Ingredient::of(vec!["minecraft:gunpowder".into()]),
+                star: Ingredient::of(vec!["minecraft:firework_star".into()]),
+                result: Template {
+                    item: Some("minecraft:firework_rocket".into()),
+                    count: 3,
+                    damage: 0,
+                    extra: None,
+                    components: None,
+                },
+            }),
+        ));
         recipes.crafting.push((
             "dye_shulker_box".into(),
             Recipe::Special(Special::Transmute {
@@ -5602,12 +5693,22 @@ pub(crate) mod tests {
         };
 
         let mut menu = Menu::new(Kind::Inventory);
+        menu.set_slot(&env, 1, stack("paper", 1));
+        menu.set_slot(&env, 2, stack("gunpowder", 1));
+        assert_eq!(
+            menu.slot(0).map(|s| (&*s.item, s.count)),
+            Some(("minecraft:firework_rocket", 3)),
+            "special recipe must craft with limited_crafting: true without being in known_recipes"
+        );
+
+        // The transmuting recipe is not special: unknown, it does not craft.
+        let mut menu = Menu::new(Kind::Inventory);
         menu.set_slot(&env, 1, stack("shulker_box", 1));
         menu.set_slot(&env, 2, stack("red_dye", 1));
         assert_eq!(
             menu.slot(0).map(|s| (&*s.item, s.count)),
-            Some(("minecraft:red_shulker_box", 1)),
-            "special recipe must craft with limited_crafting: true without being in known_recipes"
+            None,
+            "an unknown transmuting recipe must not craft with limited_crafting: true"
         );
     }
 

@@ -1767,7 +1767,7 @@ impl Game<'_> {
     /// The container changed under the book: comparators and saving.
     fn recipe_book_changed(&mut self) {
         if let Some(key) = self.container {
-            self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+            self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
             self.container_changed(key);
         }
     }
@@ -1905,7 +1905,9 @@ impl Game<'_> {
         let book_type = self.active_book()?;
         self.ensure_book();
         if !self.shift_down_or_ctrl() {
-            self.recipe_ui.time += self.frame_ticks;
+            // `RecipeBookComponent.time += a`, `a` the screen's
+            // `getGameTimeDeltaTicks` from `Gui.extractRenderState`.
+            self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
         let (ox, _) = self.inventory_origin(batch);
         let cursor = self.cursor;
@@ -2179,8 +2181,9 @@ impl Game<'_> {
             [panel_x as f32, panel_y as f32, WIDTH, HEIGHT],
             covers_menu,
         );
-        // The squeeze animations run down with the frames.
-        let frame = self.frame_ticks;
+        // The squeeze animations run down by the screen's delta ticks
+        // (`RecipeButton.animationTime -= a`).
+        let frame = self.clock.game_time_delta_ticks();
         for e in &mut self.recipe_ui.tab_anim {
             e.1 -= frame;
         }

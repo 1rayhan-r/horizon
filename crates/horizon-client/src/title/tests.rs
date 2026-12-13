@@ -31,6 +31,7 @@ impl Fixture {
                     "Data",
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
+                        ("version", Tag::Int(19133)),
                         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
@@ -260,6 +261,7 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
             address: "localhost:25569".into(),
             lan: false,
             realm: false,
+            server_name: None,
         }
     );
     assert_eq!(f.title.last_server, "localhost:25569");
@@ -1867,6 +1869,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 "Data",
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
+                    ("version", Tag::Int(19133)),
                     ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
@@ -1915,6 +1918,7 @@ fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
             "Data",
             Tag::compound([
                 ("LevelName", Tag::String("Legacy".into())),
+                ("version", Tag::Int(19133)),
                 ("DataVersion", Tag::Int(3955)),
                 ("GameType", Tag::Int(0)),
                 ("Difficulty", Tag::Byte(3)),
@@ -3241,4 +3245,28 @@ fn create_world_reads_the_seed_as_java_does() {
         };
         assert_eq!(seed, Some(expected), "{typed:?}");
     }
+}
+
+/// A world opened by its path (a dedicated server's `level-name`, a world named on the command
+/// line) is refused when it holds a link, as one opened from the list is; as vanilla's
+/// `validateDirectory(levelPath, true)`, the world folder itself may be a link to a clean folder,
+/// and a world not made yet passes.
+#[cfg(unix)]
+#[test]
+fn a_world_opened_by_path_holding_a_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world");
+    fs::create_dir_all(world.join("region")).unwrap();
+    fs::write(dir.path().join("outside"), b"keep").unwrap();
+    assert!(world_management::validate_world_folder(&world).is_ok());
+    assert!(world_management::validate_world_folder(&dir.path().join("new")).is_ok());
+    std::os::unix::fs::symlink(&world, dir.path().join("linked")).unwrap();
+    assert!(world_management::validate_world_folder(&dir.path().join("linked")).is_ok());
+
+    std::os::unix::fs::symlink(dir.path().join("outside"), world.join("region/r.0.0.mca")).unwrap();
+    let why = world_management::validate_world_folder(&world)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("Found forbidden symlinks"), "{why}");
+    assert!(world_management::validate_world_folder(&dir.path().join("linked")).is_err());
 }

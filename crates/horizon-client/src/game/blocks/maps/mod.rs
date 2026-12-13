@@ -925,7 +925,7 @@ impl Game<'_> {
                 if self.maps.missing.contains(&id) {
                     return None;
                 }
-                horizon_client::save::read_dat(&self.map_path(&format!("{id}.dat")))
+                horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
                     .and_then(|saved| MapData::from_nbt(&saved))
             },
             f,
@@ -934,7 +934,7 @@ impl Game<'_> {
     /// The map's data, loaded from `data/minecraft/maps/<id>.dat` on first use.
     pub(super) fn map(&mut self, id: i32) -> Option<&mut MapData> {
         if !self.maps.data.contains_key(&id) && !self.maps.missing.contains(&id) {
-            let loaded = horizon_client::save::read_dat(&self.map_path(&format!("{id}.dat")))
+            let loaded = horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
                 .and_then(|t| MapData::from_nbt(&t));
             match loaded {
                 Some(m) => {
@@ -1001,7 +1001,7 @@ impl Game<'_> {
     }
     fn next_map_id(&mut self) -> i32 {
         let last = *self.maps.last_id.get_or_insert_with(|| {
-            horizon_client::save::read_dat(&self.world_root.join("data/minecraft/maps/last_id.dat"))
+            horizon_client::save::read_saved_dat(&self.world_root.join("data/minecraft/maps/last_id.dat"))
                 .and_then(|t| match t.get("data")?.get("map")? {
                     Tag::Int(v) => Some(*v),
                     _ => None,
@@ -1378,8 +1378,12 @@ impl Game<'_> {
                 .is_some_and(horizon_client::structure_blocks::has_pending_map)
                 && let Some(mut item) = self.inventory[i].take()
             {
-                let keep = self.resolve_pending_map(&mut item, [p.x, p.y, p.z]);
-                self.inventory[i] = keep.then_some(item);
+                // `ExplorationMapFunction.run`: no structure found returns
+                // the stack unchanged, so a failed search keeps the map
+                // (its pending marker is spent either way, and it will not
+                // be searched again from here).
+                let _ = self.resolve_pending_map(&mut item, [p.x, p.y, p.z]);
+                self.inventory[i] = Some(item);
             }
         }
         let held: Vec<i32> = [Some(self.selected), Some(super::shield::OFFHAND_SLOT)]

@@ -1030,6 +1030,9 @@ impl Game<'_> {
         // The mods' server configs, read before the server starts.
         if let Ok(dir) = std::env::current_dir() {
             self.native_configs_server_start(&dir.join("saves").join(&launch.folder), false);
+            // Services.create(gameDirectory): the integrated server's and
+            // its LAN guests' nameToIdCache, which their joins fill.
+            super::dedicated::load_integrated_user_cache(&dir);
         }
         let prepared = self.prepare_early_game_rules(opening.world?)?;
         self.native_server_about_to_start(false);
@@ -1170,30 +1173,20 @@ impl Game<'_> {
     /// `MinecraftServer.stopServer`: the players are saved and sent away,
     /// then the world is saved.
     pub(super) fn stop_integrated(&mut self, crashed: bool) -> Result<()> {
+        // The integrated server's nameToIdCache goes with the server.
+        super::dedicated::clear_user_cache();
         // Abort background terrain generation/decoration on shutdown, matching vanilla behavior.
         self.streaming.abort_generation();
         // The close request: lifecycle observation stops.
         self.native_lifecycle.begin_close();
         self.native_configs_server_stop();
         self.native_players_leaving();
-        // IntegratedServer.stopServer: teardownPublishedState.
-        self.stop_serving();
-        // PlayerList.removeAll: the owner and every guest leave the game, after a crash too,
-        // before the world's save (see `stop_dedicated`).
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        if let Some(host) = self.lan.as_mut() {
-            let conns: Vec<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
-            for conn in conns {
-                host.hub.kick(
-                    conn,
-                    translatable("multiplayer.disconnect.server_shutdown", &[]),
-                );
-            }
-            let has_remote_guests = host.hub.guests.iter().any(|g| g.conn != 0);
-            if has_remote_guests {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        // teardownPublishedState, PlayerList.removeAll (owner and guests, after a crash
+        // too) and the shutdown kick, shared with the dedicated stop; the players are
+        // saved before the world, and no player's file after it.
+        let has_remote_guests = self.remove_all_players(true);
+        if has_remote_guests {
+            std::thread::sleep(Duration::from_millis(50));
         }
         self.finish_server_save(crashed)
     }

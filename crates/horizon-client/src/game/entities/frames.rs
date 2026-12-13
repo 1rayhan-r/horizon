@@ -396,7 +396,7 @@ impl Game<'_> {
         // added; ItemStack.useOn then counts the use.
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", center(&frame), ctx);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         // The unmodelled rest of the loaded data (`data`, `Tags`...) stays with the frame.
         let mut raw = configured;
         if let horizon_core::nbt::Tag::Compound(map) = &mut raw {
@@ -512,7 +512,7 @@ impl Game<'_> {
             action = "rotate";
         }
         let p = self.item_frames[i].pos;
-        self.world.modified.insert((p[0] >> 4, p[2] >> 4));
+        self.world.mark_dirty((p[0] >> 4, p[2] >> 4));
         self.frame_output_changed(p);
         // ItemFrame.interact: BLOCK_CHANGE by the player after setItem or
         // setRotation, then the held item is consumed.
@@ -657,7 +657,7 @@ impl Game<'_> {
             self.audio
                 .play(&sound(&f, "remove_item"), Some(at), 1.0, 1.0);
         }
-        self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+        self.world.mark_dirty((f.pos[0] >> 4, f.pos[2] >> 4));
         if by_player
             && let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone())
         {
@@ -686,6 +686,17 @@ impl Game<'_> {
             self.audio.play(&name, Some(at), 1.0, 1.0);
         }
         self.frame_output_changed(pos);
+    }
+    /// `ItemFrame.readAdditionalSaveData`: `setItem(stack, false)` on a fresh
+    /// load. The caller already clamped the stack to one with
+    /// `ItemFrame::set_item`, the old stack is empty so `removeFramedMap`
+    /// does nothing, and `false` skips the neighbour update — only the add
+    /// sound for a held item remains, after the clamp.
+    pub(in crate::game) fn play_loaded_frame_add_item(&mut self, f: &ItemFrame) {
+        if f.item.is_some() {
+            self.audio
+                .play(&sound(f, "add_item"), Some(center(f)), 1.0, 1.0);
+        }
     }
     /// `ItemFrame.setItem` / `setRotation`: `updateNeighbourForOutputSignal`, so
     /// the comparators reading the frame take its new signal.
@@ -823,7 +834,7 @@ impl Game<'_> {
         // ItemFrame.dropItem(level, causedBy): BLOCK_CHANGE after the drops.
         let ctx = self.who_context(None, None);
         self.post_game_event("minecraft:block_change", center(&f), ctx);
-        self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+        self.world.mark_dirty((f.pos[0] >> 4, f.pos[2] >> 4));
         if f.item.is_some() {
             self.frame_output_changed(f.pos);
         }

@@ -558,6 +558,177 @@ fn player_attachments_survive_playerdata_and_respawn() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An owner autosave enqueued with the owner's live attachments writes them to
+/// the owner's file even though the guest record's stored map is stale and
+/// the saved extra compound has no attachments key yet (a first run), and it
+/// leaves the guest record and every other player's stored map untouched.
+#[test]
+fn an_owner_autosave_writes_live_attachments_without_touching_other_players() {
+    use horizon_mod_runtime::attachments::{
+        AttachmentCodec, AttachmentError, AttachmentType, Holder, ResidentAttachments,
+    };
+    let keep = AttachmentType {
+        namespace: "test",
+        name: "owner_live",
+        default: || 0,
+        codec: Some(AttachmentCodec {
+            encode: |n: &i32| Ok([("count".into(), Tag::Int(*n))].into()),
+            decode: |c| match c.get(&"count".into()) {
+                Some(Tag::Int(n)) => Ok(*n),
+                _ => Err(AttachmentError::Decode),
+            },
+        }),
+        copy_on_death: false,
+        sync: false,
+    };
+    let dir = world("owner-autosave-live");
+    let (owner_uuid, other_uuid) = (7001u128, 7002u128);
+    let mut owner = guest();
+    owner.uuid = owner_uuid;
+    // First run: the saved extra compound carries no attachments key yet.
+    owner.saved = Some(Tag::compound(vec![("unrelated_key", Tag::Int(9))]));
+    keep.set(&mut owner.attachments, Holder::Level, 31).unwrap();
+    let mut live = ResidentAttachments::default();
+    keep.set(&mut live, Holder::Level, 42).unwrap();
+    let mut other = guest();
+    other.uuid = other_uuid;
+    other.saved = Some(Tag::compound(vec![("unrelated_key", Tag::Int(3))]));
+    keep.set(&mut other.attachments, Holder::Level, 99).unwrap();
+
+    let mut saves = Autosaves::default();
+    saves.enqueue_live(&owner, &dir, Some((owner_uuid, &live)));
+    // The live map passed for anyone else is not theirs to write.
+    saves.enqueue_live(&other, &dir, Some((owner_uuid, &live)));
+    assert_eq!(saves.completed(true).len(), 2);
+    assert!(saves.writes_finished().unwrap());
+    // Encoding left both guest records' stored maps as they were.
+    assert_eq!(keep.get(&mut owner.attachments, Holder::Level), Ok(31));
+    assert_eq!(keep.get(&mut other.attachments, Holder::Level), Ok(99));
+
+    let saved_count = |uuid: u128| {
+        let tag = read_dat(&path(&dir, uuid)).unwrap();
+        let attachments = attachment_compound(tag.get(ATTACHMENTS_KEY))
+            .unwrap()
+            .unwrap();
+        attachments
+            .get(&"test".into())
+            .and_then(|ns| ns.get("owner_live"))
+            .and_then(|value| value.get("value"))
+            .and_then(|value| value.get("count"))
+            .cloned()
+    };
+    assert_eq!(saved_count(owner_uuid), Some(Tag::Int(42)));
+    assert_eq!(saved_count(other_uuid), Some(Tag::Int(99)));
+    let mut loaded = guest();
+    loaded.uuid = owner_uuid;
+    assert!(load(&mut loaded, &dir, &Default::default()));
+    assert_eq!(keep.get(&mut loaded.attachments, Holder::Level), Ok(42));
+    assert_eq!(
+        loaded
+            .saved
+            .as_ref()
+            .and_then(|tag| tag.get("unrelated_key")),
+        Some(&Tag::Int(9))
+    );
+
+    // An empty live map clears the key a previous file carried.
+    owner.saved = read_dat(&path(&dir, owner_uuid));
+    saves.enqueue_live(
+        &owner,
+        &dir,
+        Some((owner_uuid, &ResidentAttachments::default())),
+    );
+    assert_eq!(saves.completed(true).len(), 1);
+    let tag = read_dat(&path(&dir, owner_uuid)).unwrap();
+    assert!(tag.get(ATTACHMENTS_KEY).is_none());
+    assert_eq!(saved_count(other_uuid), Some(Tag::Int(99)));
+    drop(saves);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A leaving owner's clean-quit save writes the live attachments to both the
+/// level's player and the owner's file — the stale map in the guest record
+/// must not be what either carries, since the world save that follows a stop
+/// keeps the player as this save left it — and an empty live map clears a
+/// stale key. The guest record's own map is left untouched throughout.
+#[test]
+fn a_leaving_owner_save_writes_live_attachments_to_level_and_file() {
+    use horizon_mod_runtime::attachments::{
+        AttachmentCodec, AttachmentError, AttachmentType, Holder, ResidentAttachments,
+    };
+    let keep = AttachmentType {
+        namespace: "test",
+        name: "owner_live",
+        default: || 0,
+        codec: Some(AttachmentCodec {
+            encode: |n: &i32| Ok([("count".into(), Tag::Int(*n))].into()),
+            decode: |c| match c.get(&"count".into()) {
+                Some(Tag::Int(n)) => Ok(*n),
+                _ => Err(AttachmentError::Decode),
+            },
+        }),
+        copy_on_death: false,
+        sync: false,
+    };
+    let count_in = |tag: &Tag| {
+        attachment_compound(tag.get(ATTACHMENTS_KEY))
+            .ok()
+            .flatten()
+            .and_then(|attachments| attachments.get(&"test".into()))
+            .and_then(|ns| ns.get("owner_live"))
+            .and_then(|value| value.get("value"))
+            .and_then(|value| value.get("count"))
+            .cloned()
+    };
+    let dir = world("owner-leave-live");
+    let mut owner = guest();
+    owner.uuid = 8001;
+    owner.saved = Some(Tag::compound(vec![("unrelated_key", Tag::Int(9))]));
+    keep.set(&mut owner.attachments, Holder::Level, 31).unwrap();
+    let mut live = ResidentAttachments::default();
+    keep.set(&mut live, Holder::Level, 42).unwrap();
+
+    let mut level = Level::default();
+    assert!(save_owner_live(&owner, &mut level, &dir, Some(&live)));
+    assert_eq!(
+        count_in(level.player_extra.as_ref().unwrap()),
+        Some(Tag::Int(42)),
+        "the level's player carries the live value"
+    );
+    assert_eq!(
+        count_in(&read_dat(&path(&dir, owner.uuid)).unwrap()),
+        Some(Tag::Int(42)),
+        "the owner's file carries the live value"
+    );
+    assert_eq!(keep.get(&mut owner.attachments, Holder::Level), Ok(31));
+
+    // An empty live map clears the stale key from both places.
+    owner.saved = read_dat(&path(&dir, owner.uuid));
+    let mut level = Level::default();
+    assert!(save_owner_live(
+        &owner,
+        &mut level,
+        &dir,
+        Some(&ResidentAttachments::default())
+    ));
+    assert!(
+        level
+            .player_extra
+            .as_ref()
+            .unwrap()
+            .get(ATTACHMENTS_KEY)
+            .is_none()
+    );
+    assert!(
+        read_dat(&path(&dir, owner.uuid))
+            .unwrap()
+            .get(ATTACHMENTS_KEY)
+            .is_none()
+    );
+    assert_eq!(keep.get(&mut owner.attachments, Holder::Level), Ok(31));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_save_cut_off_between_its_renames_loads_the_dat_old() {
     // PlayerDataStorage.load: a file `write_dat` moved to `.dat_old` and
@@ -590,6 +761,88 @@ fn a_save_cut_off_between_its_renames_loads_the_dat_old() {
     );
     assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `PlayerDataStorage.load`: a guest file that does not read is copied to
+/// `<uuid>_corrupted_<time>.dat` at load, before the `.dat_old` fallback —
+/// with or without one — so the save that follows cannot bury it.
+#[test]
+fn a_corrupted_guest_file_is_copied_aside_at_load() {
+    let backups = |dir: &Path, uuid: u128| {
+        let stem = format!("{}_corrupted_", uuid_string(uuid));
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
+            .collect();
+        found.sort();
+        found
+    };
+    // With a readable `.dat_old`: the guest loads it, and the broken `.dat`
+    // survives beside it byte for byte.
+    let dir = world("corrupted-guest");
+    save(&holding(41, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 41);
+    std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
+    std::fs::write(&file, b"cut short").unwrap();
+    let mut g = guest();
+    g.uuid = 41;
+    assert!(load(&mut g, &dir, &Default::default()));
+    assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+    let kept = backups(&dir, 41);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), b"cut short");
+    // Saving over the broken file leaves the copy alone.
+    assert!(save(&g, &dir));
+    assert_eq!(backups(&dir, 41).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    // With no `.dat_old`: nobody loads, and the copy is still made.
+    let dir = world("corrupted-guest-only");
+    save(&holding(42, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 42);
+    std::fs::write(&file, b"cut short").unwrap();
+    let mut g = guest();
+    g.uuid = 42;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    assert_eq!(backups(&dir, 42).len(), 1);
+    // A guest with no file at all gets no copy: there is nothing to keep.
+    let mut g = guest();
+    g.uuid = 43;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    assert!(backups(&dir, 43).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `PlayerDataStorage.backup` copies without `REPLACE_EXISTING`: a file
+/// already standing at the `_corrupted_<time>` destination (the stamp has
+/// one-second resolution) is left alone, not truncated by the backup.
+#[test]
+fn a_planted_corrupted_backup_destination_is_not_clobbered() {
+    let dir = world("corrupted-guest-planted");
+    save(&holding(44, "minecraft:diamond", 5), &dir);
+    let file = path(&dir, 44);
+    std::fs::write(&file, b"cut short").unwrap();
+    let players = file.parent().unwrap();
+    let base = chrono::Local::now();
+    let mut planted = Vec::new();
+    for ahead in 0..=5 {
+        let stamp = (base + chrono::Duration::seconds(ahead)).format("%Y-%m-%d_%H-%M-%S");
+        let destination = players.join(format!("{}_corrupted_{stamp}.dat", uuid_string(44)));
+        std::fs::write(&destination, b"planted").unwrap();
+        planted.push(destination);
+    }
+    let mut g = guest();
+    g.uuid = 44;
+    assert!(!load(&mut g, &dir, &Default::default()));
+    for destination in &planted {
+        assert_eq!(
+            std::fs::read(destination).unwrap(),
+            b"planted",
+            "{destination:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The owner's save writes their file once: its `.dat_old` is the file from before the save,
@@ -781,6 +1034,7 @@ fn a_saved_burn_and_fall_come_back() {
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     });
     let mut level = Level::default();
     store(&g, &mut level, None);
@@ -810,6 +1064,7 @@ fn a_saved_flag_and_window_come_back() {
         invulnerable: true,
         invulnerable_time: 41,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     });
     let (tag, back) = round_trip(&g);
     assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(1)));
@@ -822,6 +1077,43 @@ fn a_saved_flag_and_window_come_back() {
     let (tag, back) = round_trip(&g);
     assert_eq!(tag.get("invulnerable_time"), None);
     assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(1)));
+    assert_eq!(back.loaded_body, g.loaded_body);
+}
+
+/// `ServerPlayer`'s `spawn_extra_particles_on_fall` rides the guest's body
+/// as the host's does: saved with it, read back for the next body.
+#[test]
+fn a_saved_fall_particles_flag_comes_back_for_the_next_body() {
+    let mut g = guest();
+    g.loaded_body = Some(SavedBody {
+        fire_ticks: -20,
+        air: 300,
+        fall_distance: 4.0,
+        velocity: [0.0; 3],
+        food_exhaustion: 0.0,
+        food_tick_timer: 0,
+        ticks_frozen: 0,
+        invulnerable: false,
+        invulnerable_time: 0,
+        impulse: Default::default(),
+        spawn_extra_particles_on_fall: true,
+    });
+    let (tag, back) = round_trip(&g);
+    assert_eq!(
+        tag.get("spawn_extra_particles_on_fall"),
+        Some(&Tag::Byte(1))
+    );
+    assert_eq!(back.loaded_body, g.loaded_body);
+    let mut g = back;
+    g.loaded_body
+        .as_mut()
+        .unwrap()
+        .spawn_extra_particles_on_fall = false;
+    let (tag, back) = round_trip(&g);
+    assert_eq!(
+        tag.get("spawn_extra_particles_on_fall"),
+        Some(&Tag::Byte(0))
+    );
     assert_eq!(back.loaded_body, g.loaded_body);
 }
 
@@ -854,6 +1146,50 @@ fn a_saved_glide_comes_back() {
     assert!(!back.fall_flying);
 }
 
+/// `LivingEntity.addAdditionalSaveData` writes `sleeping_pos` while the
+/// player sleeps and `readAdditionalSaveData` puts them back asleep in
+/// the bed: a player saved in bed loads in bed, and an awake player's
+/// save carries no stale bed.
+#[test]
+fn a_saved_sleep_comes_back() {
+    let mut g = guest();
+    g.bed = Some([3, 64, -7]);
+    g.sleeping = true;
+    let (tag, back) = round_trip(&g);
+    assert_eq!(
+        tag.get("sleeping_pos"),
+        Some(&Tag::IntArray(vec![3, 64, -7]))
+    );
+    assert_eq!(back.bed, Some([3, 64, -7]));
+    assert!(back.sleeping);
+    // Awake: no key, however the file being written over held one.
+    let mut awake = guest();
+    awake.saved = Some(Tag::compound([(
+        "sleeping_pos",
+        Tag::IntArray(vec![3, 64, -7]),
+    )]));
+    let (tag, back) = round_trip(&awake);
+    assert_eq!(tag.get("sleeping_pos"), None);
+    assert_eq!(back.bed, None);
+    assert!(!back.sleeping);
+}
+
+/// A `sleeping_pos` that is not a 3-int array leaves the player awake.
+#[test]
+fn a_malformed_sleeping_pos_loads_awake() {
+    let mut level = Level::default();
+    store(&guest(), &mut level, None);
+    let mut tag = level.player_tag();
+    put(&mut tag, "sleeping_pos", Tag::IntArray(vec![3, 64]));
+    let mut read = Level::default();
+    read.read_player(&tag);
+    assert_eq!(read.sleeping_pos, None);
+    let mut back = guest();
+    apply(&mut back, &read, &Default::default());
+    assert_eq!(back.bed, None);
+    assert!(!back.sleeping);
+}
+
 /// `getBooleanOr` takes any numeric tag: an int `FallFlying` from
 /// another writer still starts the glide.
 #[test]
@@ -883,6 +1219,7 @@ fn a_saved_motion_comes_back() {
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     });
     let (tag, back) = round_trip(&g);
     let mut read = Level::default();
@@ -925,6 +1262,7 @@ fn a_saved_exhaustion_and_food_timer_come_back() {
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     });
     let (tag, back) = round_trip(&g);
     assert_eq!(
@@ -972,6 +1310,7 @@ fn a_saved_freeze_comes_back_and_a_thaw_clears_it() {
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
     };
     let mut g = guest();
     g.loaded_body = Some(frozen(120));
@@ -1342,6 +1681,71 @@ fn a_downloaded_realms_world_finds_the_accounts_player_file() {
     assert!(load_owner(&mut g, &dir, Some(&read), &Default::default()));
     assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #20903 `PlayerDataStorage.load`: a guest's file saved by 1.20.2, in a world whose level.dat is
+/// current, is upgraded as it loads: its stacks keep their counts and damage instead of being
+/// read with 26.3's `count` and `components` rules.
+#[test]
+fn an_older_player_file_is_upgraded_as_it_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    // `Count` and `tag.Damage`, the format before item components.
+    let old = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+         {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+         {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}",
+    )
+    .unwrap()
+    .0;
+    write_dat(&path(&dir, 9), old).unwrap();
+    let mut g = guest();
+    g.uuid = 9;
+    assert!(load(&mut g, &dir, &Default::default()));
+    let slot = |i: usize| {
+        let s = g.inventory[i].as_ref().expect("a stack");
+        (s.item.to_string(), s.count, s.damage)
+    };
+    assert_eq!(slot(0), ("minecraft:diamond".to_owned(), 5, 0));
+    assert_eq!(slot(1), ("minecraft:diamond_sword".to_owned(), 1, 5));
+}
+
+/// #20903: migrating an offline owner's older player file upgrades it as it
+/// moves, so the account's file and the loaded player keep their counts and
+/// damage instead of the raw old format being written back.
+#[test]
+fn migrating_an_older_owner_file_upgrades_it_as_it_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let old_uuid = horizon_protocol::crypto::offline_uuid("Player46606");
+    let new_uuid = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
+    // `Count` and `tag.Damage`, the format before item components.
+    let old_file = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+         {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+         {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}",
+    )
+    .unwrap()
+    .0;
+    write_dat(&path(&dir, old_uuid), old_file).unwrap();
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(old_uuid)),
+        ..Level::default()
+    };
+    assert!(migrate_owner(&dir, &mut level, old_uuid, new_uuid));
+    assert_eq!(
+        level.inventory,
+        vec![
+            (0, "minecraft:diamond".to_owned(), 5, 0),
+            (1, "minecraft:diamond_sword".to_owned(), 1, 5),
+        ]
+    );
+    let moved = read_dat(&path(&dir, new_uuid)).expect("the account's player file");
+    assert_eq!(
+        moved.get("DataVersion"),
+        Some(&Tag::Int(horizon_world::DATA_VERSION))
+    );
+    assert_eq!(uuid_from_tag(moved.get("UUID")), Some(uuid_ints(new_uuid)));
 }
 
 /// #20845: LivingEntity's impulse context rides the player's file. A wind-charge

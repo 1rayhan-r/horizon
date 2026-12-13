@@ -88,18 +88,24 @@ fn pet_team<'a>(board: &'a Scoreboard, own: &str, owner: Option<&str>) -> Option
 fn tame_owner(m: &horizon_client::mobs::Mob) -> Option<[i32; 4]> {
     m.extra.tame.then_some(m.extra.owner).flatten()
 }
-/// `TamableAnimal.getRootOwner`: the owner, or that owner's own root owner
-/// while it is a tamed pet itself. `pet_owner` is the owner of the tamed pet
-/// with a UUID, if it has one.
-fn root_owner(mut owner: [i32; 4], pet_owner: impl Fn([i32; 4]) -> Option<[i32; 4]>) -> [i32; 4] {
-    // shortcut: vanilla has no cycle check, this bound stops a hand-made loop.
-    for _ in 0..64 {
+/// `OwnableEntity.getRootOwner`: the owner, or that owner's own root owner
+/// while it is a tamed pet itself, following owners until one is no tamed
+/// pet. `pet_owner` is the owner of the tamed pet with a UUID, if it has
+/// one. Vanilla walks with a seen-set of UUIDs and answers no owner when the
+/// walk revisits one (only `/data` can make such a loop).
+fn root_owner(
+    owner: [i32; 4],
+    pet_owner: impl Fn([i32; 4]) -> Option<[i32; 4]>,
+) -> Option<[i32; 4]> {
+    let mut seen = HashSet::from([owner]);
+    let mut owner = owner;
+    loop {
         match pet_owner(owner) {
-            Some(next) => owner = next,
-            None => break,
+            Some(next) if seen.insert(next) => owner = next,
+            Some(_) => return None,
+            None => return Some(owner),
         }
     }
-    owner
 }
 
 impl Game<'_> {
@@ -114,9 +120,9 @@ impl Game<'_> {
     /// The border `dim`'s level saved. The Overworld also reads the root file older Horizon
     /// builds wrote for their one shared border; the other levels start from the default.
     pub(super) fn load_border(&self, dim: super::Dim) -> horizon_client::worldborder::WorldBorder {
-        let mut root = save::read_dat(&self.border_path(dim));
+        let mut root = save::read_saved_dat(&self.border_path(dim));
         if root.is_none() && dim == super::Dim::Overworld {
-            root = save::read_dat(&self.world_root.join("data/minecraft/world_border.dat"));
+            root = save::read_saved_dat(&self.world_root.join("data/minecraft/world_border.dat"));
         }
         let border = root
             .as_ref()
@@ -160,7 +166,7 @@ impl Game<'_> {
             return;
         }
         self.score.loaded = true;
-        if let Some(root) = save::read_dat(&self.scoreboard_path())
+        if let Some(root) = save::read_saved_dat(&self.scoreboard_path())
             && let Some(data) = root.get("data")
         {
             self.score.board = Scoreboard::unpack(data);
@@ -695,7 +701,7 @@ impl Game<'_> {
                 .iter()
                 .find(|mob| mob.id == id)
                 .and_then(tame_owner)
-        });
+        })?;
         let owner_name = if let Some(mob) = loaned(root) {
             self.scoreboard_name(mob.id, root)
         } else {
@@ -735,7 +741,7 @@ impl Game<'_> {
                 .extra
                 .owner
         };
-        let root = root_owner(owner, pet_owner);
+        let root = root_owner(owner, pet_owner)?;
         Some(match self.target_by_uuid(ints_uuid(root))? {
             Target::Player => self.acting_player_name().to_owned(),
             Target::Guest(conn) => self.command_guest(conn)?.name.clone(),
@@ -911,6 +917,17 @@ impl Game<'_> {
                             .map(|c| self.resolve_component(c))
                             .collect();
                         o.insert(key.into(), Comp::Array(list));
+                    }
+                }
+                // `ComponentUtils.resolveStyle`: a `show_text` hover's
+                // contents resolve with the component's own context.
+                if let Some(Comp::Object(hover)) = o.get_mut("hover_event")
+                    && hover.get("action").and_then(Comp::as_str) == Some("show_text")
+                {
+                    for key in ["value", "contents"] {
+                        if let Some(value) = hover.remove(key) {
+                            hover.insert(key.to_owned(), self.resolve_component(value));
+                        }
                     }
                 }
                 Comp::Object(o)
@@ -1434,16 +1451,22 @@ mod team_tests {
         // wolf answers the player's team, not the cat's.
         let pet_owner = |pet: [i32; 4]| (pet == CAT).then_some(STEVE);
         let root = root_owner(CAT, pet_owner);
-        assert_eq!(root, STEVE);
-        let root_name = if root == STEVE { "Steve" } else { "nobody" };
+        assert_eq!(root, Some(STEVE));
+        let root_name = if root == Some(STEVE) {
+            "Steve"
+        } else {
+            "nobody"
+        };
         assert_eq!(
             team_name(pet_team(&board, &uuid_text(WOLF), Some(root_name))),
             Some("red")
         );
-        // An owner loop (only `/data` can make one) stops instead of hanging.
+        // An owner loop (only `/data` can make one) revisits a UUID in the
+        // seen-set: no root owner, as vanilla answers.
         let looped = |uuid: [i32; 4]| Some(if uuid == WOLF { CAT } else { WOLF });
-        let root = root_owner(WOLF, looped);
-        assert!(root == WOLF || root == CAT);
+        assert_eq!(root_owner(WOLF, looped), None);
+        // So does a pet that owns itself.
+        assert_eq!(root_owner(WOLF, Some), None);
     }
 
     #[test]

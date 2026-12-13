@@ -37,6 +37,7 @@ mod collide;
 mod explosions;
 pub use explosions::ExplosionParticle;
 mod groups;
+pub mod hooks;
 mod mod_behaviour;
 mod native;
 mod spawn;
@@ -1188,6 +1189,9 @@ pub struct ParticleEngine {
     /// The item particles' sprites (`BreakingItemParticle`'s slime ball, snowball
     /// and cobweb models, resolved for the ground), one per model layer.
     pub item_sprites: HashMap<ParticleType, Vec<String>>,
+    /// The client's loop context, for `client_particle_added`; None on a
+    /// server and in a screen scene, where the hook is never asked.
+    loop_context: Option<horizon_world::native_load_context::LoopContext>,
 }
 /// `ElderGuardianParticle.lifetime`.
 pub const ELDER_GUARDIAN_LIFETIME: i32 = 30;
@@ -1396,6 +1400,7 @@ impl ParticleEngine {
             sounds: Vec::new(),
             made: Default::default(),
             item_sprites: HashMap::new(),
+            loop_context: None,
         };
         engine.reload(root, atlas, translucent);
         engine
@@ -3316,6 +3321,15 @@ impl ParticleEngine {
                 let uo = r.next_float() * 3.0;
                 let vo = r.next_float() * 3.0;
                 q.uv = [(uo + 1.0) / 4.0, vo / 4.0, uo / 4.0, (vo + 1.0) / 4.0];
+                // A supplied RGB tint multiplies the crumb's colour, like the
+                // coloured providers' `o.color`; the default white leaves
+                // ordinary crumbs unchanged, and a colour outside `0.0..=1.0`
+                // (NaN included) is not applied at all.
+                if o.color[..3].iter().all(|c| (0.0..=1.0).contains(c)) {
+                    for i in 0..3 {
+                        q.rgba[i] *= o.color[i];
+                    }
+                }
                 if ty == T::Item {
                     for i in 0..3 {
                         q.velocity[i] = q.velocity[i] * f64::from(0.1f32) + v[i];

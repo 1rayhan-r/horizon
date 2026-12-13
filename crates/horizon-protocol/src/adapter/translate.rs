@@ -389,7 +389,8 @@ pub fn clientbound(
             | cb::SOUND_ENTITY
             | cb::RECIPE_BOOK_ADD
             | cb::PLACE_GHOST_RECIPE
-            | cb::COMMANDS,
+            | cb::COMMANDS
+            | cb::AWARD_STATS,
         ) => redecode(ids, id, payload)?,
         _ => return Ok(Some((id, before.or(normalized_text)))),
     };
@@ -2013,10 +2014,13 @@ pub(crate) mod client_layout_v1_21_4 {
     pub(crate) fn chunks_biomes_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
-        w.i32(r.i32()?);
-        w.i32(r.i32()?);
-        let data = r.byte_array(r.remaining())?;
-        w.byte_array(&sections_up(&data, true)?);
+        let n = r.count(r.remaining())?;
+        w.varint(n as i32);
+        for _ in 0..n {
+            w.i64(r.i64()?);
+            let data = r.byte_array(2_097_152)?;
+            w.byte_array(&sections_up(&data, true)?);
+        }
         w.bytes(r.rest());
         Ok(w.data)
     }
@@ -2168,10 +2172,12 @@ pub(crate) mod client_layout_v1_21_8 {
 ///
 /// Not translated: the entity data serializers (the list of 1.20.6 and 1.21 is not in the wiki pages we have).
 pub(crate) mod client_layout_v1_20_6 {
+    #[cfg(test)]
     use super::*;
 
     /// The bytes of 1.20.6's stack (a Slot, its components read under 1.20.6's ids) at `r`, which moves past them.
     /// A stack with no components is measured alone; the stack codec only reads the ones that have some.
+    #[cfg(test)]
     pub(crate) fn slot<'a>(
         payload: &'a [u8],
         r: &mut Reader<'a>,
@@ -2652,6 +2658,30 @@ pub(crate) mod client_layout_v1_21_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn award_stats_take_the_pinned_ids_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // 1.21.11 numbers: crafted emerald 899 (1013 pinned), custom bell_ring 70 (71).
+        let mut w = Writer::new();
+        w.varint(2);
+        for (kind, value, count) in [(1, 899, 3), (8, 70, 5)] {
+            w.varint(kind);
+            w.varint(value);
+            w.varint(count);
+        }
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::AWARD_STATS,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, packet_ids::play::clientbound::AWARD_STATS);
+        let stats = play::StatList::read(&mut Reader::new(&body.unwrap())).unwrap();
+        assert_eq!(stats, vec![(1, 1013, 3), (8, 71, 5)]);
+    }
 
     #[test]
     fn a_1_21_11_unknown_entity_is_dropped_and_vanilla_entities_are_remapped() {

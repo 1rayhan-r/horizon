@@ -948,6 +948,99 @@ fn hub_with_sync(sync: SyncData) -> (Hub, std::sync::mpsc::Receiver<crate::lan::
     (hub, rx)
 }
 
+/// #20418/#19251: a login whose profile already has a participating guest
+/// (the old connection's Left was lost, so neither its kick nor its leave
+/// ever landed) replaces that guest instead of leaving two rows loading
+/// and saving the same player.
+#[test]
+fn a_second_join_with_the_same_profile_replaces_the_participating_ghost() {
+    let (mut hub, rx) = hub_with_a_guest();
+    let (tx, _rx2) = std::sync::mpsc::channel();
+    hub.lan
+        .shared
+        .events
+        .send_over_budget(crate::lan::NetEvent::Joined(Box::new(Joined {
+            conn: 2,
+            uuid: 1,
+            name: "Bob".into(),
+            properties: Vec::new(),
+            info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+            brand: "vanilla".into(),
+            sender: PlayerSender::new(tx, Arc::default()),
+            latency: Arc::default(),
+            address: "127.0.0.1:25565".parse().unwrap(),
+            expected: false,
+        })))
+        .expect("the join fits the ingress budget");
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut next_entity = 2;
+    let border = crate::worldborder::WorldBorder::default();
+    let mut ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+    let events = hub.poll(&mut ctx);
+    let rows: Vec<u32> = hub
+        .guests
+        .iter()
+        .filter(|g| g.uuid == 1)
+        .map(|g| g.conn)
+        .collect();
+    assert_eq!(rows, [2], "the ghost row was replaced by the new login");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HostEvent::Left(g) if g.conn == 1)),
+        "the replaced guest left"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, HostEvent::Joined(2))),
+        "the new login joined"
+    );
+    // The kick is published before the leave that ends the connection,
+    // and the removed guest carries the duplicate-login reason.
+    let kicked = events
+        .iter()
+        .position(|e| matches!(e, HostEvent::Kicked { conn: 1, .. }));
+    let left = events
+        .iter()
+        .position(|e| matches!(e, HostEvent::Left(g) if g.conn == 1));
+    let joined = events
+        .iter()
+        .position(|e| matches!(e, HostEvent::Joined(2)));
+    assert!(
+        kicked < left && left < joined,
+        "kick before leave before join: {kicked:?} {left:?} {joined:?}"
+    );
+    let gone = events.iter().find_map(|e| match e {
+        HostEvent::Left(g) if g.conn == 1 => Some(g),
+        _ => None,
+    });
+    assert!(
+        gone.is_some_and(|g| !g.left_reason.is_empty()),
+        "the replaced guest kept the disconnect reason"
+    );
+    assert!(
+        rx.try_iter()
+            .any(|out| matches!(out, crate::lan::Out::Disconnect(_))),
+        "the replaced client was told it was disconnected"
+    );
+}
+
 #[test]
 fn an_empty_advancement_tree_still_sends_a_first_reset_after_staging() {
     let (mut hub, rx) = hub_with_a_guest();
@@ -3625,8 +3718,9 @@ fn a_viewer_entity_reaches_that_viewer_only() {
     assert!(!hub.spawn_viewer_entity(2, 9003, "minecraft:no_such_entity", [0.0; 3]));
 }
 
-#[test]
-fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
+/// Two players are on; what the chunk encoder keeps for sending again is the sections and
+/// heightmaps of the batches sent, as (section bytes, heightmap columns).
+fn kept_with_second_player_at(alice_at: [f64; 3]) -> (usize, usize) {
     let (mut hub, _rx1) = hub_with_a_guest();
     let (tx2, _rx2) = std::sync::mpsc::channel();
     let mut alice = Guest::new(
@@ -3643,7 +3737,7 @@ fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
             expected: false,
         },
         2,
-        [0.5, 64.0, 0.5],
+        alice_at,
         8,
     );
     alice.placed = true;
@@ -3689,16 +3783,22 @@ fn departing_guest_releases_multiplayer_wire_cache_when_batches_are_empty() {
         }
         hub.update_chunks(&ctx);
     }
-    let [(_, sections_multiplayer), (heights_multiplayer, _)] = hub.encoder.cache_census();
-    assert!(heights_multiplayer > 0);
-    // The second guest leaves while the remaining player has no pending batches.
-    let _ = hub.remove_guest(1, "bye");
-    hub.ticks += 10;
-    hub.guests.update(0, |g| g.unacknowledged = 0);
-    hub.update_chunks(&ctx);
-    let [(_, sections_solo), (heights_solo, _)] = hub.encoder.cache_census();
-    assert_eq!(heights_solo, 0);
-    assert!(sections_solo < sections_multiplayer);
+    let [(_, sections), (heights, _)] = hub.encoder.cache_census();
+    (sections, heights)
+}
+
+/// Retention is for players who are sent the same chunks (the original rule kept it for any two
+/// players): two standing together keep what they are sent, two a world apart keep nothing.
+#[test]
+fn only_players_with_overlapping_views_keep_chunks_for_sending_again() {
+    use crate::lan::chunk_cache::{Gate, Policy};
+    if Policy::get().legacy || Policy::get().gate != Gate::Overlap {
+        return;
+    }
+    let (_, together) = kept_with_second_player_at([0.5, 64.0, 0.5]);
+    assert!(together > 0);
+    let (_, apart) = kept_with_second_player_at([800_000.5, 64.0, 0.5]);
+    assert_eq!(apart, 0);
 }
 /// A mod's view centre (horizon-rust/horizon#19219): the chunk tracking moves there, the client
 /// is told the new cache centre, the chunks around it load as the player's own do, and the
