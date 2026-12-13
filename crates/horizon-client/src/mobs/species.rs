@@ -1559,6 +1559,7 @@ impl Def {
             lava_walker: s == S::Strider,
             powder_snow_walkable: false,
             no_anger_from_wind_charge: false,
+            cannot_be_dismounted_by_item_usage: false,
             omnidirectional: matches!(s, S::Bee | S::Parrot),
             fire_immune: fire_immune
                 || matches!(
