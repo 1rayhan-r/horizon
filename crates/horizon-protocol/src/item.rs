@@ -893,7 +893,7 @@ fn read_removed(r: &mut Reader, negative: usize) -> Result<Vec<i32>> {
 /// An added component `raw` (the sender's id) and its value from `r`: its pinned id, the value, and the
 /// value's bytes in the pinned layout. An older server's component the pinned version lacks is read past
 /// (`None`), and one whose layout changed since that server's version is read in its layout.
-fn read_added<'a>(
+pub(crate) fn read_added<'a>(
     raw: i32,
     r: &mut Reader<'a>,
 ) -> Result<Option<(i32, Component, std::borrow::Cow<'a, [u8]>)>> {
@@ -1785,6 +1785,25 @@ mod tests {
         }
         let _up = ids::renumbering(old, Way::Up);
         assert_eq!(HashedSlot::read(&mut Reader::new(&w.data)).unwrap(), hashed);
+    }
+
+    #[test]
+    fn an_older_servers_exact_matchers_read_with_pinned_kinds() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        // Exact list: 1.21.11's dyed_color (42 there, 47 pinned) with its i32
+        // colour, then custom_data (0 in both) with an empty NBT; the partial
+        // list is empty. Read as pinned kinds, 42 would be the varint-shaped
+        // additional_trade_cost and the list would desync.
+        let mut bytes = vec![2, 42];
+        bytes.extend_from_slice(&0x1122_3344i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]);
+        let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&bytes);
+        skip::component_matchers(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
     }
 
     #[test]

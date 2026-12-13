@@ -547,6 +547,7 @@ fn update_attributes_answers_the_local_players_living_reads() {
             60,
             super::Tracked {
                 kind: "minecraft:zombie".into(),
+                uuid: 0,
                 position: [0.0; 3],
                 codec_base: [0.0; 3],
                 silent: false,
@@ -1057,46 +1058,200 @@ fn a_demo_server_opens_the_intro_and_adds_its_help_lines() {
     });
 }
 
+/// An unsupported `OpenScreen` retires the previous client menu (the server
+/// is told its window closed), but an unsupported mount packet does not:
+/// vanilla `handleMountScreenOpen` sets no screen and no menu for an entity
+/// that is no horse or nautilus, so the open menu, its carried stack and its
+/// screen all stay, and only the packet's own container is closed.
 #[test]
 #[ignore = "daily"]
-fn rejected_menu_packets_retire_the_previous_client_menu() {
-    use super::super::{
-        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
+fn a_rejected_open_screen_retires_the_previous_menu_but_a_rejected_mount_does_not() {
+    use super::super::{Screen, native_entity_refs::tests::with_game};
+    use horizon_client::{
+        items::ItemStack,
+        mobs::Mob,
     };
-    use horizon_client::items::ItemStack;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{Clientbound as C, MountScreenOpen, OpenScreen},
-    };
+    use horizon_core::{geometry::Vec3, nbt::Tag};
+    use horizon_protocol::packets::play::{self, Clientbound as C, MountScreenOpen, OpenScreen};
 
     with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "MenuTest").unwrap();
-        for packet in [
-            C::OpenScreen(OpenScreen {
-                container: 7,
-                menu: -1,
-                title: Tag::String("unsupported".into()),
-            }),
-            C::MountScreenOpen(MountScreenOpen {
-                container: 7,
-                columns: 0,
-                entity: i32::MAX,
-            }),
-        ] {
+        let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        let zombie = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(41, zombie, Vec3::new(0.5, 64.0, 0.5), 0.0));
+        // Clear anything connecting and spawning queued, so the closes
+        // collected below are only the ones these packets answer with.
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        while reader.recv().is_ok() {}
+        let open_previous = |game: &mut super::Game<'_>| {
             let remote = game.remote.as_mut().unwrap();
             remote.menu.set(Some((7, "minecraft:generic_9x3".into())));
             let generation = remote.menu.generation;
             game.set_screen(Screen::Inventory);
             game.carried = Some(ItemStack::new("minecraft:stone", 1));
-            game.handle_packet(packet).unwrap();
+            generation
+        };
+        let generation = open_previous(game);
+        game.handle_packet(C::OpenScreen(OpenScreen {
+            container: 7,
+            menu: -1,
+            title: Tag::String("unsupported".into()),
+        }))
+        .unwrap();
+        let remote = game.remote.as_ref().unwrap();
+        assert!(remote.menu.as_ref().is_none());
+        assert_ne!(remote.menu.generation, generation);
+        assert!(game.carried.is_none());
+        assert!(game.screen == Screen::Playing);
+
+        let generation = open_previous(game);
+        for entity in [4242, 41] {
+            game.handle_packet(C::MountScreenOpen(MountScreenOpen {
+                container: 9,
+                columns: 3,
+                entity,
+            }))
+            .unwrap();
             let remote = game.remote.as_ref().unwrap();
-            assert!(remote.menu.as_ref().is_none());
-            assert_ne!(remote.menu.generation, generation);
-            assert!(game.carried.is_none());
-            assert!(game.screen == Screen::Playing);
+            assert_eq!(
+                remote.menu.as_ref().map(|(id, name)| (*id, name.as_str())),
+                Some((7, "minecraft:generic_9x3")),
+                "entity {entity}: the open menu was replaced"
+            );
+            assert_eq!(remote.menu.generation, generation);
+            assert_eq!(game.mount_menu_columns(), None);
+            assert_eq!(game.carried, Some(ItemStack::new("minecraft:stone", 1)));
+            assert!(game.screen == Screen::Inventory);
+        }
+        // The server is told only about the rejected windows: the open
+        // screen's close, then one close per rejected mount packet (9).
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut closes = Vec::new();
+        while let Ok((id, body)) = reader.recv() {
+            if let play::Serverbound::ContainerClose(close) =
+                play::Serverbound::decode(id, &body).unwrap()
+            {
+                closes.push(close.container);
+            }
+        }
+        assert_eq!(closes, [7, 9, 9]);
+    });
+}
+
+/// `ClientPacketListener.handleMountScreenOpen` with nine columns: the
+/// packet's count is kept whole (vanilla sizes the mount container as
+/// `columns * 3`), so every chest slot past the fifth column is present,
+/// positioned and reachable over the wire.
+#[test]
+#[ignore = "daily"]
+fn a_remote_mount_screen_with_nine_columns_keeps_every_chest_slot() {
+    use super::super::{mount_menu::CHEST, native_entity_refs::tests::with_game};
+    use horizon_client::{items::ItemStack, mobs::Mob};
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::play::{Clientbound as C, MountScreenOpen};
+
+    with_game(|game| {
+        let (_reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:donkey")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(40, kind, Vec3::new(0.5, 64.0, 0.5), 0.0));
+        game.handle_packet(C::MountScreenOpen(MountScreenOpen {
+            container: 9,
+            columns: 9,
+            entity: 40,
+        }))
+        .unwrap();
+        assert_eq!(game.mount_menu_columns(), Some(9));
+        assert_eq!(game.remote_menu_type(), Some("horizon:mount9"));
+        // A donkey shows its saddle slot and no body slot: 36 player slots,
+        // the saddle, and 9 columns by 3 rows of chest.
+        assert_eq!(game.mount_slot_count(), Some(36 + 1 + 27));
+        let slots = game.mount_slots().unwrap();
+        for i in 0..27 {
+            assert!(slots.contains(&(CHEST + i)), "chest slot {i} not present");
+        }
+        assert_eq!(game.mount_slot_position(CHEST + 26), Some((224.0, 54.0)));
+        assert_eq!(game.mount_slot_position(CHEST + 8), Some((224.0, 18.0)));
+        assert_eq!(game.mount_slot_position(CHEST + 27), None);
+        // The last chest slot stores and reads back, locally and over the
+        // wire (menu slot 2 + 26); past the chest is the scratch slot.
+        *game.mount_slot_mut(CHEST + 26) = Some(ItemStack::new("minecraft:diamond", 3));
+        assert_eq!(
+            game.mount_slot(CHEST + 26),
+            &Some(ItemStack::new("minecraft:diamond", 3))
+        );
+        game.set_menu_slot(9, 28, Some(ItemStack::new("minecraft:emerald", 1)));
+        assert_eq!(
+            game.mount_slot(CHEST + 26),
+            &Some(ItemStack::new("minecraft:emerald", 1))
+        );
+        assert!(game.mount_slot(CHEST + 27).is_none());
+    });
+}
+
+/// A remote mount packet with zero or negative columns opens a mount menu
+/// with no chest (vanilla adds chest slots only for a positive count), and
+/// an absurd count is held in bounds: none of them divides by zero, indexes
+/// past the chest storage, or panics in layout.
+#[test]
+#[ignore = "daily"]
+fn a_remote_mount_screen_with_zero_negative_or_absurd_columns_opens_safely() {
+    use super::super::{mount_menu::CHEST, native_entity_refs::tests::with_game};
+    use horizon_client::mobs::Mob;
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::play::{Clientbound as C, MountScreenOpen};
+
+    with_game(|game| {
+        let (_reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:donkey")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(40, kind, Vec3::new(0.5, 64.0, 0.5), 0.0));
+        for (columns, expected) in [(0, 0usize), (-3, 0), (i32::MAX, 85)] {
+            game.handle_packet(C::MountScreenOpen(MountScreenOpen {
+                container: 9,
+                columns,
+                entity: 40,
+            }))
+            .unwrap();
+            assert_eq!(game.mount_menu_columns(), Some(expected), "columns {columns}");
+            // A donkey's saddle is the one extra slot past the player's 36.
+            assert_eq!(game.mount_slot_count(), Some(37 + expected * 3));
+            if expected == 0 {
+                assert_eq!(game.mount_slot_position(CHEST), None);
+                assert!(!game.mount_slots().unwrap().contains(&CHEST));
+            } else {
+                assert_eq!(game.mount_slot_position(CHEST), Some((80.0, 18.0)));
+                assert!(game
+                    .mount_slot_position(CHEST + expected * 3 - 1)
+                    .is_some());
+                assert_eq!(game.mount_slot_position(CHEST + expected * 3), None);
+            }
+            // Reads and writes past the chest storage fall to the scratch
+            // slot instead of panicking.
+            assert!(game.mount_slot(CHEST + expected * 3).is_none());
+            let _ = game.mount_slot_mut(CHEST + expected * 3 + 1000);
         }
     });
 }
@@ -1183,6 +1338,24 @@ fn client_menu_slot_mapping_covers_inventory_and_containers() {
     assert_eq!(
         super::Game::inventory_screen_slot("minecraft:unknown", 0),
         None
+    );
+    // A remote mount menu: the saddle and body slots, then the packet's
+    // columns by three rows of chest, then the inventory and the hotbar.
+    // Nine columns run past the five a vanilla mount carries.
+    let mount9 = "horizon:mount9";
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 0), Some(700));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 1), Some(701));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 2), Some(710));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 28), Some(736));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 29), Some(9));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 55), Some(35));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 56), Some(0));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 64), Some(8));
+    assert_eq!(super::Game::inventory_screen_slot(mount9, 65), None);
+    // No columns: the inventory follows the two equip slots directly.
+    assert_eq!(
+        super::Game::inventory_screen_slot("horizon:mount0", 2),
+        Some(9)
     );
 }
 
@@ -3778,7 +3951,7 @@ fn tracking_emitters_follow_the_packet_target() {
     ];
     let target = 40;
     let start = [5.0, 64.0, 7.0];
-    game.spawn_entity(target, "minecraft:player", start, [0.0; 3]);
+    game.spawn_entity(target, u128::from(target as u32), "minecraft:player", start, [0.0; 3]);
     game.particles.requested = Some(Vec::new());
     for action in [1, 2] {
         game.handle_packet(C::Animate(play::Animate { id: target, action }))
@@ -3828,7 +4001,7 @@ fn tracking_emitters_follow_the_packet_target() {
         ids: vec![target],
     }))
     .unwrap();
-    game.spawn_entity(target, "minecraft:player", [28.0, 67.0, 1.0], [0.0; 3]);
+    game.spawn_entity(target, u128::from(target as u32), "minecraft:player", [28.0, 67.0, 1.0], [0.0; 3]);
     game.tick_particles();
     for ty in types {
         check(&game, ty, last, 1.5);
@@ -4280,9 +4453,9 @@ fn plugin_player_stack_follows_network_moves_and_local_carriers() {
     game.connect_local(client, "SeatTest").unwrap();
     game.remote.as_mut().unwrap().entity_id = 7;
     game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-    game.spawn_entity(40, "minecraft:player", [2.0, 64.0, 3.0], [0.0; 3]);
-    game.spawn_entity(41, "minecraft:player", [0.0, 64.0, 0.0], [0.0; 3]);
-    game.spawn_entity(42, "minecraft:area_effect_cloud", [0.0; 3], [0.0; 3]);
+    game.spawn_entity(40, 40, "minecraft:player", [2.0, 64.0, 3.0], [0.0; 3]);
+    game.spawn_entity(41, 41, "minecraft:player", [0.0, 64.0, 0.0], [0.0; 3]);
+    game.spawn_entity(42, 42, "minecraft:area_effect_cloud", [0.0; 3], [0.0; 3]);
     let set = |g: &mut Game<'_>, vehicle, passengers: Vec<i32>| {
         g.handle_packet(C::SetPassengers(play::SetPassengers {
             vehicle,
@@ -5146,6 +5319,7 @@ fn any_tracked_passenger_makes_its_vehicle_a_vehicle() {
     use std::collections::{HashMap, HashSet};
     let tracked = |kind: &str| super::Tracked {
         kind: kind.to_owned(),
+        uuid: 0,
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
         silent: false,
@@ -5191,6 +5365,7 @@ fn a_passenger_set_seats_as_the_list_scan_did() {
     }
     let tracked = |vehicle: Option<u32>| super::Tracked {
         kind: "minecraft:item_display".to_owned(),
+        uuid: 0,
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
         silent: false,
@@ -5245,6 +5420,7 @@ fn a_sound_entity_is_heard_where_its_entity_is() {
         7,
         super::Tracked {
             kind: "minecraft:cow".to_owned(),
+            uuid: 0,
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],
             silent: false,
@@ -5289,6 +5465,7 @@ fn a_sound_entity_retains_silence_for_players_and_non_mob_targets() {
         7,
         super::Tracked {
             kind: "minecraft:arrow".to_owned(),
+            uuid: 0,
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],
             silent: true,
@@ -5882,7 +6059,7 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
         let (client, _server) = horizon_protocol::connection::Pipe::pair();
         game.connect_local(client, "mannequin-client").unwrap();
         game.remote.as_mut().unwrap().entity_id = 42;
-        game.spawn_entity(66, "minecraft:mannequin", [0.5, 64.0, 0.5], [0.0; 3]);
+        game.spawn_entity(66, 66, "minecraft:mannequin", [0.5, 64.0, 0.5], [0.0; 3]);
 
         data(
             game,

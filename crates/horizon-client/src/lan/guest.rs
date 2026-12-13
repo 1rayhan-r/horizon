@@ -78,6 +78,9 @@ pub struct SavedBody {
     /// (LivingEntity): a wind charge's launch goes on measuring its fall from the
     /// impact point after a rejoin.
     pub impulse: horizon_world::living_fall::ImpulseContext,
+    /// `spawn_extra_particles_on_fall` (ServerPlayer): the explosion-impact
+    /// launch still throws its extra particles on the landing after a rejoin.
+    pub spawn_extra_particles_on_fall: bool,
 }
 
 impl SavedBody {
@@ -95,6 +98,7 @@ impl SavedBody {
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
+            spawn_extra_particles_on_fall: motion.spawn_extra_particles_on_fall,
         }
     }
     /// Put it on a new body.
@@ -110,6 +114,7 @@ impl SavedBody {
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
+        motion.spawn_extra_particles_on_fall = self.spawn_extra_particles_on_fall;
     }
 }
 
@@ -2825,10 +2830,15 @@ pub(super) fn network_stack(
     if s.data()
         .is_some_and(|d| d.other("!minecraft:tooltip_style").is_some())
     {
-        stack
+        if !stack
             .removed
-            .push(horizon_protocol::item::component::TOOLTIP_STYLE);
-    } else if let Some(style) = s.tooltip_style() {
+            .contains(&horizon_protocol::item::component::TOOLTIP_STYLE)
+        {
+            stack
+                .removed
+                .push(horizon_protocol::item::component::TOOLTIP_STYLE);
+        }
+    } else if let Some(style) = s.tooltip_style(None) {
         stack.added.push((
             horizon_protocol::item::component::TOOLTIP_STYLE,
             horizon_protocol::item::Component::Ident(style),

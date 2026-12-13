@@ -513,6 +513,9 @@ impl MobTypes {
             flags.no_anger_from_wind_charge = entity_type_tags
                 .get("minecraft:no_anger_from_wind_charge")
                 .is_some_and(|members| members.contains(&id));
+            flags.cannot_be_dismounted_by_item_usage = entity_type_tags
+                .get("minecraft:cannot_be_dismounted_by_item_usage")
+                .is_some_and(|members| members.contains(&id));
             let passenger_attachments =
                 riders::parse_passenger_attachments(&t["passenger_attachments"]);
             out.insert(
@@ -1744,6 +1747,11 @@ pub struct Mob {
     /// being dealt (`Projectile.calculateHorizontalHurtKnockbackDirection`): the knock goes the
     /// way it was travelling. None for any other direct entity.
     pub projectile_motion: Option<[f64; 2]>,
+    /// Whether the projectile dealing the current blow is a large fireball
+    /// (`Ghast.hurtServer` reflects only a direct `LargeFireball` hit, its
+    /// damage kind being `fireball` for small ones too): set by
+    /// [`Mob::damage_projectile`] for the blow and cleared once it is dealt.
+    pub direct_large_fireball: bool,
     /// `!DamageSource.isDirect()` of the blast being dealt, which its damage kind does not
     /// tell: the entity that exploded (a primed TNT, a fireball, a wither skull, an end
     /// crystal) is not the blast's causing entity, as it is for a creeper's own blast. Set by
@@ -2791,10 +2799,12 @@ pub enum MobEvent {
         pos: [i32; 3],
         block: [i32; 3],
     },
-    /// `Warden.applyDarknessAround`: darkness for survival players nearby.
+    /// `Warden.applyDarknessAround`: darkness for survival players nearby;
+    /// `source` is the warden (null for a shrieker), whose allies are spared.
     Darkness {
         at: [f64; 3],
         radius: f64,
+        source: Option<u32>,
     },
     /// A creaking bound to the heart at `home` was hurt (`creakingHurt` when a player did it).
     CreakingHurt {
@@ -4052,6 +4062,7 @@ impl Mob {
             attacker_aim: None,
             creative_attacker: false,
             projectile_motion: None,
+            direct_large_fireball: false,
             indirect_blast: false,
             climbing: false,
             on_climbable: false,
@@ -6320,9 +6331,37 @@ mod fire_resistance_damage_tests {
             direct: false,
             direct_on_fire: false,
         };
-        assert!(mob.damage(level, 1.0, source));
+        assert!(mob.damage_projectile(level, 1.0, source, None, [0.0, 0.0], true));
         assert_eq!(mob.health, 10.0);
         assert_eq!(mob.invulnerable, 0);
+    }
+
+    /// `Ghast.hurtServer` reflects only a direct `LargeFireball` hit: the
+    /// same `fireball` kind from a small fireball is refused by its fire
+    /// immunity (source kind preserved either way), and the large one's
+    /// reflection deals 1000.
+    #[test]
+    fn a_small_fireball_source_does_not_reflect_off_a_ghast() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let mut mob = pig();
+        let kind = Arc::make_mut(&mut mob.kind);
+        kind.id = "minecraft:ghast".into();
+        kind.species = Species::Ghast;
+        kind.flags.fire_immune = true;
+        let source = Damage {
+            kind: DamageKind::Fireball,
+            attacker: Some(Who::Player),
+            from: None,
+            attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
+        };
+        assert!(!mob.damage_projectile(level, 5.0, source, None, [0.0, 0.0], false));
+        assert!(mob.alive());
+        assert_eq!(mob.health, 10.0);
+        assert!(mob.damage_projectile(level, 5.0, source, None, [0.0, 0.0], true));
+        assert!(!mob.alive(), "the reflected large fireball deals 1000");
     }
 }
 
@@ -6767,7 +6806,7 @@ mod allay_damage_identity_tests {
                 kind: DamageKind::Arrow,
                 ..Damage::player([0.0; 3])
             };
-            assert!(m.damage_projectile(&mut level, 2.0, arrow, None, [1.0, 0.0]));
+            assert!(m.damage_projectile(&mut level, 2.0, arrow, None, [1.0, 0.0], false));
             assert_eq!(m.health, 18.0);
             assert!(m.projectile_motion.is_none());
         }

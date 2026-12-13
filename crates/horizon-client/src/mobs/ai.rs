@@ -1231,6 +1231,11 @@ fn ai_and_finish_tick(
         if horse || camel {
             super::equine::tail_tick(m);
         }
+        // AbstractFish.aiStep flops out-of-water fish and tadpoles before
+        // super.aiStep(), including when NoAI skips serverAiStep and travel.
+        if family(m.species()) == Family::Aquatic {
+            aquatic::pre_ai_step(m, events);
+        }
         // LivingEntity.aiStep: without AI there is no serverAiStep and no
         // travel, but the motion below 0.003 is still dropped, the blocks'
         // effects still apply (a bubble column's lift, kept for the next
@@ -2301,7 +2306,10 @@ fn base_tick(
         if m.kind.flags.fire_immune {
             m.fire_ticks = 0;
         } else {
-            if m.fire_ticks % 20 == 0 && !m.fluids.in_lava {
+            // `Entity.isInLava` is false on the first tick (`!firstTick && ...`),
+            // and `firstTick` clears below, after this check: a mob loaded
+            // burning into lava takes this hit on tick 1 only.
+            if m.fire_ticks % 20 == 0 && (m.first_tick || !m.fluids.in_lava) {
                 m.damage(level, 1.0, Damage::of(DamageKind::OnFire));
                 // Entity.baseTick's hurt teleports before later contact is
                 // checked, so the old spot's fire cannot ignite the landing.
@@ -2530,8 +2538,12 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
         Species::Fox => {
             if super::fox::awake_ambient(m, w) == super::fox::SCREECH {
                 let pitch = m.voice_pitch();
-                let at = [m.position.x, m.position.y, m.position.z];
-                events.push(MobEvent::Sound(super::fox::SCREECH, at, 2.0, pitch));
+                // `Fox.playAmbientSound`: `playSound` at volume 2, drawn pitch
+                // and all, but nothing from a silent fox.
+                if !m.silent {
+                    let at = [m.position.x, m.position.y, m.position.z];
+                    events.push(MobEvent::Sound(super::fox::SCREECH, at, 2.0, pitch));
+                }
                 return;
             }
             super::fox::awake_ambient(m, w)
@@ -2747,6 +2759,11 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     // Blaze.aiStep slows the fall before super.aiStep(), so before travel.
     if m.species() == Species::Blaze {
         super::nether::blaze_ai_step(m);
+    }
+    // AbstractFish.aiStep flops out-of-water fish and tadpoles before
+    // super.aiStep(), so before travel.
+    if family(m.species()) == Family::Aquatic {
+        aquatic::pre_ai_step(m, events);
     }
     // AbstractHorse.aiStep: the tail swishes now and then (moveTail).
     if super::equine::is_equine(m.species()) {
@@ -3750,8 +3767,13 @@ pub fn feed_animal_with_love_decision(
     Some(sound)
 }
 /// `AgeableMob.canAgeUp`: a baby that no age lock holds back.
+/// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false` outright,
+/// so a baby undead horse never ticks or feeds its way to adulthood (it can
+/// still be a baby: neither overrides `canBeABaby`).
 pub fn can_age_up(m: &Mob) -> bool {
-    m.is_baby() && !m.extra.age_locked
+    m.is_baby()
+        && !m.extra.age_locked
+        && !matches!(m.species(), Species::SkeletonHorse | Species::ZombieHorse)
 }
 /// `AgeableMob.canUseGoldenDandelion`: a golden dandelion in hand, a baby
 /// whose particle timer has run out, and a type outside
@@ -6189,6 +6211,49 @@ mod feed_tests {
         assert_eq!(cow.extra.age, -24_000 + 120 * 20, "it grows a tenth");
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`:
+    /// `Animal.mobInteract`'s growing branch never takes a baby undead
+    /// horse's food, however negative its `Age` (it is still a baby, so the
+    /// age saves). A baby horse at the same age takes the food and grows a
+    /// tenth.
+    #[test]
+    fn feeding_a_baby_undead_horse_never_ages_it_up() {
+        let mob = |id: &str, species: Species, age: i32| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let k = Arc::make_mut(&mut kind);
+            k.id = id.into();
+            k.species = species;
+            let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+            m.extra.age = age;
+            m
+        };
+        let mut level = crate::health::TestLevel::new(0);
+        for (id, species) in [
+            ("minecraft:skeleton_horse", Species::SkeletonHorse),
+            ("minecraft:zombie_horse", Species::ZombieHorse),
+        ] {
+            let mut m = mob(id, species, -24_000);
+            assert!(m.is_baby(), "{id}: a baby undead horse is a baby");
+            assert!(!can_age_up(&m), "{id}: canAgeUp is false");
+            assert!(!takes_food(&m), "{id}: the growing branch refuses its food");
+            assert!(feed_animal(&mut m, level.random(), None).is_none(), "{id}");
+            assert_eq!(m.extra.age, -24_000, "{id}: feeding does not age it");
+            assert_eq!(m.extra.forced_age, 0, "{id}: no forced age accrues");
+        }
+
+        let mut horse = mob("minecraft:horse", Species::Horse, -24_000);
+        assert!(horse.is_baby());
+        assert!(can_age_up(&horse), "a baby horse can age up");
+        assert!(takes_food(&horse));
+        assert!(feed_animal(&mut horse, level.random(), None).is_some());
+        // getSpeedUpSecondsWhenFeeding(24000): a tenth of 1200 seconds.
+        assert_eq!(
+            horse.extra.age,
+            -24_000 + 120 * 20,
+            "a baby horse grows a tenth"
+        );
+    }
+
     /// `Turtle.canFallInLove` (#8612): a turtle that already carries an egg
     /// cannot fall in love, so `Animal.mobInteract` refuses its food — it is
     /// neither eaten nor turned into love mode.
@@ -6663,6 +6728,38 @@ mod age_up_tests {
         }
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`, so
+    /// `AgeableMob.aiStep` never ticks a baby undead horse older: it stays a
+    /// baby however long it ticks. A baby horse on its last ticks grows up.
+    #[test]
+    #[ignore = "daily"]
+    fn baby_undead_horses_never_grow_up_on_their_ticks() {
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            for (species, expected) in [
+                ("skeleton_horse", [-2, -2, -2, -2]),
+                ("zombie_horse", [-2, -2, -2, -2]),
+                ("horse", [-1, 0, 0, 0]),
+            ] {
+                let kind = Arc::new(types.types[&format!("minecraft:{species}")].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(4.0, 220.0, 4.0), 0.0);
+                m.no_gravity = true;
+                m.persistent = true;
+                super::super::finalize::set_age(&mut m, -2, None);
+                assert!(m.is_baby(), "{species}: starts a baby");
+                let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                let level = &mut test_level.level();
+                for expected_age in expected {
+                    tick(&mut m, w, level, &mut events);
+                    assert_eq!(m.extra.age, expected_age, "{species}");
+                }
+                assert_eq!(m.is_baby(), expected[3] < 0, "{species}");
+            }
+        });
+        if !ran {
+            eprintln!("undead horse aging regression needs prepared vanilla resources");
+        }
+    }
+
     /// A baby goat `age` ticks from adulthood, from no vanilla data.
     fn baby_goat(age: i32) -> Mob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
@@ -6970,6 +7067,57 @@ mod burn_and_rose_tests {
                 }
                 assert_eq!(m.health, start - 8.0, "second hit on tick 11");
                 assert_eq!(m.fire_ticks, 300);
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// `Entity.baseTick`: `isInLava()` is false while `firstTick` holds, so a
+    /// mob loaded burning (Fire a multiple of 20) into lava takes the 1-point
+    /// on-fire hit on its first tick; the lava contact after it then lands
+    /// only the excess over that hit (4 - 1) inside the hurt cooldown. From
+    /// the second tick the periodic hit is suppressed in lava again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_mob_loaded_into_lava_takes_on_fire_damage_on_its_first_tick() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:lava"),
+            |w, types| {
+                let mut m = golem(types);
+                assert!(m.first_tick);
+                m.fire_ticks = 20;
+                let mut events = Vec::new();
+                let start = m.health;
+                base_tick(&mut m, w, level, &mut events);
+                let hits: Vec<(DamageKind, f32)> = m
+                    .combat
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.source.kind, entry.damage))
+                    .collect();
+                assert_eq!(
+                    hits,
+                    [(DamageKind::OnFire, 1.0), (DamageKind::Lava, 3.0)],
+                    "tick 1: on-fire hit, then lava's excess"
+                );
+                assert_eq!(
+                    m.health,
+                    start - 4.0,
+                    "one plus the excess is the lava hit's 4"
+                );
+                assert_eq!(
+                    m.fire_ticks, 300,
+                    "lava contact re-ignites to the full time"
+                );
+                assert!(!m.first_tick);
+                // Second tick: in lava for good now, so no periodic hit, and
+                // the lava hit is refused inside the first tick's cooldown.
+                base_tick(&mut m, w, level, &mut events);
+                assert_eq!(m.combat.entries.len(), 2, "no new hit on tick 2");
+                assert_eq!(m.health, start - 4.0);
             },
         );
         assert!(ran, "the vanilla test resources must be available");

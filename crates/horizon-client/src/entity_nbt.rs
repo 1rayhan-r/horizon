@@ -30,10 +30,7 @@ pub use refs::who_by_uuid;
 
 use {
     horizon_core::nbt::{Compound, Tag},
-    horizon_world::{
-        chunk::BlockState,
-        registry::{BlockRegistry, BlockStateId},
-    },
+    horizon_world::registry::{BlockRegistry, BlockStateId},
 };
 
 /// Saved data carried by `ConversionType.convertCommon` outside the modelled
@@ -656,29 +653,50 @@ pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
         None => string("minecraft:air"),
     }
 }
+/// The string-valued entries of a compound tag field, lossily decoded: a
+/// missing or non-compound field reads as no entries, and a non-string
+/// value is skipped (an invalid value for its property).
+fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
+    match tag.get(key) {
+        Some(Tag::Compound(map)) => map
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+/// A modern saved entry read tolerantly: a bare block name, or
+/// `{id, properties}` with its string-valued properties. `None` when the
+/// entry carries no readable block name.
+fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> {
+    match tag {
+        Tag::String(name) => Some((name.to_string_lossy(), Vec::new())),
+        _ => {
+            let Tag::String(name) = tag.get("id")? else {
+                return None;
+            };
+            Some((name.to_string_lossy(), string_properties(tag, "properties")))
+        }
+    }
+}
 /// `BlockState.CODEC` read back: a block name or `{id, properties}` (or the
-/// legacy `{Name, Properties}`). A name the registry knows only as a block
-/// reads as its default state, and one it does not know at all as `None`.
+/// legacy `{Name, Properties}`), resolved with
+/// [`BlockRegistry::tolerant_state_id`]: missing properties take their
+/// defaults, unknown keys are ignored, and an invalid value keeps only its
+/// own property's default. A name the registry does not know is `None`.
 pub fn state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
-    let state = match tag.get("Name") {
-        Some(Tag::String(name)) => BlockState {
-            name: name.to_string_lossy(),
-            properties: match tag.get("Properties") {
-                Some(Tag::Compound(p)) => p
-                    .iter()
-                    .filter_map(|(k, v)| match v {
-                        Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Default::default(),
-            },
-        },
-        _ => BlockState::from_nbt(tag).ok()?,
+    let (name, properties) = match tag.get("Name") {
+        Some(Tag::String(name)) => (name.to_string_lossy(), string_properties(tag, "Properties")),
+        _ => modern_name_properties(tag)?,
     };
-    registry
-        .id(&state)
-        .or_else(|| registry.default_state(&state.name))
+    let properties: Vec<(&str, &str)> = properties
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    registry.tolerant_state_id(&name, &properties)
 }
 /// `BlockState.isAir`: air, cave air and void air.
 fn is_air(registry: &BlockRegistry, state: BlockStateId) -> bool {
@@ -3727,17 +3745,21 @@ pub fn falling_block_from_nbt(tag: &Tag) -> Option<(Tag, Vec3, Vec3, i32, f64)> 
     ))
 }
 
-/// FallingBlockEntity.readAdditionalSaveData uses the modern state codec.
+/// `FallingBlockEntity.readAdditionalSaveData` uses the modern state codec,
+/// resolved with [`BlockRegistry::tolerant_state_id`] after normalizing the
+/// block name as an identifier. Sand is kept only for a missing or
+/// unparseable state or one naming an unknown block.
 pub fn falling_state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
-    BlockState::from_nbt(tag)
-        .ok()
-        .and_then(|mut state| {
-            state.name = horizon_core::identifier::Identifier::parse(&state.name)
+    modern_name_properties(tag)
+        .and_then(|(name, properties)| {
+            let name = horizon_core::identifier::Identifier::parse(&name)
                 .ok()?
                 .to_string();
-            registry
-                .id(&state)
-                .or_else(|| registry.default_state(&state.name))
+            let properties: Vec<(&str, &str)> = properties
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            registry.tolerant_state_id(&name, &properties)
         })
         .or_else(|| registry.default_state("minecraft:sand"))
 }
@@ -3928,8 +3950,19 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
         );
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
-    // LivingEntity.addAdditionalSaveData: `(short) deathTime`, live.
+    // LivingEntity.addAdditionalSaveData and Entity.saveWithoutId: the live
+    // counters, `(short)` casts, over whatever the loaded compound held.
     put(&mut tag, "DeathTime", Tag::Short(a.death_time as i16));
+    put(&mut tag, "HurtTime", Tag::Short(a.hurt_time as i16));
+    put(
+        &mut tag,
+        "AbsorptionAmount",
+        Tag::Float(a.absorption_amount.to_bits()),
+    );
+    put(&mut tag, "FallFlying", Tag::Byte(i8::from(a.fall_flying)));
+    put(&mut tag, "Air", Tag::Short(a.air_supply as i16));
+    // PortalCooldown is not written here: the game layer's portal state
+    // (`Game::portals`) owns it and overwrites it at save (`save_portal_cooldown`).
     put(&mut tag, "Fire", Tag::Short(a.fire_ticks as i16));
     // ArmorStand.addAdditionalSaveData: the `Pose` parts that are not default.
     let pose: Vec<(&str, Tag)> = ArmorStand::POSE_KEYS
@@ -3943,9 +3976,6 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     // LivingEntity.addAdditionalSaveData and ArmorStand's own fields.
     if let Tag::Compound(map) = &mut tag {
         for (key, value) in [
-            ("HurtTime", Tag::Short(0)),
-            ("AbsorptionAmount", Tag::Float(0)),
-            ("FallFlying", Tag::Byte(0)),
             ("current_impulse_context_reset_grace_time", Tag::Int(0)),
             ("attributes", Tag::List(Vec::new())),
             (
@@ -3997,8 +4027,15 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     // LivingEntity.setHealth clamps at 0: a negative saved health loads as 0.
     let health = float(tag.get("Health")).unwrap_or(20.0) as f32;
     a.health = if health < 0.0 { 0.0 } else { health };
-    // LivingEntity.readAdditionalSaveData: `(short) DeathTime`.
+    // LivingEntity.readAdditionalSaveData: `(short)` counters, unclamped absorption.
     a.death_time = i32::from(number(tag.get("DeathTime")).unwrap_or(0) as i16);
+    a.hurt_time = i32::from(number(tag.get("HurtTime")).unwrap_or(0) as i16);
+    a.absorption_amount = float(tag.get("AbsorptionAmount")).unwrap_or(0.0) as f32;
+    // Entity.load: `getIntOr("Air", getMaxAirSupply())`. PortalCooldown is
+    // restored by the game layer's portal state (`restore_portal_cooldown`),
+    // not by the stand.
+    a.air_supply = number(tag.get("Air")).map_or(300, |air| air as i32);
+    a.fall_flying = flag(tag, "FallFlying");
     a.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
     a.custom_name = tag.get("CustomName").map(name_text);
     a.name_visible = flag(tag, "CustomNameVisible");

@@ -213,6 +213,10 @@ impl Game<'_> {
     /// axis, so the boxes it started and ended in cover the blocks it crossed.
     fn projectile_piston_block_effects(&mut self, i: usize, from: Vec3) {
         let p = &self.creatures.projectiles[i];
+        // `Entity.isAffectedByBlocks`: nothing acts on an arrow without physics.
+        if p.arrow.as_ref().is_some_and(|a| a.no_physics) {
+            return;
+        }
         let end = p.aabb();
         let offset = from.subtract(p.position);
         let start = end.move_by(offset);
@@ -244,16 +248,17 @@ impl Game<'_> {
                 .projectiles
                 .update(i, |p| p.stuck_speed = stuck);
         }
-        // The bubble columns it went through push it too
-        // (`Projectile.onInsideBubbleColumn` / `onAboveBubbleColumn`): every
-        // projectile, arrows and llama spit included, whatever its own tick
-        // applies. A stuck arrow isn't pushed (`AbstractArrow`'s overrides
+        // The honey (`HoneyBlock.entityInside`) and bubble columns
+        // (`Projectile.onInsideBubbleColumn` / `onAboveBubbleColumn`) it went
+        // through act on every projectile, arrows and llama spit included,
+        // whatever its own tick applies: once each, in the sweep's order. A
+        // stuck arrow isn't pushed by a column (`AbstractArrow`'s overrides
         // return when `isInGround`), as in its own tick.
         let stuck_arrow = self.creatures.projectiles[i]
             .arrow
             .as_ref()
             .is_some_and(|a| a.in_ground);
-        if !stuck_arrow {
+        {
             let (world, registry, facts, collision) = (
                 &self.world,
                 self.pack.assets.registry,
@@ -262,16 +267,24 @@ impl Game<'_> {
             );
             let tops = self.creatures.projectiles.update(i, |p| {
                 p.bubble_surfaces.clear();
-                p.bubble_columns_since(from, |at| {
-                    horizon_client::motion::bubble_column_at(
-                        world,
-                        registry,
-                        facts,
-                        collision,
-                        BlockPos::new(at[0], at[1], at[2]),
-                    )
-                    .map(|c| (c.drag, c.surface))
-                });
+                p.bubble_columns_since(
+                    from,
+                    |at| {
+                        horizon_client::motion::bubble_column_at(
+                            world,
+                            registry,
+                            facts,
+                            collision,
+                            BlockPos::new(at[0], at[1], at[2]),
+                        )
+                        .map(|c| (c.drag, c.surface))
+                    },
+                    |at| {
+                        &*facts.get(world.block(at[0], at[1], at[2])).name
+                            == "minecraft:honey_block"
+                    },
+                    !stuck_arrow,
+                );
                 std::mem::take(&mut p.bubble_surfaces)
             });
             if self.remote.is_none() {
@@ -1910,6 +1923,108 @@ mod h255_mob_piston_ground_tests {
             .unwrap();
         game.mobs.iter().position(|m| m.id == id).unwrap()
     }
+    /// `ServerLevel.tickPassenger`: the pig was pushed west out of its lazy
+    /// cart's chunk into a ticking one (#18069). Vanilla neither reseats it
+    /// (`positionRider` runs in the cart's tick, which does not run) nor
+    /// ticks it on its own, and the riding link survives until the cart's
+    /// chunk ticks again.
+    #[test]
+    #[ignore = "daily"]
+    fn displaced_pig_stays_linked_to_a_lazy_minecart() {
+        with_game(|game| {
+            game.player = None;
+            game.load_ticking_neighbourhood(1, 0);
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(15, 4));
+            assert!(!game.entity_ticking_area()(16, 4));
+            assert!(game.tickets.levels().block_ticking(1, 0));
+
+            assert!(game.run_command(
+                r#"summon minecart 16.5 200 4.5 {Passengers:[{id:"minecraft:pig",UUID:[I;255,1,0,3],NoAI:1b}]}"#
+            ));
+            let pig = mob_index(game, 3);
+            let cart = game.carts[0].id;
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // The pig has just been pushed across the boundary by a piston.
+            let displaced = Vec3::new(15.5, 200.1875, 4.5);
+            let velocity = Vec3::new(-1.0, 0.0, 0.0);
+            game.mobs[pig].position = displaced;
+            game.mobs[pig].velocity = velocity;
+            let age = game.mobs[pig].age;
+            game.tick_creature_entities().unwrap();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].age, age, "the lazy cart's passenger does not tick");
+            assert_eq!(game.mobs[pig].position, displaced);
+            assert_eq!(game.mobs[pig].velocity, velocity);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // Once the cart's chunk entity-ticks again, it seats the pig.
+            assert!(game.run_command("forceload add 16 0"));
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(16, 4));
+            game.sync_riders();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].position.x, 16.5);
+            assert_eq!(game.mobs[pig].velocity, Vec3::ZERO);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+
+            // A cart moving under its own tick can seat its rider on the
+            // lazy side on the way out, before both stop ticking.
+            assert!(game.run_command("forceload remove 16 0"));
+            game.update_chunk_tickets();
+            game.carts.update(0, |cart| {
+                cart.position = Vec3::new(15.9, 200.0, 4.5);
+                cart.velocity = Vec3::new(0.4, 0.0, 0.0);
+            });
+            let pig = mob_index(game, 3);
+            game.mobs[pig].position = displaced;
+            game.tick_carts();
+            let crossed = game.carts[0].position;
+            assert!(crossed.x >= 16.0, "{crossed:?}");
+            game.sync_riders();
+            let pig = mob_index(game, 3);
+            assert_eq!(game.mobs[pig].position.x, crossed.x);
+            assert_eq!(game.mobs[pig].extra.mount, Some(cart));
+        });
+    }
+    #[test]
+    #[ignore = "daily"]
+    fn displaced_rider_stays_linked_to_a_lazy_mob_vehicle() {
+        with_game(|game| {
+            game.player = None;
+            game.load_ticking_neighbourhood(1, 0);
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(15, 4));
+            assert!(!game.entity_ticking_area()(16, 4));
+
+            assert!(game.run_command(
+                r#"summon horse 16.5 200 4.5 {UUID:[I;255,1,0,4],NoAI:1b,Tame:1b,Passengers:[{id:"minecraft:zombie",UUID:[I;255,1,0,5],NoAI:1b}]}"#
+            ));
+            let rider = mob_index(game, 5);
+            let horse = game.mobs[mob_index(game, 4)].id;
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+
+            let displaced = Vec3::new(15.5, 201.0, 4.5);
+            let velocity = Vec3::new(-1.0, 0.0, 0.0);
+            game.mobs[rider].position = displaced;
+            game.mobs[rider].velocity = velocity;
+            let age = game.mobs[rider].age;
+            game.tick_creature_entities().unwrap();
+            let rider = mob_index(game, 5);
+            assert_eq!(game.mobs[rider].age, age, "a lazy mount's rider does not tick");
+            assert_eq!(game.mobs[rider].position, displaced);
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+
+            assert!(game.run_command("forceload add 16 0"));
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(16, 4));
+            game.sync_riders();
+            let rider = mob_index(game, 5);
+            assert_eq!(game.mobs[rider].position.x, 16.5);
+            assert_eq!(game.mobs[rider].extra.mount, Some(horse));
+        });
+    }
     #[test]
     #[ignore = "daily"]
     fn h255_real_honey_piston_lifecycle_clears_mob_ground_before_second_drag() {
@@ -2114,6 +2229,46 @@ mod h255_mob_piston_ground_tests {
                 !p.arrow.as_ref().unwrap().in_ground,
                 "nothing holds it, so it falls"
             );
+        });
+    }
+    /// `moveEntityByPiston`'s `applyEffectsFromBlocks` returns for an entity
+    /// without physics (`Entity.isAffectedByBlocks`): honey beside the push
+    /// slides a falling arrow, not one with `noPhysics`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pushed_arrow_without_physics_ignores_the_honey_beside_it() {
+        with_game(|game| {
+            assert!(game.run_command("setblock 6 202 4 minecraft:honey_block"));
+            let mut pushed = |no_physics: bool| {
+                game.creatures.projectiles.clear();
+                assert!(game.run_command("summon minecraft:arrow 7.22 202.3 4.4"));
+                let i = game
+                    .creatures
+                    .projectiles
+                    .iter()
+                    .position(|p| p.arrow.is_some())
+                    .expect("the arrow");
+                game.creatures.projectiles.update(i, |p| {
+                    p.velocity = Vec3::new(0.0, -0.5, 0.0);
+                    p.arrow.as_mut().unwrap().no_physics = no_physics;
+                });
+                let p = &game.creatures.projectiles[i];
+                let (bounds, at) = (p.bounds(), [p.position.x, p.position.z]);
+                game.move_pushed(
+                    MoveWho::Entity(EntityHandle::Projectile(i)),
+                    bounds,
+                    at,
+                    0.0,
+                    false,
+                    Vec3::new(0.0, 0.0, 0.1),
+                    Direction::South,
+                    &mut std::collections::HashMap::new(),
+                    &mut Vec::new(),
+                );
+                game.creatures.projectiles[i].velocity
+            };
+            assert_eq!(pushed(false), Vec3::new(0.0, -0.12740000247955321, 0.0));
+            assert_eq!(pushed(true), Vec3::new(0.0, -0.5, 0.0));
         });
     }
     #[test]
