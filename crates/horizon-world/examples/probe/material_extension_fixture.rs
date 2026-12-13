@@ -109,10 +109,10 @@ impl MaterialColumn for Column {
         // Vanilla's topBlockY is a field maintained from solid/fluid marks;
         // it does not emit a traced read.
         for y in (min_y..=max_y).rev() {
-            if let Some(i) = self.index(y) {
-                if !self.is_air(self.values[i]) {
-                    return Ok(y);
-                }
+            if let Some(i) = self.index(y)
+                && !self.is_air(self.values[i])
+            {
+                return Ok(y);
             }
         }
         Ok(min_y.wrapping_sub(1))

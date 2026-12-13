@@ -1460,6 +1460,8 @@ mod tests {
 }
 
 #[cfg(test)]
+// Expected matrices are float32 replays printed at full precision.
+#[allow(clippy::excessive_precision)]
 mod item_pose_tests {
     use super::*;
     #[test]
