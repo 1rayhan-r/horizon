@@ -2135,6 +2135,78 @@ fn write_completion_polls_without_waiting_and_keeps_latest_snapshot() {
 }
 
 #[test]
+fn a_failed_entity_read_preserves_the_stored_record_while_terrain_and_neighbours_save() {
+    use super::section_nbt::tests::{test_biomes, test_registry};
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let registry = test_registry(&["minecraft:air", "minecraft:stone"], false);
+    let biomes = test_biomes(&["plains"]);
+    // Terrain for the chunk whose entities will fail to read, and its neighbour.
+    let chunks: Vec<Arc<Chunk>> = [0, 1]
+        .iter()
+        .map(|&x| Arc::new(Chunk::empty(x, 0)))
+        .collect();
+    save.save(&chunks, &registry, &biomes).unwrap();
+    let kept = Tag::compound([("id", string("minecraft:pig"))]);
+    save.save_entities(vec![
+        ((0, 0), vec![kept.clone()]),
+        ((1, 0), vec![kept.clone()]),
+    ])
+    .unwrap();
+    // Corrupt (0, 0)'s entity record in its region file: its bytes no longer decode.
+    let path = save.region_path("entities", 0, 0);
+    let region = super::cached_region(&save.entity_regions, (0, 0), &path, true)
+        .unwrap()
+        .unwrap();
+    {
+        let mut region = region.lock().unwrap();
+        region
+            .write(
+                ChunkPos::new(0, 0),
+                &horizon_world::region::ChunkRecord {
+                    compression: Compression::Gzip,
+                    compressed: vec![0xff; 16],
+                    timestamp: 7,
+                },
+            )
+            .unwrap();
+        region.flush().unwrap();
+    }
+    let stored = |save: &SaveDir| {
+        let region = super::cached_region(
+            &save.entity_regions,
+            (0, 0),
+            &save.region_path("entities", 0, 0),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let record = region
+            .lock()
+            .unwrap()
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .expect("the stored record stays");
+        (record.compression, record.compressed)
+    };
+    let before = stored(&save);
+    // The terrain still loads; the entity read fails and reads as no entities.
+    assert!(save.load(0, 0, &registry, &biomes).is_some());
+    assert!(save.load_entities(0, 0).is_empty());
+    // A later entity save in one batch writes nothing for (0, 0) — the
+    // empty-list delete that would erase the unread record — leaves its
+    // stored bytes untouched, and still saves the healthy neighbour.
+    let moved = Tag::compound([("id", string("minecraft:cow"))]);
+    save.save_entities(vec![((0, 0), vec![]), ((1, 0), vec![moved.clone()])])
+        .unwrap();
+    save.flush().unwrap();
+    assert_eq!(stored(&save), before);
+    assert_eq!(save.load_entities(1, 0), vec![moved]);
+    assert_eq!(stored(&save), before);
+}
+
+#[test]
 fn failed_async_writes_are_readable_and_never_reported_durable() {
     let dir = std::env::temp_dir().join(format!("horizon-save-failure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2169,6 +2241,50 @@ fn session_lock_is_exclusive() {
     assert!(super::SessionLock::acquire(&dir).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// Links a downloaded world planted at the names the game writes never take a write outside it:
+/// a linked `session.lock` is refused, and a link at `level.dat_new` (the staged file) or at
+/// `level.dat` itself is replaced by the saved file, as vanilla's `Util.safeReplaceFile` replaces
+/// it.
+#[cfg(unix)]
+#[test]
+fn planted_links_do_not_redirect_world_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (world, outside) = (dir.path().join("world"), dir.path().join("outside"));
+    std::fs::create_dir_all(&world).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in ["lock", "staged", "level", "durable"] {
+        std::fs::write(outside.join(name), b"keep").unwrap();
+    }
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(outside.join(target), world.join(name)).unwrap();
+    };
+    link("lock", "session.lock");
+    assert!(!super::SessionLock::is_locked(&world));
+    assert!(super::SessionLock::acquire(&world).is_err());
+
+    link("staged", "level.dat_new");
+    link("level", "level.dat");
+    let tag = Tag::compound([("n", Tag::Int(1))]);
+    super::write_dat(&world.join("level.dat"), tag.clone()).unwrap();
+    assert!(
+        std::fs::symlink_metadata(world.join("level.dat"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(super::read_dat(&world.join("level.dat")), Some(tag.clone()));
+
+    link("durable", "player.dat_new");
+    super::write_dat_durable(&world.join("player.dat"), tag.clone()).unwrap();
+    assert_eq!(super::read_dat(&world.join("player.dat")), Some(tag));
+    for name in ["lock", "staged", "level", "durable"] {
+        assert_eq!(
+            std::fs::read(outside.join(name)).unwrap(),
+            b"keep",
+            "{name}"
+        );
+    }
+}
+
 /// #749: a copy of the lock's descriptor (a child process spawned on
 /// another thread holds one until it execs) must not keep a released
 /// world locked.

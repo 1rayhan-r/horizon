@@ -1594,7 +1594,12 @@ impl Game<'_> {
                 .and_then(|host| host.owner.as_ref())
                 .is_some_and(|o| o.uuid == guest.uuid)
             {
-                playerdata::save_owner(guest, &mut self.level, &self.world_root)
+                playerdata::save_owner_live(
+                    guest,
+                    &mut self.level,
+                    &self.world_root,
+                    Some(&self.player_state.attachments),
+                )
             } else {
                 self.player_autosaves
                     .save_after_disk(guest, &self.world_root, census.is_some())
@@ -6743,7 +6748,8 @@ mod merchant_restock_tests {
     #[test]
     #[ignore = "daily"]
     fn restock_refreshes_the_open_guest_menu_and_survives_close() {
-        let mut game = super::super::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = super::super::native_machines::tests::server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
         let rx = super::world_spawn_sync_tests::host_for(&mut game);
