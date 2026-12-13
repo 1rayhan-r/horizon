@@ -4102,7 +4102,7 @@ impl Hub {
             })
             .collect();
         all.extend(guest_states);
-        let mut entities: Vec<&EntityState> = all.iter().chain(ctx.entities).collect();
+        let entities: Vec<&EntityState> = all.iter().chain(ctx.entities).collect();
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
             .entities
@@ -4113,7 +4113,7 @@ impl Hub {
             joined.extend(fresh);
         }
         let joined = level.joined_states(&entities, joined);
-        Entities::starting_from(&mut entities, &joined);
+        level.joined = joined;
         level.synced.clone_from(&self.synced);
         let mut outs = std::mem::take(&mut self.entity_out);
         let dimension = &self.config.dimension;
@@ -4232,15 +4232,12 @@ impl Hub {
                 }));
             }
         });
-        // ServerEntity.sendDirtyEntityData on the player's first tick: the
-        // health its creation set is still dirty, and goes to the player too.
+        // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty, on the
+        // player's first tick; ChunkMap.sendEntityChanges (after the entity
+        // pass) then sends the dirty entity data, health first.
         let first_tick = self.guests[i].sent_health.is_none();
         if first_tick {
             let g = &self.guests[i];
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![(9, serializer::FLOAT, Value::Float(g.health))],
-            }));
             // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty. A
             // player who has been here has had the tick's criteria already.
             if !g.advancements_loaded {
@@ -4279,22 +4276,20 @@ impl Hub {
             } else {
                 self.flush_advancements(i, true);
             }
+            // ServerEntity.sendDirtyEntityData on the player's first tick: the
+            // health its creation set is still dirty, and goes to the player too.
+            let g = &self.guests[i];
+            g.send(&C::SetEntityData(play::SetEntityData {
+                id: g.entity_id,
+                values: vec![(9, serializer::FLOAT, Value::Float(g.health))],
+            }));
         }
         // ServerEntity.sendDirtyEntityData: the player's changed attribute
         // instances go to the player too (its trackers get them from
-        // track_entities). On the first tick vanilla's ran before
-        // ServerPlayer.tick, whose updatePlayerAttributes (and doTick's
-        // removeFrost) created the instances the guest's tick just made: they
-        // go out on the next tick, after the first chunk batch (#5560). This
-        // server's first batch waits for the player's chunks to be ready, so
-        // they wait for it too: a slow load must not put them before it.
+        // track_entities), in the same sendEntityChanges pass as the health,
+        // after the entity tick that created them.
         self.guests.update(i, |g| {
-            let after_first_batch = g.unacknowledged > 0 || g.max_unacknowledged > 1;
-            if let Some(m) = g
-                .motion
-                .as_mut()
-                .filter(|_| !first_tick && after_first_batch)
-            {
+            if let Some(m) = g.motion.as_mut() {
                 let values = super::attributes::take_dirty(&mut m.attributes);
                 if !values.is_empty() {
                     g.send(&C::UpdateAttributes(play::UpdateAttributes {
