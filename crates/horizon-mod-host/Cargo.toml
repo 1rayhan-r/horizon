@@ -9,6 +9,7 @@ description = "The mod host above the engine: loading, Host implementations, reg
 
 [dependencies]
 horizon-antidupe = { path = "../horizon-antidupe" }
+horizon-chat-filter = { path = "../horizon-chat-filter" }
 mod-render = { package = "horizon-mod-render", path = "../horizon-mod-render" }
 horizon-engine-slots = { path = "../horizon-engine-slots" }
 # Empty since #19576. Both SDK routes build this crate, so the dependency is what still builds and

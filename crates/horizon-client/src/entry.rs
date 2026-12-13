@@ -111,7 +111,6 @@ pub fn start<G>(
     } = startup;
     runtime_environment::capture(&launch);
     horizon_threads::configure_allocator();
-    horizon_chat_filter::install();
     // OptiFine's and Polytone's pack formats (platform, docs/layers.md), before any pack loads.
     horizon_client::pack_formats::install();
     // The controller glyphs' pictures: Horizon's own art, until a platform crate registers its own.
