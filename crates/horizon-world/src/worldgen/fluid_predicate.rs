@@ -98,7 +98,10 @@ fn bits(mask: u8) -> Vec<u8> {
         .collect()
 }
 fn fluid(name: &str) -> Result<FluidKind, DecodeError> {
+    // 26.4's fluid registry has no flowing_water or flowing_lava elements, so
+    // naming one is a missing-element decode error, not the merged fluid.
     FluidKind::from_name(&identifier(name)?)
+        .filter(|kind| !matches!(kind, FluidKind::FlowingWater | FluidKind::FlowingLava))
         .ok_or_else(|| DecodeError::Registry(format!("unknown fluid {name}")))
 }
 

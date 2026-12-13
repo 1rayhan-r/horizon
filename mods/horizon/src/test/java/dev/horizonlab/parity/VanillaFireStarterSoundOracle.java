@@ -100,13 +100,14 @@ public final class VanillaFireStarterSoundOracle {
         activeTriggers.set(advancements, new HashMap<>());
         Shell.advancements = advancements;
         var allocate = u.getMethod("allocateInstance", Class.class);
-        var server = (MinecraftServer) allocate.invoke(unsafe, MinecraftServer.class);
+        var server = (MinecraftServer) allocate.invoke(unsafe, Class.forName("net.minecraft.server.dedicated.DedicatedServer"));
         var managersClass = Class.forName("net.minecraft.server.ReloadableServerResources");
         var managers = allocate.invoke(unsafe, managersClass);
         put(unsafe, managers, managersClass, "fullRegistryHolder", ParityData.loot);
         var resourcesClass = Class.forName("net.minecraft.server.MinecraftServer$ReloadableResources");
-        var resources = allocate.invoke(unsafe, resourcesClass);
-        put(unsafe, resources, resourcesClass, "managers", managers);
+        var resourcesCtor = resourcesClass.getDeclaredConstructor(Class.forName("net.minecraft.server.packs.resources.CloseableResourceManager"), managersClass);
+        resourcesCtor.setAccessible(true);
+        var resources = resourcesCtor.newInstance(null, managers);
         put(unsafe, server, MinecraftServer.class, "resources", resources);
         World.server = server;
         var hit = new BlockHitResult(new Vec3(3.5, 65.0, -6.5), Direction.UP, POS, false);

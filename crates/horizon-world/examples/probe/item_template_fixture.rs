@@ -218,11 +218,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "create" => {
                         let t = templates[a].as_ref().ok_or(())?;
-                        let (stack, error) = t.create(
-                            &store,
-                            prototypes[t.item() as usize].clone(),
-                            &Rules,
-                        );
+                        let (stack, error) =
+                            t.create(&store, prototypes[t.item() as usize].clone(), &Rules);
                         if matches!(
                             error,
                             Some(item_template::ValidationError::NegativeMaxDamage)
