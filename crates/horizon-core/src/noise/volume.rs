@@ -62,8 +62,11 @@ impl DensityVolume {
     pub fn size(self) -> usize {
         self.size
     }
+    /// Vanilla 26.4 `DensityVolume.maxBlock*`: the last sample's block
+    /// coordinate, `block(size - 1)` per axis (26.3 returned the extent end,
+    /// `min + size * step - 1`).
     pub fn maximum(self) -> [i32; 3] {
-        std::array::from_fn(|axis| self.coordinate(axis, self.sizes[axis]).wrapping_sub(1))
+        std::array::from_fn(|axis| self.coordinate(axis, self.sizes[axis] - 1))
     }
     pub fn index(self, position: [usize; 3]) -> Option<usize> {
         if (0..3).any(|i| position[i] >= self.sizes[i]) {

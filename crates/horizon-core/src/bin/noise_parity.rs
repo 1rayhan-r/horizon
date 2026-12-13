@@ -51,6 +51,16 @@ impl Sampler {
         self.as_noise().get3(x, y, z)
     }
 }
+// Vanilla 26.4 stores X/Z/Y, Horizon stores Z/X/Y. Transpose between the
+// two layouts so sequential buffer fills and prints line up per coordinate;
+// cells past the volume keep their sequential order.
+fn transpose(index: usize, [outer, height, inner]: [usize; 3]) -> usize {
+    let column = index / height;
+    if column >= outer * inner {
+        return index;
+    }
+    (column % inner * outer + column / inner) * height + index % height
+}
 fn read<T: std::str::FromStr>(
     args: &mut std::str::SplitWhitespace<'_>,
 ) -> Result<T, Box<dyn std::error::Error>> {
@@ -187,13 +197,18 @@ fn normal_probe<R: RandomSource>(
                 )?;
             }
             let volume = DensityVolume::new([2, 5, 2], [-17, -64, 32], [4, 1, 4])?;
-            let mut values: Vec<f32> = (0..volume.size())
-                .map(|i| (i as f32 - 10.0) * 0.125)
-                .collect();
+            let mut values = vec![0.0f32; volume.size()];
+            for i in 0..volume.size() {
+                values[transpose(i, volume.sizes())] = (i as f32 - 10.0) * 0.125;
+            }
             for (pass, amplitude) in [0.5, -0.25].into_iter().enumerate() {
                 noise.add_to_volume(&mut values, volume, 0.125, 0.25, amplitude)?;
-                for (i, value) in values.iter().enumerate() {
-                    writeln!(out, "normal-volume {pass} {i} {}", bits(*value))?;
+                for i in 0..values.len() {
+                    writeln!(
+                        out,
+                        "normal-volume {pass} {i} {}",
+                        bits(values[transpose(i, volume.sizes())])
+                    )?;
                 }
             }
         }
@@ -326,9 +341,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => writeln!(out, "volume error")?,
                     Ok(volume) => {
                         let mut random = LegacyRandom::new(seed);
-                        let mut values: Vec<f32> = (0..volume.size() + 4)
-                            .map(|_| f32::from_bits(random.next_int() as u32))
-                            .collect();
+                        let mut values = vec![0.0f32; volume.size() + 4];
+                        for i in 0..values.len() {
+                            let value = f32::from_bits(random.next_int() as u32);
+                            values[transpose(i, volume.sizes())] = value;
+                        }
                         let sampler = &samplers[id];
                         for _ in 0..repeats {
                             sampler.as_noise().add_to_volume(
@@ -352,14 +369,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         for z in 0..sz {
                             for x in 0..sx {
                                 for y in 0..sy {
-                                    let index = volume.index([x, y, z]).unwrap();
+                                    // Display index is vanilla 26.4's
+                                    // indexUnchecked; the value is read at
+                                    // Horizon's index for the same coordinate.
+                                    let index = y + (z + x * sz) * sy;
+                                    let here = volume.index([x, y, z]).unwrap();
                                     writeln!(
                                         out,
                                         "cell {index} {} {} {} {}",
                                         volume.block(Axis::X, x).unwrap(),
                                         volume.block(Axis::Y, y).unwrap(),
                                         volume.block(Axis::Z, z).unwrap(),
-                                        bits(values[index])
+                                        bits(values[here])
                                     )?;
                                 }
                             }
