@@ -1405,105 +1405,104 @@ where
             // worldgen heightmaps; prime them from the finished terrain, as
             // a lazy prime on first read would.
             chunk
-                .prime_heightmaps(&[
-                    HeightmapType::WorldSurfaceWg,
-                    HeightmapType::OceanFloorWg,
-                ])
+                .prime_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg])
                 .map_err(stage("heightmaps"))?;
         } else {
-        let filled = match &self.mod_terrain {
-            Some(terrain) if terrain.owns(pos) => terrain.fill(
-                &mut chunk,
-                data.registry,
-                self.seed,
-                [min, height],
-                &center,
-                data,
-            ),
-            _ => fill_noise(
-                &mut chunk,
-                volume,
-                self.router.get(RouterField::FinalDensity).as_ref(),
-                context,
-                aquifer.as_mut(),
-                self.settings.default_block,
-            ),
-        };
-        context.clear_lattice();
-        filled.map_err(stage("noise"))?;
-        worker.timings.noise += lap(&mut clock);
-        if stages.is_none_or(|stages| stages.surface) && !self.identity_end_surface(pos) {
-            worker
-                .uniform_biomes
-                .reset(pos, self.settings.level_min_y, self.settings.level_height);
-            build_surface_shared(
-                &mut chunk,
-                &self.rule,
-                &mut shared,
-                SurfaceInputs::<R, _> {
-                    generation,
-                    noise_volume: volume,
-                    root: self.root.clone(),
-                    surface: SurfaceQueries {
-                        pipeline: self,
-                        temperatures: &mut worker.temperatures,
-                        biome: Biomes::Region(&biomes),
-                        uniform_biomes: Some(&mut worker.uniform_biomes),
-                        grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
-                        possible_ids: Some(possible_ids),
+            let filled = match &self.mod_terrain {
+                Some(terrain) if terrain.owns(pos) => terrain.fill(
+                    &mut chunk,
+                    data.registry,
+                    self.seed,
+                    [min, height],
+                    &center,
+                    data,
+                ),
+                _ => fill_noise(
+                    &mut chunk,
+                    volume,
+                    self.router.get(RouterField::FinalDensity).as_ref(),
+                    context,
+                    aquifer.as_mut(),
+                    self.settings.default_block,
+                ),
+            };
+            context.clear_lattice();
+            filled.map_err(stage("noise"))?;
+            worker.timings.noise += lap(&mut clock);
+            if stages.is_none_or(|stages| stages.surface) && !self.identity_end_surface(pos) {
+                worker.uniform_biomes.reset(
+                    pos,
+                    self.settings.level_min_y,
+                    self.settings.level_height,
+                );
+                build_surface_shared(
+                    &mut chunk,
+                    &self.rule,
+                    &mut shared,
+                    SurfaceInputs::<R, _> {
+                        generation,
+                        noise_volume: volume,
+                        root: self.root.clone(),
+                        surface: SurfaceQueries {
+                            pipeline: self,
+                            temperatures: &mut worker.temperatures,
+                            biome: Biomes::Region(&biomes),
+                            uniform_biomes: Some(&mut worker.uniform_biomes),
+                            grid: Some(&mut SurfaceGrid::new(&self.surface, pos)),
+                            possible_ids: Some(possible_ids),
+                        },
+                        preliminary_surface: self.preliminary.clone(),
+                        density_context: context,
+                        write_min_y: min,
+                        write_max_y: min + height - 1,
                     },
-                    preliminary_surface: self.preliminary.clone(),
-                    density_context: context,
-                    write_min_y: min,
-                    write_max_y: min + height - 1,
-                },
-                &self.extensions,
-            )
-            .map_err(stage("surface"))?;
-        }
-        worker.timings.surface += lap(&mut clock);
-        let carvers = &data.biome_carvers;
-        let carves = stages.is_none_or(|stages| stages.carvers);
-        let mask = generate_carving_mask(self.seed, pos, generation, false, |origin| {
-            if !carves {
-                return Ok(&[][..]);
+                    &self.extensions,
+                )
+                .map_err(stage("surface"))?;
             }
-            self.carver_biome(worker, origin)
-                .map(|id| carvers[id.0 as usize].as_slice())
-        })
-        .map_err(stage("carvers"))?;
-        worker.timings.carvers += lap(&mut clock);
-        if !mask.is_empty() {
-            let mut resolver = self.source.resolver(
-                &self.climate,
-                self.router.get(RouterField::Erosion).as_ref(),
-            );
-            let mut biome_context = SamplerContext::default();
-            apply_carving_mask_shared(
-                &mut chunk,
-                &mask,
-                &self.rule,
-                &mut shared,
-                TopMaterialInputs::<R, _> {
-                    generation,
-                    root: self.root.clone(),
-                    surface: SurfaceQueries {
-                        pipeline: self,
-                        temperatures: &mut worker.temperatures,
-                        biome: Biomes::Resolver(&mut resolver, &mut biome_context),
-                        uniform_biomes: None,
-                        grid: None,
-                        possible_ids: None,
-                    },
-                    preliminary_surface: self.preliminary.clone(),
-                    density_context: context,
-                },
-                aquifer.as_mut(),
-                &data.carving_blocks,
-                |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
-            )
+            worker.timings.surface += lap(&mut clock);
+            let carvers = &data.biome_carvers;
+            let carves = stages.is_none_or(|stages| stages.carvers);
+            let mask = generate_carving_mask(self.seed, pos, generation, false, |origin| {
+                if !carves {
+                    return Ok(&[][..]);
+                }
+                self.carver_biome(worker, origin)
+                    .map(|id| carvers[id.0 as usize].as_slice())
+            })
             .map_err(stage("carvers"))?;
-        }
+            worker.timings.carvers += lap(&mut clock);
+            if !mask.is_empty() {
+                let mut resolver = self.source.resolver(
+                    &self.climate,
+                    self.router.get(RouterField::Erosion).as_ref(),
+                );
+                let mut biome_context = SamplerContext::default();
+                apply_carving_mask_shared(
+                    &mut chunk,
+                    &mask,
+                    &self.rule,
+                    &mut shared,
+                    TopMaterialInputs::<R, _> {
+                        generation,
+                        root: self.root.clone(),
+                        surface: SurfaceQueries {
+                            pipeline: self,
+                            temperatures: &mut worker.temperatures,
+                            biome: Biomes::Resolver(&mut resolver, &mut biome_context),
+                            uniform_biomes: None,
+                            grid: None,
+                            possible_ids: None,
+                        },
+                        preliminary_surface: self.preliminary.clone(),
+                        density_context: context,
+                    },
+                    aquifer.as_mut(),
+                    &data.carving_blocks,
+                    |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
+                )
+                .map_err(stage("carvers"))?;
+            }
         }
         worker.surface_rule = shared.map(|rule| Box::new(rule) as Box<dyn Any + Send>);
         worker.timings.carvers += lap(&mut clock);

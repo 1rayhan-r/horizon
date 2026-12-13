@@ -158,12 +158,8 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
         }
         let roof = (f64::from(self.noises.badlands_roof.get3(x * 0.75, 0.0, z * 0.75)) * 1.5).abs();
         let max_y = min_y.wrapping_add(cells.len() as i32).wrapping_sub(1);
-        let top = (64.0
-            + java_min(
-                amplitude * amplitude * 2.5,
-                (roof * 50.0).ceil() + 24.0,
-            ))
-        .floor() as i32;
+        let top = (64.0 + java_min(amplitude * amplitude * 2.5, (roof * 50.0).ceil() + 24.0))
+            .floor() as i32;
         let top = top.min(max_y);
         if min_y.wrapping_add(top_index).wrapping_add(1) > top {
             return top_index;

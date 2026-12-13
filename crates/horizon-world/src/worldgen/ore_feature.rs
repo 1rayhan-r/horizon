@@ -206,15 +206,7 @@ impl OreFeature {
             .map_err(FeatureExecutionError::Query)?
         {
             return match found {
-                true => self.do_place(
-                    world,
-                    random,
-                    ends(),
-                    [y0, y1],
-                    x_start,
-                    z_start,
-                    size_xz,
-                ),
+                true => self.do_place(world, random, ends(), [y0, y1], x_start, z_start, size_xz),
                 false => Ok(false),
             };
         }
@@ -314,9 +306,9 @@ impl OreFeature {
         let level_max = world.max_y().map_err(FeatureExecutionError::Query)?;
         let x_bound = x_start.wrapping_add(size_xz).wrapping_sub(1);
         let z_bound = z_start.wrapping_add(size_xz).wrapping_sub(1);
-        let cells_xz = (size_xz as usize).checked_mul(size_xz as usize).ok_or(
-            FeatureExecutionError::WorkLimit,
-        )?;
+        let cells_xz = (size_xz as usize)
+            .checked_mul(size_xz as usize)
+            .ok_or(FeatureExecutionError::WorkLimit)?;
         let mut tested_min = vec![i32::MAX; cells_xz];
         let mut tested_max = vec![i32::MIN; cells_xz];
         let mut overall = [size_xz, -1, size_xz, -1];
@@ -324,10 +316,8 @@ impl OreFeature {
             if sphere[3] < 0.0 {
                 continue;
             }
-            let (x_lo, x_hi, z_lo, z_hi) =
-                sphere_box(sphere, x_start, z_start, x_bound, z_bound).ok_or(
-                    FeatureExecutionError::InvalidState,
-                )?;
+            let (x_lo, x_hi, z_lo, z_hi) = sphere_box(sphere, x_start, z_start, x_bound, z_bound)
+                .ok_or(FeatureExecutionError::InvalidState)?;
             overall[0] = overall[0].min(x_lo.wrapping_sub(x_start));
             overall[1] = overall[1].max(x_hi.wrapping_sub(x_start));
             overall[2] = overall[2].min(z_lo.wrapping_sub(z_start));
@@ -339,8 +329,10 @@ impl OreFeature {
                     else {
                         continue;
                     };
-                    let index = ((x.wrapping_sub(x_start)).wrapping_mul(size_xz)
-                        .wrapping_add(z.wrapping_sub(z_start))) as usize;
+                    let index = ((x.wrapping_sub(x_start))
+                        .wrapping_mul(size_xz)
+                        .wrapping_add(z.wrapping_sub(z_start)))
+                        as usize;
                     if y_lo < tested_min[index] {
                         tested_min[index] = y_lo;
                     }
@@ -557,7 +549,12 @@ mod tests {
         let mut checked = 0usize;
         for _ in 0..20_000 {
             let r = 0.5 + unit() * 4.0;
-            let sphere = [unit() * 40.0 - 20.0, unit() * 40.0 - 20.0, unit() * 40.0 - 20.0, r];
+            let sphere = [
+                unit() * 40.0 - 20.0,
+                unit() * 40.0 - 20.0,
+                unit() * 40.0 - 20.0,
+                r,
+            ];
             let [cx, cy, cz] = [sphere[0], sphere[1], sphere[2]];
             for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
                 for z in (cz - r - 1.0).floor() as i32..=(cz + r + 1.0).ceil() as i32 {

@@ -786,10 +786,7 @@ impl<B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> MaterialColumn
         if y < self.gen_min_y || y > self.gen_max_y {
             return Ok(());
         }
-        let carved = self
-            .carved_runs
-            .iter()
-            .any(|&(lo, hi)| y >= lo && y <= hi)
+        let carved = self.carved_runs.iter().any(|&(lo, hi)| y >= lo && y <= hi)
             && (self.filter)([self.lx, y, self.lz]);
         if carved {
             return Ok(());
@@ -977,7 +974,8 @@ where
                     let mut top_index = col_top;
                     if biome.as_ref() == "minecraft:eroded_badlands" {
                         top_index = {
-                            let is_water = |state: BlockStateId| chunk.same_block(state, water_block);
+                            let is_water =
+                                |state: BlockStateId| chunk.same_block(state, water_block);
                             extensions.eroded_badlands_column(
                                 &mut cells, by0, top_index, bx, bz, &is_water,
                             )
@@ -989,8 +987,7 @@ where
                             && filter([xi as i32, y, zi as i32])
                     };
                     // ChunkTerrainBuilder.fillColumn's descending walk.
-                    let gradient_x = column_tops
-                        [((xi + 1).min(15)) + zi * 16]
+                    let gradient_x = column_tops[((xi + 1).min(15)) + zi * 16]
                         .wrapping_sub(column_tops[(xi.saturating_sub(1)) + zi * 16]);
                     let gradient_z = column_tops[xi + ((zi + 1).min(15)) * 16]
                         .wrapping_sub(column_tops[xi + (zi.saturating_sub(1)) * 16]);
@@ -1073,8 +1070,8 @@ where
                                         && blocks.is_dirt(state)?
                                     {
                                         worker.update_y(1, 1, water, y);
-                                        rule_result = worker
-                                            .try_apply(rule_id, BlockPos::new(bx, y, bz))?;
+                                        rule_result =
+                                            worker.try_apply(rule_id, BlockPos::new(bx, y, bz))?;
                                     }
                                     found_surface = false;
                                 }
