@@ -335,7 +335,8 @@ fn a_bullet_targeting_a_guest_keeps_homing_on_them_until_they_leave() {
             "the disconnected guest answers nothing"
         );
         assert_eq!(
-            game.creatures.projectiles.last().unwrap().target_uuid, None,
+            game.creatures.projectiles.last().unwrap().target_uuid,
+            None,
             "and the reference latches away"
         );
     });

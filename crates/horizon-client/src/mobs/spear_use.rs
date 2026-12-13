@@ -1194,7 +1194,11 @@ mod tests {
         };
         assert_eq!(
             reach(None),
-            (REACH.min * REACH.mob_factor, REACH.max * REACH.mob_factor, REACH.hitbox_margin),
+            (
+                REACH.min * REACH.mob_factor,
+                REACH.max * REACH.mob_factor,
+                REACH.hitbox_margin
+            ),
             "no stack read: the builtin spear reach times mob_factor"
         );
         assert_eq!(
