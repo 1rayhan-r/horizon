@@ -1237,7 +1237,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return false;
         }
         let below = below(pos);
-        if self.b.in_set(self.state(below), &self.b.tags.overrides_mushroom_light_requirement) {
+        if self.b.in_set(
+            self.state(below),
+            &self.b.tags.overrides_mushroom_light_requirement,
+        ) {
             return true;
         }
         if self.raw_brightness(pos, 0) >= 13 {

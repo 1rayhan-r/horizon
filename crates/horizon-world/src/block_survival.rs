@@ -1113,9 +1113,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 // block is in the support tag (`supportsFrogSpawn`).
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
-                Ok(((fluid_below.is_source() && self.fluid_matches(2, fluid_below))
-                    || self.frogspawn.contains(&self.read(world, below)?))
-                    && fluid_here.kind() == FluidKind::Empty)
+                Ok(
+                    ((fluid_below.is_source() && self.fluid_matches(2, fluid_below))
+                        || self.frogspawn.contains(&self.read(world, below)?))
+                        && fluid_here.kind() == FluidKind::Empty,
+                )
             }
             Rule::SporeBlossom => Ok(self.support(
                 world,
