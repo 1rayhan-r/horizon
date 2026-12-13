@@ -2715,6 +2715,25 @@ impl MotionWorld<'_, '_, '_> {
         }
         Ok(())
     }
+    /// `Entity.move(MoverType.SHULKER_BOX or SHULKER, movement)`: a shulker
+    /// box's or a shulker's lid pushed the player. An ordinary move — the
+    /// collision scan steps and reads the ground flag — whose end writes the
+    /// ground state (`Entity.setOnGroundWithMovement`): a lid lifting the body
+    /// off the ground leaves it airborne, and the next tick's gravity lands it
+    /// on the lid again instead of the client holding it on a stale ground.
+    pub fn lid_push(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
+        let gate = crate::move_gate::armed(
+            self.loop_context,
+            self.player.entity_id as u32,
+            "minecraft:player",
+            mover,
+            movement,
+        );
+        if gate.skipped() {
+            return Ok(());
+        }
+        entity_move::move_entity(self, mover, gate.delta())
+    }
     /// `LocalPlayer.move`: the move, then `updateAutoJump` with the float
     /// horizontal displacement. The gate is this invocation's (arismoko/horizon#2414), armed
     /// here before the move's own handling, no-physics included.

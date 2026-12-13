@@ -60,22 +60,6 @@ impl MotionWorld<'_, '_, '_> {
         EntityIdentity(u64::try_from(self.player.entity_id).unwrap_or(0))
     }
 
-    /// `Entity.move(MoverType.SHULKER_BOX or SHULKER, movement)`: a shulker
-    /// box's or a shulker's lid pushed the player.
-    pub fn lid_push(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
-        let gate = crate::move_gate::armed(
-            self.loop_context,
-            self.player.entity_id as u32,
-            "minecraft:player",
-            mover,
-            movement,
-        );
-        if gate.skipped() {
-            return Ok(());
-        }
-        entity_move::move_entity(self, mover, gate.delta())
-    }
-
     /// `Entity.move(MoverType.SELF, movement)` for a client mod's `move_local_player_by`:
     /// runs ordinary collision-resolved movement (step height, ground, fall, velocity,
     /// edge backoff, block speed factor) without firing the server-only `entity_move` hook
