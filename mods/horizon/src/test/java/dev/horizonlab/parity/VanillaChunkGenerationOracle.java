@@ -454,7 +454,7 @@ public final class VanillaChunkGenerationOracle {
             int fx0 = x0 - m, fz0 = z0 - m, fx1 = x1 + m, fz1 = z1 + m;
             int tx0 = fx0 - 1, tz0 = fz0 - 1, tx1 = fx1 + 1, tz1 = fz1 + 1;
             int bx0 = tx0 - 1, bz0 = tz0 - 1, bx1 = tx1 + 1, bz1 = tz1 + 1;
-            int sm = oldChunks.isEmpty() ? 8 : 9; // blending reads the neighbours of old chunks 7 away
+            int sm = oldChunks.isEmpty() ? 8 : 10; // blending reads neighbours up to 8 from the NOISE_BIOMES ring (tx +/- 2), which 26.4's region holders require at STRUCTURE_STARTS
             int sx0 = tx0 - sm, sz0 = tz0 - sm, sx1 = tx1 + sm, sz1 = tz1 + sm;
             // Schedule 26.4's asynchronous starts together, then finish them before references or terrain read them.
             var structureTasks = new ArrayList<CompletableFuture<ChunkAccess>>();
@@ -465,7 +465,7 @@ public final class VanillaChunkGenerationOracle {
                 chunk.setPersistedStatus(ChunkStatus.STRUCTURE_STARTS);
             }
             for (var task : structureTasks) task.join();
-            int rm = oldChunks.isEmpty() ? 0 : 1; // Blender.of asks for the centre chunk itself at STRUCTURE_REFERENCES
+            int rm = oldChunks.isEmpty() ? 0 : 2; // NOISE_BIOMES deps[0] is STRUCTURE_REFERENCES (the parent status), and Blender.of asks for the centre chunk of the outer noise ring too
             for (int z = tz0 - rm; z <= tz1 + rm; z++) for (int x = tx0 - rm; x <= tx1 + rm; x++) {
                 if (oldChunks.contains(ChunkPos.pack(x, z))) continue;
                 var chunk = chunkAt.apply(x, z);
