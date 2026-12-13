@@ -130,7 +130,7 @@ public final class VanillaMaterialStageOracle {
         int min=chunk.getMinY(),max=min+chunk.getHeight()-1;
         BlockColumn column=new BlockColumn(){
             public BlockState getBlock(int y){if(y<min||y>max)return Blocks.AIR.defaultBlockState();return chunk.getBlockState(new BlockPos(x,y,z));}
-            public void setBlock(int y,BlockState state){if(y<writeMin||y>writeMax||y>surface)return;writeBlock(chunk,x,y,z,state);}
+            public void setBlock(int y,BlockState state){if(y<writeMin||y>writeMax)return;writeBlock(chunk,x,y,z,state);}
         };
         random.materialSystem().surfaceExtensions().extendFrozenOcean(minimum,biome.value(),column,x,z,surface);
     }
