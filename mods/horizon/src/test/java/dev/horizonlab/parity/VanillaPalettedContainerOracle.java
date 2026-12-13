@@ -65,8 +65,8 @@ public final class VanillaPalettedContainerOracle {
         // 26.4: 37840 block states; biomes are per-block (4096 entries) and the
         // 64-entry quart container is createForNoiseBiomes.
         Strategy<Integer> strategy = blocks ? Strategy.createForBlockStates(new Ids(37840))
-            : noise ? Strategy.createForNoiseBiomes(new Ids(67))
-            : Strategy.createForBiomes(new Ids(67));
+            : noise ? Strategy.createForNoiseBiomes(new Ids(68))
+            : Strategy.createForBiomes(new Ids(68));
         var c = new PalettedContainer<>(intern(Integer.parseInt(t[2])), strategy);
         int every = Integer.parseInt(t[3]);
         var checkpoints = new StringJoiner(",");

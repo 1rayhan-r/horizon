@@ -24,7 +24,7 @@ except ImportError:
 BUILD = lab.ROOT / 'target/paletted-container-parity'
 # 26.4: 37840 block states; biomes are one per block (4096 entries), and the old
 # 64-entry quart container is `createForNoiseBiomes`.
-LIMITS = {'blocks': (4096, 37840), 'biomes': (4096, 67), 'noise': (64, 67)}
+LIMITS = {'blocks': (4096, 37840), 'biomes': (4096, 68), 'noise': (64, 68)}
 
 
 def corpus():
