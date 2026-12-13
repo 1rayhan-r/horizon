@@ -73,8 +73,10 @@ impl Game<'_> {
         // FoodProperties.onConsume, the player's one ConsumableListener.
         if let Some((nutrition, saturation)) = horizon_client::item_sync::food(stack, info.food) {
             let at = self.feet();
-            let pitch = self.world.random.triangle_float(1.0, 0.4);
-            self.audio.play(&consumable.sound, at, 1.0, pitch);
+            if let Some(sound) = &consumable.sound {
+                let pitch = self.world.random.triangle_float(1.0, 0.4);
+                self.audio.play(sound, at, 1.0, pitch);
+            }
             if let Some(p) = self.player.as_mut() {
                 // FoodData.eat(nutrition, saturation)
                 let food = &mut p.health.food;
@@ -491,11 +493,8 @@ impl EmissionWorld for Emitter<'_, '_> {
         self.0.eat_particles(&stack, count.max(0) as u32);
         Ok(())
     }
-    fn overrides_consume_sound(&self) -> bool {
-        false
-    }
-    fn consume_sound(&mut self, _: ItemStack) -> Result<String, Infallible> {
-        unreachable!("players play the consumable's own sound")
+    fn consume_sound_override(&mut self, _: ItemStack) -> Result<Option<String>, Infallible> {
+        Ok(None)
     }
     /// `Player.playSound`: at the player's position, for everyone but the
     /// player, whose own client plays it (`level.playSound(player, ...)`):

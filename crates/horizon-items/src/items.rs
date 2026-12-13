@@ -96,11 +96,11 @@ pub fn parse_consumable(
     Ok(ItemConsumable {
         seconds: cons["consume_seconds"].as_f64().map_or(1.6, |s| s as f32),
         animation: crate::use_animation::consumable_animation(cons),
+        // 26.4 `optionalFieldOf("sound")` has no default: absent is silent.
         sound: cons["sound"]
             .as_str()
             .or_else(|| cons["sound"]["sound_id"].as_str())
-            .unwrap_or("minecraft:entity.generic.eat")
-            .to_owned(),
+            .map(str::to_owned),
         particles: json_flag(&cons["has_consume_particles"]).unwrap_or(true),
         effects: cons["on_consume_effects"]
             .as_array()

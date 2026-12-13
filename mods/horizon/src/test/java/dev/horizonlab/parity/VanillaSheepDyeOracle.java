@@ -13,7 +13,7 @@ import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.Level;
 
-/** Actual DyeItem interaction; sheep properties and sound delivery are fixture boundaries. */
+/** Actual Sheep.mobInteract dyeing (26.4 moved it off DyeItem); sheep properties and sound delivery are fixture boundaries. */
 public final class VanillaSheepDyeOracle {
     static Object unsafe;
     static java.lang.reflect.Method allocate;
@@ -32,8 +32,10 @@ public final class VanillaSheepDyeOracle {
         }
     }
     static class Actor extends LocalPlayer {
+        ItemStack held;
         Actor() { super(null, null, null, null, null, null, false, null, null); }
         @Override public Level level() { return world; }
+        @Override public ItemStack getItemInHand(InteractionHand hand) { return held; }
     }
     static class Subject extends Sheep {
         DyeColor color; boolean alive, sheared;
@@ -62,12 +64,12 @@ public final class VanillaSheepDyeOracle {
                 set(world, Level.class, "isClientSide", client);
                 set(world, Level.class, "soundSeedGenerator", RandomSource.create(42));
                 var sheep = make(Subject.class); sheep.color = initial; sheep.sheared = sheared; sheep.alive = alive;
-                var stack = new ItemStack(item, 2);
+                var stack = new ItemStack(item, 2); actor.held = stack;
                 if (patch == 1) stack.set(DataComponents.DYE, DyeColor.BLUE);
                 if (patch == 2) stack.remove(DataComponents.DYE);
                 for (int step = 0; step < 2; step++) {
                     heard.clear();
-                    boolean result = ((DyeItem)item).interactLivingEntity(stack, actor, sheep, hand) == InteractionResult.SUCCESS;
+                    boolean result = sheep.mobInteract(actor, hand) == InteractionResult.SUCCESS;
                     out.println(initial.getId()+" "+hand+" "+item+" "+patch+" "+sheared+" "+alive+" "+client+" "+step+
                         " => result="+result+" color="+sheep.color.getId()+" count="+stack.getCount()+" sounds="+heard);
                 }

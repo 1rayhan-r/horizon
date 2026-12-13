@@ -381,12 +381,12 @@ pub fn consumable(stack: &ItemStack, items: &crate::items::Items) -> Option<Item
         {
             // A sound the patch names but this client cannot resolve without the
             // synced registry; a patch without one (26.4's empty `sound`) stays silent.
-            if c.sound.is_empty() && consumable_names_a_sound(bytes) {
-                if let Some(proto) = items.get(&stack.item).and_then(|i| i.consumable.as_ref()) {
-                    c.sound = proto.sound.clone();
-                } else {
-                    c.sound = "minecraft:entity.generic.eat".to_owned();
-                }
+            if c.sound.is_none() && consumable_names_a_sound(bytes) {
+                c.sound = items
+                    .get(&stack.item)
+                    .and_then(|i| i.consumable.as_ref())
+                    .and_then(|proto| proto.sound.clone())
+                    .or_else(|| Some("minecraft:entity.generic.eat".to_owned()));
             }
             out = Some(c);
         }
@@ -403,8 +403,7 @@ pub fn decode_consumable_tag(tag: &Tag) -> Option<ItemConsumable> {
     let sound = json["sound"]
         .as_str()
         .or_else(|| json["sound"]["sound_id"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+        .map(str::to_owned);
     let particles = tag
         .get("has_consume_particles")
         .and_then(crate::item_data::component_bool)
@@ -454,15 +453,15 @@ pub fn decode_consumable_bytes_with(
                 if r.bool().ok()? {
                     let _ = r.f32().ok();
                 }
-                s
+                Some(s)
             }
             n => builtin
                 .and_then(|b| b.get("minecraft:sound_event"))
                 .and_then(|ids| ids.name(n.checked_sub(1)?))
-                .map_or_else(String::new, str::to_owned),
+                .map(str::to_owned),
         }
     } else {
-        String::new()
+        None
     };
     let particles = r.bool().unwrap_or(true);
     let default_builtin = Builtin::default();
@@ -1745,7 +1744,7 @@ mod tests {
         assert_eq!(c.seconds, 1.6);
         assert_eq!(c.ticks(), 32);
         assert_eq!(c.animation, UseAnimation::Eat);
-        assert_eq!(c.sound, "");
+        assert_eq!(c.sound, None);
         assert!(c.particles);
 
         // /give @s stick[consumable={consume_seconds:3.0f,animation:"drink",sound:"minecraft:entity.generic.drink"}]
@@ -1765,7 +1764,7 @@ mod tests {
         assert_eq!(c.seconds, 3.0);
         assert_eq!(c.ticks(), 60);
         assert_eq!(c.animation, UseAnimation::Drink);
-        assert_eq!(c.sound, "minecraft:entity.generic.drink");
+        assert_eq!(c.sound.as_deref(), Some("minecraft:entity.generic.drink"));
         assert!(!c.particles);
 
         // removal !minecraft:consumable
@@ -1864,7 +1863,7 @@ mod tests {
         let c = consumable(&stack, &items).expect("wire patch consumable");
         assert_eq!(c.seconds, 2.0);
         assert_eq!(c.animation, UseAnimation::Drink);
-        assert_eq!(c.sound, "minecraft:custom_drink");
+        assert_eq!(c.sound.as_deref(), Some("minecraft:custom_drink"));
         assert!(c.particles);
 
         // Removal
@@ -1907,7 +1906,7 @@ mod tests {
         let decoded = decode_consumable_bytes_with(&consumable_bytes, Some(&builtin))
             .expect("decoded with builtin");
         assert_eq!(decoded.animation, UseAnimation::Drink);
-        assert_eq!(decoded.sound, "minecraft:entity.generic.drink");
+        assert_eq!(decoded.sound.as_deref(), Some("minecraft:entity.generic.drink"));
         let effects = vec![
             ConsumeEffect::ClearAllEffects,
             ConsumeEffect::RemoveEffects(vec!["minecraft:poison".into()]),
@@ -1924,7 +1923,7 @@ mod tests {
         let net_stack = from_network(&s, &builtin, &synced);
         let net_c = consumable(&net_stack, &items).expect("network stack consumable");
         assert_eq!(net_c.animation, UseAnimation::Drink);
-        assert_eq!(net_c.sound, "minecraft:entity.generic.drink");
+        assert_eq!(net_c.sound.as_deref(), Some("minecraft:entity.generic.drink"));
         assert_eq!(net_c.effects, effects);
     }
 
@@ -2064,8 +2063,8 @@ mod tests {
             )])),
         );
         assert_eq!(
-            stack.consumable(None).map(|c| c.sound.as_str()),
-            Some("minecraft:entity.generic.drink")
+            stack.consumable(None).and_then(|c| c.sound),
+            Some("minecraft:entity.generic.drink".to_owned())
         );
         stack.data_mut().set_other(
             "!minecraft:consumable",
@@ -2117,7 +2116,7 @@ mod tests {
         let previous = stack.consumable(None).unwrap();
         assert_eq!(previous.seconds, 2.0);
         assert_eq!(previous.animation, UseAnimation::Drink);
-        assert_eq!(previous.sound, "minecraft:item.honey_bottle.drink");
+        assert_eq!(previous.sound.as_deref(), Some("minecraft:item.honey_bottle.drink"));
         assert!(!previous.particles);
         assert_eq!(previous.effects, [ConsumeEffect::ClearAllEffects]);
         stack.data_mut().set_other(
@@ -2133,7 +2132,7 @@ mod tests {
         let c = stack.consumable(None).expect("saved consumable");
         assert_eq!(c.seconds, 1.6);
         assert_eq!(c.animation, UseAnimation::Eat);
-        assert_eq!(c.sound, "minecraft:entity.generic.drink");
+        assert_eq!(c.sound.as_deref(), Some("minecraft:entity.generic.drink"));
         assert!(c.particles);
         assert!(c.effects.is_empty(), "replacement removes previous effects");
         stack.data_mut().set_other(

@@ -795,12 +795,10 @@ impl Game<'_> {
             }
             return Ok((self.default_execute(pos, facing, stack), CLICK));
         }
-        // DispenserBlock.getDefaultDispenseMethod: an egg without ENTITY_DATA drops as an item.
-        if stack.item.ends_with("_spawn_egg")
-            && stack
-                .data()
-                .is_none_or(|data| data.other("!minecraft:entity_data").is_none())
-        {
+        // 26.4: a spawn egg's dispense_behavior list is [spawn_mob]; with
+        // ENTITY_DATA removed its type is null and the behavior chain fails
+        // with the stack unchanged (no drop).
+        if stack.item.ends_with("_spawn_egg") {
             return self.dispense_spawn_egg(pos, facing, stack);
         }
         Ok((self.default_execute(pos, facing, stack), CLICK))
@@ -1281,13 +1279,14 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
+        // `TypedEntityData.getType` null (`[!entity_data]`): SpawnMobDispenseBehavior
+        // fails, the chain ends and the stack stays with the failure event.
         let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
-            return Ok((Some(stack), CLICK));
+            return Ok((Some(stack), FAIL));
         };
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
-            return Ok((Some(stack), CLICK));
+            return Ok((Some(stack), FAIL));
         };
         // EntityType.create: `finalizeSpawn` first, the egg's components after.
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
