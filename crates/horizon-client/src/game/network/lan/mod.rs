@@ -3327,7 +3327,7 @@ impl Game<'_> {
                 match self.server_player_spawn(spawn, &mut state) {
                     Ok(feet) => feet,
                     Err(chunk) => {
-                        self.spawn_wait.push(chunk);
+                        self.spawn_wait.push((super::Dim::Overworld, chunk));
                         self.pending_spawns
                             .push((conn, state, entities.to_vec(), spawn));
                         return;
@@ -3387,10 +3387,24 @@ impl Game<'_> {
                 Ok(feet) => {
                     if self.place_new_guest_at(conn, feet) {
                         self.finish_guest_joined(conn, &entities, spawn);
+                        // The join's login tail runs in `HostEvent::Joined`, while
+                        // this guest was still unplaced: announce the placement
+                        // now, once, as that tail does for a guest placed at
+                        // once. A held guest (unplaced by the finish) is not
+                        // announced, as there either.
+                        if let Some((uuid, name)) = self
+                            .lan
+                            .as_ref()
+                            .and_then(|host| host.hub.guest(conn))
+                            .filter(|g| g.placed && !g.held)
+                            .map(|g| (g.uuid, g.name.clone()))
+                        {
+                            self.announce_login(uuid, &name);
+                        }
                     }
                 }
                 Err(chunk) => {
-                    self.spawn_wait.push(chunk);
+                    self.spawn_wait.push((super::Dim::Overworld, chunk));
                     self.pending_spawns.push((conn, state, entities, spawn));
                 }
             }

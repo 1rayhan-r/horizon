@@ -1675,6 +1675,8 @@ impl Game<'_> {
                     || self.viewed_level(*d) == Some(true)
                     // A reset's spawn search runs in the Overworld's turn, whoever else is playing.
                     || (self.world_spawn_pending && *d == Dim::Overworld)
+                    // A new player's waiting spawn search runs there too, until it places them.
+                    || (!self.pending_spawns.is_empty() && *d == Dim::Overworld)
             })
             .collect();
         if dims.is_empty() {

@@ -1387,9 +1387,10 @@ struct Game<'a> {
         Vec<horizon_client::lan::entity::EntityState>,
         [f64; 3],
     )>,
-    /// Chunks a respawn search waits for this tick, kept loading beside the
-    /// player's own (taken by `update_world`).
-    spawn_wait: Vec<(i32, i32)>,
+    /// Chunks a spawn search waits for, by the level that must load them,
+    /// kept loading beside that level's own (taken by its `update_world`;
+    /// another level's update leaves them for their own).
+    spawn_wait: Vec<(Dim, (i32, i32))>,
     mobs: horizon_client::join_seq::JoinList<Mob>,
     /// The state each armor stand's network entry was last built as, for the stands nobody has
     /// touched since (`ArmorStand::sync_dirty`).

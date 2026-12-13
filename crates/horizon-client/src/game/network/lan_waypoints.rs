@@ -129,17 +129,22 @@ impl Game<'_> {
             if default <= 0.0
                 && m.extra.armor_attributes.is_none()
                 && m.extra.live.built().is_none()
+                && !m.extra
+                    .live
+                    .unbuilt_names("minecraft:waypoint_transmit_range")
             {
                 continue;
             }
-            if m.extra
-                .effects
-                .iter()
-                .any(|e| e.id == "minecraft:invisibility")
+            if m.is_invisible()
+                || m.extra
+                    .effects
+                    .iter()
+                    .any(|e| e.id == "minecraft:invisibility")
             {
                 continue;
             }
-            let transmit = horizon_client::mobs::armor::waypoint_transmit_range(m);
+            let transmit =
+                horizon_client::mobs::armor::waypoint_transmit_range(m, &self.motion.attributes);
             if transmit <= 0.0 {
                 continue;
             }
@@ -171,7 +176,16 @@ impl Game<'_> {
                                 team.color.as_deref().and_then(waypoints::team_rgb),
                             )
                         }),
-                    icon: waypoints::Icon::default(),
+                    // `/waypoint modify` and a mod's writes, kept by mob id.
+                    icon: if self.cmds.waypoint_icons.is_empty() {
+                        waypoints::Icon::default()
+                    } else {
+                        self.cmds
+                            .waypoint_icons
+                            .get(&Target::Mob(m.id))
+                            .cloned()
+                            .unwrap_or_default()
+                    },
                 },
             ));
         }

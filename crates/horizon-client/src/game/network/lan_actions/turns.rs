@@ -370,6 +370,8 @@ impl Game<'_> {
         let cooldowns = std::mem::replace(&mut self.cooldowns, std::mem::take(&mut play.cooldowns));
         let xp_delay = std::mem::replace(&mut self.xp_delay, play.xp_delay);
         let attack_ticks = std::mem::replace(&mut self.attack_ticks, play.attack_ticks);
+        let hand_strength =
+            std::mem::replace(&mut self.hand_strength, std::mem::take(&mut play.hand_strength));
         let attack_item = std::mem::replace(&mut self.attack_item, play.attack_item.take());
         let swing = std::mem::replace(&mut self.swing, play.swing);
         std::mem::swap(&mut self.mount, &mut play.mount);
@@ -553,6 +555,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             swing,
             left,
@@ -712,6 +715,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             swing,
             left,
@@ -914,6 +918,7 @@ impl Game<'_> {
         play.cooldowns = std::mem::replace(&mut self.cooldowns, cooldowns);
         play.xp_delay = std::mem::replace(&mut self.xp_delay, xp_delay);
         play.attack_ticks = std::mem::replace(&mut self.attack_ticks, attack_ticks);
+        play.hand_strength = std::mem::replace(&mut self.hand_strength, hand_strength);
         play.attack_item = std::mem::replace(&mut self.attack_item, attack_item);
         play.swing = std::mem::replace(&mut self.swing, swing);
         std::mem::swap(&mut self.mount, &mut play.mount);
