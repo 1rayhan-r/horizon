@@ -23,9 +23,9 @@ public final class VanillaFoodOracle {
     }
     static final class Actor extends ServerPlayer {Data d;Actor(){super(null,null,null,null);}
         @Override public ServerLevel level(){d.query("level");return d.level;}
-        @Override public boolean isHurt(){d.query("is-hurt");return d.state().get("hurt").getAsBoolean();}
+        @Override public boolean canHealNaturally(){d.query("is-hurt");return d.state().get("hurt").getAsBoolean();}
         @Override public float getHealth(){d.query("health");return single(d.state().get("health"));}
-        @Override public void heal(float v){d.query("heal "+bits(v));}
+        @Override public void healNaturally(float v){d.query("heal "+bits(v));}
         @Override public DamageSources damageSources(){d.query("damage-sources");return d.sources;}
         @Override public boolean hurtServer(ServerLevel l,DamageSource s,float v){if(l!=d.level||s!=d.sources.source)throw new AssertionError();d.query("hurt "+bits(v));return false;}
     }

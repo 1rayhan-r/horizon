@@ -99,8 +99,14 @@ impl<'a, O: Observer, A: HealthAttributes> PlayerAttributeHealth<'a, O, A> {
     pub fn absorption(&mut self) -> Result<f32, PlayerHealthError<O::Error, A::Error>> {
         absorption(self)
     }
-    pub fn is_hurt(&mut self) -> Result<bool, PlayerHealthError<O::Error, A::Error>> {
-        living_health::is_hurt(self)
+    pub fn heal_naturally(
+        &mut self,
+        amount: f32,
+    ) -> Result<(), PlayerHealthError<O::Error, A::Error>> {
+        living_health::heal_naturally(self, amount)
+    }
+    pub fn can_heal_naturally(&mut self) -> Result<bool, PlayerHealthError<O::Error, A::Error>> {
+        living_health::can_heal_naturally(self)
     }
     pub fn is_dead_or_dying(&mut self) -> Result<bool, PlayerHealthError<O::Error, A::Error>> {
         living_health::is_dead_or_dying(self)

@@ -97,8 +97,11 @@ impl<'a, O: HealthObserver, A: HealthAttributes> AttributeHealth<'a, O, A> {
     pub fn set_absorption(&mut self, value: f32) -> Result<(), HealthError<O::Error, A::Error>> {
         living_health::set_absorption(self, value)
     }
-    pub fn is_hurt(&mut self) -> Result<bool, HealthError<O::Error, A::Error>> {
-        living_health::is_hurt(self)
+    pub fn heal_naturally(&mut self, amount: f32) -> Result<(), HealthError<O::Error, A::Error>> {
+        living_health::heal_naturally(self, amount)
+    }
+    pub fn can_heal_naturally(&mut self) -> Result<bool, HealthError<O::Error, A::Error>> {
+        living_health::can_heal_naturally(self)
     }
     pub fn is_dead_or_dying(&mut self) -> Result<bool, HealthError<O::Error, A::Error>> {
         living_health::is_dead_or_dying(self)

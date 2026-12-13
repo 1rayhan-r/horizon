@@ -41,7 +41,7 @@ public final class VanillaAttributeHealthOracle {
                 case "remove":d.attributes.getInstance(key).removeModifier(Identifier.parse(op.get("id").getAsString()));break;
                 case "reset":d.attributes.resetBaseValue(key);break;
                 case "set":d.actor.setHealth(v);break;case "heal":d.actor.heal(v);break;case "absorption":d.actor.setAbsorptionAmount(v);break;
-                case "hurt":out.println("bool "+d.actor.isHurt());break;case "dead":out.println("bool "+d.actor.isDeadOrDying());break;
+                case "hurt":out.println("bool "+d.actor.canHealNaturally());break;case "dead":out.println("bool "+d.actor.isDeadOrDying());break;
                 case "tick":d.food.tick(d.actor);break;case "eat":d.food.eat(op.get("nutrition").getAsInt(),v);break;case "exhaust":d.food.addExhaustion(v);break;
                 case "pack":{var p=data.packDirty();out.println("packed "+(p==null?"none":bits((Float)p.getFirst().value())));break;}
                 default:throw new AssertionError();}out.println("result ok");}catch(Stop e){out.println("result error");}

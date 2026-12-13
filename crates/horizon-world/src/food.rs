@@ -73,18 +73,19 @@ impl FoodData {
             }
         }
         let regenerate = world.natural_regeneration(level, self)?;
-        if regenerate && self.saturation > 0.0 && world.is_hurt(self)? && self.food >= 20 {
+        if regenerate && self.saturation > 0.0 && world.can_heal_naturally(self)? && self.food >= 20
+        {
             self.timer = self.timer.wrapping_add(1);
             if self.timer >= 10 {
                 let amount = min(self.saturation, 6.0);
-                world.heal(self, amount / 6.0)?;
+                world.heal_naturally(self, amount / 6.0)?;
                 self.add_exhaustion(amount);
                 self.timer = 0;
             }
-        } else if regenerate && self.food >= 18 && world.is_hurt(self)? {
+        } else if regenerate && self.food >= 18 && world.can_heal_naturally(self)? {
             self.timer = self.timer.wrapping_add(1);
             if self.timer >= 80 {
-                world.heal(self, 1.0)?;
+                world.heal_naturally(self, 1.0)?;
                 self.add_exhaustion(6.0);
                 self.timer = 0;
             }
@@ -121,8 +122,8 @@ pub trait FoodWorld {
         level: Self::Level,
         food: &mut FoodData,
     ) -> Result<bool, Self::Error>;
-    fn is_hurt(&mut self, food: &mut FoodData) -> Result<bool, Self::Error>;
-    fn heal(&mut self, food: &mut FoodData, amount: f32) -> Result<(), Self::Error>;
+    fn can_heal_naturally(&mut self, food: &mut FoodData) -> Result<bool, Self::Error>;
+    fn heal_naturally(&mut self, food: &mut FoodData, amount: f32) -> Result<(), Self::Error>;
     fn health(&mut self, food: &mut FoodData) -> Result<f32, Self::Error>;
     /// Resolve the player's starvation damage source and dispatch hurtServer on
     /// the captured level; the native boolean hurt result is ignored.
