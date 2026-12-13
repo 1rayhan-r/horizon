@@ -120,7 +120,7 @@ mod drop_motion_tests {
     use super::drop_motion;
     use horizon_core::random::{LegacyRandom, RandomSource};
 
-    /// Vanilla's own `Mth` and `LegacyRandomSource(7)` running
+    /// Vanilla 26.4's own `Mth` and `LegacyRandomSource(7)` running
     /// `createItemStackToDrop`'s arithmetic: three throws along the view,
     /// then two scattered drops, bit for bit, then the random's next int.
     #[test]
@@ -141,14 +141,14 @@ mod drop_motion_tests {
                 37.5,
                 -21.25,
                 [
-                    -4627867408251048793,
+                    -4627866413966119769,
                     4597245257657090048,
                     // Vanilla's `Math.sin` is HotSpot's intrinsic, which rounds this
                     // one a bit lower on AArch64 than on x86-64 (`jmath`).
                     if cfg!(target_arch = "aarch64") {
-                        4597448471913462162
+                        4597448182003169682
                     } else {
-                        4597448471913462163
+                        4597448182003169683
                     },
                 ],
             ),
@@ -156,9 +156,9 @@ mod drop_motion_tests {
                 -123.4,
                 60.0,
                 [
-                    4593476083220988603,
-                    -4626282285467959296,
-                    -4631965182103987462,
+                    4593474584277402299,
+                    -4626281767924400128,
+                    -4631966169946465542,
                 ],
             ),
         ];
@@ -176,9 +176,9 @@ mod drop_motion_tests {
                 -4661085178024689664,
             ],
             [
-                4600899508711194624,
+                4600899750303105024,
                 4596373779801702400,
-                -4629159495333838848,
+                -4629160881534533632,
             ],
         ];
         for want in scattered {
