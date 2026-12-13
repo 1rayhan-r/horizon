@@ -203,11 +203,15 @@ fn pause_buttons(
     v
 }
 
-/// The icon row: report bugs, feedback, friends, player reporting.
+/// The icon row (26.4 `PauseScreen.createPauseMenu`): friends, other
+/// players, report bugs, feedback.
 /// `FRIENDS_ICON` (vanilla's `CommonButtons.friends`) opens Horizon's
-/// Play with Friends; the first two open their link through
-/// `ConfirmLinkScreen`; player reporting opens `SocialInteractionsScreen`.
-const FRIENDS_ICON: usize = 2;
+/// Play with Friends; report bugs and feedback open their link through
+/// `ConfirmLinkScreen`; other players opens `SocialInteractionsScreen`.
+const FRIENDS_ICON: usize = 0;
+/// The icons' action ids, in row order: friends, other players, report
+/// bugs, feedback.
+const ICON_IDS: [u8; 4] = [10, 15, 12, 13];
 /// `CommonLinks.SNAPSHOT_BUGS_FEEDBACK`, behind `PauseScreen.REPORT_BUGS`.
 const BUGS_LINK: &str = "https://aka.ms/snapshotbugs?ref=game";
 /// `CommonLinks.RELEASE_FEEDBACK` / `SNAPSHOT_FEEDBACK`, by `WorldVersion.stable()`.
@@ -220,29 +224,29 @@ fn feedback_link() -> &'static str {
 }
 /// `PauseScreen.createPauseMenu`'s icon tooltips (`SpriteIconButton.withTootip`).
 const ICON_LABELS: [&str; 4] = [
+    "gui.friends.open",
+    "menu.other_players",
     "menu.reportBugs",
     "menu.sendFeedback",
-    "gui.friends.open",
-    "menu.playerReporting",
 ];
-/// `PauseScreen.createPauseMenu`'s `NO_PLAYERS_TO_REPORT_TOOLTIP`.
-const NO_PLAYERS_TO_REPORT: &str = "menu.playerReporting.no_players";
-/// `PauseScreen.createPauseMenu`'s player reporting icon.
-const PLAYER_REPORTING: usize = 3;
-/// Whether an icon button is active: `reportBugsButton.active =
-/// !dataVersion().isSideSeries()` (26.3 is the `main` series), the feedback
-/// button always, friends when the friends list is shown, and player
-/// reporting only when the integrated server has a player besides us.
+/// `PauseScreen.NO_OTHER_PLAYERS_TOOLTIP`.
+const NO_PLAYERS_TO_REPORT: &str = "menu.other_players.no_players";
+/// `PauseScreen.createPauseMenu`'s other players icon.
+const PLAYER_REPORTING: usize = 1;
+/// Whether an icon button is active: friends when the friends list is
+/// shown, other players only on a multiplayer server, `reportBugsButton.active =
+/// !dataVersion().isSideSeries()` (26.4 is the `main` series), and the
+/// feedback button always.
 fn icon_active(icon: usize, friends: bool, reporting: bool) -> bool {
     match icon {
-        0 | 1 => true,
         FRIENDS_ICON => friends,
         PLAYER_REPORTING => reporting,
+        2 | 3 => true,
         _ => false,
     }
 }
-/// The icon's tooltip: `NO_PLAYERS_TO_REPORT_TOOLTIP` while player reporting
-/// has nobody to report, the button's own label otherwise.
+/// The icon's tooltip: `NO_OTHER_PLAYERS_TOOLTIP` while other players is
+/// inactive, the button's own label otherwise.
 fn icon_label(icon: usize, active: bool) -> &'static str {
     if icon == PLAYER_REPORTING && !active {
         NO_PLAYERS_TO_REPORT
@@ -250,16 +254,10 @@ fn icon_label(icon: usize, active: bool) -> &'static str {
         ICON_LABELS[icon]
     }
 }
-/// `PauseScreen.createPauseMenu`: the integrated server's `seenPlayers`
-/// without this player decide whether player reporting is offered. A remote
-/// server, or a screen built before the player exists, leaves it live.
-fn reporting_active(integrated: bool, has_player: bool, others: usize) -> bool {
-    !integrated || !has_player || others > 0
-}
 fn pause_icon_focus_ids(friends: bool, reporting: bool) -> Vec<u8> {
     (0..4)
         .filter(|&i| icon_active(i, friends, reporting))
-        .map(|i| if i == FRIENDS_ICON { 10 } else { 12 + i as u8 })
+        .map(|i| ICON_IDS[i])
         .collect()
 }
 const SPLIT_SETTINGS: &str = "horizon.pages.split_settings";
@@ -276,10 +274,10 @@ fn pause_icons(
     let (x0, y0) = pause_grid(w, h, u8::from(links || additions) + rows.len() as u8);
     let (x0, y) = (x0 + 60.0, y0 + 98.0);
     [
-        (x0, y, "gui/sprites/pause_menu/bug"),
-        (x0 + 24.0, y, "gui/sprites/pause_menu/social_interactions"),
-        (x0 + 48.0, y, "gui/sprites/friends/friends"),
-        (x0 + 72.0, y, "gui/sprites/pause_menu/player_reporting"),
+        (x0, y, "gui/sprites/friends/friends"),
+        (x0 + 24.0, y, "gui/sprites/pause_menu/other_players"),
+        (x0 + 48.0, y, "gui/sprites/pause_menu/bug"),
+        (x0 + 72.0, y, "gui/sprites/pause_menu/feedback"),
     ]
 }
 /// DeathScreen.init: a hardcore player can only spectate.
@@ -373,14 +371,11 @@ impl Game<'_> {
     pub(super) fn external_server(&self) -> bool {
         self.remote.is_some() && self.integrated.is_none()
     }
-    /// `PauseScreen.createPauseMenu`: with no seen player besides ours, the
-    /// player reporting icon is inactive and says why on hover.
+    /// `PauseScreen.createPauseMenu` (26.4): the other players icon is
+    /// inactive unless this is a multiplayer server
+    /// (`!minecraft.isMultiplayerServer()`), and says why on hover.
     fn player_reporting_active(&self) -> bool {
-        let others = self
-            .remote
-            .as_ref()
-            .map_or(0, |r| r.seen_players_other_than_self());
-        reporting_active(self.integrated.is_some(), self.player.is_some(), others)
+        self.external_server()
     }
     /// What `PauseScreen.init` reads and this screen can see change while it
     /// is open: the connection, a server's links, the custom-additions dialog
@@ -497,8 +492,7 @@ impl Game<'_> {
         }
         for (i, &(x, y, sprite)) in layout.icons.iter().enumerate() {
             let active = icon_active(i, friends, reporting);
-            let is_focused = (self.pause_focus == Some(10) && i == FRIENDS_ICON)
-                || (self.pause_focus == Some(12 + i as u8));
+            let is_focused = self.pause_focus == Some(ICON_IDS[i]);
             let hovered = ui::hovered(self.cursor, x, y, 20.0, 20.0);
             let hover = active && (hovered || is_focused);
             // The icon has no label: name it for controller focus and the
@@ -521,12 +515,7 @@ impl Game<'_> {
             // messages (their tooltips too), the friends button's own.
             widgets::last_narratable_at(3 + i, |n| {
                 let t = |key: &str| Text::translate(key, &[]).plain();
-                let key = [
-                    "menu.reportBugs",
-                    "menu.sendFeedback",
-                    "",
-                    "menu.playerReporting",
-                ][i];
+                let key = ["", "menu.other_players", "menu.reportBugs", "menu.sendFeedback"][i];
                 *n = if i == FRIENDS_ICON {
                     widgets::Narratable::named(t("gui.friends.open.narration"), n.rect, active)
                         .hint(t("gui.friends.open.tooltip"))
@@ -541,7 +530,7 @@ impl Game<'_> {
             // when the button is inactive.
             batch.sprite_scaled(atlas, sprite, x + 3.0, y + 3.0, 15.0, 15.0, u32::MAX);
             // A disabled widget still shows its tooltip in vanilla; the
-            // reporting icon then says there is nobody to report.
+            // other players icon then says there are no other players.
             if (hovered && (active || i == PLAYER_REPORTING)) || (is_focused && active) {
                 tooltip = Some(if i == FRIENDS_ICON {
                     Text::literal(super::friends::title())
@@ -583,7 +572,7 @@ impl Game<'_> {
             12 => self.confirm_trusted_link(BUGS_LINK, Screen::Paused),
             13 => self.confirm_trusted_link(feedback_link(), Screen::Paused),
             // PauseScreen: `new SocialInteractionsScreen(this)`. A stale
-            // focus does not press it once the seen players are gone.
+            // focus does not press it off a multiplayer server.
             15 => {
                 if self.player_reporting_active() {
                     self.open_social(true);
@@ -652,23 +641,11 @@ impl Game<'_> {
             .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
             .map(|b| b.4)
             .or_else(|| {
-                // The report bugs, feedback and player reporting icons (ids 12, 13 and 15).
-                [0, 1, PLAYER_REPORTING]
-                    .into_iter()
+                // The icon row, by its action ids.
+                (0..4)
                     .filter(|&i| icon_active(i, friends_shown, reporting))
                     .find(|&i| ui::hovered(self.cursor, icons[i].0, icons[i].1, 20.0, 20.0))
-                    .map(|i| 12 + i as u8)
-            })
-            .or_else(|| {
-                (friends_shown
-                    && ui::hovered(
-                        self.cursor,
-                        icons[FRIENDS_ICON].0,
-                        icons[FRIENDS_ICON].1,
-                        20.0,
-                        20.0,
-                    ))
-                .then_some(10)
+                    .map(|i| ICON_IDS[i])
             });
         if let Some(id) = hit {
             self.pause_focus = Some(id);
@@ -754,8 +731,7 @@ impl Game<'_> {
                 let reporting = self.player_reporting_active();
                 for (i, &(x, y, _)) in icons.iter().enumerate() {
                     if icon_active(i, friends, reporting) {
-                        let id = if i == FRIENDS_ICON { 10 } else { 12 + i as u8 };
-                        rects.push((id, x, y, 20.0));
+                        rects.push((ICON_IDS[i], x, y, 20.0));
                     }
                 }
                 let cur_id = self.pause_focus.unwrap_or(0);
@@ -1107,7 +1083,7 @@ impl Game<'_> {
 mod tests {
     use super::{
         ADDED_PAGES, PLAYER_REPORTING, SPLIT_SETTINGS, Screen, death_buttons, icon_label,
-        pause_buttons, pause_icon_focus_ids, pause_icons, reporting_active,
+        pause_buttons, pause_icon_focus_ids, pause_icons,
     };
 
     #[test]
@@ -1203,9 +1179,10 @@ mod tests {
     #[test]
     fn pause_icons_report_bugs_and_feedback_are_active_like_vanilla() {
         use super::{FRIENDS_ICON, icon_active};
-        // PauseScreen.createPauseMenu: the bug and feedback buttons are live,
-        // friends follows its list, player reporting follows the seen players.
-        assert!(icon_active(0, false, true) && icon_active(1, false, true));
+        // PauseScreen.createPauseMenu (26.4): the row is friends, other
+        // players, report bugs, feedback; bugs and feedback are live,
+        // friends follows its list, other players follows the server kind.
+        assert!(icon_active(2, false, false) && icon_active(3, false, false));
         assert!(icon_active(FRIENDS_ICON, true, false) && !icon_active(FRIENDS_ICON, false, false));
         assert!(icon_active(PLAYER_REPORTING, false, true));
         assert!(!icon_active(PLAYER_REPORTING, true, false));
@@ -1213,27 +1190,21 @@ mod tests {
 
     #[test]
     fn pause_keyboard_focus_includes_the_active_icon_buttons() {
-        assert_eq!(pause_icon_focus_ids(false, true), [12, 13, 15]);
-        assert_eq!(pause_icon_focus_ids(true, true), [12, 13, 10, 15]);
-        assert_eq!(pause_icon_focus_ids(true, false), [12, 13, 10]);
+        assert_eq!(pause_icon_focus_ids(false, true), [15, 12, 13]);
+        assert_eq!(pause_icon_focus_ids(true, true), [10, 15, 12, 13]);
+        assert_eq!(pause_icon_focus_ids(true, false), [10, 12, 13]);
     }
 
-    /// `PauseScreen.createPauseMenu`: player reporting is inactive when the
-    /// integrated server has seen nobody but this player, and its tooltip then
-    /// says `menu.playerReporting.no_players`.
+    /// `PauseScreen.createPauseMenu` (26.4): other players is inactive
+    /// unless this is a multiplayer server, and its tooltip then says
+    /// `menu.other_players.no_players`.
     #[test]
-    fn player_reporting_follows_the_seen_players() {
-        assert!(!reporting_active(true, true, 0));
-        assert!(reporting_active(true, true, 1));
-        // No player yet: createPauseMenu skips the check.
-        assert!(reporting_active(true, false, 0));
-        // A remote server: the seen players are not the integrated server's.
-        assert!(reporting_active(false, true, 0));
+    fn other_players_tooltip_names_the_inactive_reason() {
         assert_eq!(
             icon_label(PLAYER_REPORTING, false),
-            "menu.playerReporting.no_players"
+            "menu.other_players.no_players"
         );
-        assert_eq!(icon_label(PLAYER_REPORTING, true), "menu.playerReporting");
+        assert_eq!(icon_label(PLAYER_REPORTING, true), "menu.other_players");
     }
 
     #[test]
