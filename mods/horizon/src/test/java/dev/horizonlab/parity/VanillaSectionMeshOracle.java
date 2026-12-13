@@ -263,9 +263,9 @@ public final class VanillaSectionMeshOracle {
             int slot = Arrays.asList(FLUID_SPRITES).indexOf(recorder.sprite);
             for (int i = 0; i < 4; i++) {
                 var p = quad.position(i); long uv = quad.packedUV(i);
-                float u = Float.intBitsToFloat((int) (uv >>> 32));
+                float u = net.minecraft.client.model.geom.builders.UVPair.unpackU(uv);
                 recorder.vertex(p.x() + x, p.y() + y, p.z() + z, shadedColor(instance.getColor(), instance.getBrightness(i) & 0xFF),
-                    slot < 0 ? u : u * STRIP - 2 * slot, Float.intBitsToFloat((int) uv), instance.getLightCoordsWithEmission(i, emission));
+                    slot < 0 ? u : u * STRIP - 2 * slot, net.minecraft.client.model.geom.builders.UVPair.unpackV(uv), instance.getLightCoordsWithEmission(i, emission));
             }
         };
         int baseY = row.get("section_y").getAsInt() * 16;
@@ -278,11 +278,11 @@ public final class VanillaSectionMeshOracle {
                 fluidRenderer.tesselate(scene, pos, (sectionLayer, x, y, z, quad, color, brightness, lightCoords) -> {
                     for (int i = 0; i < 4; i++) {
                         var p = quad.position(i); long uv = quad.packedUV(i);
-                        float u = Float.intBitsToFloat((int) (uv >>> 32));
+                        float u = net.minecraft.client.model.geom.builders.UVPair.unpackU(uv);
                         int slot = (int) Math.floor(u * STRIP / 2.0f);
                         recorder.kind = "fluid"; recorder.layer = layer(sectionLayer); recorder.sprite = FLUID_SPRITES[slot];
                         recorder.vertex(p.x() + x, p.y() + y, p.z() + z,
-                            ARGB.scaleRGB(color, (brightness & 0xFF) / 255.0F), u * STRIP - 2 * slot, Float.intBitsToFloat((int) uv), lightCoords);
+                            ARGB.scaleRGB(color, (brightness & 0xFF) / 255.0F), u * STRIP - 2 * slot, net.minecraft.client.model.geom.builders.UVPair.unpackV(uv), lightCoords);
                     }
                 }, state, fluid);
             }

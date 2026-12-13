@@ -252,7 +252,7 @@ public final class VanillaItemModelOracle {
         var positions = new long[4][3]; var uvs = new long[4][2];
         for (int i = 0; i < 4; i++) {
             var p = q.position(i); positions[i] = new long[]{bits(p.x()), bits(p.y()), bits(p.z())};
-            long packed = q.packedUV(i); uvs[i] = new long[]{packed >>> 32, packed & 0xffffffffL};
+            long packed = q.packedUV(i); uvs[i] = new long[]{Integer.toUnsignedLong(Float.floatToRawIntBits(net.minecraft.client.model.geom.builders.UVPair.unpackU(packed))), Integer.toUnsignedLong(Float.floatToRawIntBits(net.minecraft.client.model.geom.builders.UVPair.unpackV(packed)))};
         }
         var info = q.materialInfo();
         return map("positions", positions, "uv", uvs, "facing", q.direction().getName(), "tint", info.tintIndex(),
