@@ -1647,6 +1647,9 @@ impl<'a> ArmorWorld for Environment<'a> {
             value,
         ))
     }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid armor clamp range")
+    }
 }
 impl ServerDamageEnvironment<Attributes> for Environment<'_> {
     type Attacker = ();

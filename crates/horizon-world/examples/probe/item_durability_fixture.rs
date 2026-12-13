@@ -81,6 +81,9 @@ impl DurabilityWorld for World<'_> {
         writeln!(self.out, "copy {}", snapshot(&copy))?;
         self.event(s, "break")
     }
+    fn invalid_damage_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid damage clamp range")
+    }
 }
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).unwrap();
