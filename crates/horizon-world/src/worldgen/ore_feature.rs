@@ -218,8 +218,8 @@ impl OreFeature {
                 false => Ok(false),
             };
         }
-        for x in 0..=size_xz {
-            for z in 0..=size_xz {
+        for x in 0..size_xz {
+            for z in 0..size_xz {
                 let (px, pz) = (x_start.wrapping_add(x), z_start.wrapping_add(z));
                 let floor = world
                     .height(HeightmapType::OceanFloorWg, px, pz)
