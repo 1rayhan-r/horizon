@@ -227,7 +227,7 @@ def main():
         java('server','export',build)
         facts=json.loads((build/'facts.json').read_text());definition_classes=json.loads((build/'survival-classes.json').read_text())
         definitions=bind_definitions(definition_classes,json.loads((build/'survival-placement-classes.json').read_text()),json.loads((build/'survival-support-tags.json').read_text()))
-        if len(facts['states'])!=35723:raise ValueError('incomplete pinned registry')
+        if len(facts['states'])!=37840:raise ValueError('incomplete pinned registry')
         if len(definitions)!=len(facts['defaults']):raise ValueError('incomplete pinned survival definitions')
         (build/'survival-rules.json').write_text(json.dumps(definitions,separators=(',',':')))
         inputs=build/'inputs.txt';fixture_count=0
