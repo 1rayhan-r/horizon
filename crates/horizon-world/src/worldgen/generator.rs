@@ -6624,11 +6624,11 @@ mod tests {
             &[
                 (
                     "minecraft:water",
-                    serde_json::json!({"values": ["minecraft:water", "minecraft:flowing_water"]}),
+                    serde_json::json!({"values": ["minecraft:water"]}),
                 ),
                 (
                     "minecraft:lava",
-                    serde_json::json!({"values": ["minecraft:lava", "minecraft:flowing_lava"]}),
+                    serde_json::json!({"values": ["minecraft:lava"]}),
                 ),
             ],
         );
