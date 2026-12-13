@@ -604,6 +604,35 @@ fn identifier(name: &str) -> Option<String> {
     (ok(namespace, b"") && ok(path, b"/")).then(|| format!("{namespace}:{path}"))
 }
 
+/// Whether the game counts as initialized, as vanilla 26.4's `Connection.dispatchIncomingRequest`
+/// decides it: a method is refused with "pre server initialization" only when a `NotificationManager`
+/// exists, its `server()` is still null and the method was not built with `allowPreServerInit` (the
+/// builder's default is false; only `rpc.discover` sets it). `Main`
+/// calls `setServer` right after constructing the `DedicatedServer`, before `initServer` prints `Done`,
+/// and every other method is `runOnMainThread`: dispatch submits it to the server thread and joins, so
+/// an answer asked for while the server is still coming up waits for that thread rather than refusing.
+/// Here the game runs as a process under the supervisor: [`Phase::Starting`] with a pid is that window
+/// (its `Done` is printed, its first tick has not answered yet), so wait for [`Phase::Running`] as
+/// vanilla's join waits; no pid, or the game gone, is `server()` null: refused at once.
+fn server_initialized(shared: &Shared) -> bool {
+    let mut state = shared.state.lock().unwrap();
+    while state.phase == Phase::Starting {
+        let Some(pid) = state.engine_pid else {
+            return false;
+        };
+        let (guard, _) = shared
+            .event_added
+            .wait_timeout_while(
+                state,
+                Duration::from_secs(1),
+                |state| state.phase == Phase::Starting && state.engine_pid == Some(pid),
+            )
+            .unwrap();
+        state = guard;
+    }
+    state.phase == Phase::Running
+}
+
 /// `Connection.dispatchIncomingRequest` and `IncomingRpcMethod.apply`.
 fn dispatch(
     shared: &Shared,
@@ -634,9 +663,7 @@ fn dispatch(
     };
     // Only `rpc.discover` answers before vanilla's server is up. The game restarts under this server, so
     // `server/status` answers then too: `started` false, as vanilla's heartbeat says before it is up.
-    if !matches!(short, "rpc.discover" | "server/status")
-        && shared.state.lock().unwrap().phase != Phase::Running
-    {
+    if !matches!(short, "rpc.discover" | "server/status") && !server_initialized(shared) {
         return Err((
             INVALID_REQUEST,
             Some(format!(
@@ -813,6 +840,53 @@ mod tests {
         assert_eq!(batch[0]["id"], 4);
         assert_eq!(batch[0]["result"]["openrpc"], "1.3.2");
         assert!(reply("[1]").unwrap().is_err());
+    }
+
+    /// Vanilla 26.4 dispatch: the server counts as initialized from `setServer` (the `DedicatedServer`
+    /// exists, long before its first tick), and a main-thread method asked for in that window waits on
+    /// the server thread (`submit(...).join()`) instead of being refused pre-initialization. Here that
+    /// window is [`Phase::Starting`] with a pid: the call waits for [`Phase::Running`], and a game that
+    /// goes away wakes it with the refusal.
+    #[test]
+    fn a_call_while_the_game_is_starting_waits_for_it_rather_than_refusing() {
+        let ask = |for_wait: &Arc<Shared>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiting = for_wait.clone();
+            let thread = std::thread::spawn(move || {
+                let reply = receive(
+                    &waiting,
+                    1,
+                    r#"{"id":"x","method":"minecraft:serversettings/status_replies"}"#,
+                );
+                tx.send(reply.unwrap().unwrap()).unwrap();
+            });
+            (rx, thread)
+        };
+        let starting = shared();
+        starting.state.lock().unwrap().engine_pid = Some(7);
+        let (rx, thread) = ask(&starting);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "no answer while the game is still starting"
+        );
+        starting.set_phase(Phase::Running);
+        let reply = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Dispatched once running, not refused: with no game to answer, an internal error says so.
+        assert_eq!(reply["error"]["code"], INTERNAL_ERROR, "{reply}");
+        thread.join().unwrap();
+
+        let gone = shared();
+        gone.state.lock().unwrap().engine_pid = Some(7);
+        let (rx, thread) = ask(&gone);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        gone.set_phase(Phase::Stopped);
+        let reply = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            reply["error"]["data"],
+            "Method cannot be dispatched pre server initialization: minecraft:serversettings/status_replies",
+            "{reply}"
+        );
+        thread.join().unwrap();
     }
 
     /// A client's text frame, masked.
