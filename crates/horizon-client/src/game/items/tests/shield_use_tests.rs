@@ -130,7 +130,7 @@ fn a_bypassed_by_list_lets_the_hit_through() {
             .player_blocking(Some([0.5, 64.0, 2.5]), "minecraft:mob_attack", false)
             .expect("the shield is up");
         assert!(blocking.bypassed, "{bypassed:?} bypasses the mob attack");
-        assert_eq!(blocking.blocked(5.0), 0.0, "{bypassed:?} blocks nothing");
+        assert_eq!(blocking.blocked(5.0), None, "{bypassed:?} blocks nothing");
     }
     // A list that does not name it still blocks.
     game.offhand = Some(bypassing_stack(
@@ -143,7 +143,7 @@ fn a_bypassed_by_list_lets_the_hit_through() {
         .player_blocking(Some([0.5, 64.0, 2.5]), "minecraft:mob_attack", false)
         .expect("the shield is up");
     assert!(!blocking.bypassed);
-    assert!(blocking.blocked(5.0) > 0.0);
+    assert!(blocking.blocked(5.0).is_some_and(|b| b > 0.0));
 }
 
 /// `Item.use` reads `consumable` before `blocks_attacks`: a stack carrying

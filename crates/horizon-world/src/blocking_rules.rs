@@ -80,16 +80,22 @@ impl<S: Copy> BlockingRules<S> {
             0
         }
     }
+    /// `BlocksAttacks.resolveBlockedDamage`: `Some(min(damage, sum))` when
+    /// the summed reductions are over 0, else nothing (`Optional.empty`).
     pub fn resolve<W: TypeMatchWorld<Set = S>>(
         &self,
         world: &mut W,
         damage: f32,
         angle: f64,
-    ) -> Result<f32, W::Error> {
+    ) -> Result<Option<f32>, W::Error> {
         let mut blocked = 0.0;
         for reduction in &self.reductions {
             blocked += reduction.resolve(world, damage, angle)?;
         }
-        Ok(clamp(blocked, damage))
+        Ok(if blocked > 0.0 {
+            Some(min(blocked, damage))
+        } else {
+            None
+        })
     }
 }

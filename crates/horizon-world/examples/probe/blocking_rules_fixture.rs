@@ -90,7 +90,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         writeln!(w.out, "item {}", rules.item_damage.apply(damage))?;
         match rules.resolve(&mut w, damage, number(&f["angle"])) {
-            Ok(v) => writeln!(w.out, "blocked {:08x}\nresult ok", f32_bits(v))?,
+            Ok(Some(v)) => writeln!(w.out, "blocked {:08x}\nresult ok", f32_bits(v))?,
+            Ok(None) => writeln!(w.out, "blocked empty\nresult ok")?,
             Err(_) => writeln!(w.out, "result error")?,
         };
         writeln!(w.out, "queries {} {}", w.calls, w.changed)?;

@@ -1726,6 +1726,7 @@ fn player_fire_damage_queues_hurt_sound_only_for_fresh_hits() {
         bypassed: false,
         pierce: false,
         angle: 0.0,
+        weapon_knocks_back_even_with_zero_damage: false,
     };
     let outcome = player
         .hurt_blocking(
