@@ -6,7 +6,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.device.GpuDevice;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -110,7 +110,7 @@ public final class VanillaWorldBorderRenderOracle {
         private Capture() { super(null, null, 0, 0); }
         @Override public int guiWidth() { return 427; }
         @Override public int guiHeight() { return 240; }
-        @Override public void blit(RenderPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int sw, int sh, int tw, int th, int color) {
+        @Override public void blit(GuiPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int sw, int sh, int tw, int th, int color) {
             vignetteColor = color;
         }
     }

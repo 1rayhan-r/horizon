@@ -25,7 +25,7 @@ public final class VanillaSheepDyeOracle {
         var f = c.getDeclaredField(name); f.setAccessible(true); f.set(o, value);
     }
     static class World extends ClientLevel {
-        World() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
+        World() { super(null, null, null, null, 0, 0, null, 0); }
         @Override public void playSeededSound(Entity except, Entity entity, Holder<SoundEvent> sound,
                 SoundSource source, float volume, float pitch, long seed) {
             heard.add(sound.value().location()+":"+source.ordinal()+":"+volume+":"+pitch+":"+(except instanceof Actor && entity instanceof Subject));

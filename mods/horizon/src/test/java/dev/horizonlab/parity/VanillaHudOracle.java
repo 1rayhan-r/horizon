@@ -1,7 +1,7 @@
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -206,7 +206,7 @@ public final class VanillaHudOracle {
             draws.add(o);
             return o;
         }
-        void sprite(RenderPipeline p, Identifier id, int x, int y, int w, int h, int[] region, int color) {
+        void sprite(GuiPipeline p, Identifier id, int x, int y, int w, int h, int[] region, int color) {
             var o = new JsonObject();
             o.addProperty("type", "sprite");
             o.addProperty("sprite", id.getPath());
@@ -217,14 +217,14 @@ public final class VanillaHudOracle {
                 o.add("region", r);
             }
             o.addProperty("color", color);
-            o.addProperty("pipeline", p.getLocation().getPath());
+            o.addProperty("pipeline", p.pipeline().getLocation().getPath());
             posed(o, stack);
         }
-        @Override public void blitSprite(RenderPipeline p, Identifier id, int x, int y, int w, int h, int color) { sprite(p, id, x, y, w, h, null, color); }
-        @Override public void blitSprite(RenderPipeline p, Identifier id, int sw, int sh, int u, int v, int x, int y, int w, int h, int color) {
+        @Override public void blitSprite(GuiPipeline p, Identifier id, int x, int y, int w, int h, int color) { sprite(p, id, x, y, w, h, null, color); }
+        @Override public void blitSprite(GuiPipeline p, Identifier id, int sw, int sh, int u, int v, int x, int y, int w, int h, int color) {
             sprite(p, id, x, y, w, h, new int[] {sw, sh, u, v}, color);
         }
-        @Override public void blitSprite(RenderPipeline p, net.minecraft.client.renderer.texture.TextureAtlasSprite s, int x, int y, int w, int h, int color) {
+        @Override public void blitSprite(GuiPipeline p, net.minecraft.client.renderer.texture.TextureAtlasSprite s, int x, int y, int w, int h, int color) {
             var o = new JsonObject();
             o.addProperty("type", "atlas");
             o.addProperty("sprite", s.contents().name().getPath());
@@ -232,11 +232,11 @@ public final class VanillaHudOracle {
             o.addProperty("color", color);
             posed(o, stack);
         }
-        @Override public void blit(RenderPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int srcW, int srcH, int texW, int texH, int color) {
+        @Override public void blit(GuiPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int srcW, int srcH, int texW, int texH, int color) {
             var o = new JsonObject();
             o.addProperty("type", "blit");
             o.addProperty("texture", texture.getPath());
-            o.addProperty("pipeline", p.getLocation().getPath());
+            o.addProperty("pipeline", p.pipeline().getLocation().getPath());
             o.addProperty("x", x); o.addProperty("y", y); o.addProperty("w", w); o.addProperty("h", h);
             var uv = new JsonArray(); uv.add(u); uv.add(v); o.add("uv", uv);
             var src = new JsonArray(); src.add(srcW); src.add(srcH); o.add("src", src);
@@ -244,7 +244,7 @@ public final class VanillaHudOracle {
             o.addProperty("color", color);
             posed(o, stack);
         }
-        @Override public void fill(RenderPipeline p, int x0, int y0, int x1, int y1, int color) {
+        @Override public void fill(GuiPipeline p, int x0, int y0, int x1, int y1, int color) {
             var o = new JsonObject();
             o.addProperty("type", "fill");
             o.addProperty("x0", Math.min(x0, x1)); o.addProperty("y0", Math.min(y0, y1));

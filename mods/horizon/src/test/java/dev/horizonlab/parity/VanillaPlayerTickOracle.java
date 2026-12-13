@@ -64,7 +64,7 @@ public final class VanillaPlayerTickOracle {
 
         /** The fixture allocates past this, since the level's own set-up would start a server. */
         Scene() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
         }
 
         @Override

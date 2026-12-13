@@ -59,7 +59,7 @@ public final class VanillaEntitySoundPacketOracle {
     }
     static final class StubServer extends MinecraftServer {
         StubServer() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null, null, false, null, 0L);
         }
 
         @Override public PlayerList getPlayerList() { return stubPlayers; }

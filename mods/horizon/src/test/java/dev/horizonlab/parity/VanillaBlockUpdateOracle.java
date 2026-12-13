@@ -134,7 +134,7 @@ public final class VanillaBlockUpdateOracle {
         Server server;
         boolean raining, thundering;
         World() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null, null, null, null, null, null, List.of(), false);
         }
         java.util.LinkedHashSet<String> blockEvents;
         void emit(String line) {
@@ -506,7 +506,7 @@ public final class VanillaBlockUpdateOracle {
     static final class Server extends net.minecraft.server.MinecraftServer {
         Loot loot;
         Server() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null, null, false, null, 0L);
         }
         /** Crafting recipes, for the oracles that craft (the crafter); null elsewhere. */
         static net.minecraft.world.item.crafting.RecipeManager recipes;

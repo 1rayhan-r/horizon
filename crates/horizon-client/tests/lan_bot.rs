@@ -1458,8 +1458,14 @@ fn changed_biomes_reach_the_players_that_see_the_column() {
     assert_eq!(packet.chunks.len(), 1, "only the column the player sees");
     assert_eq!(packet.chunks[0].pos, [0, 0]);
     let sections = packet.chunks[0].biomes(24, 7).unwrap();
-    // Section 4 (y 0..16), cell (x 1, y 1, z 2).
-    assert_eq!(sections[4].get(1 << 4 | 2 << 2 | 1), 5);
+    // The 26.4 wire palette addresses each block in the changed quart cell.
+    for y in 4..8 {
+        for z in 8..12 {
+            for x in 4..8 {
+                assert_eq!(sections[4].get(y << 8 | z << 4 | x), 5);
+            }
+        }
+    }
     assert_eq!(sections[4].get(0), 0);
     assert!(
         sections
@@ -1922,6 +1928,16 @@ impl Numbered {
                     return Ok(p);
                 }
                 let (id, payload) = self.c.recv().map_err(e)?;
+                // Inspect the server's actual item ids before the client adapter remaps tags.
+                if self.state == horizon_protocol::State::Configuration
+                    && self.version.clientbound_id(self.state, id)
+                        == Some(horizon_protocol::ids::configuration::clientbound::UPDATE_TAGS)
+                {
+                    return Ok((
+                        horizon_protocol::ids::configuration::clientbound::UPDATE_TAGS,
+                        payload,
+                    ));
+                }
                 if let Some(p) = session.clientbound(id, payload).map_err(e)? {
                     return Ok(p);
                 }
@@ -2154,7 +2170,8 @@ fn a_26_2_client_joins_only_a_server_that_accepts_older_clients() {
     let mut play = server_with(&resources, net);
     let port = play.hub.lan.port;
     let (payment, placed) = run(&mut play, move || {
-        let (mut bot, payment) = join_as(OLD, port, "Old")?.map_err(|r| format!("refused: {r}"))?;
+        let (mut bot, payment) =
+            join_with(OLD, port, "Old", true)?.map_err(|r| format!("refused: {r}"))?;
         let (mut login, mut chunks, mut placed) = (false, 0, None);
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -2271,8 +2288,8 @@ fn a_26_2_clients_walk_dig_swing_and_teleport_confirmations_read_as_26_3s() {
     let below = [9, MIN_Y + 4, 9];
     let walked = [9.5, f64::from(MIN_Y + 5), 9.5];
     let (_bot, confirmed) = run(&mut s, move || {
-        let (mut bot, _) =
-            join_as(ServerVersion::V26_2, port, "Old")?.map_err(|r| format!("refused: {r}"))?;
+        let (mut bot, _) = join_with(ServerVersion::V26_2, port, "Old", true)?
+            .map_err(|r| format!("refused: {r}"))?;
         let (mut confirmed, mut chunks, mut sent) = (0, 0, false);
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {

@@ -12,21 +12,6 @@ impl RangeChoiceSampler {
     fn contains(&self, value: f32) -> bool {
         value >= self.min_inclusive && value < self.max_exclusive
     }
-
-    /// Keeps `in_range`'s value where `input` is in range and takes `outside`'s elsewhere:
-    /// vanilla's conditional store, as a select on the values' bits.
-    ///
-    /// Its own function over three plain slices on purpose. Written inside `sample_volume` as
-    /// `if self.contains(input) { *value } else { outside }`, the loop compiles to one branch
-    /// per value, mispredicted wherever the choice changes; this form is vectorized.
-    #[inline(never)]
-    fn choose(&self, in_range: &mut [f32], input: &[f32], outside: &[f32]) {
-        let (min, max) = (self.min_inclusive, self.max_exclusive);
-        for ((value, &input), &outside) in in_range.iter_mut().zip(input).zip(outside) {
-            let keep = u32::from(input >= min && input < max).wrapping_neg();
-            *value = f32::from_bits((value.to_bits() & keep) | (outside.to_bits() & !keep));
-        }
-    }
 }
 impl DensitySampler for RangeChoiceSampler {
     fn cell_range(
@@ -96,23 +81,31 @@ impl RangeChoiceSampler {
         needed: Option<&[u64]>,
     ) -> Result<(), SampleError> {
         check_exact_buffer(buffer, volume)?;
-        // Vanilla evaluates the in-range branch before the selector in bulk.
-        sample_with(&*self.when_in_range, context, buffer, volume, needed)?;
         context.with_buffer(volume.size(), |context, input| {
             sample_with(&*self.input, context, input, volume, needed)?;
-            // The other branch is read only where the selector is out of range, so it need
-            // not be sampled elsewhere. It is still asked, in vanilla's order.
-            let outside_needed = needed_where(input, volume, needed, |v| !self.contains(v));
-            let outside_needed = outside_needed.as_deref();
-            context.with_buffer(volume.size(), |context, outside| {
-                sample_with(
-                    &*self.when_out_of_range,
-                    context,
-                    outside,
-                    volume,
-                    outside_needed,
-                )?;
-                self.choose(buffer, input, outside);
+            // The first cell selects the branch that writes directly into the result.
+            // A uniform selector never evaluates the other branch.
+            let inside = self.contains(input[0]);
+            let (first, other) = if inside {
+                (&self.when_in_range, &self.when_out_of_range)
+            } else {
+                (&self.when_out_of_range, &self.when_in_range)
+            };
+            sample_with(&**first, context, buffer, volume, needed)?;
+            let use_other = |value| self.contains(value) != inside;
+            if !input.iter().copied().any(use_other) {
+                return Ok(());
+            }
+            let mask = needed_where(input, volume, needed, use_other);
+            context.with_buffer(volume.size(), |context, scratch| {
+                sample_with(&**other, context, scratch, volume, mask.as_deref())?;
+                for ((value, &selector), &replacement) in
+                    buffer.iter_mut().zip(input.iter()).zip(scratch.iter())
+                {
+                    if use_other(selector) {
+                        *value = replacement;
+                    }
+                }
                 Ok(())
             })
         })

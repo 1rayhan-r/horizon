@@ -70,7 +70,7 @@ public final class VanillaParticleProvidersOracle {
     static final class Level0 extends ClientLevel {
         boolean floor, water;
         List<String> events;
-        Level0() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
+        Level0() { super(null, null, null, null, 0, 0, null, 0); }
         // Water: still water sources from y 64 to 67 (above the floor, below the open air).
         boolean wet(BlockPos p) { return water && p.getY() >= 64 && p.getY() <= 67; }
         @Override public BlockState getBlockState(BlockPos p) {

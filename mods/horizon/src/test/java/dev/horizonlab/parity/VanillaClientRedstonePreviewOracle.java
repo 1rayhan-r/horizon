@@ -10,7 +10,7 @@ import net.minecraft.world.level.block.state.BlockState;
 /** Checks the shipped onPlace methods on a powered client level, without a game window. */
 public final class VanillaClientRedstonePreviewOracle {
     static final class World extends ClientLevel {
-        World() { super(null, null, null, null, 0, 0, null, false, 0, 0); }
+        World() { super(null, null, null, null, 0, 0, null, 0); }
         @Override public boolean isClientSide() { return true; }
         @Override public boolean hasNeighborSignal(BlockPos pos) { return true; }
         @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }

@@ -66,12 +66,11 @@ pub struct SteppedInterpolation {
     steps: i32,
     /// The data's own position and rotation: where the last packet said.
     target: PosRot,
-    /// `lastStepPosRot`: where the step being walked started.
+    /// `currentStepPosRot`: the point reached after the last advance.
     last: PosRot,
-    remaining: VecDeque<(PosRot, i32)>,
-    current_step_ticks: f32,
+    remaining: VecDeque<(PosRot, f32)>,
+    total_weight: f32,
     remaining_ticks: f32,
-    speed: f32,
 }
 
 /// `Mth.wrapDegrees(float)`.
@@ -104,14 +103,13 @@ impl SteppedInterpolation {
             target: PosRot::default(),
             last: PosRot::default(),
             remaining: VecDeque::new(),
-            current_step_ticks: 0.0,
+            total_weight: 0.0,
             remaining_ticks: 0.0,
-            speed: 1.0,
         }
     }
     /// `hasActiveInterpolation`.
     pub fn active(&self) -> bool {
-        !self.remaining.is_empty()
+        self.remaining_ticks > 0.0
     }
     /// Where the entity is headed: the last packet's position and rotation
     /// while interpolating (`AbstractInterpolationHandler.interpolateTo`'s
@@ -150,7 +148,6 @@ impl SteppedInterpolation {
         }
         if !self.active() {
             self.last = entity;
-            self.current_step_ticks = 1.0;
         }
         if same_position(end, self.target.position) {
             self.add_step(
@@ -169,13 +166,14 @@ impl SteppedInterpolation {
             yaw,
             pitch,
         };
+        self.remaining_ticks = self.steps as f32;
         Start::Interpolating
     }
     /// `cancel` (`InterpolationData.reset`).
     pub fn cancel(&mut self) {
         self.remaining.clear();
         self.remaining_ticks = 0.0;
-        self.speed = 1.0;
+        self.total_weight = 0.0;
     }
     /// `AbstractInterpolationHandler.interpolate`, once a client tick: where
     /// the entity is put, or None when there is nothing to walk (and the
@@ -187,16 +185,13 @@ impl SteppedInterpolation {
             self.cancel();
             return None;
         }
-        // doInterpolate: getNewPositionAndRotation, then advance by the
-        // level's relative tick speed (1 at the normal tick rate).
-        let at = self.new_position();
         self.advance(1.0);
-        Some(at)
+        Some(self.last)
     }
     /// `InterpolationData.addStep`.
     fn add_step(&mut self, step: PosRot, ticks: i32) {
-        self.remaining.push_back((step, ticks));
-        self.remaining_ticks += ticks as f32;
+        self.remaining.push_back((step, ticks as f32));
+        self.total_weight += ticks as f32;
     }
     /// `InterpolationData.addSteps`: a stepped path's steps take their own
     /// ticks, turning by the share of the path each one ends.
@@ -240,39 +235,31 @@ impl SteppedInterpolation {
             }
         }
     }
-    /// `InterpolationData.getNewPositionAndRotation`.
-    fn new_position(&mut self) -> PosRot {
-        while let Some(&(step, ticks)) = self.remaining.front() {
-            if self.current_step_ticks < ticks as f32 {
-                let a = self.current_step_ticks / ticks as f32;
-                let t = f64::from(a);
-                let (from, to) = (self.last.position, step.position);
-                return PosRot {
-                    position: [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * t),
-                    yaw: rot_lerp(a, self.last.yaw, step.yaw),
-                    pitch: lerp(a, self.last.pitch, step.pitch),
-                };
+    /// Each packet gives the entire queued path another update interval.
+    /// Advance by this tick's share of its remaining weight.
+    fn advance(&mut self, ticks: f32) {
+        let mut moved = ticks * self.total_weight / self.remaining_ticks;
+        self.total_weight -= moved;
+        self.remaining_ticks -= ticks;
+        while let Some((step, weight)) = self.remaining.front_mut() {
+            if moved < *weight {
+                let a = moved / *weight;
+                if a > 0.0 {
+                    let (from, to) = (self.last.position, step.position);
+                    self.last = PosRot {
+                        position: [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * f64::from(a)),
+                        yaw: rot_lerp(a, self.last.yaw, step.yaw),
+                        pitch: lerp(a, self.last.pitch, step.pitch),
+                    };
+                }
+                *weight -= moved;
+                return;
             }
-            self.current_step_ticks -= ticks as f32;
-            self.last = step;
+            moved -= *weight;
+            self.last = *step;
             self.remaining.pop_front();
         }
-        self.target
-    }
-    /// `InterpolationData.advance`: faster while more than one update's
-    /// worth of steps waits.
-    fn advance(&mut self, ticks: f32) {
-        let steps = self.steps as f32;
-        let target_speed = (self.remaining_ticks / steps).max(1.0);
-        self.speed = lerp(1.0 / steps, self.speed, target_speed);
-        let moved = if ticks * self.speed < self.remaining_ticks {
-            ticks * self.speed
-        } else {
-            self.speed = 1.0;
-            self.remaining_ticks
-        };
-        self.current_step_ticks += moved;
-        self.remaining_ticks -= moved;
+        self.cancel();
     }
 }
 

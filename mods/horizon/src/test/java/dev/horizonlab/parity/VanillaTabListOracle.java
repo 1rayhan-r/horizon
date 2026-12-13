@@ -18,7 +18,7 @@ import net.minecraft.client.renderer.texture.SkinTextureDownloader;
 import net.minecraft.client.resources.SkinManager;
 import net.minecraft.core.ClientAsset;
 import net.minecraft.server.Services;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import com.mojang.serialization.JsonOps;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -171,21 +171,21 @@ public final class VanillaTabListOracle {
         private Capture() { super(null, null, 0, 0); }
         @Override public int guiWidth() { return width; }
         @Override public void nextStratum() { }
-        @Override public void fill(RenderPipeline p, int x0, int y0, int x1, int y1, int color) {
+        @Override public void fill(GuiPipeline p, int x0, int y0, int x1, int y1, int color) {
             var o = new JsonObject();
             o.addProperty("type", "fill");
             o.addProperty("x0", x0); o.addProperty("y0", y0); o.addProperty("x1", x1); o.addProperty("y1", y1);
             o.addProperty("color", color);
             draws.add(o);
         }
-        @Override public void blitSprite(RenderPipeline p, Identifier id, int x, int y, int w, int h, int color) {
+        @Override public void blitSprite(GuiPipeline p, Identifier id, int x, int y, int w, int h, int color) {
             var o = new JsonObject();
             o.addProperty("type", "sprite");
             o.addProperty("sprite", id.getPath());
             o.addProperty("x", x); o.addProperty("y", y); o.addProperty("w", w); o.addProperty("h", h);
             draws.add(o);
         }
-        @Override public void blit(RenderPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int sw, int sh, int tw, int th, int color) {
+        @Override public void blit(GuiPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int sw, int sh, int tw, int th, int color) {
             var o = new JsonObject();
             o.addProperty("type", "blit");
             String path = texture.getPath();

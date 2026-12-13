@@ -127,7 +127,7 @@ fn scalar_shortcuts_and_bulk_arithmetic_keep_distinct_results() {
 }
 
 #[test]
-fn bulk_choice_evaluates_in_range_before_a_failing_selector() {
+fn bulk_choice_leaves_the_output_untouched_when_the_selector_fails() {
     let mut context = SamplerContext::default();
     let volume = DensityVolume::new([1; 3], [0; 3], [1; 3]).unwrap();
     let choice = RangeChoiceSampler {
@@ -149,7 +149,7 @@ fn bulk_choice_evaluates_in_range_before_a_failing_selector() {
         choice.sample_volume(&mut context, &mut buffer, volume),
         Err(SampleError::ZeroGradientPeriod)
     );
-    assert_eq!(buffer, [3.0]);
+    assert_eq!(buffer, [19.0]);
     assert_eq!(context.scratch.len(), 1);
     let mut too_long = [19.0; 2];
     assert_eq!(
@@ -362,8 +362,9 @@ fn volume_lookup_requires_exact_lattice_and_preserves_java_overflow() {
 fn cache_returns_filled_failure_buffer_on_the_next_volume_request() {
     let mut context = SamplerContext::cached();
     let volume = DensityVolume::new([1; 3], [0; 3], [1; 3]).unwrap();
-    let input = RangeChoiceSampler {
-        input: Arc::new(GradientSampler::new(
+    let input = BinarySampler {
+        left: Arc::new(ConstantSampler(7.0)),
+        right: Arc::new(GradientSampler::new(
             Axis::X,
             TilingMode::Repeat,
             0,
@@ -371,10 +372,7 @@ fn cache_returns_filled_failure_buffer_on_the_next_volume_request() {
             0.0,
             1.0,
         )),
-        min_inclusive: 0.0,
-        max_exclusive: 1.0,
-        when_in_range: Arc::new(ConstantSampler(7.0)),
-        when_out_of_range: Arc::new(ConstantSampler(9.0)),
+        operation: BinaryOp::Add,
     };
     let cached = CachingDensitySampler::new(0, Arc::new(input)).unwrap();
     let mut buffer = [19.0];
@@ -431,8 +429,9 @@ fn slices_delegate_matching_volumes_and_isolate_reduced_child_failures() {
     }
     let failing = SliceSampler {
         axes: SliceAxes::Y(3),
-        input: Arc::new(RangeChoiceSampler {
-            input: Arc::new(GradientSampler::new(
+        input: Arc::new(BinarySampler {
+            left: Arc::new(ConstantSampler(7.0)),
+            right: Arc::new(GradientSampler::new(
                 Axis::X,
                 TilingMode::Repeat,
                 0,
@@ -440,10 +439,7 @@ fn slices_delegate_matching_volumes_and_isolate_reduced_child_failures() {
                 0.0,
                 1.0,
             )),
-            min_inclusive: 0.0,
-            max_exclusive: 1.0,
-            when_in_range: Arc::new(ConstantSampler(7.0)),
-            when_out_of_range: Arc::new(ConstantSampler(9.0)),
+            operation: BinaryOp::Add,
         }),
     };
     for (y, expected) in [(2, 19.0), (3, 7.0)] {
@@ -1304,11 +1300,14 @@ fn choices_read_their_branches_only_where_they_ask_for_them() {
             expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "{sizes:?} {minimum:?}"
         );
-        // The selector and the in-range branch are read everywhere; every other noise was
-        // spared part of the volume, without changing a value above.
+        // The first cell's branch is sampled first. Only the other branch can
+        // skip the cells selected by the first one.
         let spoiled = leaves.each_ref().map(|leaf| leaf.1.load(Ordering::Relaxed));
-        assert_eq!(spoiled[..2], [0, 0], "{sizes:?}");
-        for (leaf, &count) in spoiled.iter().enumerate().skip(2) {
+        let inside = all[0][0] >= range[0] && all[0][0] < range[1];
+        assert_eq!(spoiled[0], 0);
+        assert_eq!(spoiled[1] > 0, masks && !inside);
+        assert_eq!(spoiled[2] > 0, masks && inside);
+        for (leaf, &count) in spoiled.iter().enumerate().skip(3) {
             assert_eq!(count > 0, masks, "noise {leaf} of {sizes:?}: {count}");
         }
     }

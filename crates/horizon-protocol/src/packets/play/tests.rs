@@ -1116,7 +1116,8 @@ fn change_game_mode_uses_the_game_type_varint() {
 #[test]
 fn stepped_moves_put_the_immediate_flag_before_the_delta_steps() {
     let body = [7, 3, 1, 2, 0, 4, 0xff, 0xfe, 0, 6];
-    let packet = Clientbound::decode(crate::ids::play::clientbound::MOVE_ENTITY_POS, &body).unwrap();
+    let packet =
+        Clientbound::decode(crate::ids::play::clientbound::MOVE_ENTITY_POS, &body).unwrap();
     assert_eq!(
         packet,
         Clientbound::MoveEntityPos(MoveEntityPos(MoveEntity {

@@ -68,6 +68,7 @@ PROMPTS = {
 LINES = [*CHATS[:2], '.delay 60', HELD, '.delay 0', AFTER, f'/msg {PLAYER} a whisper with a signed argument', '/list',
          *CLICKS]
 PROPERTIES = {
+    'difficulty': 'peaceful',  # Keep slimes from interrupting the command prompt.
     'white-list': 'false',
     'level-type': 'minecraft\\:flat',
     'generate-structures': 'false',
