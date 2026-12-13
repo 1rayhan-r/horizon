@@ -1186,6 +1186,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let snowy = b.in_set(self.above_state(pos), &t.snow);
                 Some(table.set_bool(default, p.snowy, snowy))
             }
+            Class::Icicle => {
+                // `IcicleBlock.getStateForPlacement`: the speleothem state with
+                // ATTACHED set when this is a start position (a stalactite whose
+                // above neighbour is not the same block, or a stalagmite whose
+                // below neighbour is not), read at the clicked position.
+                let Some(state) = sup!() else {
+                    return Some(None);
+                };
+                let tip = table.dir(state, p.vertical_direction);
+                let with_dir = |dir: Direction| {
+                    b.hot_tags
+                        .speleothems
+                        .as_deref()
+                        .is_some_and(|tag| b.in_set(state, tag))
+                        && b.instance_of(state, Class::Speleothem)
+                        && tip == Some(dir)
+                };
+                let attached = (with_dir(Direction::Down)
+                    && !b.is_block(self.state(rel(pos, Direction::Up)), block))
+                    || (with_dir(Direction::Up)
+                        && !b.is_block(self.state(rel(pos, Direction::Down)), block));
+                Some(Some(table.set_bool(state, p.attached, attached)))
+            }
             Class::Speleothem => {
                 let default_tip = ctx.nearest_looking_vertical().opposite();
                 let tip = if self.is_valid_speleothem_placement(block, pos, default_tip) {
