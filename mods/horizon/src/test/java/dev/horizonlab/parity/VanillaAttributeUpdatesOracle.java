@@ -30,7 +30,7 @@ public final class VanillaAttributeUpdatesOracle {
   @Override public void onEffectStarted(LivingEntity actor,int amp){if(actor!=active.actor)throw new AssertionError();active.event("effect-started "+id+" "+amp);}
  }
  static final class Actor extends net.minecraft.world.entity.decoration.ArmorStand {Data d;Actor(){super(null,null);}
-  @Override public boolean is(TagKey<EntityType<?>> tag){int i=tag==EntityTypeTags.IMMUNE_TO_INFESTED?0:tag==EntityTypeTags.IMMUNE_TO_OOZING?1:tag==EntityTypeTags.IGNORES_POISON_AND_REGEN?2:-1;if(i<0)throw new AssertionError();d.event("tag "+i);return d.config().getAsJsonArray("tags").get(i).getAsBoolean();}
+  @Override public boolean is(TagKey<EntityType<?>> tag){int i=tag==EntityTypeTags.IMMUNE_TO_INFESTED?0:tag==EntityTypeTags.IMMUNE_TO_OOZING?1:tag==EntityTypeTags.IMMUNE_TO_REGENERATION?2:tag==EntityTypeTags.IMMUNE_TO_POISON?3:-1;if(i<0)throw new AssertionError();d.event("tag "+i);return d.config().getAsJsonArray("tags").get(i).getAsBoolean();}
   @Override public AttributeMap getAttributes(){d.event("attributes");return d.attributes[n(d.config(),"attributes")];}
   void attributeUpdate(int id){super.onAttributeUpdated(attributeHolders.get(id));}
   @Override public double getAttributeValue(Holder<Attribute> h){int i=h==Attributes.MAX_HEALTH?0:h==Attributes.MAX_ABSORPTION?1:-1;if(i<0)throw new AssertionError();d.event(i==0?"max-health":"max-absorption");return Double.longBitsToDouble(d.config().getAsJsonArray("maximums").get(i).getAsLong());}

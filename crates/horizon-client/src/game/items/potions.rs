@@ -369,13 +369,13 @@ fn splash_instance(e: &EffectInstance, duration: i32) -> EffectInstance {
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
-/// `LivingEntity.canBeAffected` with the mob overrides (`WitherBoss` and
-/// `WitherSkeleton` shrug off wither, `Spider` and `AbstractNautilus` poison,
-/// `Parched` weakness): the immune-to-infested and immune-to-oozing tags
-/// decide first, then the tag of mobs that ignore poison and regeneration.
-/// `WitherBoss.addEffect` refusing everything is `Mob::add_effect`'s: a cloud
-/// still takes the wither as a victim (`AreaEffectCloud` asks `canBeAffected`),
-/// so its instant effects land and it shrinks.
+/// `LivingEntity.canBeAffected`: each effect with an `immune_to_*` entity tag
+/// is refused to the kinds in that tag (infested, freezing, oozing,
+/// regeneration, poison, wither, weakness). The mobs' own overrides moved
+/// into these tags in 26.4. `WitherBoss.addEffect` refusing everything is
+/// `Mob::add_effect`'s: a cloud still takes the wither as a victim
+/// (`AreaEffectCloud` asks `canBeAffected`), so its instant effects land and
+/// it shrinks.
 pub(super) fn mob_can_be_affected(
     tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     kind: &str,
@@ -383,27 +383,14 @@ pub(super) fn mob_can_be_affected(
 ) -> bool {
     let effect = effect.trim_start_matches("minecraft:");
     let kind = kind.trim_start_matches("minecraft:");
-    let overridden = match kind {
-        "wither" | "wither_skeleton" => effect == "wither",
-        "spider" | "cave_spider" | "nautilus" | "zombie_nautilus" => effect == "poison",
-        "parched" => effect == "weakness",
-        _ => false,
+    let tag = match effect {
+        "infested" | "freezing" | "oozing" | "regeneration" | "poison" | "wither"
+        | "weakness" => format!("minecraft:immune_to_{effect}"),
+        _ => return true,
     };
-    if overridden {
-        return false;
-    }
-    let in_tag = |tag: &str| {
-        tags.get(tag)
-            .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
-    };
-    if in_tag("minecraft:immune_to_infested") {
-        effect != "infested"
-    } else if in_tag("minecraft:immune_to_oozing") {
-        effect != "oozing"
-    } else {
-        !in_tag("minecraft:ignores_poison_and_regen")
-            || (effect != "regeneration" && effect != "poison")
-    }
+    !tags
+        .get(&tag)
+        .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
 }
 impl Game<'_> {
     /// The dragon's breath (`AreaEffectCloud` with instant damage at
@@ -3557,12 +3544,15 @@ mod tests {
         );
     }
 
-    /// `WitherBoss.canBeAffected` refuses only the wither effect: its `addEffect`
+    /// `immune_to_wither` refuses the boss only the wither effect: its `addEffect`
     /// refuses the rest, but a cloud of strength or healing still counts the boss
     /// as a victim (`AreaEffectCloud.serverTick` asks `canBeAffected`).
     #[test]
     fn a_cloud_still_counts_the_wither_as_a_victim() {
-        let tags = std::collections::HashMap::new();
+        let tags = std::collections::HashMap::from([(
+            "minecraft:immune_to_wither".to_owned(),
+            std::collections::HashSet::from(["minecraft:wither".to_owned()]),
+        )]);
         for effect in ["strength", "instant_health"] {
             assert!(
                 mob_can_be_affected(&tags, "minecraft:wither", effect),

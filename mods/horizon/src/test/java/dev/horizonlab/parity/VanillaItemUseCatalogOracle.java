@@ -19,7 +19,7 @@ public final class VanillaItemUseCatalogOracle {
         case "max-damage":stack.set(DataComponents.MAX_DAMAGE,v.isJsonNull()?null:v.getAsInt());break;
         case "max-stack":stack.set(DataComponents.MAX_STACK_SIZE,v.isJsonNull()?null:v.getAsInt());break;
         case "unbreakable":stack.set(DataComponents.UNBREAKABLE,v.getAsBoolean()?net.minecraft.util.Unit.INSTANCE:null);break;
-        case "consume":stack.set(DataComponents.CONSUMABLE,v.isJsonNull()?null:new Consumable(single(v),ItemUseAnimation.EAT,sound,false,List.of()));break;
+        case "consume":stack.set(DataComponents.CONSUMABLE,v.isJsonNull()?null:new Consumable(single(v),ItemUseAnimation.EAT,java.util.Optional.of(sound),false,List.of()));break;
         case "blocking":stack.set(DataComponents.BLOCKS_ATTACKS,v.isJsonNull()?null:blocking(single(v)));break;
         case "kinetic":stack.set(DataComponents.KINETIC_WEAPON,v.getAsBoolean()?kinetic():null);break;
         case "instrument":stack.set(DataComponents.INSTRUMENT,v.isJsonNull()?null:new InstrumentComponent(Holder.direct(new Instrument(sound,single(v),1,0,net.minecraft.network.chat.Component.empty()))));break;

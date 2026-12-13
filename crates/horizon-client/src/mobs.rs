@@ -5233,29 +5233,40 @@ impl Mob {
         }
     }
     /// `LivingEntity.canBeAffected`: whether an effect of this kind may be added at
-    /// all, asked by `addEffect` before it stores anything. Five classes narrow the
-    /// rule first — a spider (a cave spider with it) and a nautilus refuse poison, a
-    /// wither and a wither skeleton the wither effect, a parched weakness — and the
-    /// entity type tags answer for the rest: `immune_to_infested` keeps infested off
-    /// a silverfish, `immune_to_oozing` keeps oozing off a slime, and
-    /// `ignores_poison_and_regen` (which is `#minecraft:undead`) keeps poison and
-    /// regeneration off a zombie, a skeleton, a phantom, a wither and the rest.
+    /// all, asked by `addEffect` before it stores anything. In 26.4 each effect that
+    /// some types refuse has its own `immune_to_*` entity type tag, and the method
+    /// is final: `immune_to_infested` is a silverfish, `immune_to_freezing` a polar
+    /// bear, a snow golem and `#minecraft:undead`, `immune_to_oozing` a slime,
+    /// `immune_to_regeneration` `#minecraft:undead`, `immune_to_poison` the undead,
+    /// a spider, a cave spider and both nautiluses, `immune_to_wither` a wither and
+    /// a wither skeleton, and `immune_to_weakness` a parched.
     pub fn can_be_affected(&self, effect: &'static str) -> bool {
         let effect = horizon_client_core::potions::namespaced(effect);
-        let refused = match self.species() {
-            Species::Spider | Species::CaveSpider | Species::Nautilus | Species::ZombieNautilus => {
-                effect == "minecraft:poison"
+        let undead = self.kind.flags.undead;
+        let refused = match effect {
+            "minecraft:infested" => self.species() == Species::Silverfish,
+            "minecraft:freezing" => {
+                undead || matches!(self.species(), Species::PolarBear | Species::SnowGolem)
             }
-            Species::Wither | Species::WitherSkeleton => effect == "minecraft:wither",
-            Species::Parched => effect == "minecraft:weakness",
-            Species::Silverfish => effect == "minecraft:infested",
-            Species::Slime => effect == "minecraft:oozing",
+            "minecraft:oozing" => self.species() == Species::Slime,
+            "minecraft:regeneration" => undead,
+            "minecraft:poison" => {
+                undead
+                    || matches!(
+                        self.species(),
+                        Species::Spider
+                            | Species::CaveSpider
+                            | Species::Nautilus
+                            | Species::ZombieNautilus
+                    )
+            }
+            "minecraft:wither" => {
+                matches!(self.species(), Species::Wither | Species::WitherSkeleton)
+            }
+            "minecraft:weakness" => self.species() == Species::Parched,
             _ => false,
         };
-        if refused {
-            return false;
-        }
-        !(self.kind.flags.undead && matches!(effect, "minecraft:poison" | "minecraft:regeneration"))
+        !refused
     }
     /// `LivingEntity.addEffect` of a whole `MobEffectInstance`, as a potion's contents give it
     /// (drunk, splashed or on a tipped arrow): refused where [`Mob::add_effect`] refuses, else
@@ -6929,7 +6940,7 @@ mod effect_refusal_tests {
     /// `LivingEntity.addEffect` asks `canBeAffected` before it stores anything: an
     /// effect the mob's type refuses never joins the list, so the cloud on its head,
     /// the `/effect` reply and an effect tick never see it. The refused ones are the
-    /// `ignores_poison_and_regen` tag (which is `#minecraft:undead`), a silverfish's
+    /// `immune_to_*` tags (`#minecraft:undead` for poison and regeneration), a silverfish's
     /// infested and a slime's oozing, the classes that override the rule, and the
     /// wither, whose `addEffect` refuses every effect.
     #[test]
@@ -6948,7 +6959,7 @@ mod effect_refusal_tests {
             let listed = m.has_effect(effect);
             (listed, m.extra.effects.len())
         };
-        // `#minecraft:undead` is the `ignores_poison_and_regen` tag: a zombie, a
+        // `#minecraft:undead` is in `immune_to_poison` and `immune_to_regeneration`: a zombie, a
         // skeleton and a phantom turn both poison and regeneration away.
         for undead in [
             "minecraft:zombie",
