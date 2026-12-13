@@ -162,8 +162,8 @@ fn a_fluid_containers_fluid_layer_takes_the_fluids_sprite_and_tint() {
     };
     write("items.json", "{}");
     write("assets/minecraft/atlases/items.json", r#"{"sources":[]}"#);
-    // A fully opaque base and mask: both layers cover the item, so each extrudes
-    // 16*4 edge faces and a front and back face.
+    // A fully opaque base and mask: both layers cover the item, with a front and back
+    // face and extruded edge faces.
     super::glint_tests::png(
         &root.join("assets/tintdraw/textures/item/flask.png"),
         16,
@@ -210,9 +210,10 @@ fn a_fluid_containers_fluid_layer_takes_the_fluids_sprite_and_tint() {
         quads.iter().map(|q| q.color).collect::<Vec<_>>()
     };
     let drawn = colours(Some("tintdraw:gas"));
-    // The base's 66 quads and the fluid layer's 64 sides are white; its front and back
+    // The base's 66 quads and the fluid layer's 4 sides (26.4 `bakeSideFaces` merges a
+    // fully opaque layer's edges into one run per side) are white; its front and back
     // take the fluid's tint.
-    assert_eq!(drawn.iter().filter(|c| **c == 0xFFFF_FFFF).count(), 66 + 64);
+    assert_eq!(drawn.iter().filter(|c| **c == 0xFFFF_FFFF).count(), 66 + 4);
     assert_eq!(drawn.iter().filter(|c| **c == FLUID_TINT).count(), 2);
     assert_eq!(colours(None), [0xFFFF_FFFF; 66]);
     fs::remove_dir_all(root).unwrap();

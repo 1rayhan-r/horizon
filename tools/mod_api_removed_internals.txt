@@ -226,3 +226,6 @@ horizon_client::game::commands::effects::effect_name  #22313
 horizon_client::game::screens::reporting_active  #22313
 horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
 horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
+horizon_client::game::dispenser::LAUNCH  #22313
+horizon_client::game::dispenser::optional_event  #22313
+horizon_client::game::dispenser::set_success  #22313
