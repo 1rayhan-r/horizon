@@ -4297,16 +4297,20 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
     }
     let offers_tag = tag.get("Offers");
     let xp = number(tag.get("Xp")).unwrap_or(0) as i32;
-    if offers_tag.is_none() && xp == 0 && tag.get("LastRestock").is_none() {
+    // `Villager.readAdditionalSaveData` restores every field with its own
+    // default, `RestocksToday` included, so a save carrying only that one
+    // (a summon's NBT, say) keeps its restock count for the day.
+    let restocks_today = number(tag.get("RestocksToday")).unwrap_or(0) as i32;
+    if offers_tag.is_none() && xp == 0 && tag.get("LastRestock").is_none() && restocks_today == 0 {
         return;
     }
     let offers = offers_tag.map(offers_from_nbt).unwrap_or_default();
     m.extra.trade = Some(Box::new(Trader {
         unset: offers_tag.is_none(),
-        xp: number(tag.get("Xp")).unwrap_or(0) as i32,
+        xp,
         offers,
         last_restock: number(tag.get("LastRestock")).unwrap_or(0),
-        restocks_today: number(tag.get("RestocksToday")).unwrap_or(0) as i32,
+        restocks_today,
         check_day: 0,
     }));
 }
