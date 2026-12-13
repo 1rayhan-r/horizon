@@ -37,7 +37,7 @@ public final class VanillaRegisteredPlayerCombatOracle {
         @Override public boolean isSleeping(){d.event("sleeping");return d.flag("sleeping");}
         @Override public void stopSleeping(){d.event("wake");}
         @Override public ItemStack getUseItem(){d.event("use-item");return d.flag("component")?shield:ItemStack.EMPTY;}
-        @Override public float applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));return single(d.op.get("blocked"));}
+        @Override public Optional<Float> applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));var b=d.op.get("blocked");boolean present=b!=null&&!b.isJsonNull()&&!(d.op.has("blocked_present")&&!d.op.get("blocked_present").getAsBoolean());return present?Optional.of(single(b)):Optional.empty();}
         @Override public boolean is(TagKey<EntityType<?>> tag){if(tag==EntityTypeTags.FALL_DAMAGE_IMMUNE){d.event("fall-immune");return d.flag("fall_immune");}if(tag!=EntityTypeTags.FREEZE_HURTS_EXTRA_TYPES)throw new AssertionError();d.event("freeze-extra");return d.flag("freeze_extra");}
         @Override public ItemStack getItemBySlot(EquipmentSlot slot){d.event("slot "+slot.ordinal());return slot==EquipmentSlot.HEAD&&d.flag("helmet")?plain:ItemStack.EMPTY;}
         @Override protected void hurtHelmet(DamageSource s,float v){d.event("hurt-helmet "+bits(v));}
@@ -69,7 +69,7 @@ public final class VanillaRegisteredPlayerCombatOracle {
         @Override public boolean isSleeping(){d.event("sleeping");return d.flag("sleeping");}
         @Override public void stopSleeping(){d.event("wake");}
         @Override public ItemStack getUseItem(){d.event("use-item");return d.flag("component")?shield:ItemStack.EMPTY;}
-        @Override public float applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));return single(d.op.get("blocked"));}
+        @Override public Optional<Float> applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));var b=d.op.get("blocked");boolean present=b!=null&&!b.isJsonNull()&&!(d.op.has("blocked_present")&&!d.op.get("blocked_present").getAsBoolean());return present?Optional.of(single(b)):Optional.empty();}
         @Override public boolean is(TagKey<EntityType<?>> tag){if(tag==EntityTypeTags.FALL_DAMAGE_IMMUNE){d.event("fall-immune");return d.flag("fall_immune");}if(tag!=EntityTypeTags.FREEZE_HURTS_EXTRA_TYPES)throw new AssertionError();d.event("freeze-extra");return d.flag("freeze_extra");}
         @Override public ItemStack getItemBySlot(EquipmentSlot slot){d.event("slot "+slot.ordinal());return slot==EquipmentSlot.HEAD&&d.flag("helmet")?plain:ItemStack.EMPTY;}
         @Override protected void hurtHelmet(DamageSource s,float v){d.event("hurt-helmet "+bits(v));}
