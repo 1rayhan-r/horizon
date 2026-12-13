@@ -1556,10 +1556,12 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
     let got = Coordinates::Local([0.1, 0.1, 0.1])
         .position([8.5, 202.25, 8.5], [37.5f32, -22.25f32])
         .map(f64::to_bits);
+    // 26.4's `Mth` rounds to the nearest sine-table entry; bits computed on
+    // the 26.4 client jar with vanilla's angles and grouping.
     let want = [
-        0x402117934a6314b9u64,
-        0x40694c2c5ee98f58u64,
-        0x40213562572e889au64,
+        0x40211791fae2d883u64,
+        0x40694c2c5eea1f71u64,
+        0x40213562eb1740c6u64,
     ];
     if got != want {
         failures.push(("oblique", got, want));
@@ -1568,9 +1570,9 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
         .position([8.5, 202.25, 8.5], [123.75f32, 47.125f32])
         .map(f64::to_bits);
     let want = [
-        0x4020a7648c7aa86bu64,
-        0x406947d514129374u64,
-        0x4021025e8b180036u64,
+        0x4020a764335037f9u64,
+        0x406947d506629374u64,
+        0x4021025f108a2dfbu64,
     ];
     if got != want {
         failures.push(("positioned_oblique", got, want));

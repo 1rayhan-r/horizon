@@ -1871,18 +1871,16 @@ mod tests {
         });
     }
 
-    /// `controlBoat`'s push with `Mth`'s sine table (`(float) Math.sin(i /
-    /// 10430.378350470453)`, indexed by `(long) (radians * 10430.378350470453)
-    /// & 65535`) and float products. Expected values worked out apart from
-    /// Horizon, in Python with float32 rounding; the platform's sine gives
-    /// -0.011894993484020233 for the first x.
+    /// `controlBoat`'s push with `Mth`'s sine table and float products.
+    /// Expected values computed on the 26.4 client jar (`Mth.sin`/`Mth.cos`):
+    /// 26.4 rounds to the nearest table entry, which moves the last case.
     #[test]
     fn paddling_pushes_along_the_sine_table() {
         for (yaw, acceleration, push) in [
             (17.3, 0.04, (-0.011893643997609615, 0.03819085285067558)),
             (-123.45, 0.04, (0.03337550163269043, -0.022047126665711403)),
             (250.0, 0.04, (0.03758755698800087, -0.013681206852197647)),
-            (-6.736, 0.005, (0.0005863539990969002, 0.004965443629771471)),
+            (-6.736, 0.005, (0.0005863539990969002, 0.004965499974787235)),
         ] {
             assert_eq!(paddle_push(yaw, acceleration), push, "yaw {yaw}");
         }
