@@ -724,7 +724,7 @@ impl Game<'_> {
         // ArmorStandItem.useOn: the stand's ENTITY_PLACE, by the player.
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", [foot.x, foot.y, foot.z], ctx);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         self.armor_stands.push(stand);
         if !self.creative {
             self.consume_held_for_transfer();
@@ -1288,7 +1288,7 @@ impl Game<'_> {
                 self.lan_entity_event(id as i32, 60, at);
                 self.death_poof(at, f64::from(width), f64::from(height));
                 let block = [a.position.x.floor() as i32, a.position.z.floor() as i32];
-                self.world.modified.insert((block[0] >> 4, block[1] >> 4));
+                self.world.mark_dirty((block[0] >> 4, block[1] >> 4));
             }
         }
         Ok(pass.moved)
@@ -1987,6 +1987,10 @@ impl Game<'_> {
         };
         let a = self.armor_stands.remove(i);
         let at = [a.position.x, a.position.y, a.position.z];
+        // `brokenByAnything` plays the break sound before its drops, as the
+        // player-break path above does.
+        self.audio
+            .play("minecraft:entity.armor_stand.break", Some(at), 1.0, 1.0);
         self.armor_stand_death_drops(&a, damage_type, causing);
         let source = self
             .level_entity(causing as i32)
@@ -1995,10 +1999,8 @@ impl Game<'_> {
         for stack in drops {
             self.pop_resource(pos, stack);
         }
-        self.audio
-            .play("minecraft:entity.armor_stand.break", Some(at), 1.0, 1.0);
         self.entity_killed_event_by(at, source);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `ArmorStand.hurtServer` for a command's damage of `damage_type` from the
     /// causing entity `causing`, up to its sources that act and still return

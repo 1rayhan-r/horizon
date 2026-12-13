@@ -1165,6 +1165,12 @@ impl Game<'_> {
         self.known_resident_entity_uuid_at(self.dim.key(), id)
             .or_else(|| self.persist.uuids.get(&id).copied())
     }
+    /// The same known UUID by entity id alone, for the goal view: the
+    /// tick's mob list is taken out of the game, so the view cannot resolve
+    /// the mob through the host, but the UUID table stays in the game.
+    pub(super) fn known_mob_uuid(&self, id: u32) -> Option<u128> {
+        self.known_uuid_for(id).map(uuid_from_words)
+    }
     /// The entity's UUID (`Entity.getUUID`), the one it is saved with; an
     /// entity that has none yet gets it now, as a new vanilla entity does.
     /// On a client, the one the server added it with (a player's is its
@@ -3073,6 +3079,7 @@ pub(super) mod tests {
                         invulnerable: false,
                         invulnerable_time: 0,
                         impulse: Default::default(),
+                        spawn_extra_particles_on_fall: false,
                     });
                 }
                 guest.inventory[0] = Some(ItemStack::new("minecraft:stone", 1));

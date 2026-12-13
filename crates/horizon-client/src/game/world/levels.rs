@@ -573,6 +573,14 @@ impl Levels {
             .map(|(_, level)| &level.world)
     }
 
+    /// The mobs of the level not in place whose dimension is `dimension`.
+    pub(in crate::game) fn parked_mobs_of(&self, dimension: &str) -> Option<&[Mob]> {
+        self.parked
+            .iter()
+            .find(|(dim, _)| dim.id() == dimension)
+            .map(|(_, level)| &level.mobs[..])
+    }
+
     /// The world of the level not in place whose dimension is `dimension`, to
     /// change. A change reaching a level whose close is queued cancels that close: otherwise it
     /// would be dropped with the level (`close_idle_levels`).
@@ -2485,7 +2493,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         // Nobody is in it, and its idle count is one pass short of the limit.
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
@@ -2562,7 +2570,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
         game.close_idle_levels().unwrap();
@@ -2579,7 +2587,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, layout);
         chunk.set(1, 70, 2, gold.0);
         changed.chunks.insert((0, 0), Arc::new(chunk));
-        changed.modified.insert((0, 0));
+        changed.mark_dirty((0, 0));
         assert!(
             !game.levels.parked.get(&Dim::Nether).unwrap().closing,
             "a write did not cancel the queued close"
@@ -2649,7 +2657,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
         game.close_idle_levels().unwrap();
@@ -2674,7 +2682,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, layout);
         chunk.set(1, 70, 2, gold.0);
         changed.chunks.insert((0, 0), Arc::new(chunk));
-        changed.modified.insert((0, 0));
+        changed.mark_dirty((0, 0));
         assert!(
             !game.levels.parked.get(&Dim::Nether).unwrap().closing,
             "a write did not cancel the queued close"

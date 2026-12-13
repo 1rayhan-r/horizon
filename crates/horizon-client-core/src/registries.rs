@@ -352,6 +352,18 @@ impl Registries {
             .or_default()
             .ids = ids;
     }
+    /// Replace both enchantment ID views (`enchantments` and
+    /// `by_registry["minecraft:enchantment"].ids`) with the active sorted,
+    /// deduplicated set while keeping existing registry tags intact.
+    pub fn set_enchantment_ids(&mut self, mut ids: Vec<String>) {
+        ids.sort();
+        ids.dedup();
+        self.enchantments = ids.clone();
+        self.by_registry
+            .entry("minecraft:enchantment".into())
+            .or_default()
+            .ids = ids;
+    }
     /// The element ids of a registry (sorted). An entry the export or a
     /// sync left empty never shadows the field the game filled: a reloaded
     /// registry's live ids are the field's (`recipes`, `advancements`).

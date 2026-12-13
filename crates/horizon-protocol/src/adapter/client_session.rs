@@ -1113,6 +1113,25 @@ impl ClientSession {
         {
             return Ok(None);
         }
+        // A <=1.20.3 client's container_button_click carries its container and button ids as
+        // signed bytes (the mirror of `translate::v1_20_3::container_button`): widen both.
+        if v.at_most(ServerVersion::V1_20_3)
+            && state == State::Play
+            && pinned == sb::CONTAINER_BUTTON_CLICK
+        {
+            let mut r = Reader::new(&payload);
+            let container = r.i8()?;
+            let button = r.i8()?;
+            if r.remaining() != 0 {
+                return Err(crate::Error::new(
+                    "trailing legacy container_button_click bytes",
+                ));
+            }
+            let mut w = Writer::new();
+            w.varint(i32::from(container));
+            w.varint(i32::from(button));
+            payload = w.data;
+        }
         // 1.20.6 is the oldest release: its use_item is read first, with the client's last rotation.
         if v.at_most(ServerVersion::V1_20_6) {
             let (yaw, pitch) = {
@@ -1501,16 +1520,16 @@ fn update_recipes(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     for _ in 0..n {
         let mut input = HolderSet::read(&mut r)?;
         let result = SlotDisplay::read(&mut r)?;
+        let mut input_gone = false;
         if let HolderSet::Items(items) = &mut input {
             items.retain(|&id| ids.item.down(id).is_some());
-            if items.is_empty() {
-                continue;
-            }
+            input_gone = items.is_empty();
         }
-        // The entry keeps its place (the server picks by position); a result the client cannot show is empty.
+        // The entry keeps its place (the server picks by position); a recipe whose input
+        // the client has nothing to show for stays, with an empty result.
         let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
         let mut result = result;
-        if result.lacks_item(&has) {
+        if input_gone || result.lacks_item(&has) {
             result = SlotDisplay::Empty;
         } else {
             result.retain_available(&has);
@@ -1751,6 +1770,23 @@ fn renumber(ids: &Ids, p: &mut play::Clientbound) -> Option<()> {
     }
 }
 
+/// An explode packet's particle and sound in the older client's ids: the
+/// particle through `world::particle_down` (its stand-ins included), the
+/// sound through its substitutes. `None` when the client has nothing to
+/// show for one of them. `world::explode` handles EXPLODE in `down()`
+/// before `renumber()` is reached; the step rewrites use this directly.
+pub(super) fn explode_renumber(
+    ids: &Ids,
+    particle: &mut crate::entity_data::Particle,
+    sound: &mut (i32, Option<(String, Option<f32>)>),
+) -> Option<()> {
+    *particle = world::particle_down(ids, particle)?;
+    if sound.1.is_none() {
+        sound.0 = down_or_substitute(ids.sound_event, ids.substitutes.sound_event, sound.0)?;
+    }
+    Some(())
+}
+
 /// The `SoundSource` the client has: `ui` (10) came with 1.21.6, so `FriendlyByteBuf.readEnum(SoundSource.class)`
 /// of an older client indexes past its last constant (`voice`, 9) and drops the connection. It hears `master`.
 fn sound_source_down(ids: &Ids, source: i32) -> i32 {
@@ -1833,6 +1869,25 @@ mod tests {
     use super::*;
     use crate::buf::Codec;
 
+    #[test]
+    fn a_1_20_3_container_button_click_ids_widen_to_varints() {
+        use packet_ids::play::serverbound as sb;
+        let s = ClientSession::new(ServerVersion::V1_20_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = (0..512)
+            .find(|&id| {
+                ServerVersion::V1_20_3.serverbound_id_up(State::Play, id)
+                    == Some(sb::CONTAINER_BUTTON_CLICK)
+            })
+            .unwrap();
+        // Container byte 0xC8 is i8 -56, button 100: as VarInts the first id would
+        // swallow the second byte as a continuation.
+        let (id, body) = s.serverbound(old_id, vec![0xc8, 100]).unwrap().unwrap();
+        assert_eq!(id, sb::CONTAINER_BUTTON_CLICK);
+        let p = play::ContainerButtonClick::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!((p.container, p.button), (-56, 100));
+        assert!(s.serverbound(old_id, vec![1, 2, 3]).is_err());
+    }
     #[test]
     fn an_older_clients_sign_update_reaches_26_3_with_the_side_after_the_lines() {
         let mut w = Writer::new();
@@ -1927,13 +1982,14 @@ mod tests {
         let mut expected = vec![1, 23];
         expected.extend(b"minecraft:furnace_input");
         expected.extend([1, 0xc4, 0x06]);
-        expected.push(3); // stonecutter recipes
+        expected.push(4); // stonecutter recipes (the input-less one kept in place)
         expected.extend([2, 0xc4, 0x06]); // input: the diamond
         expected.extend([3, 2, 0xc4, 0x06, 0, 0]); // item_stack display (1.21.4's type 3): two diamonds
         expected.push(0);
         expected.push(16);
         expected.extend(b"minecraft:planks");
         expected.extend([2, 38]); // item display (1.21.4's type 2): pinned 84's stand-in
+        expected.extend([1, 0]); // input: nothing left, kept in place with an empty result
         expected.extend([2, 0xc4, 0x06]); // input: the diamond again
         expected.push(0); // empty display: its result has no item here
         assert_eq!(r.rest(), &expected[..]);
@@ -2647,6 +2703,26 @@ mod tests {
         want.extend([3, b'O', b'l', b'd', 0]);
         want.extend(9u128.to_be_bytes());
         assert_eq!(sent, want);
+    }
+
+    #[test]
+    fn a_1_20_2_client_gets_its_own_menu_ids_in_open_screen() {
+        let s = ClientSession::new(ServerVersion::V1_20_2);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        for (pinned, older) in [(12, 10), (5, 5)] {
+            let packet = play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 1,
+                menu: pinned,
+                title: horizon_core::nbt::Tag::String("Brewing Stand".into()),
+            });
+            let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap(); // the packet id, in 1.20.2's numbering
+            let open = play::OpenScreen::read(&mut r).unwrap();
+            assert_eq!(open.menu, older, "pinned menu {pinned}");
+            assert_eq!(open.container, 1);
+        }
     }
 
     #[test]
@@ -4126,6 +4202,76 @@ mod tests {
     /// count, dust colours are three floats, `entity_effect` is one ARGB int, and `effect`, `instant_effect`,
     /// `dragon_breath` and `flash` carry nothing. A particle they lack (`block_crumble`, `tinted_leaves`, `trail`)
     /// is not sent. Each tail is the count (1), the particle's id and its options.
+    #[test]
+    fn an_explode_for_a_1_21_11_client_takes_its_particle_and_sound_ids() {
+        use crate::adapter::ids::{self, Way};
+        use crate::entity_data::{Particle, ParticleData as D};
+        let packet = play::Clientbound::Explode(play::Explode {
+            center: [1.0, 2.0, 3.0],
+            radius: 3.0,
+            block_count: 0,
+            // 26.4's falling_dust (37) and entity.generic.explode (501).
+            particle: Some(Particle {
+                id: 37,
+                data: Some(D::State(1000)),
+            }),
+            sound: Some((501, None)),
+            block_particles: Vec::new(),
+        })
+        .encode();
+        let s = ClientSession::new(ServerVersion::V1_21_11);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let sent = s.clientbound(&packet).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap(); // the packet id
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f32().unwrap(); // the radius
+        r.i32().unwrap(); // the block count
+        assert!(!r.bool().unwrap()); // no knockback
+        // Back up through 1.21.11's numbering: the ids written must be its own.
+        let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+        let particle = Particle::read(&mut r).unwrap();
+        assert_eq!(particle.id, 37);
+        assert_eq!(particle.data, Some(D::State(1000)));
+        let sound = play::SoundHolder::read(&mut r).unwrap();
+        assert_eq!(sound, (501, None));
+    }
+
+    #[test]
+    fn an_explode_for_a_1_21_1_client_takes_its_particle_and_sound_ids() {
+        use crate::entity_data::Particle;
+        let packet = play::Clientbound::Explode(play::Explode {
+            center: [1.0, 2.0, 3.0],
+            radius: 2.0,
+            block_count: 0,
+            particle: Some(Particle { id: 30, data: None }),
+            sound: Some((501, None)),
+            block_particles: Vec::new(),
+        })
+        .encode();
+        let s = ClientSession::new(ServerVersion::V1_21_1);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let sent = s.clientbound(&packet).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap(); // the packet id, in 1.21.1's numbering
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f32().unwrap(); // strength
+        assert_eq!(r.varint().unwrap(), 0); // no block records
+        r.f32().unwrap();
+        r.f32().unwrap();
+        r.f32().unwrap(); // no motion
+        assert_eq!(r.varint().unwrap(), 0); // block interaction
+        // 1.21.1 numbers: explosion 22 (30 pinned), generic.explode 576 (501 pinned).
+        assert_eq!((r.varint().unwrap(), r.varint().unwrap()), (22, 22));
+        assert_eq!(r.varint().unwrap(), 577); // the sound, by id + 1
+    }
+
     #[test]
     fn particles_with_options_are_written_as_1_20_6_and_1_21_1_read_them() {
         use crate::entity_data::{Particle, ParticleData as D};

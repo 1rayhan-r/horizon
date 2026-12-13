@@ -589,8 +589,9 @@ impl Game<'_> {
     /// `ItemStack.isItemEnabled(level.enabledFeatures())`: the item's
     /// required features (vanilla's default set when it declares none) are
     /// a subset of the level's enabled features, whose own empty list is
-    /// that same default set.
-    fn item_enabled(&self, stack: &ItemStack) -> bool {
+    /// that same default set. Shared by this dispenser's gate and the
+    /// campfire's `cookTick`.
+    pub(super) fn item_enabled(&self, stack: &ItemStack) -> bool {
         let enabled = mod_api::FeatureFlags::new(self.enabled_feature_ids().clone());
         let required: &[String] = match self.items().items.get(&stack.item) {
             Some(info) => &info.required_features,
@@ -1471,7 +1472,7 @@ impl Game<'_> {
         self.persist.uuids.insert(self.next_entity, uuid);
         let stand =
             horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.armor_stands.push(stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
         // the item's createDefaultStackConfig with no user.
@@ -1562,7 +1563,7 @@ impl Game<'_> {
         if chest {
             boat = boat.with_chest();
         }
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
         self.boats.push(boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
@@ -1613,7 +1614,7 @@ impl Game<'_> {
             kind,
             Vec3::new(x, base_y + y_offset, z),
         );
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.carts.push(cart);
         // AbstractMinecart.createMinecart: createDefaultStackConfig with no user.
         let id = self.next_entity;
@@ -2581,7 +2582,7 @@ impl Game<'_> {
             }
             let at = self.mobs[i].position;
             let (id, kind) = (self.mobs[i].id, self.mobs[i].kind.id.clone());
-            let target = horizon_client::mobs::drops::loot_entity(&self.mobs[i], None);
+            let target = self.mob_loot_entity(&self.mobs[i]);
             let mut drops = self.sequence_loot_entity_interact(
                 "minecraft:brush/armadillo",
                 Some(&stack),

@@ -314,6 +314,7 @@ impl Game<'_> {
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
         self.streaming.upload_backlog = self.pending_uploads.len();
+        self.install_poi_claim_snapshot();
         let plan = horizon_client::spans::time("streaming_plan", || {
             let mut step = self.streaming.begin_plan_update(&mut self.world);
             loop {
@@ -386,6 +387,7 @@ impl Game<'_> {
             Ok(())
         } else {
             horizon_client::spans::time("save_chunks", || {
+                self.install_poi_claim_snapshot();
                 self.save
                     .save_later(&modified, self.pack.assets.registry, world_biomes!(self))?;
                 if census.is_some() {
