@@ -65,9 +65,10 @@ impl VerticalAnchor {
         // must hold exactly one entry, its key names the anchor type (an
         // unknown key fails), and its value is the offset in range. Extra or
         // missing entries, and a bad offset, are errors with no fallback.
-        let [(name, raw)] = object.iter().collect::<Vec<_>>().as_slice() else {
+        if object.len() != 1 {
             return Err(DecodeError::Field("vertical anchor"));
-        };
+        }
+        let (name, raw) = object.iter().next().unwrap();
         let (field, make): (&'static str, fn(i32) -> Self) = match name.as_str() {
             "absolute" => ("absolute", Self::Absolute),
             "above_bottom" => ("above_bottom", Self::AboveBottom),
