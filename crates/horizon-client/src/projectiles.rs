@@ -450,7 +450,7 @@ pub trait ProjectileWorld {
     /// block's surface reaches the bottom of the box (deflated by 0.001).
     fn in_water(&self, bounds: Aabb) -> bool;
     /// `velocity` after the currents of the water and the lava the box
-    /// touches (`EntityFluidInteraction.applyCurrentTo`): a projectile is
+    /// touches (`EntityFluidInteraction.applyCurrentsTo`): a projectile is
     /// pushed by fluids like any entity (`Entity.isPushedByFluid`).
     fn pushed_by_currents(&self, _bounds: Aabb, velocity: Vec3) -> Vec3 {
         velocity

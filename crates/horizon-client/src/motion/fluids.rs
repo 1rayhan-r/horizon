@@ -119,7 +119,7 @@ pub struct RiddenBoat {
 impl Default for PlayerFluids {
     fn default() -> Self {
         Self {
-            interaction: EntityFluidInteraction::new([WATER, LAVA]),
+            interaction: EntityFluidInteraction::default(),
             was_touching_water: false,
             was_eye_in_water: false,
             previous_swimmable_eye: None,
@@ -528,13 +528,17 @@ impl MotionWorld<'_, '_, '_> {
         self.player.fluids.first_tick = false;
         Ok(())
     }
-    /// `Entity.updateFluidInteraction`: immersion heights, then touching water
-    /// resets the fall and splashes on entry, then the currents push.
+    /// `Entity.updateFluidInteraction`: immersion heights, splashes on water
+    /// entry, then the currents push. The touching-water flag other motion
+    /// code reads is the interaction's water answer after the update.
     pub fn update_fluids(&mut self) -> Result<bool> {
         let mut interaction = std::mem::take(&mut self.player.fluids.interaction);
-        let result = entity_fluid_tick::update(&mut interaction, self, WATER, LAVA, 1_000_000);
+        let result = entity_fluid_tick::update(&mut interaction, self, 1_000_000);
+        let in_water = interaction.is_in_fluid(self, WATER);
         self.player.fluids.interaction = interaction;
-        result.map_err(|e| e.to_string().into())
+        let changed = result.map_err(|e| e.to_string())?;
+        self.player.fluids.was_touching_water = in_water;
+        Ok(changed)
     }
 }
 impl FluidMembership for MotionWorld<'_, '_, '_> {
@@ -617,18 +621,24 @@ impl FluidInteractionWorld for MotionWorld<'_, '_, '_> {
     fn flow(&mut self, f: FluidState, p: BlockPos) -> Result<Vec3> {
         super::pushing_flow(self.loop_context, self, f, p)
     }
+    fn flow_scale(&mut self, fluid: FluidKind) -> Result<f64> {
+        Ok(match fluid {
+            FluidKind::Water | FluidKind::FlowingWater => 0.014,
+            FluidKind::Lava | FluidKind::FlowingLava => {
+                if self.player.fluids.fast_lava {
+                    0.007
+                } else {
+                    0.0023333333333333335
+                }
+            }
+            _ => 0.0,
+        })
+    }
 }
 impl EntityFluidTickWorld for MotionWorld<'_, '_, '_> {
     /// `Player.isPushedByFluid`: not while flying.
     fn is_pushed_by_fluid(&mut self) -> Result<bool> {
         Ok(!self.player.flying)
-    }
-    fn reset_fall_distance(&mut self) -> Result<()> {
-        self.player.fall_distance = 0.0;
-        Ok(())
-    }
-    fn was_touching_water(&self) -> bool {
-        self.player.fluids.was_touching_water
     }
     fn first_tick(&self) -> bool {
         self.player.fluids.first_tick
@@ -640,12 +650,6 @@ impl EntityFluidTickWorld for MotionWorld<'_, '_, '_> {
         }
         water_splash::water_splash(self, 1_000_000).map_err(|e| e.to_string())?;
         Ok(())
-    }
-    fn set_was_touching_water(&mut self, value: bool) {
-        self.player.fluids.was_touching_water = value;
-    }
-    fn fast_lava(&mut self) -> Result<bool> {
-        Ok(self.player.fluids.fast_lava)
     }
 }
 impl FluidHeightWorld for MotionWorld<'_, '_, '_> {

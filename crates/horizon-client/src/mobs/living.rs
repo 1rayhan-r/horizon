@@ -138,7 +138,7 @@ impl FluidFlowWorld for FlowScene<'_, '_> {
         Ok(self.0.fluid_tables.sturdy(s, d))
     }
 }
-/// The mob's velocity, for `CurrentAccumulator::apply_to`.
+/// The mob's velocity, for `CurrentTarget::add_delta_movement`.
 struct Pushed<'a>(&'a mut Vec3);
 impl CurrentTarget for Pushed<'_> {
     type Error = std::convert::Infallible;
@@ -210,7 +210,7 @@ impl MobWorld<'_> {
     }
     /// `Entity.updateFluidInteraction`'s pushes for an entity fluids push
     /// (`isPushedByFluid`) with the box `bounds`: its `velocity` after the
-    /// water's and the lava's currents (`EntityFluidInteraction.applyCurrentTo`).
+    /// summed water and lava currents (`EntityFluidInteraction.applyCurrentsTo`).
     pub fn pushed_by_currents(&self, bounds: Aabb, mut velocity: Vec3) -> Vec3 {
         let (water, lava) = self.fluid_currents(bounds);
         let lava_scale = if self.dimension_type.fast_lava {
@@ -218,13 +218,17 @@ impl MobWorld<'_> {
         } else {
             0.0023333333333333335
         };
-        let mut pushed = Pushed(&mut velocity);
-        if water.height > 0.0 {
-            let _ = water.apply_to(&mut pushed, 0.014);
+        let mut total = water
+            .impulse(false, 0.014)
+            .add_vector(lava.impulse(false, lava_scale));
+        let summed = (velocity.x + total.x, velocity.z + total.z);
+        if summed.0 * summed.0 + summed.1 * summed.1 < 9.0e-6
+            && total.length() > f64::from(1.0e-5f32)
+            && total.length() < 0.0045000000000000005
+        {
+            total = total.normalize().scale(0.0045000000000000005);
         }
-        if lava.height > 0.0 {
-            let _ = lava.apply_to(&mut pushed, lava_scale);
-        }
+        let _ = Pushed(&mut velocity).add_delta_movement(total);
         velocity
     }
     /// `BlockState.getCollisionShape(level, pos)` (the empty collision
