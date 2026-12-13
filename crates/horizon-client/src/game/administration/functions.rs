@@ -648,6 +648,20 @@ impl Game<'_> {
         };
         let item_tags = tags(&self.items().item_tags);
         let block_tags = tags(&self.items().block_tags);
+        // Mob effect tags join the export's vanilla ones: 26.4's
+        // `/effect give|clear` take a `ResourceOrTagArgument`, whose parse
+        // checks the tag against this registry.
+        let mut effect_tags = self.ui.registries.tags("minecraft:mob_effect").to_vec();
+        for id in self.fns.store.files.keys() {
+            if let Some(rest) = id.strip_prefix("tags/")
+                && let Some((ns, path)) = rest.split_once(':')
+                && let Some(path) = path.strip_prefix("mob_effect/")
+            {
+                effect_tags.push(format!("{ns}:{path}"));
+            }
+        }
+        effect_tags.sort();
+        effect_tags.dedup();
         if self.world_adopted
             && self.remote.is_none()
             && let Some(tables) = self.save.tables.get()
@@ -663,6 +677,7 @@ impl Game<'_> {
         for (registry, tags) in [
             ("minecraft:item", item_tags),
             ("minecraft:block", block_tags),
+            ("minecraft:mob_effect", effect_tags),
         ] {
             if let Some(entry) = reg.by_registry.get_mut(registry) {
                 entry.tags = tags;
@@ -1046,10 +1061,15 @@ impl Game<'_> {
     /// The functions a `FunctionArgument` names: a function or a tag.
     pub(in crate::game) fn functions_named(&mut self, name: &str) -> R<Vec<Function>> {
         match name.strip_prefix('#') {
-            // ServerFunctionLibrary.getTag: an unknown tag is empty.
+            // `FunctionArgument`'s lookup: an unknown tag, or one
+            // `TagLoader.tryBuildTag` refused (a missing required member),
+            // is `arguments.function.tag.unknown`; a valid tag may still
+            // expand to no functions.
             Some(tag) => {
-                if !self.fns.store.function_tags.contains_key(tag) {
-                    return Ok(Vec::new());
+                if !self.fns.store.function_tags.contains_key(tag)
+                    || self.fns.store.function_tag_invalid(tag)
+                {
+                    return Err(err("arguments.function.tag.unknown", &[&tag]));
                 }
                 Ok(self
                     .fns

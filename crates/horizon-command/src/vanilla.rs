@@ -206,17 +206,19 @@ fn registered_with_features(
     d.executes(t, "kill");
 
     // effect clear [<targets> [<effect>]] | give <targets> <effect> [<seconds>|infinite [<amplifier> [<hideParticles>]]]
+    // 26.4: the effect is a ResourceOrTagArgument (a mob_effect tag gives
+    // every effect in it).
     let effect = d.literal(root, "effect");
     d.requires(effect, GAMEMASTERS);
     let clear = d.literal(effect, "clear");
     d.executes(clear, "effect.clear");
     let t = d.argument(clear, "targets", ENTITIES);
     d.executes(t, "effect.clear");
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.clear");
     let give = d.literal(effect, "give");
     let t = d.argument(give, "targets", ENTITIES);
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.give");
     let seconds = d.argument(
         e,

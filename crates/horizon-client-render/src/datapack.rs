@@ -1055,6 +1055,13 @@ impl DataStore {
             .map(str::to_owned)
             .collect()
     }
+    /// Whether `TagLoader.tryBuildTag` refused this function tag: a required
+    /// member (or a required child tag, transitively) is missing or invalid.
+    /// `FunctionArgument`'s runtime lookup reports such a tag, and an unknown
+    /// one, as `arguments.function.tag.unknown`.
+    pub fn function_tag_invalid(&self, id: &str) -> bool {
+        self.invalid_function_tags(id).contains(id)
+    }
     /// `TagLoader.tryBuildTag`: missing required members invalidate their tag and
     /// required parents. Optional invalid children contribute nothing.
     /// Resolve against the current accepted function map, without caching a

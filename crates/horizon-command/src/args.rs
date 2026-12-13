@@ -1567,7 +1567,7 @@ impl ArgType {
                 }
                 Arg::Str(name.to_owned())
             }
-            ArgType::ResourceSelector(registry) => {
+            ArgType::ResourceSelector(_registry) => {
                 let start = reader.cursor;
                 while reader.can_read() && {
                     let c = reader.peek();
@@ -1581,13 +1581,10 @@ impl ArgType {
                 } else {
                     format!("minecraft:{raw}")
                 };
-                if select_resources(reg.ids(registry), &pattern).is_empty() {
-                    return Err(CommandError::tr_at(
-                        "argument.resource_selector.not_found",
-                        &[&pattern, registry],
-                        reader,
-                    ));
-                }
+                // `ResourceSelectorArgument.parse` (26.4) only reads the
+                // pattern; a selector matching nothing fails when the
+                // command selects from the registry
+                // (`Result.selectFromRegistry`'s ERROR_NO_MATCHES), not here.
                 Arg::Str(pattern)
             }
             ArgType::HexColor => {

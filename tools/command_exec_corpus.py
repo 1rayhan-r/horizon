@@ -8124,7 +8124,10 @@ def reinforcement_room(legacy=False):
     ops = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule spawn_monsters true',
                 '/gamerule mob_drops false', '/gamerule advance_time false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
-    ops += [{'op': 'settle'}]
+    # The loaded checks below cover the whole forceloaded 8x8 chunks, beyond
+    # the 5x5 the driver's settle waits for by itself: wait for those chunks
+    # to be entity-ticking (`/execute if loaded`'s bar) explicitly.
+    ops += [{'op': 'settle', 'required_chunks': [[cx, cz] for cx in range(-4, 4) for cz in range(-4, 4)]}]
     for x in range(-64, 64, 16):
         for z in range(-64, 64, 16):
             ops += [cmd(f'/execute if loaded {x} -63 {z}', expect_result=1)]
