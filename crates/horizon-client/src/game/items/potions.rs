@@ -2118,7 +2118,11 @@ impl Game<'_> {
     /// nothing for any other entity (vanilla's owner is a `LivingEntity`).
     fn resolve_cloud_owner(&self, uuid: [i32; 4]) -> (Option<Who>, Option<u32>) {
         use crate::game::commands::Target;
-        match self.target_with_uuid(uuid) {
+        // `target_by_uuid`, not `target_with_uuid`: the latter's entity
+        // fallback excludes players, so a hosted guest's UUID would never
+        // resolve outside their turn; `target_by_uuid` finds the guest by
+        // connection first, then falls back to the same entity lookup.
+        match self.target_by_uuid(horizon_client::lan::playerdata::ints_uuid(uuid)) {
             Some(Target::Player) => (Some(Who::Player), None),
             Some(Target::Guest(conn)) => (Some(Who::Player), Some(conn)),
             Some(Target::Mob(id)) => (Some(Who::Mob(id)), None),
@@ -2758,10 +2762,17 @@ impl Game<'_> {
             // live `owner`/`guest` below resolve from it after a reload.
             let owner_uuid = match owner.who() {
                 Some(Who::Mob(id)) => self.save_who_uuid(Who::Mob(id)),
-                Some(Who::Player) => owner
-                    .guest
-                    .and_then(|g| self.player_uuid_of(Some(g)))
-                    .or_else(|| self.save_who_uuid(Who::Player)),
+                // `player_uuid_of(None)` is the host's own UUID
+                // (`level.player_uuid`); `save_who_uuid(Who::Player)` would
+                // write the offline "Player" UUID instead, which no longer
+                // resolves to an authenticated host after a reload. The
+                // offline fallback stays only for a host with no UUID yet.
+                Some(Who::Player) => match owner.guest {
+                    Some(conn) => self.player_uuid_of(Some(conn)),
+                    None => self
+                        .player_uuid_of(None)
+                        .or_else(|| self.save_who_uuid(Who::Player)),
+                },
                 None => None,
             };
             let id = self.take_entity_id();

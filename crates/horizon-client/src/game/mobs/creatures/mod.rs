@@ -1007,6 +1007,10 @@ impl Game<'_> {
         if let Some(old) = self.mobs.iter_mut().find(|m| m.id == from.id) {
             old.removed = true;
         }
+        // The join succeeded: the replacement carries the portal cooldown
+        // (copied in `transfer_conversion_identity`), so the source's
+        // id-keyed entry goes now.
+        self.portals.entities.remove(&from.id);
         Some(id)
     }
     /// Default position for a summon command (3 blocks in front of the player).

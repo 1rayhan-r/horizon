@@ -24,7 +24,10 @@ impl Game<'_> {
             self.score.board.add_to_team(&new_name, &team);
             self.score.board.remove_from_team(&old_name);
         }
-        self.transfer_portal_cooldown(from, to);
+        // Cooldown only copied here: `convert_to` removes the source entry
+        // once the replacement's join has succeeded, so a rejected join
+        // leaves the surviving mob's cooldown in place.
+        self.copy_portal_cooldown(from, to);
     }
     /// `ConversionType.convertCommon`: `to.setPortalCooldown(from.
     /// getPortalCooldown())`. The cooldown lives in the level's portal state
