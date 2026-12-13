@@ -196,7 +196,7 @@ public final class VanillaArrowOracle {
                     var stack=new ItemStack(net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(parts[0])));
                     for(int i=1;i<parts.length;i++){
                         int colon=parts[i].lastIndexOf(':');
-                        stack.enchant(net.minecraft.core.registries.BuiltInRegistries.ENCHANTMENT.getOrThrow(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ENCHANTMENT,net.minecraft.resources.Identifier.parse(parts[i].substring(0,colon)))),Integer.parseInt(parts[i].substring(colon+1)));
+                        stack.enchant(level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT).getOrThrow(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ENCHANTMENT,net.minecraft.resources.Identifier.parse(parts[i].substring(0,colon)))),Integer.parseInt(parts[i].substring(colon+1)));
                     }
                     a.weapon=stack;
                 }
