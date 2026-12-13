@@ -68,7 +68,8 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let pool = d.argument(
         jigsaw,
         "pool",
-        ArgType::ResKey("minecraft:worldgen/template_pool"),
+        // 26.4 `ResourceArgument.parse` resolves the holder at parse time.
+        ArgType::Res("minecraft:worldgen/template_pool"),
     );
     let target = d.argument(pool, "target", ArgType::Id("none"));
     let depth = d.argument(target, "max_depth", ArgType::Integer { min: 1, max: 20 });
@@ -79,7 +80,7 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let st = d.argument(
         structure,
         "structure",
-        ArgType::ResKey("minecraft:worldgen/structure"),
+        ArgType::Res("minecraft:worldgen/structure"),
     );
     d.executes(st, "place.structure");
     let pos = d.argument(st, "pos", ArgType::BlockPos);
