@@ -741,6 +741,7 @@ mod tests {
                 path: PositionPath::Linear([0.0, 64.0, 0.0]),
                 yaw: 90.0,
                 pitch: -15.0,
+                head_yaw: 90.0,
                 on_ground: false,
             }))
             .unwrap();

@@ -564,9 +564,10 @@ fn clientbound_round_trips() {
         }),
         Clientbound::EntityPositionSync(EntityPositionSync {
             id: 1,
-            path: PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 0), ([1.5, 2.0, 3.0], 2)]),
+            path: PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 0), ([1.5, 2.0, 3.0], 2)], true),
             yaw: 1.0,
             pitch: 2.0,
+            head_yaw: 1.0,
             on_ground: true,
         }),
         Clientbound::ChunksBiomes(ChunksBiomes {
@@ -630,7 +631,10 @@ fn clientbound_round_trips() {
         })),
         Clientbound::MoveEntityPosRot(MoveEntityPosRot(MoveEntity {
             id: 3,
-            delta: Some(VecDelta::Stepped(vec![([1, 2, 3], 1), ([0, 0, 1], 2)])),
+            delta: Some(VecDelta::Stepped(
+                vec![([1, 2, 3], 1), ([0, 0, 1], 2)],
+                true,
+            )),
             rotation: Some((10, -10)),
             on_ground: false,
         })),
@@ -1110,6 +1114,22 @@ fn change_game_mode_uses_the_game_type_varint() {
 }
 
 #[test]
+fn stepped_moves_put_the_immediate_flag_before_the_delta_steps() {
+    let body = [7, 3, 1, 2, 0, 4, 0xff, 0xfe, 0, 6];
+    let packet = Clientbound::decode(crate::ids::play::clientbound::MOVE_ENTITY_POS, &body).unwrap();
+    assert_eq!(
+        packet,
+        Clientbound::MoveEntityPos(MoveEntityPos(MoveEntity {
+            id: 7,
+            delta: Some(VecDelta::Stepped(vec![([4, -2, 6], 2)], true)),
+            rotation: None,
+            on_ground: true,
+        }))
+    );
+    assert_eq!(packet.encode()[1..], body);
+}
+
+#[test]
 fn move_entity_deltas_decode_like_vec_delta_codec() {
     let base = [10.0, 64.0, -3.5];
     assert_eq!(
@@ -1122,7 +1142,7 @@ fn move_entity_deltas_decode_like_vec_delta_codec() {
         [0.123_456_789, 1.0, 2.0]
     );
     assert_eq!(
-        VecDelta::Stepped(vec![([4096, 0, 0], 1), ([4096, 0, 0], 2)]).end(base),
+        VecDelta::Stepped(vec![([4096, 0, 0], 1), ([4096, 0, 0], 2)], true).end(base),
         [12.0, 64.0, -3.5]
     );
 }

@@ -798,6 +798,7 @@ mod tests {
             path: play::PositionPath::Linear([1.5, 70.0, -3.0]),
             yaw: 45.0,
             pitch: 10.0,
+            head_yaw: 45.0,
             on_ground: true,
         })
         .encode();

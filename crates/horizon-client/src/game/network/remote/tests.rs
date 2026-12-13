@@ -3784,6 +3784,7 @@ fn tracking_emitters_follow_the_packet_target() {
         path: play::PositionPath::Linear(moved),
         yaw: 0.0,
         pitch: 0.0,
+        head_yaw: 0.0,
         on_ground: true,
     }))
     .unwrap();
@@ -4290,6 +4291,7 @@ fn plugin_player_stack_follows_network_moves_and_local_carriers() {
         path: play::PositionPath::Linear([12.0, 67.0, -4.0]),
         yaw: 45.0,
         pitch: 0.0,
+        head_yaw: 45.0,
         on_ground: true,
     }))
     .unwrap();

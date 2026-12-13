@@ -82,14 +82,14 @@ public final class VanillaSteppedInterpolationOracle {
                                 path = PositionPath.of(new Vec3(Double.parseDouble(f[i]), Double.parseDouble(f[i + 1]), Double.parseDouble(f[i + 2])));
                                 i += 3;
                             }
-                            case "S" -> {
+                            case "S", "I" -> {
                                 int n = Integer.parseInt(f[i++]);
                                 List<PositionStep> list = new ArrayList<>();
                                 for (int k = 0; k < n; k++) {
                                     list.add(new PositionStep(new Vec3(Double.parseDouble(f[i]), Double.parseDouble(f[i + 1]), Double.parseDouble(f[i + 2])), Integer.parseInt(f[i + 3])));
                                     i += 4;
                                 }
-                                path = PositionPath.stepped(List.copyOf(list));
+                                path = PositionPath.stepped(List.copyOf(list), f[1].equals("I"));
                             }
                             default -> {
                             }
@@ -118,6 +118,10 @@ public final class VanillaSteppedInterpolationOracle {
                             what = "k";
                         } else {
                             // SteppedInterpolationHandler.startInterpolating.
+                            if (path instanceof PositionPath.Stepped stepped && stepped.startImmediately()) {
+                                reset.invoke(data);
+                                active = false;
+                            }
                             if (!active) setStartingPoint.invoke(data, pos, yRot, xRot);
                             if (Objects.equals(end, target.position())) addStep.invoke(data, end, y, x, steps);
                             else addSteps.invoke(data, path, y, x, steps);

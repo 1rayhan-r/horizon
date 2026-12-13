@@ -286,7 +286,23 @@ impl CommandTree {
                     name: node.name.clone(),
                     parser: node.parser.as_ref().map(|(parser, props)| {
                         let id = argument_types.and_then(|t| t.id(parser)).unwrap_or(0);
-                        (id, properties(parser, props))
+                        let bytes =
+                            if horizon_protocol::packets::play::ArgumentProperties::uses_context(
+                                parser,
+                            ) {
+                                let context = props["context"]
+                                    .as_str()
+                                    .and_then(|key| {
+                                        builtin.get("minecraft:context_key_set")?.id(key)
+                                    })
+                                    .unwrap_or(0);
+                                let mut w = Writer::new();
+                                w.varint(context);
+                                w.data
+                            } else {
+                                properties(parser, props)
+                            };
+                        (id, bytes)
                     }),
                     suggestions: node.suggestions.clone().map(NodeSuggestions::Provider),
                 }

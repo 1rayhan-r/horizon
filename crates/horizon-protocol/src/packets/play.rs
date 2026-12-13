@@ -302,13 +302,13 @@ packet!(EntityEvent { id: i32 => Int, event: i8 => Byte });
 #[derive(Clone, Debug, PartialEq)]
 pub enum PositionPath {
     Linear([f64; 3]),
-    Stepped(Vec<([f64; 3], i32)>),
+    Stepped(Vec<([f64; 3], i32)>, bool),
 }
 impl PositionPath {
     pub fn end(&self) -> [f64; 3] {
         match self {
             Self::Linear(p) => *p,
-            Self::Stepped(steps) => steps.last().map_or([0.0; 3], |s| s.0),
+            Self::Stepped(steps, _) => steps.last().map_or([0.0; 3], |s| s.0),
         }
     }
 }
@@ -317,6 +317,7 @@ impl Codec<PositionPath> for PositionPath {
         Ok(match r.varint()? {
             1 => Self::Stepped(
                 r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+                r.bool()?,
             ),
             _ => Self::Linear(Vec3d::read(r)?),
         })
@@ -327,18 +328,19 @@ impl Codec<PositionPath> for PositionPath {
                 w.varint(0);
                 Vec3d::write(p, w);
             }
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
                 w.varint(1);
                 w.varint(steps.len() as i32);
                 for (p, t) in steps {
                     Vec3d::write(p, w);
                     w.varint(*t);
                 }
+                w.bool(*start_immediately);
             }
         }
     }
 }
-packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
+packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, head_yaw: f32 => Float, on_ground: bool => Bool });
 packet!(ForgetLevelChunk { pos: [i32; 2] => ChunkPos });
 packet!(
     /// ClientboundChunksBiomesPacket.ChunkBiomeData: a column and its
@@ -422,7 +424,7 @@ packet!(Login {
 #[derive(Clone, Debug, PartialEq)]
 pub enum VecDelta {
     Linear([i16; 3]),
-    Stepped(Vec<([i16; 3], i32)>),
+    Stepped(Vec<([i16; 3], i32)>, bool),
 }
 impl VecDelta {
     /// VecDeltaCodec.decode against a base position: zero deltas keep the
@@ -442,13 +444,14 @@ impl VecDelta {
     pub fn end(&self, base: [f64; 3]) -> [f64; 3] {
         match self {
             Self::Linear(d) => Self::apply(base, *d),
-            Self::Stepped(steps) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
+            Self::Stepped(steps, _) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
         }
     }
     fn read(r: &mut Reader, steps: usize) -> Result<Self> {
         if steps == 0 {
             return Ok(Self::Linear([r.i16()?, r.i16()?, r.i16()?]));
         }
+        let start_immediately = r.bool()?;
         if steps > r.remaining() / 7 {
             return Err(Error::new("VecDelta with too many steps"));
         }
@@ -459,18 +462,20 @@ impl VecDelta {
                     Ok(([r.i16()?, r.i16()?, r.i16()?], ticks))
                 })
                 .collect::<Result<_>>()?,
+            start_immediately,
         ))
     }
     fn steps(&self) -> usize {
         match self {
             Self::Linear(_) => 0,
-            Self::Stepped(s) => s.len(),
+            Self::Stepped(s, _) => s.len(),
         }
     }
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Linear(d) => d.iter().for_each(|v| w.i16(*v)),
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
+                w.bool(*start_immediately);
                 for (d, ticks) in steps {
                     w.varint(*ticks);
                     d.iter().for_each(|v| w.i16(*v));
@@ -1766,7 +1771,7 @@ impl crate::retained::OwnedHeap for PositionPath {
             Self::Linear(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
-            Self::Stepped(field_0) => {
+            Self::Stepped(field_0, _) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
         }
@@ -1778,7 +1783,7 @@ impl crate::retained::OwnedHeap for VecDelta {
             Self::Linear(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
-            Self::Stepped(field_0) => {
+            Self::Stepped(field_0, _) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
         }

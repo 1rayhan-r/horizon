@@ -35,14 +35,14 @@ fn same_position(a: [f64; 3], b: [f64; 3]) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Path {
     Linear([f64; 3]),
-    Stepped(Vec<([f64; 3], i32)>),
+    Stepped(Vec<([f64; 3], i32)>, bool),
 }
 
 impl Path {
     pub fn end(&self) -> [f64; 3] {
         match self {
             Path::Linear(p) => *p,
-            Path::Stepped(steps) => steps.last().map_or([0.0; 3], |s| s.0),
+            Path::Stepped(steps, _) => steps.last().map_or([0.0; 3], |s| s.0),
         }
     }
 }
@@ -145,6 +145,9 @@ impl SteppedInterpolation {
             return Start::Unchanged;
         }
         // SteppedInterpolationHandler.startInterpolating.
+        if matches!(path, Path::Stepped(_, true)) {
+            self.cancel();
+        }
         if !self.active() {
             self.last = entity;
             self.current_step_ticks = 1.0;
@@ -207,7 +210,7 @@ impl SteppedInterpolation {
                 },
                 self.steps,
             ),
-            Path::Stepped(steps) => {
+            Path::Stepped(steps, _) => {
                 if yaw == self.target.yaw && pitch == self.target.pitch {
                     for (p, ticks) in steps {
                         self.add_step(

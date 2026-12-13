@@ -726,6 +726,7 @@ mod tests {
                     w.u8(1);
                     w.i32(0);
                 }
+                n if ArgumentProperties::uses_context(n) => w.varint(6),
                 "minecraft:vec2" | "minecraft:vec3" => w.bool(true),
                 "minecraft:pattern" => {
                     w.string(".*");

@@ -499,7 +499,7 @@ impl Game<'_> {
                 // VecDeltaCodec.decode: each step's position from the last.
                 let path = m.delta.as_ref().map(|d| match d {
                     play::VecDelta::Linear(_) => Path::Linear(d.end(base)),
-                    play::VecDelta::Stepped(steps) => {
+                    play::VecDelta::Stepped(steps, start_immediately) => {
                         let mut at = base;
                         Path::Stepped(
                             steps
@@ -509,6 +509,7 @@ impl Game<'_> {
                                     (at, *ticks)
                                 })
                                 .collect(),
+                            *start_immediately,
                         )
                     }
                 });
@@ -529,11 +530,16 @@ impl Game<'_> {
             C::EntityPositionSync(p) => {
                 let path = match p.path {
                     play::PositionPath::Linear(at) => Path::Linear(at),
-                    play::PositionPath::Stepped(steps) => Path::Stepped(steps),
+                    play::PositionPath::Stepped(steps, immediate) => {
+                        Path::Stepped(steps, immediate)
+                    }
                 };
                 // handleEntityPositionSync: the position codec's base is set.
                 if let Some(t) = self.remote.as_mut().and_then(|r| r.entities.get_mut(&p.id)) {
                     t.codec_base = path.end();
+                }
+                if let Some(r) = self.remote.as_mut() {
+                    r.head_lerps.insert(p.id, (p.head_yaw, 3));
                 }
                 self.remote_position_sync_and_file(p.id, path, p.yaw, p.pitch, p.on_ground);
             }

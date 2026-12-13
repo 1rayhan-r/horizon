@@ -295,7 +295,9 @@ pub(super) fn commands(
                         let mut w = Writer::new();
                         w.i32(min);
                         p.1 = w.data;
-                    } else if matches!(name, "minecraft:vec2" | "minecraft:vec3") {
+                    } else if matches!(name, "minecraft:vec2" | "minecraft:vec3")
+                        || play::ArgumentProperties::uses_context(name)
+                    {
                         p.1.clear();
                     }
                 }

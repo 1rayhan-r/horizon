@@ -255,7 +255,7 @@ fn delta_sum(delta: Option<&play::VecDelta>) -> [i16; 3] {
     match delta {
         None => [0; 3],
         Some(play::VecDelta::Linear(d)) => *d,
-        Some(play::VecDelta::Stepped(steps)) => {
+        Some(play::VecDelta::Stepped(steps, _)) => {
             let mut sum = [0i32; 3];
             for (d, _) in steps {
                 for (s, v) in sum.iter_mut().zip(d) {
@@ -767,11 +767,10 @@ mod tests {
 
     #[test]
     fn a_stepped_move_goes_down_as_its_sum() {
-        let stepped = play::VecDelta::Stepped(vec![
-            ([100, 0, -5], 1),
-            ([200, 30000, -5], 2),
-            ([0, 30000, 0], 3),
-        ]);
+        let stepped = play::VecDelta::Stepped(
+            vec![([100, 0, -5], 1), ([200, 30000, -5], 2), ([0, 30000, 0], 3)],
+            true,
+        );
         assert_eq!(delta_sum(Some(&stepped)), [300, i16::MAX, -10]);
     }
 
@@ -783,6 +782,7 @@ mod tests {
             path: play::PositionPath::Linear([100.5, 64.0, -20.25]),
             yaw: 90.0,
             pitch: -10.0,
+            head_yaw: 90.0,
             on_ground: false,
         };
         let old = rewritten(
@@ -801,7 +801,10 @@ mod tests {
         );
         // A stepped path goes as where it ends.
         let stepped = play::EntityPositionSync {
-            path: play::PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 1), ([4.0, 5.0, 6.0], 2)]),
+            path: play::PositionPath::Stepped(
+                vec![([1.0, 2.0, 3.0], 1), ([4.0, 5.0, 6.0], 2)],
+                true,
+            ),
             ..p
         };
         let old = rewritten(

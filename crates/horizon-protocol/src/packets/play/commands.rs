@@ -193,6 +193,8 @@ pub enum ArgumentProperties {
         min: Option<i32>,
         max: Option<i32>,
     },
+    /// ValidatableArgument.codecWithValidation carries a context_key_set registry id.
+    Context(i32),
     /// The resource arguments' registry.
     Registry(String),
     Vec2 {
@@ -209,6 +211,18 @@ pub enum ArgumentProperties {
 }
 
 impl ArgumentProperties {
+    pub fn uses_context(name: &str) -> bool {
+        matches!(
+            name,
+            "minecraft:context_float_provider"
+                | "minecraft:context_int_provider"
+                | "minecraft:loot_modifier"
+                | "minecraft:loot_predicate"
+                | "minecraft:loot_table"
+                | "minecraft:slot_source"
+        )
+    }
+
     /// `SerializableArgument.Type.streamCodec` for the pinned parser `id`.
     pub fn read(r: &mut Reader, id: i32) -> Result<Self> {
         let name = Self::name(id)?;
@@ -270,6 +284,7 @@ impl ArgumentProperties {
                 pattern: r.string(32767)?,
                 error_message: if r.bool()? { Some(r.nbt()?) } else { None },
             },
+            name if Self::uses_context(name) => Self::Context(r.varint()?),
             _ => Self::None,
         })
     }
@@ -304,6 +319,8 @@ fn read_argument_parser(r: &mut Reader, raw_id: i32) -> Result<(i32, Vec<u8>)> {
     // old string id to `word`; its mode selects the actual pinned singleton.
     let name = ArgumentProperties::name(id)?;
     match name {
+        // Older servers did not send a validation context. Use the empty key set.
+        name if ArgumentProperties::uses_context(name) => Ok((id, vec![0])),
         "minecraft:word" if raw_id != WORD => {
             let id = match r.varint()? {
                 1 => QUOTED_STRING,
@@ -551,6 +568,7 @@ impl crate::retained::OwnedHeap for ArgumentProperties {
             Self::Time { min, max } => 0usize
                 .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
                 .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
+            Self::Context(_) => 0,
             Self::Registry(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
@@ -594,6 +612,11 @@ mod tests {
     /// Property fixtures from the 26.4 `STREAM_CODEC` declarations, independent of the reader.
     fn property_fixtures() -> Vec<(i32, Vec<u8>, ArgumentProperties)> {
         vec![
+            (
+                id("minecraft:context_float_provider"),
+                vec![7],
+                ArgumentProperties::Context(7),
+            ),
             (
                 id("minecraft:integer"),
                 vec![3, 0, 0, 0, 1, 0, 0, 0, 9],
@@ -708,7 +731,17 @@ mod tests {
             let properties = property_fixtures()
                 .into_iter()
                 .find(|(id, _, _)| *id == parser)
-                .map_or_else(Vec::new, |(_, bytes, _)| bytes);
+                .map_or_else(
+                    || match ARGUMENT_TYPES[parser as usize] {
+                        "minecraft:context_int_provider"
+                        | "minecraft:loot_modifier"
+                        | "minecraft:loot_predicate"
+                        | "minecraft:loot_table"
+                        | "minecraft:slot_source" => vec![4],
+                        _ => Vec::new(),
+                    },
+                    |(_, bytes, _)| bytes,
+                );
             w.u8(2 | 4 | 16);
             w.varint(0);
             w.string("value");

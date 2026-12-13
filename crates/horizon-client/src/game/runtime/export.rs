@@ -2764,6 +2764,7 @@ mod tests {
                     path: play::PositionPath::Linear([x, 64.0, 0.0]),
                     yaw: 0.0,
                     pitch: 0.0,
+                    head_yaw: 0.0,
                     on_ground: true,
                 }),
             );

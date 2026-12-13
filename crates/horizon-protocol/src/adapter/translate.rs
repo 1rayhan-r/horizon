@@ -1135,6 +1135,7 @@ pub(super) fn position_sync(payload: &[u8]) -> Result<Vec<u8>> {
             path: play::PositionPath::Linear(position),
             yaw,
             pitch,
+            head_yaw: yaw,
             on_ground,
         },
         &mut w,

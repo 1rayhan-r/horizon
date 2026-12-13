@@ -342,14 +342,14 @@ fn try_encode(base: [f64; 3], path: &PositionPath) -> Option<VecDelta> {
     };
     match path {
         PositionPath::Linear(p) => delta(base, *p).map(VecDelta::Linear),
-        PositionPath::Stepped(steps) => {
+        PositionPath::Stepped(steps, start_immediately) => {
             let mut from = base;
             let mut out = Vec::with_capacity(steps.len());
             for (p, ticks) in steps {
                 out.push((delta(from, *p)?, *ticks));
                 from = *p;
             }
-            Some(VecDelta::Stepped(out))
+            Some(VecDelta::Stepped(out, *start_immediately))
         }
     }
 }
@@ -359,7 +359,7 @@ fn try_encode(base: [f64; 3], path: &PositionPath) -> Option<VecDelta> {
 fn delta_axes(delta: &VecDelta) -> [i64; 3] {
     match delta {
         VecDelta::Linear(d) => d.map(i64::from),
-        VecDelta::Stepped(steps) => [
+        VecDelta::Stepped(steps, _) => [
             i64::from(steps.iter().any(|(d, _)| d[0] != 0)),
             0,
             i64::from(steps.iter().any(|(d, _)| d[2] != 0)),
@@ -587,7 +587,7 @@ impl ServerEntity {
             let path = if self.tracked_steps.is_empty() {
                 PositionPath::Linear(e.position)
             } else {
-                PositionPath::Stepped(std::mem::take(&mut self.tracked_steps))
+                PositionPath::Stepped(std::mem::take(&mut self.tracked_steps), e.needs_sync)
             };
             self.ticks_since_step = 0;
             let sync = EntityPositionSync {
@@ -595,6 +595,7 @@ impl ServerEntity {
                 path: path.clone(),
                 yaw: e.yaw,
                 pitch: e.pitch,
+                head_yaw: e.head_yaw,
                 on_ground: e.on_ground,
             };
             // ServerEntity.createMovePacket.
