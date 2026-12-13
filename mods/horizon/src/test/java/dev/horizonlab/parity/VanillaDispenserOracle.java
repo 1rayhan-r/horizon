@@ -956,6 +956,9 @@ public final class VanillaDispenserOracle {
         VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
         player.connection = (Silent) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, Silent.class);
+        // Entity's constructor gives every entity an (empty) fluid interaction;
+        // 26.4's isInWater/isInLava and the fall multiplier read it directly.
+        VanillaBlockUpdateOracle.set(Entity.class, player, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
         defineData(player);
         player.setId(w.getNextEntityId());
         VanillaBlockUpdateOracle.set(LivingEntity.class, player, "attributes",
