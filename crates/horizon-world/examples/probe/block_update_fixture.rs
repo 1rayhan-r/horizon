@@ -404,7 +404,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(c) = ticks.fluids.chunk(chunk) {
                     for t in c.queued() {
-                        let name = ["empty", "flowing_water", "water", "flowing_lava", "lava"]
+                        // 26.4's fluid registry: flowing levels tick as their fluid.
+                        let name = ["empty", "water", "water", "lava", "lava"]
                             [t.kind.0 as usize];
                         rows.push(format!(
                             "ft {} minecraft:{} {} {}",

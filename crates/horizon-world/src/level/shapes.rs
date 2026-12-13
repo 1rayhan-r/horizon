@@ -611,7 +611,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Leaves => {
                 self.waterlogged_tick(state, pos);
                 let distance = self.leaf_distance_at(nstate) + 1;
-                if distance != 1 || table.int(state, p.distance) != distance {
+                if table.int(state, p.distance) != distance {
                     self.schedule_tick(pos, block, 1);
                 }
                 state

@@ -93,7 +93,19 @@ public final class VanillaBlockBehaviourExporter {
         } else if (v instanceof net.minecraft.core.particles.ParticleType<?> particle) {
             return new JsonPrimitive(BuiltInRegistries.PARTICLE_TYPE.getKey(particle).toString());
         } else if (depth > 0 && v.getClass().getName().startsWith("net.minecraft.world.level.block.grower.")) {
-            return fields(v, Object.class);
+            var o = fields(v, Object.class);
+            // 26.4's TreeGrower has no name field (26.3's subclasses carried one);
+            // the registered grower constants are its identity, lowercased.
+            if (v instanceof net.minecraft.world.level.block.grower.TreeGrower) {
+                for (var f : net.minecraft.world.level.block.grower.TreeGrower.class.getFields()) {
+                    try {
+                        if (f.get(null) == v) o.addProperty("name", f.getName().toLowerCase(java.util.Locale.ROOT));
+                    } catch (IllegalAccessException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+            return o;
         }
         return new JsonPrimitive("<" + v.getClass().getSimpleName() + ">");
     }
