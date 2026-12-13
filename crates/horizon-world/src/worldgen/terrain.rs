@@ -154,15 +154,17 @@ pub enum PreLightChunkStage {
     Empty,
     StructureStarts,
     StructureReferences,
+    NoiseBiomes,
     Biomes,
     Terrain,
     Features,
 }
 impl PreLightChunkStage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Empty,
         Self::StructureStarts,
         Self::StructureReferences,
+        Self::NoiseBiomes,
         Self::Biomes,
         Self::Terrain,
         Self::Features,
@@ -173,6 +175,7 @@ impl PreLightChunkStage {
             Self::Empty => ChunkStatus::Empty,
             Self::StructureStarts => ChunkStatus::StructureStarts,
             Self::StructureReferences => ChunkStatus::StructureReferences,
+            Self::NoiseBiomes => ChunkStatus::NoiseBiomes,
             Self::Biomes => ChunkStatus::Biomes,
             Self::Terrain => ChunkStatus::Terrain,
             Self::Features => ChunkStatus::Features,
@@ -363,24 +366,33 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 self.stage.status().max(data.target_status())
             })
     }
-    /// Changing status alone does not prime or clear any heightmaps. Native
-    /// persisted-status assignment also permits earlier statuses. Reaching an
-    /// installed upgrade target clears its metadata; save-dirty tracking is separate.
+    /// Changing status alone does not prime or clear any heightmaps, and does
+    /// not clear installed upgrade metadata: 26.4's persisted-status assignment
+    /// is a plain store. Completion cleanup lives in
+    /// [`Self::update_retro_gen_status`], as in vanilla scheduling.
     pub fn set_generation_stage(&mut self, stage: PreLightChunkStage) {
         self.stage = stage;
-        if self
-            .below_zero_retrogen
-            .as_ref()
-            .is_some_and(|data| stage.status() >= data.target_status())
-        {
+    }
+    /// `ProtoChunk.updateRetroGenStatus`: advance a status through the upgrade
+    /// target, clearing the metadata once the target is reached.
+    pub fn update_retro_gen_status(
+        &mut self,
+        status: crate::chunk_status::ChunkStatus,
+    ) -> crate::chunk_status::ChunkStatus {
+        let Some(data) = self.below_zero_retrogen.as_ref() else {
+            return status;
+        };
+        let next = data.next_status(status);
+        if next >= data.target_status() {
             self.below_zero_retrogen = None;
         }
+        next
     }
     pub fn below_zero_retrogen(&self) -> Option<&crate::retrogen::BelowZeroRetrogen> {
         self.below_zero_retrogen.as_ref()
     }
     /// Installation alone does not compare the target with the current status.
-    /// A subsequent persisted-stage assignment performs completion cleanup.
+    /// Completion cleanup happens in [`Self::update_retro_gen_status`].
     pub fn set_below_zero_retrogen(&mut self, data: Option<crate::retrogen::BelowZeroRetrogen>) {
         self.below_zero_retrogen = data;
     }

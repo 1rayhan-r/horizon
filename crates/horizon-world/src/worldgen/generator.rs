@@ -1191,6 +1191,7 @@ where
             data.states.clone(),
         )
         .map_err(stage("noise"))?;
+        chunk.update_retro_gen_status(PreLightChunkStage::Biomes.status());
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
         let (references, own_starts) = match &self.structures {
             Some(structures)
@@ -1244,6 +1245,7 @@ where
                     HeightmapType::WorldSurface,
                 ])
                 .map_err(stage("heightmaps"))?;
+            chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
             chunk.set_generation_stage(PreLightChunkStage::Terrain);
             return Ok(ProtoChunk {
                 terrain: chunk,
@@ -1445,6 +1447,7 @@ where
                 HeightmapType::WorldSurface,
             ])
             .map_err(stage("heightmaps"))?;
+        chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
         chunk.set_generation_stage(PreLightChunkStage::Terrain);
         let _ = sea;
         Ok(ProtoChunk {
@@ -2370,6 +2373,9 @@ where
             }
             // A mod's level that asks for neither structures nor features has nothing to place.
             None if self.mod_terrain.is_some() => {
+                region[4]
+                    .terrain
+                    .update_retro_gen_status(PreLightChunkStage::Features.status());
                 region[4]
                     .terrain
                     .set_generation_stage(PreLightChunkStage::Features);

@@ -31,6 +31,22 @@ impl BelowZeroRetrogen {
     pub fn target_status(&self) -> ChunkStatus {
         self.target
     }
+    /// `RetroGen.getNextStatus`: walk forward from `current` while the next
+    /// status is not one to rerun, stopping at the first rerun status or at
+    /// the target.
+    pub fn next_status(&self, current: ChunkStatus) -> ChunkStatus {
+        let mut current = current;
+        while current < self.target {
+            let Some(&next) = ChunkStatus::ALL.get(current.index() + 1) else {
+                return current;
+            };
+            if self.rerun.contains(&next) {
+                return current;
+            }
+            current = next;
+        }
+        self.target
+    }
     pub fn has_bedrock_holes(&self) -> bool {
         !self.missing_bedrock.is_empty()
     }

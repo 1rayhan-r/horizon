@@ -372,7 +372,7 @@ fn run(
         let result = if kind == "block" {
             region.schedule_block_tick(p, BlockStateId(id), delay)
         } else {
-            region.schedule_fluid_tick(p, FluidKind::ALL[id as usize], delay)
+            region.schedule_fluid_tick(p, FluidKind::REGISTRY[id as usize], delay)
         };
         writeln!(
             out,

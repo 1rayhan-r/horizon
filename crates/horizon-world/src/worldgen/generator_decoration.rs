@@ -662,6 +662,9 @@ impl Decoration {
         stats.failed += structure_errors;
         region[4]
             .terrain
+            .update_retro_gen_status(PreLightChunkStage::Features.status());
+        region[4]
+            .terrain
             .set_generation_stage(PreLightChunkStage::Features);
         region[4].set_decorated();
         Ok(stats)
