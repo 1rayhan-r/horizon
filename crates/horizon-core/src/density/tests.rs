@@ -1305,8 +1305,13 @@ fn choices_read_their_branches_only_where_they_ask_for_them() {
         assert_eq!(spoiled[0], 0);
         assert_eq!(spoiled[1] > 0, masks && !inside);
         assert_eq!(spoiled[2] > 0, masks && inside);
-        for (leaf, &count) in spoiled.iter().enumerate().skip(3) {
-            assert_eq!(count > 0, masks, "noise {leaf} of {sizes:?}: {count}");
+        // Vanilla's interval bulk samples its first branch full-volume (no
+        // needed mask, so no spoiling); only as the choice's other branch
+        // does it receive the mask and spoil cells outside each branch.
+        // Leaves 7 and 8 sit under the lerp, whose own endpoint masks spoil
+        // independently of the path taken here.
+        for (leaf, &count) in spoiled.iter().enumerate().skip(3).take(4) {
+            assert_eq!(count > 0, masks && inside, "noise {leaf} of {sizes:?}: {count}");
         }
     }
 }
