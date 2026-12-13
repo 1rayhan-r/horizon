@@ -18,6 +18,7 @@ import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CrafterBlock;
@@ -41,7 +42,7 @@ import net.minecraft.world.level.levelgen.LegacyRandomSource;
  */
 public final class VanillaDispenserOracle {
     /** The sound LevelEventHandler plays for a level event a dispenser can cause, or null. */
-    static String eventSound(int id, int data) {
+    static String eventSound(int id, int data, LevelReader level) {
         return switch (id) {
             case 1000 -> "minecraft:block.dispenser.dispense";
             case 1001 -> "minecraft:block.dispenser.fail";
@@ -57,7 +58,8 @@ public final class VanillaDispenserOracle {
             case 1009 -> data == 0 ? "minecraft:block.fire.extinguish" : data == 1 ? "minecraft:block.generic.extinguish_fire" : null;
             case 2001 -> {
                 BlockState state = Block.stateById(data);
-                yield state.isAir() ? null : state.getSoundType().getBreakSound().location().toString();
+                yield state.isAir() ? null : state.getSounds(level).breakSound()
+                    .map(h -> h.value().location().toString()).orElse(null);
             }
             default -> null;
         };
@@ -547,7 +549,7 @@ public final class VanillaDispenserOracle {
             result.add(s);
             if (s.startsWith("L ")) {
                 String[] p = s.split(" ");
-                String sound = eventSound(Integer.parseInt(p[1]), Integer.parseInt(p[3]));
+                String sound = eventSound(Integer.parseInt(p[1]), Integer.parseInt(p[3]), w);
                 if (sound != null) result.add("S " + p[2] + " " + sound);
             }
         }
