@@ -622,11 +622,9 @@ fn server_initialized(shared: &Shared) -> bool {
         };
         let (guard, _) = shared
             .event_added
-            .wait_timeout_while(
-                state,
-                Duration::from_secs(1),
-                |state| state.phase == Phase::Starting && state.engine_pid == Some(pid),
-            )
+            .wait_timeout_while(state, Duration::from_secs(1), |state| {
+                state.phase == Phase::Starting && state.engine_pid == Some(pid)
+            })
             .unwrap();
         state = guard;
     }
