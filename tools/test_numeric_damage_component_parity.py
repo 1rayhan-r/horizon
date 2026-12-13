@@ -12,12 +12,14 @@ import sys
 import harness_args
 import test_command_exec_parity as driver
 
-# Number.intValue: float/double truncate, long narrows; validation stays upstream.
+# Number.intValue: float/double truncate (saturating), long narrows; upstream
+# validation rejects a negative result and (26.4) a broken stack whose damage
+# reaches the item's max_damage, so the saturating maxima fail like negatives.
 CASES = [
     ('plain', None, 0), ('integer', '1', 1), ('float', '1.5f', 1),
     ('double', '2.75d', 2), ('negative_half', '-0.5f', 0),
-    ('long_wrap', '4294967297L', 1), ('float_max', '2147483648.0f', 2147483647),
-    ('double_max', '1.0e20d', 2147483647),
+    ('long_wrap', '4294967297L', 1), ('float_max', '2147483648.0f', None),
+    ('double_max', '1.0e20d', None),
     ('negative_float', '-1.5f', None), ('negative_double', '-1.5d', None),
     ('long_negative', '2147483648L', None), ('negative_overflow', '-1.0e20d', None),
 ]

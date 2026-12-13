@@ -5402,9 +5402,11 @@ def stand_saved_fall():
                 ops.append(cmd(f'/execute if data entity {uuid} {{NoGravity:1b,Pos:[{x}d,205d,4.5d],Motion:[0d,0d,0d],fall_distance:0d}}', expect_result=1))
             else:
                 ops.append(cmd(f'/execute unless data entity {uuid} {{NoGravity:1b}}', expect_result=1))
-                # Independently measured on Java 26.3; the suffix also checks Double type.
-                distance = {0: '0.0', 1: '0.0', 2: '0.07840000092983246',
-                            3: '0.23363199830055237', 5: '0.7684761881828308'}[ticks]
+                # 26.4: gravity/drag and fallDistance accumulation are double
+                # (travelInAir doubles, fallDistance is a double field), so the
+                # one-tick-lagged descent sums differ from 26.3's float values.
+                distance = {0: '0.0', 1: '0.0', 2: '0.07840000152589255',
+                            3: '0.2336320060424839', 5: '0.7684762024129839'}[ticks]
                 ops.append(cmd(f'/execute if data entity {uuid} {{fall_distance:{distance}d}}', expect_result=1))
             full = cmd(f'/data get entity {uuid}', record=False)
             full['trace'] = True

@@ -1702,7 +1702,7 @@ mod tests {
             (Some(Tag::Float((-1.5_f32).to_bits())), -2),
             (Some(Tag::Double((-1.5_f64).to_bits())), -2),
             (Some(Tag::Double(1.5_f64.to_bits())), 1),
-            (Some(Tag::Double(32768.75_f64.to_bits())), -32768),
+            (Some(Tag::Double(32768.75_f64.to_bits())), 32767),
             (Some(Tag::String("wrong_type".into())), 80),
         ];
         for (value, expected) in cases {

@@ -8,7 +8,7 @@ use crate::{
     arrows::Pickup,
     entities::{ArmorStand, Cushion, ExperienceOrb, ItemEntity, ItemFrame, Painting},
     mobs::{Mob, MobType, Who},
-    nbt_path::int_value,
+    nbt_path::{byte_value, int_value, short_value},
     projectiles::{Projectile, ProjectileKind},
     save::{
         doubles, float, floats, item_from_nbt, item_to_nbt, number, put, read_doubles, text,
@@ -176,10 +176,11 @@ pub fn flag(tag: &Tag, key: &str) -> bool {
 }
 /// `getBooleanOr(key, default)`: any numeric tag's nonzero test, else `default`.
 pub fn flag_or(tag: &Tag, key: &str, default: bool) -> bool {
-    // NBT floats floor before int narrowing; the final byte keeps the low bits.
+    // NumericTag.byteValue (26.4): floats floor and saturate into the byte
+    // range; integral tags keep their low byte.
     tag.get(key)
-        .and_then(int_value)
-        .map_or(default, |value| value as i8 != 0)
+        .and_then(byte_value)
+        .map_or(default, |value| value != 0)
 }
 
 /// `Entity.saveWithoutId`: write the movement flags and the flags retained
@@ -2196,8 +2197,8 @@ fn mob_from_nbt_at(
     );
     m.extra.pick_up_loot = tag
         .get("CanPickUpLoot")
-        .and_then(int_value)
-        .map_or(piglin, |value| value as i8 != 0);
+        .and_then(byte_value)
+        .map_or(piglin, |value| value != 0);
     m.custom_name = custom_name(tag);
     m.custom_name_text = tag.get("CustomName").map(name_text);
     m.extra.left_handed = flag(tag, "LeftHanded");
@@ -2706,8 +2707,8 @@ fn mob_from_nbt_at(
     if m.species() == crate::mobs::Species::SnowGolem {
         m.extra.sheared = !tag
             .get("Pumpkin")
-            .and_then(int_value)
-            .is_none_or(|value| value as i8 != 0);
+            .and_then(byte_value)
+            .is_none_or(|value| value != 0);
     }
     // Pufferfish.readAdditionalSaveData: `getIntOr("PuffState", 0)`, at most 2.
     if m.species() == crate::mobs::Species::Pufferfish {
@@ -3000,16 +3001,13 @@ pub fn entity_base_tag(
     .tag(raw)
 }
 
-/// `ItemEntity.readAdditionalSaveData`: `getShortOr` (floored, then narrowed) for three;
+/// `ItemEntity.readAdditionalSaveData`: `getShortOr` (NumericTag.shortValue:
+/// floats floor and saturate, integral tags wrap) for three;
 /// Owner and Thrower use the numeric UUID codec.
 pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemEntity> {
     let stack = item_from_nbt(tag.get("Item")?)?;
     let position = position(tag)?;
-    let short = |key, default| match tag.get(key) {
-        Some(Tag::Float(v)) => f32::from_bits(*v).floor() as i32 as i16,
-        Some(Tag::Double(v)) => f64::from_bits(*v).floor() as i32 as i16,
-        other => number(other).unwrap_or(default) as i16,
-    };
+    let short = |key, default| tag.get(key).and_then(short_value).unwrap_or(default);
     Some(ItemEntity {
         attachment_lifetime: Default::default(),
         rotation: rotation(tag),

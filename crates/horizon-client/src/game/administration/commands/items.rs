@@ -1016,6 +1016,33 @@ impl Game<'_> {
                 &[&"Item cannot be both damageable and stackable"],
             ));
         }
+        // validateStrict: a broken stack (its clamped damage reaching the
+        // effective maximum) is malformed. `isDamageableItem` also needs the
+        // damage and max_damage components and no unbreakable.
+        let max_damage = horizon_world::datafix::dynamic::as_int(
+            components.get(&"minecraft:max_damage".to_owned()),
+            0,
+        );
+        let unbreakable = components
+            .get(&"minecraft:unbreakable".to_owned())
+            .is_some()
+            || stack
+                .data()
+                .is_some_and(|data| data.other("minecraft:unbreakable").is_some());
+        if max_damage > 0
+            && !unbreakable
+            && components.get(&"minecraft:damage".to_owned()).is_some()
+        {
+            let clamped = stack.damage.min(max_damage as u32);
+            if clamped >= max_damage as u32 {
+                return Err(err(
+                    "arguments.item.malformed",
+                    &[&format!(
+                        "Item stack damage {clamped} was equal to or greater than maximum: {max_damage}"
+                    )],
+                ));
+            }
+        }
         Ok(stack)
     }
     /// ItemInput.createItemStack: read-only view of the two prototype components used by this command
