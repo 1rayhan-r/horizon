@@ -2001,6 +2001,7 @@ mod tests {
             ("puffer_fish_small", "eye_left"),
             ("puffer_fish_small", "tail"),
             ("tropical_fish_pattern_a", "fin_top"),
+            ("tropical_fish_pattern_b", "fin_top"),
             ("breeze", "wind_middle"),
             ("breeze_wind", "wind_middle"),
             ("rabbit", "left_arm"),
