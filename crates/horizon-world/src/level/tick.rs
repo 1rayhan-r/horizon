@@ -944,6 +944,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let age = b.table.int(state, b.props.age);
         if age < 3 {
             self.set_block(pos, b.table.set_int(state, b.props.age, age + 1), 2);
+            // `CrackingIceBlock.slightlyMelt` (26.4): the frosted block's
+            // cracking sound and particle are null/no-op, but the block
+            // change is heard.
+            self.game_event_state(pos, "minecraft:block_change", state);
             false
         } else {
             self.ice_melt(pos, state);
