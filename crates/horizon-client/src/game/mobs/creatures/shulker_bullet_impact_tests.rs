@@ -231,8 +231,10 @@ fn a_loaded_bullet_whose_target_is_here_keeps_homing_on_it() {
 /// A guest is no mob, so `who_by_uuid` cannot name it (and an admitted
 /// guest's UUID never enters `persist.uuids`): a bullet whose retained
 /// `Target` UUID is a present guest's resolves to that guest by UUID and
-/// keeps homing and saving its `Target`; once the guest disconnects the
-/// same lookup answers nothing and latches like any other miss.
+/// keeps homing and saving its `Target`; once the guest is in another
+/// dimension — or disconnects — the lookup answers nothing (the guest is
+/// not in this level for `EntityReference.getEntity`) and latches like
+/// any other miss.
 #[test]
 #[ignore = "daily"]
 fn a_bullet_targeting_a_guest_keeps_homing_on_them_until_they_leave() {
@@ -276,6 +278,48 @@ fn a_bullet_targeting_a_guest_keeps_homing_on_them_until_they_leave() {
             "and the save persists the guest Target"
         );
 
+        // The guest leaves for another dimension: placed elsewhere, it is
+        // not in this level, so the same lookup answers nothing.
+        game.lan.as_mut().unwrap().hub.guests.update_all(|g| {
+            if g.conn == 12 {
+                g.dimension = "minecraft:the_nether".into();
+            }
+        });
+        game.tick_projectiles_now().unwrap();
+        assert!(
+            matches!(
+                &game.creatures.projectiles[0].kind,
+                ProjectileKind::ShulkerBullet { target: None, .. }
+            ),
+            "the guest in another dimension answers nothing"
+        );
+        assert_eq!(
+            game.creatures.projectiles[0].target_uuid, None,
+            "and the reference latches away"
+        );
+
+        // Back in this level a fresh bullet homes again, until the guest
+        // disconnects altogether.
+        game.lan.as_mut().unwrap().hub.guests.update_all(|g| {
+            if g.conn == 12 {
+                g.dimension = "minecraft:overworld".into();
+            }
+        });
+        let mut b = bullet(Vec3::new(3.5, 66.5, 5.5));
+        b.target_uuid = Some(guest_uuid);
+        game.spawn_mob_projectile(b);
+        game.tick_projectiles_now().unwrap();
+        assert!(
+            matches!(
+                &game.creatures.projectiles.last().unwrap().kind,
+                ProjectileKind::ShulkerBullet {
+                    target: Some(Who::Mob(12)),
+                    ..
+                }
+            ),
+            "the guest back in the level resolves again"
+        );
+
         game.lan
             .as_mut()
             .unwrap()
@@ -285,13 +329,13 @@ fn a_bullet_targeting_a_guest_keeps_homing_on_them_until_they_leave() {
         game.tick_projectiles_now().unwrap();
         assert!(
             matches!(
-                &game.creatures.projectiles[0].kind,
+                &game.creatures.projectiles.last().unwrap().kind,
                 ProjectileKind::ShulkerBullet { target: None, .. }
             ),
             "the disconnected guest answers nothing"
         );
         assert_eq!(
-            game.creatures.projectiles[0].target_uuid, None,
+            game.creatures.projectiles.last().unwrap().target_uuid, None,
             "and the reference latches away"
         );
     });

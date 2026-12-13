@@ -966,18 +966,22 @@ impl Game<'_> {
     }
 
     /// `EntityReference.getEntity` for a bullet's retained `Target` UUID: the
-    /// host player or a loaded mob over the UUID bridge, or a guest — no mob,
-    /// so `who_by_uuid` cannot name it; guests are matched by UUID directly
-    /// (`claim_owner`'s guest branch: an admitted guest's real UUID comes
-    /// from the residency table and is never inserted into `persist.uuids`).
+    /// host player or a loaded mob over the UUID bridge, or a guest placed in
+    /// this level — no mob, so `who_by_uuid` cannot name it; guests are
+    /// matched by UUID directly (`claim_owner`'s guest branch: an admitted
+    /// guest's real UUID comes from the residency table and is never inserted
+    /// into `persist.uuids`). A guest in another dimension is not in this
+    /// level, so the lookup answers nothing and the reference latches away,
+    /// as vanilla's does when `getEntity` finds nobody here.
     /// `None` names nobody in the level.
     pub(super) fn bullet_target_who(&self, uuid: [i32; 4]) -> Option<Who> {
         if let Some(who) = self.who_by_uuid(uuid) {
             return Some(who);
         }
         let ints = horizon_client::lan::playerdata::uuid_ints;
-        self.lan.as_ref()?.hub.guests.iter().find_map(|g| {
-            (ints(g.uuid) == uuid)
+        let hub = &self.lan.as_ref()?.hub;
+        hub.guests.iter().find_map(|g| {
+            (ints(g.uuid) == uuid && hub.here(g))
                 .then(|| u32::try_from(g.entity_id).ok())
                 .flatten()
                 .map(Who::Mob)
