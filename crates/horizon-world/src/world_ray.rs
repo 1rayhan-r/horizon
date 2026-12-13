@@ -230,7 +230,10 @@ pub fn fall_reset_hack<W: FallResetHackWorld>(
 ) -> Result<i32, FallHackError<W::Error>> {
     let entity_box = fall_reset_player_box(from);
     let mut positions = Vec::new();
-    sweep_intersected_blocks(from, to, entity_box, max_work, |p, _step| {
+    // `ServerPlayer.fallDamageResettingHack` calls
+    // `forEachBlockIntersectedBetween(to, position(), getBoundingBox())`: the
+    // box sits at the second endpoint, so the sweep runs `to` -> `from`.
+    sweep_intersected_blocks(to, from, entity_box, max_work, |p, _step| {
         positions.push(p);
         true
     })
@@ -253,16 +256,20 @@ pub fn fall_reset_hack<W: FallResetHackWorld>(
             let shape = world
                 .entity_inside_shape(state, p)
                 .map_err(FallHackError::World)?;
-            if shape.clip(from, to, p).is_some() {
+            if shape.clip(to, from, p).is_some() {
                 world.reset_fall_distance().map_err(FallHackError::World)?;
                 resets += 1;
             }
         }
         let fluid = world.fluid_of(state).map_err(FallHackError::World)?;
+        // `Entity.collidedWithFluid(fluid, pos, to, from)`: the box at `to`
+        // moving by `from - to`.
         if let Some(fluid_box) = world
             .fluid_bounding_box(fluid, p)
             .map_err(FallHackError::World)?
-            && entity_box.collided_along_vector(to.subtract(from), &[fluid_box])
+            && entity_box
+                .move_by(to.subtract(from))
+                .collided_along_vector(from.subtract(to), &[fluid_box])
         {
             // EntityFluidInteraction.visitedFluidDuringMovement: no query.
         }

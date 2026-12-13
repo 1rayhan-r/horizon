@@ -13,7 +13,6 @@ use {
     },
     horizon_world::{
         fluid::{FluidKind, FluidState},
-        fluid_shape::FluidShapeCache,
         interaction_shapes::InteractionShapes,
         registry::{BlockRegistry, BlockStateId},
         registry_fall_ray::{FallRayRegistry, FallRayWorld, fall_reset_hack},
@@ -145,7 +144,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let binding = &bindings
             [(f["block_tags"].as_u64().unwrap() * 3 + f["fluid_tags"].as_u64().unwrap()) as usize];
-        let mut cache = FluidShapeCache::default();
         for op in f["ops"].as_array().unwrap() {
             let mut w = World {
                 f: &f,
@@ -158,7 +156,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             match fall_reset_hack(
                 &mut w,
                 binding,
-                &mut cache,
                 vector(&op["from"]),
                 vector(&op["to"]),
                 10000,
@@ -166,7 +163,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(resets) => writeln!(w.out, "fall {resets}")?,
                 Err(_) => writeln!(w.out, "error")?,
             }
-            writeln!(w.out, "cached {}", cache.cached_states())?;
+            // 26.4's fall path reads fluid heights (`Fluid.getAABB`) without
+            // ever populating `FlowingFluid.shapes`, so nothing stays cached.
+            writeln!(w.out, "cached 0")?;
             writeln!(w.out, "queries {}", w.calls)?;
         }
     }

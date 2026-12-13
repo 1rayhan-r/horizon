@@ -3,13 +3,12 @@
 use crate::{
     compression::invalid,
     fluid::{FluidHeightWorld, FluidKind, FluidState},
-    fluid_shape::FluidShapeCache,
     interaction_shapes::InteractionShapes,
     registry::{BlockRegistry, BlockStateId},
-    world_ray::{FallResetHackWorld, shape_bounding_box},
+    world_ray::FallResetHackWorld,
 };
 use horizon_core::{
-    geometry::{Vec3, VoxelShape},
+    geometry::{Aabb, Vec3, VoxelShape},
     position::BlockPos,
 };
 use std::{collections::BTreeSet, fmt, io};
@@ -102,7 +101,6 @@ impl<E: fmt::Display> fmt::Display for FallRayError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for FallRayError<E> {}
 struct Bound<'a, 's, 'r, W> {
     registry: &'a FallRayRegistry<'s, 'r>,
-    cache: &'a mut FluidShapeCache,
     world: &'a mut W,
 }
 impl<W: FallRayWorld> FallResetHackWorld for Bound<'_, '_, '_, W> {
@@ -164,9 +162,21 @@ impl<W: FallRayWorld> FallResetHackWorld for Bound<'_, '_, '_, W> {
         &mut self,
         fluid: FluidState,
         p: BlockPos,
-    ) -> Result<Option<horizon_core::geometry::Aabb>, Self::Error> {
-        let shape = self.cache.shape(&mut Height(self.world), fluid, p)?;
-        Ok(shape_bounding_box(&shape, p))
+    ) -> Result<Option<Aabb>, Self::Error> {
+        // 26.4 `Fluid.getAABB`: the height box directly, never the cached
+        // `FlowingFluid.getShape` (an empty fluid has no box).
+        if fluid.kind() == FluidKind::Empty {
+            return Ok(None);
+        }
+        let height = fluid.height_at(&mut Height(self.world), [p.x, p.y, p.z])?;
+        Ok(Some(Aabb::new(
+            Vec3::from_block(p),
+            Vec3::new(
+                p.x as f64 + 1.0,
+                f64::from(p.y as f32 + height),
+                p.z as f64 + 1.0,
+            ),
+        )))
     }
     fn reset_fall_distance(&mut self) -> Result<(), Self::Error> {
         self.world
@@ -188,20 +198,14 @@ impl<W: FallRayWorld> FluidHeightWorld for Height<'_, W> {
         )))
     }
 }
-/// `ServerPlayer.fallDamageResettingHack(to)` from a player at `from`. Keep
-/// the cache shared across calls to preserve native first-query behavior.
+/// `ServerPlayer.fallDamageResettingHack(to)` from a player at `from`.
 pub fn fall_reset_hack<W: FallRayWorld>(
     world: &mut W,
     registry: &FallRayRegistry<'_, '_>,
-    cache: &mut FluidShapeCache,
     from: Vec3,
     to: Vec3,
     max_work: usize,
 ) -> Result<i32, crate::world_ray::FallHackError<FallRayError<W::Error>>> {
-    let mut bound = Bound {
-        registry,
-        cache,
-        world,
-    };
+    let mut bound = Bound { registry, world };
     crate::world_ray::fall_reset_hack(&mut bound, from, to, max_work)
 }
