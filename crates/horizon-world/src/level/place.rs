@@ -1207,7 +1207,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     && !b.is_block(self.state(rel(pos, Direction::Up)), block))
                     || (with_dir(Direction::Up)
                         && !b.is_block(self.state(rel(pos, Direction::Down)), block));
-                Some(Some(table.set_bool(state, p.attached, attached)))
+                Some(table.set_bool(state, p.attached, attached))
             }
             Class::Speleothem => {
                 let default_tip = ctx.nearest_looking_vertical().opposite();
