@@ -322,9 +322,9 @@ def egg_and_pickup_cases(states, only):
 
 
 def sulfur_swallow_cases(states, only):
-    """A sulfur cube's first swallow unequips nothing; replacing a body it
-    already swallowed posts one `minecraft:unequip` game event (recorded as a
-    `G` line on both sides and compared)."""
+    """Every sulfur-cube swallow posts one `minecraft:unequip` game event
+    (recorded as a `G` line on both sides and compared): an empty-bodied
+    cube's first swallow and a swallow replacing a body it already held."""
     if only and only not in 'minecraft:stone minecraft:slime_block sulfur_cube':
         return
     for body in (None, plain('slime_block')):

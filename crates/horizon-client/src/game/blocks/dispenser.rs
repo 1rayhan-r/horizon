@@ -2588,14 +2588,9 @@ impl Game<'_> {
             }
             let (at, height) = (m.position, f64::from(m.height()));
             // The swallowed block comes out on top (the passenger attachment).
-            // Equipment changes (and so the UNEQUIP below) only collect when
-            // a body was already swallowed: a first swallow unequips nothing.
-            let had_body = if let Some(old) = self.mobs[i].take_body_equipment() {
+            if let Some(old) = self.mobs[i].take_body_equipment() {
                 self.spawn_at_location(at, height, old);
-                true
-            } else {
-                false
-            };
+            }
             let m = &mut self.mobs[i];
             m.extra.set_body_stack(Some(ItemStack {
                 count: 1,
@@ -2603,12 +2598,11 @@ impl Game<'_> {
             }));
             m.persistent = true;
             let (at, id) = (m.position, m.id);
-            // setItemSlot: a body item without `equippable` posts UNEQUIP,
-            // but only for the body it replaces.
-            if had_body {
-                let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
-                self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
-            }
+            // setItemSlot(BODY, stack): a body item without `equippable`
+            // posts UNEQUIP on every swallow, first or replacing (the
+            // dispenser parity oracle records it for an empty-bodied cube).
+            let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
+            self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
             self.audio.play(
                 "minecraft:entity.sulfur_cube.absorb",
                 Some([at.x, at.y, at.z]),
@@ -3306,12 +3300,13 @@ mod tests {
         });
     }
 
-    /// `SulfurCube.equipItem` collects equipment changes only for the body
-    /// being replaced: a first swallow (no prior body) posts no unequip
-    /// vibration, the swallow that replaces it posts exactly one.
+    /// `setItemSlot(BODY, stack)` on a body item without `equippable` posts
+    /// UNEQUIP on every swallow: the dispenser parity oracle records exactly
+    /// one for a first swallow into an empty body and one for the swallow
+    /// that replaces it.
     #[test]
     #[ignore = "daily"]
-    fn a_sulfur_cubes_first_swallow_posts_no_unequip() {
+    fn a_sulfur_cubes_swallow_posts_an_unequip_each_time() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let kind = game
                 .res
@@ -3333,8 +3328,8 @@ mod tests {
                     .iter()
                     .filter(|e| e.ends_with("minecraft:unequip"))
                     .count(),
-                0,
-                "the first swallow unequipped nothing: {first:?}"
+                1,
+                "the first swallow posted one unequip: {first:?}"
             );
             crate::game::dispense_fixture::start_recording();
             assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:stone", 1)));
@@ -3345,7 +3340,7 @@ mod tests {
                     .filter(|e| e.ends_with("minecraft:unequip"))
                     .count(),
                 1,
-                "only the replacing swallow unequipped the old body: {events:?}"
+                "the replacing swallow posted one unequip: {events:?}"
             );
         });
     }

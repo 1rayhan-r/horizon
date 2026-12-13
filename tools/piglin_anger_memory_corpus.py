@@ -174,7 +174,9 @@ def piglin_anger_memory(raw_diagnostic=False, whole_memory_diagnostic=False):
         step(40, name + '-pickup-ticks')
         run(f'/execute if items entity {target} weapon.offhand minecraft:gold_ingot', 1, name + '-admiring')
         if not patched_on:
-            run(f'/item replace entity {target} weapon.offhand with minecraft:shield[!minecraft:blocks_attacks] 2', 1)
+            run(f'/data modify entity {target} equipment.offhand set value '
+                '{id:"minecraft:shield",count:2,components:{"!minecraft:blocks_attacks":{}}}', 1)
+            run(f'/execute if items entity {target} weapon.offhand minecraft:shield', 1, name + '-swapped')
         step(160, name + '-admire-ticks')
         if patched_on:
             run(f'/execute if items entity {target} weapon.offhand minecraft:gold_ingot', 1, name + '-offhand')
