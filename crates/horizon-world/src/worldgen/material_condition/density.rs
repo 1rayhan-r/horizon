@@ -200,7 +200,8 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             return Err(DecodeError::Field("material preliminary plane size"));
         }
         let [x, _, z] = expected.minimum();
-        let plane = DensityVolume::new([sx as i32, 1, sz as i32], [x, 0, z], [1; 3])
+        let [dx, _, dz] = expected.steps();
+        let plane = DensityVolume::new([sx as i32, 1, sz as i32], [x, 0, z], [dx, 1, dz])
             .map_err(|_| DecodeError::Field("material preliminary plane"))?;
         Ok(Self {
             surface,

@@ -331,14 +331,15 @@ fn visit(
     mut cell: impl FnMut(usize, [i32; 3]) -> Result<(), SampleError>,
 ) -> Result<(), SampleError> {
     let [sx, sy, sz] = volume.sizes();
-    let mut index = 0;
+    // Vanilla 26.4 `DensitySampler.sampleVolumeNaive` loop order: X outer,
+    // Z middle, Y inner, which is also the buffer's layout.
     for x in 0..sx {
         let bx = volume.block(Axis::X, x).unwrap();
         for z in 0..sz {
             let bz = volume.block(Axis::Z, z).unwrap();
             for y in 0..sy {
+                let index = volume.index([x, y, z]).unwrap();
                 cell(index, [bx, volume.block(Axis::Y, y).unwrap(), bz])?;
-                index += 1;
             }
         }
     }

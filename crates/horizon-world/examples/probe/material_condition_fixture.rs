@@ -198,8 +198,9 @@ impl DensitySampler for TracedDensity {
             "{} volume {sx} {sy} {sz} {x} {y} {z} {dx} {dy} {dz}",
             self.label()
         ));
-        for iz in 0..sz {
-            for ix in 0..sx {
+        // Vanilla 26.4 sampleVolumeNaive order: X outer, Z middle, Y inner.
+        for ix in 0..sx {
+            for iz in 0..sz {
                 for iy in 0..sy {
                     buffer[iy + (ix + iz * sx) * sy] = self.sample_value(
                         context,
