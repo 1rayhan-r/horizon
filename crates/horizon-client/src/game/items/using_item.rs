@@ -8,18 +8,12 @@ use super::*;
 pub(super) struct UseStart {
     pub(super) ticks_set: bool,
     pub(super) item: Option<ItemStack>,
-    /// The drop key emptied this use's slot (`ServerPlayer.drop`): the use
-    /// ends at its next tick with the dropped stack's finish vibration
-    /// (`LivingEntity.updatingUsingItem`'s stop), unlike a hand emptied in
-    /// place (`/clear` shrinks the very stack the use aliases to nothing).
-    pub(super) dropped: bool,
 }
 impl UseStart {
     pub(super) fn of(item: ItemStack) -> Self {
         Self {
             ticks_set: false,
             item: Some(item),
-            dropped: false,
         }
     }
 }
@@ -131,18 +125,12 @@ impl Game<'_> {
             return;
         };
         // An emptied hand is a used-up stack (`/clear`, a broken shield): its
-        // `useItem` is empty too, so the use ends without a vibration. The
-        // drop key is the exception: `ServerPlayer.drop` takes the stack out
-        // of the slot whole (`split` hands it back intact), so the next
-        // tick's `updatingUsingItem` stops the use on the intact stack and
-        // its finish vibration still fires.
+        // `useItem` is empty too, so the use ends without a vibration. (The
+        // drop key stops its use in `drop_held` itself: `split` empties the
+        // aliased stack, and `ServerPlayer.drop` stops the use there.)
         let Some(stack) = self.stack_in(slot).cloned() else {
-            if self.use_start.dropped && let Some(item) = self.use_start.item.take() {
-                self.stop_using_item(&item);
-            } else {
-                self.using = None;
-                self.use_start = Default::default();
-            }
+            self.using = None;
+            self.use_start = Default::default();
             return;
         };
         if self.quarantine_holds(&stack) {

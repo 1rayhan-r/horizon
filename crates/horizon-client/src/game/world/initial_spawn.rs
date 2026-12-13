@@ -412,6 +412,24 @@ impl Game<'_> {
         self.search_spawn(suggestion, state)
             .map(|feet| [feet.x, feet.y, feet.z])
     }
+    /// Pending new-player spawns re-ask for their candidate chunk on
+    /// entering the Overworld: `spawn_wait` is each level's own, so a wait
+    /// parked with another level is kept loading again from the swap back
+    /// (and the search itself retries on the next resumed tick).
+    pub(super) fn requeue_pending_spawn_waits(&mut self) {
+        for (_, state, ..) in &self.pending_spawns {
+            let Some(finder) = state else {
+                continue;
+            };
+            let mut finder = *finder;
+            let (x, z) = match finder.next_candidate() {
+                Some(SpawnCandidate::Column(x, z)) => (x, z),
+                Some(SpawnCandidate::Suggestion) => (finder.suggestion[0], finder.suggestion[2]),
+                None => continue,
+            };
+            self.spawn_wait.push((x >> 4, z >> 4));
+        }
+    }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
     fn player_fits(&self, pos: [i32; 3]) -> bool {
@@ -605,6 +623,51 @@ mod server_spawn_tests {
             assert!(
                 !game.spawn_wait.is_empty(),
                 "the candidate chunk is kept loading"
+            );
+            for x in 61..=63 {
+                for z in 61..=63 {
+                    game.streaming.insert_remote(
+                        &mut game.world,
+                        horizon_client::chunk::Chunk::empty(x, z),
+                    );
+                }
+            }
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the finished search places the guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
+    }
+
+    /// `spawn_wait` belongs to its level: a pending Overworld spawn's wait
+    /// parks with the Overworld while another dimension is in place, and
+    /// is kept loading again after the swap back, where the search then
+    /// completes.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pending_spawn_survives_a_dimension_swap() {
+        with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.placed = false)
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            assert_eq!(game.pending_spawns.len(), 1);
+            assert!(!game.spawn_wait.is_empty(), "the candidate chunk is kept loading");
+            game.enter_level(crate::game::Dim::Nether).unwrap();
+            assert!(
+                game.spawn_wait.is_empty(),
+                "the Overworld wait parked with its level, not drained here"
+            );
+            assert_eq!(game.pending_spawns.len(), 1, "the search itself survives");
+            game.enter_level(crate::game::Dim::Overworld).unwrap();
+            assert!(
+                !game.spawn_wait.is_empty(),
+                "the wait is back with its level and re-asked"
             );
             for x in 61..=63 {
                 for z in 61..=63 {

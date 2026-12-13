@@ -214,6 +214,10 @@ pub(super) struct Parked {
     border_sent: Option<horizon_client::lan::border::Sent>,
     /// The level's own `SleepStatus` counts at its last announcement (`Game::sleep_seen`).
     sleep_seen: (i64, i64),
+    /// Chunks a spawn search in this level waits for (`Game::spawn_wait`),
+    /// kept with the level so a wait is not drained by another level's
+    /// streaming while this one is parked.
+    spawn_wait: Vec<(i32, i32)>,
 }
 
 impl Parked {
@@ -905,6 +909,7 @@ impl Game<'_> {
             border: self.load_border(dim),
             border_sent: None,
             sleep_seen: (0, 0),
+            spawn_wait: Vec::new(),
         })
     }
 
@@ -1078,6 +1083,7 @@ impl Game<'_> {
         swap(&mut self.spawn_scratch, &mut p.spawn_scratch);
         swap(&mut self.border, &mut p.border);
         swap(&mut self.sleep_seen, &mut p.sleep_seen);
+        swap(&mut self.spawn_wait, &mut p.spawn_wait);
         // What only the client draws starts over.
         self.clear_client_particles();
     }
@@ -1126,6 +1132,9 @@ impl Game<'_> {
             p.idle = 0;
             let left = std::mem::replace(&mut self.dim, target);
             self.levels.parked.insert(left, p);
+            if target == Dim::Overworld {
+                self.requeue_pending_spawn_waits();
+            }
             if opened {
                 // The new streaming's radius and meshing options.
                 self.apply_settings();

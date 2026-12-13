@@ -1386,6 +1386,7 @@ struct Game<'a> {
         Option<horizon_client::world_spawn::PlayerSpawnFinder>,
         Vec<horizon_client::lan::entity::EntityState>,
         [f64; 3],
+        Option<String>,
     )>,
     /// Chunks a respawn search waits for this tick, kept loading beside the
     /// player's own (taken by `update_world`).
