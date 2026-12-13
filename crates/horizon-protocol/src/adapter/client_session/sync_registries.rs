@@ -7,6 +7,7 @@
 pub mod v1_20_2 {
     pub const ABSENT: &[&str] = &[
         "minecraft:banner_pattern",
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -16,6 +17,7 @@ pub mod v1_20_2 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:enchantment",
         "minecraft:frog_variant",
         "minecraft:instrument",
@@ -66,6 +68,7 @@ pub mod v1_20_2 {
 pub mod v1_20_4 {
     pub const ABSENT: &[&str] = &[
         "minecraft:banner_pattern",
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -75,6 +78,7 @@ pub mod v1_20_4 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:enchantment",
         "minecraft:frog_variant",
         "minecraft:instrument",
@@ -124,6 +128,7 @@ pub mod v1_20_4 {
 
 pub mod v1_20_6 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -133,6 +138,7 @@ pub mod v1_20_6 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:enchantment",
         "minecraft:frog_variant",
         "minecraft:instrument",
@@ -184,6 +190,7 @@ pub mod v1_20_6 {
 
 pub mod v1_21_1 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -193,6 +200,7 @@ pub mod v1_21_1 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:frog_variant",
         "minecraft:instrument",
         "minecraft:pig_sound_variant",
@@ -242,6 +250,7 @@ pub mod v1_21_1 {
 
 pub mod v1_21_3 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -251,6 +260,7 @@ pub mod v1_21_3 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:frog_variant",
         "minecraft:pig_sound_variant",
         "minecraft:pig_variant",
@@ -294,6 +304,7 @@ pub mod v1_21_3 {
 
 pub mod v1_21_4 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:cat_variant",
@@ -303,6 +314,7 @@ pub mod v1_21_4 {
         "minecraft:cow_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:frog_variant",
         "minecraft:pig_sound_variant",
         "minecraft:pig_variant",
@@ -344,12 +356,14 @@ pub mod v1_21_4 {
 
 pub mod v1_21_5 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
         "minecraft:dialog",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:timeline",
@@ -386,11 +400,13 @@ pub mod v1_21_5 {
 
 pub mod v1_21_6 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:timeline",
@@ -426,11 +442,13 @@ pub mod v1_21_6 {
 
 pub mod v1_21_8 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:timeline",
@@ -461,11 +479,13 @@ pub mod v1_21_8 {
 
 pub mod v1_21_9 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:timeline",
@@ -496,11 +516,13 @@ pub mod v1_21_9 {
 
 pub mod v1_21_10 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:timeline",
@@ -531,11 +553,13 @@ pub mod v1_21_10 {
 
 pub mod v1_21_11 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:cat_sound_variant",
         "minecraft:chicken_sound_variant",
         "minecraft:cow_sound_variant",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:pig_sound_variant",
         "minecraft:sulfur_cube_archetype",
         "minecraft:world_clock",
@@ -560,8 +584,10 @@ pub mod v1_21_11 {
 
 pub mod v26_1_2 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:sulfur_cube_archetype",
         "minecraft:worldgen/block_state_provider",
     ];
@@ -584,8 +610,10 @@ pub mod v26_1_2 {
 
 pub mod v26_2 {
     pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
         "minecraft:block_transformer",
         "minecraft:decorated_pot_pattern",
+        "minecraft:dispense_behavior",
         "minecraft:worldgen/block_state_provider",
     ];
     pub const LACKING: &[(&str, &[&str])] = &[
@@ -599,7 +627,10 @@ pub mod v26_2 {
 }
 
 pub mod v26_3 {
-    pub const ABSENT: &[&str] = &[];
+    pub const ABSENT: &[&str] = &[
+        "minecraft:block_sound_set",
+        "minecraft:dispense_behavior",
+    ];
     pub const LACKING: &[(&str, &[&str])] = &[
         ("minecraft:worldgen/biome", &["minecraft:ice_caves"]),
         ("minecraft:sulfur_cube_archetype", &["minecraft:cold"]),
