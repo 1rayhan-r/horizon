@@ -3455,7 +3455,7 @@ mod tests {
             assert_eq!(event, CLICK, "the cube swallows with the rule off");
             assert_eq!(left.map(|s| s.count), Some(1));
             assert_eq!(
-                game.mobs[0].extra.body_id().map(|s| &**s),
+                game.mobs[0].extra.body_id(),
                 Some("minecraft:tnt")
             );
         });
