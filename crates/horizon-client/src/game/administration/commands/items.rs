@@ -1480,14 +1480,16 @@ impl Game<'_> {
                     );
                     continue;
                 }
-                if !self.select_slot(candidate, &mut selected, true) {
+                // 26.4 `modifyItems`: a TrackingSlotSelector over the slot
+                // source's collection visits empty slots too, and
+                // CountingModifier counts every successful set.
+                if !self.select_slot(candidate, &mut selected, false) {
                     continue;
                 }
                 let slot = &candidate.slot;
-                // SlotSelector.NON_EMPTY_SLOTS
-                let Some(current) = self.slot_get(slot) else {
-                    continue;
-                };
+                let current = self
+                    .slot_get(slot)
+                    .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
                 let new = self.apply_item_modifier(
                     modifier,
                     Some(current.clone()),
