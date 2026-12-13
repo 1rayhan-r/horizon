@@ -7510,7 +7510,7 @@ impl Game<'_> {
         };
         if let Some(table) = &loot {
             let state = self.world.block(pos[0], pos[1], pos[2]);
-            let mut drops = self.sequence_loot(table, table, Some(stack));
+            let mut drops = self.sequence_loot_block(table, table, Some(stack), state);
             let origin = pos.map(|c| f64::from(c) + 0.5);
             let player = Some(self.native_acting_id());
             self.native_use_drops(

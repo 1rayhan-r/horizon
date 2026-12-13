@@ -2130,6 +2130,44 @@ impl Game<'_> {
             None => world_items!(self).loot_table(table, false, held, &mut self.world.random),
         }
     }
+    /// `sequence_loot` at a clicked block: `Block.dropFromBlockInteractLootTable`
+    /// binds the pre-change block state, so a `block_interact` table's
+    /// `block_state_property`/`match_block` conditions match the clicked block
+    /// instead of an empty one.
+    pub(super) fn sequence_loot_block(
+        &mut self,
+        parent: &str,
+        table: &str,
+        held: Option<&ItemStack>,
+        state: BlockStateId,
+    ) -> Vec<ItemStack> {
+        let block = self.pack.assets.registry.state(state).cloned();
+        let (name, properties) = match block {
+            Some(block) => (block.name, block.properties),
+            None => (String::new(), Default::default()),
+        };
+        match world_items!(self).loot_sequence(parent) {
+            Some(sequence) => {
+                let random = self.rand_sequences.get(&sequence, self.level.seed);
+                world_items!(self).loot_table_from_block(
+                    table,
+                    false,
+                    held,
+                    &name,
+                    &properties,
+                    random,
+                )
+            }
+            None => world_items!(self).loot_table_from_block(
+                table,
+                false,
+                held,
+                &name,
+                &properties,
+                &mut self.world.random,
+            ),
+        }
+    }
     /// `LivingEntity.dropFromEntityInteractLootTable`:
     /// `LootTable.getRandomItems` of `table` under
     /// `LootContextParamSets.ENTITY_INTERACT` — `target` as TARGET_ENTITY,
@@ -3289,6 +3327,16 @@ mod tests {
                 game.mobs[0].equipment_stacks()[6],
                 Some(ItemStack::new("minecraft:dirt", 1))
             );
+            let first = crate::game::dispense_fixture::stop_recording();
+            assert_eq!(
+                first
+                    .iter()
+                    .filter(|e| e.ends_with("minecraft:unequip"))
+                    .count(),
+                0,
+                "the first swallow unequipped nothing: {first:?}"
+            );
+            crate::game::dispense_fixture::start_recording();
             assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:stone", 1)));
             let events = crate::game::dispense_fixture::stop_recording();
             assert_eq!(
