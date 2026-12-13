@@ -67,19 +67,6 @@ pub fn heal<W: HealthWorld>(world: &mut W, amount: f32) -> Result<(), W::Error> 
     }
     Ok(())
 }
-fn java_min(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else if a == b {
-        if a.is_sign_negative() || b.is_sign_negative() {
-            -0.0
-        } else {
-            a
-        }
-    } else {
-        a.min(b)
-    }
-}
 pub fn heal_naturally<W: HealthWorld>(world: &mut W, amount: f32) -> Result<(), W::Error> {
     // Java's fcmpl treats NaN as greater than 0.0f, so a NaN amount proceeds.
     if amount > 0.0 || amount.is_nan() {
