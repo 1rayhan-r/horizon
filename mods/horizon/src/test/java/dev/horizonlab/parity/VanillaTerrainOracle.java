@@ -63,9 +63,11 @@ public final class VanillaTerrainOracle {
         var block=Block.stateById(f.get("block").getAsInt());var fluid=Block.stateById(f.get("fluid").getAsInt());
         var router=NoiseRouter.CODEC.parse(ops,f.get("router")).getOrThrow();
         Optional<Aquifer.Config> config=f.get("aquifers").isJsonNull()?Optional.empty():Optional.of(Aquifer.Config.CODEC.parse(ops,f.get("aquifers")).getOrThrow());
-        // 26.4 settings have no default block: the fixture block is supplied to the
-        // terrain builder as a constant material rule (below), and the settings'
-        // own material rule is never evaluated by this transport.
+        // 26.4 settings have no default block (NoiseGeneratorSettings codec:
+        // material_rule is a MaterialRule holder): the fixture block is the
+        // settings material rule's unconditional terminal block, supplied to the
+        // terrain builder below as a constant BlockRule; the settings' own
+        // material rule is never evaluated by this transport.
         var rule=Holder.Reference.createStandAlone(new HolderOwner<MaterialRule>(){},ResourceKey.create(Registries.MATERIAL_RULE,Identifier.parse("horizon:unused")));
         var settings=new NoiseGeneratorSettings(NoiseSettings.create(noiseMin,noiseHeight),fluid,router,rule,List.of(),sea,false,config,legacy,NoiseGeneratorSettings.DebugFunctions.EMPTY);
         var state=RandomState.createForTesting(noises,seed,settings);
