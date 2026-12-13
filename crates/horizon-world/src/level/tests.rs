@@ -1365,6 +1365,11 @@ fn walls_and_panes_connect() {
     let stone = w.id("stone", &[]);
     w.set(BlockPos::new(0, 2, 1), stone);
     assert_eq!(w.prop(BlockPos::new(0, 1, 1), "north"), "tall");
+    // `#wall_side_shape_override`: a honey block above covers by its full
+    // outline cube, not its inset collision column, so the sides stay tall.
+    w.set(BlockPos::new(0, 2, 1), w.id("honey_block", &[]));
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "north"), "tall");
+    assert_eq!(w.prop(BlockPos::new(0, 1, 1), "south"), "tall");
     w.set(BlockPos::new(5, 1, 0), pane);
     w.set(BlockPos::new(6, 1, 0), pane);
     assert_eq!(w.prop(BlockPos::new(5, 1, 0), "east"), "true");
@@ -4005,6 +4010,26 @@ fn jukebox_update_shape_syncs_playlist_mode() {
         plain,
         "no container block entity above: playlist off"
     );
+    // `JukeboxBlock.neighborChanged`: the same sync, written back in place.
+    let air_block = w.b().block(w.id("air", &[]));
+    let f = w.f;
+    w.put(pos, playing);
+    w.put(
+        above,
+        w.id("chest", &[("facing", "north"), ("type", "single")]),
+    );
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), playing, "container above: playlist stays on");
+    w.level.containers.remove(&above);
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), plain, "container gone: playlist off");
+    w.put(pos, plain);
+    w.level.containers.insert(above);
+    f.behaviours
+        .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
+    assert_eq!(w.get(pos), playing, "container back: playlist on");
 }
 
 #[test]

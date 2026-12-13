@@ -1708,33 +1708,33 @@ impl Game<'_> {
         let state = self.block_at(target);
         let name = self.dispenser_block_name(target);
         let mut success = false;
-        // tryIgniteExplosiveEntities: the first sulfur cube that can explode is primed.
+        // tryIgniteExplosiveEntities: `canExplode` reads the cached
+        // `explosionData` (the adopted body's), and its result is
+        // `primeTime(false)`'s: with `tnt_explodes` off that is false and
+        // the ignite falls through to fire, canLight and priming TNT.
         let cube = self.targets_at(target).into_iter().find_map(|t| match t {
             Target::Mob(i) => {
                 let m = &self.mobs[i];
                 (m.species() == Species::SulfurCube
                     && m.alive()
-                    && !sulfur_cube::primed(m)
-                    && sulfur_cube::archetype(m).is_some_and(|a| a.explosion.is_some()))
+                    && !sulfur_cube::primed(m))
                 .then_some(i)
+                .and_then(|i| sulfur_cube::adopted_explosion(m).map(|e| (i, e.0)))
             }
             _ => None,
         });
-        if let Some(i) = cube {
-            // primeTime(false): the fuse is lit only while TNT explodes; the
-            // ignition counts either way.
-            if self
+        if let Some((i, fuse)) = cube
+            && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-                && sulfur_cube::prime(&mut self.mobs[i], false)
-            {
-                // `primeTime` queued its primed sound and `PRIME_FUSE` in
-                // the cube's outbox; run them now, as the dispense lights
-                // the fuse. No second emission of either here.
-                let events = std::mem::take(&mut self.mobs[i].outbox);
-                self.handle_mob_events(events)?;
-            }
+            && sulfur_cube::prime_with_fuse(&mut self.mobs[i], false, fuse)
+        {
+            // `primeTime` queued its primed sound and `PRIME_FUSE` in
+            // the cube's outbox; run them now, as the dispense lights
+            // the fuse. No second emission of either here.
+            let events = std::mem::take(&mut self.mobs[i].outbox);
+            self.handle_mob_events(events)?;
             let left = self.hurt_and_break(stack, 1);
             self.flint_sound(target);
             return Ok((left, 0));
@@ -1829,13 +1829,9 @@ impl Game<'_> {
         Ok((left, if grown { CLICK } else { FAIL }))
     }
     fn dispense_tnt(&mut self, pos: Pos, facing: Direction, stack: ItemStack) -> Dispensed {
-        if !self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
-        {
-            return (Some(stack), FAIL);
-        }
+        // The chain is equip-sulfur-cube before spawn-TNT: `tnt_explodes`
+        // gates only the priming (`tnt_prime_allowed` below), so a cube in
+        // front still swallows the block with the rule off.
         let front = offset(pos, facing);
         if self.sulfur_cube_swallow(front, &stack) {
             return (shrink(stack), CLICK);
@@ -2626,7 +2622,12 @@ impl Game<'_> {
             .collect();
         for i in cubes {
             let m = &self.mobs[i];
-            if m.is_baby() || m.extra.body_id() == Some(&*stack.item) {
+            // `SulfurCube.equipItem`: a baby or a primed cube declines, and
+            // so does one already carrying this item.
+            if m.is_baby()
+                || sulfur_cube::primed(m)
+                || m.extra.body_id() == Some(&*stack.item)
+            {
                 continue;
             }
             let (at, height) = (m.position, f64::from(m.height()));
@@ -3396,6 +3397,66 @@ mod tests {
                 cube.outbox.is_empty(),
                 "nothing queued to sound a second time: {:?}",
                 cube.outbox
+            );
+        });
+    }
+
+    /// With `tnt_explodes` off, `primeTime` fails: flint and steel does not
+    /// light the cube (and falls through to a plain failure here), while a
+    /// TNT dispenser still feeds the cube in front of it.
+    #[test]
+    #[ignore = "daily"]
+    fn tnt_explodes_off_gates_priming_but_not_swallowing() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert!(game
+                .ui
+                .rules
+                .set("tnt_explodes", horizon_client::gamerules::Value::Bool(false)));
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            let mut mob = Mob::new(
+                12,
+                kind,
+                horizon_core::geometry::Vec3::new(1.5, 0.0, 0.5),
+                0.0,
+            );
+            mob.extra.set_body(Some("minecraft:tnt".into()));
+            mob.extra.armor_attributes = game.motion.attributes.create(&mob.kind.id).map(Box::new);
+            sulfur_cube::adopt_body(&mut mob);
+            game.mobs.push(mob);
+            let (left, event) = game
+                .dispense_flint_and_steel(
+                    (0, 0, 0),
+                    Direction::East,
+                    ItemStack::new("minecraft:flint_and_steel", 1),
+                )
+                .unwrap();
+            assert_eq!(event, FAIL, "no priming with the rule off");
+            assert_eq!(left.map(|s| s.damage), Some(0), "the steel is unworn");
+            assert!(
+                !sulfur_cube::primed(&game.mobs[0]),
+                "the fuse stays unlit"
+            );
+            // The TNT chain's equip runs before the rule-gated prime.
+            game.mobs[0].extra.set_body_stack(None);
+            let (left, event) = game.dispense_tnt(
+                (0, 0, 0),
+                Direction::East,
+                ItemStack::new("minecraft:tnt", 2),
+            );
+            assert_eq!(event, CLICK, "the cube swallows with the rule off");
+            assert_eq!(left.map(|s| s.count), Some(1));
+            assert_eq!(
+                game.mobs[0].extra.body_id().map(|s| &**s),
+                Some("minecraft:tnt")
             );
         });
     }

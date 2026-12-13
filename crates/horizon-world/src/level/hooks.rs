@@ -88,6 +88,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 Class::Hopper => self.hopper_check_powered(pos, state),
+                Class::Jukebox => self.jukebox_neighbor_changed(pos, state),
                 Class::Liquid => self.liquid_block_changed(pos, state),
                 Class::Note => self.note_neighbor_changed(pos, state),
                 Class::PistonBase => self.piston_check_if_extend(pos, state),
@@ -803,6 +804,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         });
         self.schedule_tick(pos, b.block(state), 100);
         true
+    }
+    /// `JukeboxBlock.neighborChanged`: `withUpdatedPlaylistMode`, written
+    /// back with flag 2 only when the mode actually changed.
+    pub(crate) fn jukebox_neighbor_changed(&mut self, pos: BlockPos, state: BlockStateId) {
+        let b = self.b;
+        let next = b.table.set_bool(
+            state,
+            b.props.playlist_mode,
+            self.jukebox_is_in_playlist_mode(pos),
+        );
+        if next != state {
+            self.set_block(pos, next, 2);
+        }
     }
     /// `BigDripleafBlock.resetTilt`.
     pub(crate) fn big_dripleaf_reset_tilt(&mut self, pos: BlockPos, state: BlockStateId) {

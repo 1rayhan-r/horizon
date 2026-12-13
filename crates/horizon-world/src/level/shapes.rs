@@ -1072,7 +1072,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) -> BlockStateId {
         let b = self.b;
         let table = &b.table;
-        let cover = self.shape_info_at(top, top_pos).wall_cover;
+        // `WallBlock.updateShape`: a top block in `#wall_side_shape_override`
+        // covers by its outline shape (`getShape`), not its collision shape.
+        // The tag's member is the honey block, whose outline is the full cube
+        // (its collision is the inset 14x15x14 column), so its down face
+        // covers the post and every side test.
+        let cover = if b.in_set(top, &b.tags.wall_side_shape_override) {
+            0b11111
+        } else {
+            self.shape_info_at(top, top_pos).wall_cover
+        };
         let mut result = state;
         let directions = [
             Direction::North,
