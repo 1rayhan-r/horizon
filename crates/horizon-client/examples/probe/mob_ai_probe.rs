@@ -950,7 +950,9 @@ pub fn main() -> horizon_client::Result<()> {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
-        const R: i32 = 8;
+        // The oracle forces a 9x9 chunk area; 26.4 ticket propagation loads
+        // two more chunks each way, so vanilla `hasChunkAt` holds out to ±6.
+        const R: i32 = 6;
         for cz in ocz - R..=ocz + R {
             for cx in ocx - R..=ocx + R {
                 let mut chunk = Chunk::empty(cx, cz);
