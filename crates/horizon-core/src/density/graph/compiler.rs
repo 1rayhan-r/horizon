@@ -317,10 +317,17 @@ impl DensityCompiler {
             GraphNode::Binary { kind, left, right } => {
                 return self.compile_binary(kind, left, right);
             }
-            GraphNode::Clamp { input, min, max } => Arc::new(UnarySampler {
-                input: self.compile_raw(input)?,
-                operation: UnaryOp::Clamp { min, max },
-            }),
+            GraphNode::Clamp { input, min, max } => {
+                let range = self.graph.range(input)?;
+                let input = self.compile_raw(input)?;
+                let operation = match (min <= range.min(), max >= range.max()) {
+                    (true, true) => return Ok(input),
+                    (false, true) => UnaryOp::Maximum(min),
+                    (true, false) => UnaryOp::Minimum(max),
+                    (false, false) => UnaryOp::Clamp { min, max },
+                };
+                Arc::new(UnarySampler { input, operation })
+            }
             GraphNode::Choice {
                 input,
                 min,

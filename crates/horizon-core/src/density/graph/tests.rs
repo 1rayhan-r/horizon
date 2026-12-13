@@ -2,6 +2,31 @@ use super::*;
 use std::sync::Mutex;
 
 #[test]
+fn clamp_compilation_uses_the_declared_input_range() {
+    let mut graph = DensityGraph::new();
+    // The binding intentionally samples outside its declared bounds.
+    let input = graph
+        .bind(
+            Arc::new(ConstantSampler(3.0)),
+            Interval::exact(0.0).unwrap(),
+            7,
+        )
+        .unwrap();
+    let root = graph
+        .insert(GraphNode::Clamp {
+            input,
+            min: -1.0,
+            max: 1.0,
+        })
+        .unwrap();
+    let sampler = DensityCompiler::new(graph).compile_raw(root).unwrap();
+    assert_eq!(
+        sampler.sample_value(&mut SamplerContext::default(), [0; 3]),
+        Ok(3.0)
+    );
+}
+
+#[test]
 fn power_literal_selection_retains_signed_zeros_and_negative_fallback_behavior() {
     let signaling_base = UnarySampler {
         input: Arc::new(ConstantSampler(0.0)),
