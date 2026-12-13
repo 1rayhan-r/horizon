@@ -159,10 +159,23 @@ stops. It refuses to run unless the command is executing on a testbox with HORIZ
 tools/testbox_headless_baseline.sh refactor-baseline
 ```
 
-Use --skip-tests for the shorter example-only pass. The testbox workflow runs on a testbox/* ref, uses the warm
-verification build folder as its starting point, and discards anything it builds when the session ends. Keep the same
-testbox session for repeated measurements and compare runs from the same runner. The downloaded directory contains
-baseline.json, summary.md, the individual command logs, and the generated compression captures.
+Use `--skip-tests` for the shorter example-only pass. Use `--runs 2` to run two reports in one warm session, which keeps
+the build cache and runner fixed while checking repeatability. The testbox workflow runs on a `testbox/*` ref, uses the
+warm verification build folder as its starting point, and discards anything it builds when the session ends. The
+downloaded directory contains each report, its individual command logs, and the generated compression captures.
+
+Compare two downloaded reports with:
+
+```sh
+python3 tools/headless_baseline_compare.py \
+    .local/headless-baseline/refactor-baseline-<timestamp>/run-1/baseline.json \
+    .local/headless-baseline/refactor-baseline-<timestamp>/run-2/baseline.json \
+    --output .local/headless-baseline/refactor-baseline-<timestamp>/comparison.md
+```
+
+The comparator reports median deltas, marks timing series noisy when either side fails the MAD/median gate, and returns
+an error status when commands or digest-style work invariants differ. A noisy timing row is evidence for another run,
+not a performance conclusion.
 
 GPU, vanilla-client, and resource-dependent server measurements belong on a runner prepared with the required local
 resources. The stock testbox is intended for these deterministic headless engine baselines.

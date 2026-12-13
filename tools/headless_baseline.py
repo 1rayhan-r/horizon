@@ -173,6 +173,23 @@ def metric_rows(value: Any, path: str = "") -> list[dict[str, Any]]:
     return rows
 
 
+def invariant_rows(value: Any, path: str = "") -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else key
+            if (
+                isinstance(child, (str, int, float, bool))
+                and ("sha256" in key or "digest" in key)
+            ):
+                rows.append({"name": child_path, "value": child})
+            rows.extend(invariant_rows(child, child_path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            rows.extend(invariant_rows(child, f"{path}[{index}]"))
+    return rows
+
+
 def write_summary(path: Path, metadata: dict[str, Any], commands: list[dict[str, Any]]) -> None:
     lines = [
         "# Headless baseline",
@@ -278,8 +295,10 @@ def main() -> int:
             output_path = ROOT / output_path
         output = output_path.read_text(encoding="utf-8")
         documents = json_documents(output)
+        record["name"] = name
         record["json_documents"] = len(documents)
         record["metrics"] = metric_rows(documents[0]) if documents else []
+        record["invariants"] = invariant_rows(documents[0]) if documents else []
         commands.append(record)
         write_manifest()
 

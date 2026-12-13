@@ -2,7 +2,7 @@
 # Run the asset-free headless baseline on a Blacksmith testbox and download its report.
 #
 # Usage:
-#   tools/testbox_headless_baseline.sh NAME [--repeats N] [--skip-tests] [--idle-timeout N]
+#   tools/testbox_headless_baseline.sh NAME [--repeats N] [--runs N] [--skip-tests] [--idle-timeout N]
 set -euo pipefail
 
 usage() {
@@ -31,6 +31,7 @@ if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
 fi
 
 repeats=7
+runs=1
 idle_timeout=5
 skip_tests=0
 while [ "$#" -gt 0 ]; do
@@ -38,6 +39,11 @@ while [ "$#" -gt 0 ]; do
     --repeats)
       [ "$#" -ge 2 ] || { echo "--repeats needs a value" >&2; exit 2; }
       repeats=$2
+      shift 2
+      ;;
+    --runs)
+      [ "$#" -ge 2 ] || { echo "--runs needs a value" >&2; exit 2; }
+      runs=$2
       shift 2
       ;;
     --idle-timeout)
@@ -56,6 +62,15 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if ! [[ "$repeats" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--repeats must be a positive integer" >&2
+  exit 2
+fi
+if ! [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--runs must be a positive integer" >&2
+  exit 2
+fi
 
 ref="testbox/$name"
 remote_root=".local/headless-baseline"
@@ -82,11 +97,18 @@ if [ -z "$testbox_id" ]; then
   exit 1
 fi
 
-remote_out="$remote_root/$name"
-remote_command="env HORIZON_TESTBOX=1 python3 tools/headless_baseline.py --out '$remote_out' --repeats '$repeats'"
-if [ "$skip_tests" -eq 1 ]; then
-  remote_command="$remote_command --skip-tests"
-fi
-blacksmith testbox run --id "$testbox_id" "$remote_command" | tee "$local_root/run.log"
-blacksmith testbox download --id "$testbox_id" "$remote_out/" "$local_root/"
+remote_base="$remote_root/$name"
+for run_number in $(seq 1 "$runs"); do
+  if [ "$runs" -eq 1 ]; then
+    remote_out="$remote_base"
+  else
+    remote_out="$remote_base/run-$run_number"
+  fi
+  remote_command="env HORIZON_TESTBOX=1 python3 tools/headless_baseline.py --out '$remote_out' --repeats '$repeats'"
+  if [ "$skip_tests" -eq 1 ]; then
+    remote_command="$remote_command --skip-tests"
+  fi
+  blacksmith testbox run --id "$testbox_id" "$remote_command" | tee "$local_root/run-$run_number.log"
+done
+blacksmith testbox download --id "$testbox_id" "$remote_base/" "$local_root/"
 printf 'Downloaded baseline to %s\n' "$local_root"
