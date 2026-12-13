@@ -1120,6 +1120,20 @@ pub fn mob_to_nbt(
             map.insert("Sitting".into(), Tag::Byte(i8::from(m.extra.sitting)));
             map.insert("CollarColor".into(), Tag::Byte(m.extra.color as i8));
         }
+        // `ItemBasedSteering.save` (26.4): the steerable's boost state, always
+        // written. `boosting` is the field vanilla keeps beside the synced
+        // total; Horizon's boost state is the pair (`counter`, `counter2`),
+        // boosting exactly while the total is positive.
+        "minecraft:pig" | "minecraft:strider" => {
+            map.insert(
+                "item_based_steering".into(),
+                Tag::compound([
+                    ("boosting", Tag::Byte(i8::from(m.extra.counter2 > 0))),
+                    ("boost_time", Tag::Int(m.extra.counter)),
+                    ("boost_time_total", Tag::Int(m.extra.counter2)),
+                ]),
+            );
+        }
         "minecraft:panda" => {
             use crate::mobs::panda::GENES;
             for (key, gene) in [
@@ -2321,6 +2335,16 @@ fn mob_from_nbt_at(
         // The old `Saddle` flag, when `equipment` held none.
         if flag(tag, "Saddle") && m.saddle_item().is_none() {
             m.set_saddle(Some(crate::items::ItemStack::new("minecraft:saddle", 1)));
+        }
+        // `ItemBasedSteering.load` (26.4): the total only stands while
+        // boosting, so a resting steerable's saved total reads back as none.
+        if let Some(steering) = tag.get("item_based_steering") {
+            m.extra.counter = number(steering.get("boost_time")).unwrap_or(0) as i32;
+            m.extra.counter2 = if flag(steering, "boosting") {
+                number(steering.get("boost_time_total")).unwrap_or(0) as i32
+            } else {
+                0
+            };
         }
     }
     if crate::mobs::equine::is_equine(m.species()) {
@@ -4936,6 +4960,37 @@ mod mob_hidden_speed_tests {
             Some(&Tag::Int(200)),
             "real decoder must retain weaker duration without raw input"
         );
+    }
+    /// `ItemBasedSteering.save`/`load` (26.4): the steerable's boost state is
+    /// always saved, and the total only stands while boosting.
+    #[test]
+    fn pig_steering_boost_state_saves_and_loads() {
+        let boosting = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",UUID:[I;202,0,0,1],Pos:[2.5d,200d,4.5d],item_based_steering:{boosting:1b,boost_time:37,boost_time_total:500}}"#).unwrap().0;
+        let m = mob_from_nbt(&boosting, &types(), 7, None).unwrap();
+        assert_eq!((m.extra.counter, m.extra.counter2), (37, 500));
+        let steering = saved(&m).get("item_based_steering").unwrap().clone();
+        assert_eq!(steering.get("boosting"), Some(&Tag::Byte(1)));
+        assert_eq!(steering.get("boost_time"), Some(&Tag::Int(37)));
+        assert_eq!(steering.get("boost_time_total"), Some(&Tag::Int(500)));
+        // Not boosting: the saved total is dropped on load, as vanilla's.
+        let resting = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",UUID:[I;202,0,0,1],Pos:[2.5d,200d,4.5d],item_based_steering:{boosting:0b,boost_time:9,boost_time_total:500}}"#).unwrap().0;
+        let m = mob_from_nbt(&resting, &types(), 7, None).unwrap();
+        assert_eq!((m.extra.counter, m.extra.counter2), (9, 0));
+        let steering = saved(&m).get("item_based_steering").unwrap().clone();
+        assert_eq!(steering.get("boosting"), Some(&Tag::Byte(0)));
+        assert_eq!(steering.get("boost_time"), Some(&Tag::Int(9)));
+        assert_eq!(steering.get("boost_time_total"), Some(&Tag::Int(0)));
+        // Absent on load: saved with the resting defaults.
+        let plain = horizon_core::nbt::parse_snbt(
+            r#"{id:"minecraft:pig",UUID:[I;202,0,0,1],Pos:[2.5d,200d,4.5d]}"#,
+        )
+        .unwrap()
+        .0;
+        let m = mob_from_nbt(&plain, &types(), 7, None).unwrap();
+        let steering = saved(&m).get("item_based_steering").unwrap().clone();
+        assert_eq!(steering.get("boosting"), Some(&Tag::Byte(0)));
+        assert_eq!(steering.get("boost_time"), Some(&Tag::Int(0)));
+        assert_eq!(steering.get("boost_time_total"), Some(&Tag::Int(0)));
     }
     // Added after the frozen old proof: modeled mutation and stale raw controls.
     #[test]

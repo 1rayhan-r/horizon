@@ -834,12 +834,19 @@ impl Mob {
         .unwrap_or(Vec3::ZERO);
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
         let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
+        // Since 26.4 `Entity.move` records an `Entity.Movement(from, to)` for
+        // the applied position change, and `applyEffectsFromBlocks` feeds the
+        // fall update the summed `to.y - from.y` of those records — the
+        // position difference, not the collide delta (they differ by rounding
+        // at the position's magnitude).
+        let mut fall_dy = 0.0;
         if length > 1.0e-7 || wanted_length - length < 1.0e-7 {
             self.position = Vec3::new(
                 self.position.x + moved.x,
                 self.position.y + moved.y,
                 self.position.z + moved.z,
             );
+            fall_dy = self.position.y - from.y;
             super::living::section_writes::record_with(
                 self.id,
                 self.join,
@@ -863,8 +870,11 @@ impl Mob {
         self.supporting = self.supporting_block(w, moved);
         // `Entity.updateFallDistanceAndCheckFallDamage` then the species'
         // `checkFallDamage`: Strider's lava breaks the fall, and Bat and
-        // Bee's do nothing (the accumulation still happened).
-        self.check_fall_damage(w, level, moved, events);
+        // Bee's do nothing (the accumulation still happened). The fall sees
+        // this move's recorded position difference (`fall_dy` above), as
+        // `applyEffectsFromBlocks` sums the tick's `Movement` records.
+        let fall_moved = Vec3::new(moved.x, fall_dy, moved.z);
+        self.check_fall_damage(w, level, fall_moved, events);
         self.restitute_movement(w, level, wanted, moved);
         self.movement_emission(w, moved, events);
         // Entity.move's last step: soul sand, honey and the like slow the
