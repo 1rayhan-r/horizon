@@ -218,13 +218,15 @@ fn pull_hooked(velocity: Vec3, hook: Vec3, owner: Vec3) -> Vec3 {
     )
 }
 /// Minecarts a hook can catch. `AbstractMinecart.isPickable` is true while the
-/// cart exists, and `Projectile.canHitEntity` skips the vehicle the owner rides.
+/// cart exists, and `Projectile.canHitEntity` skips anything sharing the
+/// owner's root vehicle (`Entity.isPassengerOfSameVehicle`).
 fn minecart_hook_targets<'a>(
     carts: impl Iterator<Item = &'a super::minecarts::Minecart> + 'a,
-    own_vehicle: Option<u32>,
+    mobs: &'a [horizon_client::mobs::Mob],
+    owner: (u32, Option<u32>),
 ) -> impl Iterator<Item = (u32, Aabb)> + 'a {
     carts
-        .filter(move |c| Some(c.id) != own_vehicle)
+        .filter(move |c| !super::spear::shares_root_vehicle(mobs, owner, (c.id, None)))
         .map(|c| (c.id, c.bounds()))
 }
 horizon_mod_runtime::impl_attachment_lifetime!(Hook);
@@ -637,7 +639,22 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
-    /// The boat the hook's owner rides (`Entity.isPassengerOfSameVehicle`).
+    /// The hook's owner and the vehicle it rides, for
+    /// `Projectile.canHitEntity`'s root-vehicle comparison
+    /// (`Entity.isPassengerOfSameVehicle`): the acting guest when a guest's
+    /// hook is flying, else this player.
+    fn hook_owner(&self) -> (u32, Option<u32>) {
+        let id = match self.lan_acting {
+            None => self.own_entity_id() as u32,
+            Some(conn) => self
+                .lan
+                .as_ref()
+                .and_then(|h| h.hub.guests.iter().find(|g| g.conn == conn))
+                .map_or(0, |g| g.entity_id as u32),
+        };
+        (id, self.own_vehicle())
+    }
+    /// The vehicle the hook's owner rides directly.
     fn own_vehicle(&self) -> Option<u32> {
         match self.lan_acting {
             None => self.riding,
@@ -1135,40 +1152,67 @@ impl Game<'_> {
                 let entity_end = border.map_or(block_end, |b| b.at);
                 let block_hit = block_hit.filter(|_| border.is_none());
                 let owner = self.lan_acting;
-                let own_vehicle = self.own_vehicle();
+                let hook_owner = self.hook_owner();
+                // `Projectile.canHitEntity`: nothing sharing the owner's
+                // root vehicle is hit — not the vehicle itself, nor a fellow
+                // passenger on it, nor the owner.
+                let shares_root = |target: (u32, Option<u32>)| {
+                    super::spear::shares_root_vehicle(&self.mobs, hook_owner, target)
+                };
+                let guest_vehicle = |conn: Option<u32>| {
+                    conn.and_then(|c| {
+                        self.lan
+                            .as_ref()
+                            .and_then(|h| h.hub.guests.iter().find(|g| g.conn == c))
+                            .and_then(|g| g.vehicle)
+                    })
+                };
                 let hit = first_entity_hit(
                     h.position,
                     entity_end,
                     entity_hit_margin(h.tick_count),
                     self.mobs
                         .iter()
-                        .filter(|m| m.alive() && Some(m.id) != own_vehicle)
+                        .filter(|m| m.alive() && !shares_root((m.id, m.extra.mount)))
                         .map(|m| (m.id, m.bounds()))
                         .chain(
                             self.creatures
                                 .hook_targets
                                 .iter()
-                                .filter(|t| t.conn != owner)
+                                .filter(|t| {
+                                    t.conn != owner && !shares_root((t.id, guest_vehicle(t.conn)))
+                                })
                                 .map(|t| (t.id, t.bounds)),
                         )
                         .chain(
                             self.armor_stands
                                 .iter()
-                                .filter(|a| a.health > 0.0 && !a.marker)
+                                .filter(|a| {
+                                    a.health > 0.0 && !a.marker && !shares_root((a.id, None))
+                                })
                                 .map(|a| (a.id, a.bounds())),
                         )
                         .chain(
                             self.boats
                                 .iter()
-                                .filter(|b| Some(b.id) != own_vehicle)
+                                .filter(|b| !shares_root((b.id, None)))
                                 .map(|b| (b.id, b.bounds())),
                         )
-                        .chain(minecart_hook_targets(self.carts.iter(), own_vehicle))
-                        .chain(self.dropped.iter().map(|i| (i.id, i.bounds())))
+                        .chain(minecart_hook_targets(
+                            self.carts.iter(),
+                            &self.mobs,
+                            hook_owner,
+                        ))
+                        .chain(
+                            self.dropped
+                                .iter()
+                                .filter(|i| !shares_root((i.id, None)))
+                                .map(|i| (i.id, i.bounds())),
+                        )
                         .chain(
                             self.tnts
                                 .iter()
-                                .filter(|t| t.id != 0)
+                                .filter(|t| t.id != 0 && !shares_root((t.id, None)))
                                 .map(|t| (t.id, t.bounds())),
                         ),
                 );
@@ -2799,7 +2843,7 @@ mod tests {
         use super::super::minecarts::{CartKind, Minecart};
         let cart = Minecart::new(7, CartKind::Rideable, Vec3::new(0.6, 0.0, 0.0));
         let ridden = Minecart::new(3, CartKind::Chest, Vec3::new(0.2, 0.0, 0.0));
-        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), Some(3));
+        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), &[], (1, Some(3)));
         assert_eq!(
             first_entity_hit(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 0.0, boxes).map(|(id, _)| id),
             Some(7)
@@ -2850,3 +2894,7 @@ mod fishing_catch_tests;
 #[cfg(test)]
 #[path = "fishing_tests/remote_pull_tests.rs"]
 mod remote_pull_tests;
+
+#[cfg(test)]
+#[path = "fishing_tests/root_vehicle_tests.rs"]
+mod root_vehicle_tests;
