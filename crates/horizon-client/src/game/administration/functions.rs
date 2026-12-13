@@ -759,12 +759,16 @@ impl Game<'_> {
                 .keys()
                 .filter_map(|id| id.strip_prefix("recipe/").map(str::to_owned)),
         );
-        ids.extend(
-            self.recipes()
-                .by_type
-                .values()
-                .flat_map(|recipes| recipes.iter().map(|r| r.id.clone())),
-        );
+        // The loaded tables' recipes, when they are loaded: a rebuild before
+        // the world resources join has none, and `recipes()` would refuse.
+        if self.world_tables.is_some() || self.res.rest.get().is_some() {
+            ids.extend(
+                self.recipes()
+                    .by_type
+                    .values()
+                    .flat_map(|recipes| recipes.iter().map(|r| r.id.clone())),
+            );
+        }
         ids.sort();
         ids.dedup();
         self.ui.registries.recipes = ids;

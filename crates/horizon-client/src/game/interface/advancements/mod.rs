@@ -562,6 +562,12 @@ impl Game<'_> {
     /// 26.4's `ResourceArgument` resolves while parsing, before
     /// `cmd_advancement` could load the tree for execution.
     pub(in crate::game) fn sync_advancement_registries(&mut self) {
+        // An empty tree is one not loaded yet (prefetching, or reset at world
+        // open before the prefetch lands): the previous sync's ids stand,
+        // rather than a rebuild leaving `/advancement` with none.
+        if self.adv.tree.list.is_empty() {
+            return;
+        }
         self.ui.registries.advancements = self.adv.tree.list.iter().map(|a| a.id.clone()).collect();
     }
     /// The advancement tree, loaded once.

@@ -187,6 +187,7 @@ horizon-client game::cauldron_interactions::tests::water_cauldron::native_water_
 horizon-client game::chat::damage_type_registry_tests::a_world_packs_damage_type_parses_in_damage lib daily resources
 horizon-client game::chat::enchantment_snapshot_tests::synchronized_definitions_refresh_existing_enchantment_views lib daily resources
 horizon-client game::chat::end_clock_tests::time_moves_the_clock_the_end_runs_on lib daily resources
+horizon-client game::chat::pack_recipe_registry_tests::a_world_packs_recipe_parses_after_a_registry_rebuild lib daily resources
 horizon-client game::chat::suggestion_completion_tests::chat_completion_reaches_mods_from_keyboard_and_mouse lib daily resources
 horizon-client game::chat::tests::native_persistent_components_are_available_to_give lib daily resources
 horizon-client game::chat::tests::studio_is_in_the_client_chat_tree_without_a_mod_registering_it lib daily resources
