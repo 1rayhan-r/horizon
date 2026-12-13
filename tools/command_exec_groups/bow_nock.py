@@ -25,13 +25,14 @@ def cases(cmd, setup):
     ]
     ops += setup('/clear @s',
                  '/item replace entity @s weapon.mainhand with minecraft:bow',
-                 '/give @s minecraft:arrow 1')
+                 '/give @s minecraft:arrow 2')
     ops += [
         {'op': 'use_item'},
         {'op': 'player_loop', 'label': 'bow with arrow', 'n': 20},
         {'op': 'release_item'},
         cmd('/execute if entity @e[type=arrow]', expect_result=1),
-        cmd('/clear @s minecraft:arrow 0', expect_result=0),
+        # One arrow loosed, one left (`/clear … 0` with none left fails).
+        cmd('/clear @s minecraft:arrow 0', expect_result=1),
         *setup('/kill @e[type=arrow]'),
     ]
     return ops + setup('/clear @s', '/gamemode creative @s')
