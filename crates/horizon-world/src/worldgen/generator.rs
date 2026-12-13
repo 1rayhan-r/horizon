@@ -1238,12 +1238,10 @@ where
                     }
                 }
             }
-            // Unlike the noise fill below, which writes sections directly and never primes the
-            // `*_WG` maps (the first decoration read primes them over the blocks then present),
-            // `FlatLevelSource.buildTerrain` writes through `ChunkAccess.setBlockState` while the
-            // chunk is still at `BIOMES`, whose `heightmapsAfter` is the `*_WG` set: vanilla
-            // maintains the `*_WG` maps over the layers as they are written and freezes them
-            // for decoration. Prime them here, over the finished layers, as that leaves them.
+            // As for the noise fill below: vanilla's terrain post-step
+            // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
+            // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
+            // finished layers for decoration.
             chunk
                 .prime_heightmaps(&[
                     HeightmapType::MotionBlocking,
@@ -1506,15 +1504,20 @@ where
         }
         worker.surface_rule = shared.map(|rule| Box::new(rule) as Box<dyn Any + Send>);
         worker.timings.carvers += lap(&mut clock);
+        // Vanilla's terrain post-step (ChunkStatusTasks.buildTerrain) primes the
+        // final heightmaps and copies WORLD_SURFACE/OCEAN_FLOOR onto their `*_WG`
+        // counterparts, freezing the WG maps over the finished terrain for
+        // decoration. Priming them here, over the terrain as assembled, is that copy.
         chunk
             .prime_heightmaps(&[
                 HeightmapType::MotionBlocking,
                 HeightmapType::MotionBlockingNoLeaves,
                 HeightmapType::OceanFloor,
                 HeightmapType::WorldSurface,
+                HeightmapType::OceanFloorWg,
+                HeightmapType::WorldSurfaceWg,
             ])
             .map_err(stage("heightmaps"))?;
-        chunk.drop_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg]);
         chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
         chunk.set_generation_stage(PreLightChunkStage::Terrain);
         let _ = sea;
