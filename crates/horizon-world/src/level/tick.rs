@@ -1220,14 +1220,30 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let mut offset = self.mushroom_offset(pos);
         for _ in 0..4 {
-            if self.is_empty_block(offset) && self.can_survive(state, offset) {
+            if self.mushroom_can_spread_to(offset) {
                 pos = offset;
             }
             offset = self.mushroom_offset(pos);
         }
-        if self.is_empty_block(offset) && self.can_survive(state, offset) {
+        if self.mushroom_can_spread_to(offset) {
             self.set_block(offset, state, 2);
         }
+    }
+    /// `MushroomBlock.canSpreadTo` (26.4): empty, and either a light-overriding
+    /// ground or light below 13 on a center-supporting ground. Survival itself
+    /// (`canSurvive`) no longer asks about light.
+    fn mushroom_can_spread_to(&self, pos: BlockPos) -> bool {
+        if !self.is_empty_block(pos) {
+            return false;
+        }
+        let below = below(pos);
+        if self.b.in_set(self.state(below), &self.b.tags.overrides_mushroom_light_requirement) {
+            return true;
+        }
+        if self.raw_brightness(pos, 0) >= 13 {
+            return false;
+        }
+        self.can_support_center(below, Direction::Up)
     }
     fn mushroom_offset(&mut self, pos: BlockPos) -> BlockPos {
         let x = self.rand_int(3) - 1;
