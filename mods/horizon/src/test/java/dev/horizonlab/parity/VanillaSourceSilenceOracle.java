@@ -115,11 +115,11 @@ public final class VanillaSourceSilenceOracle {
             for (boolean silent : new boolean[]{false, true, false}) {
                 source.silent = silent;
                 world.explode(source, damage, null, 0, 0, 0, 0, false, Level.ExplosionInteraction.NONE);
-                out.println("explosion " + silent + " " + (connection.explosion.explosionParticle() != null)
-                    + " " + connection.explosion.playSound());
+                out.println("explosion " + silent + " " + connection.explosion.explosionParticle().isPresent()
+                    + " " + connection.explosion.explosionSound().isPresent());
             }
             world.explode(null, damage, null, 0, 0, 0, 0, false, Level.ExplosionInteraction.NONE);
-            if (!connection.explosion.playSound()) throw new AssertionError("source-free blast lost its sound");
+            if (connection.explosion.explosionSound().isEmpty()) throw new AssertionError("source-free blast lost its sound");
             for (String kind : List.of("splash_potion", "lingering_potion")) {
                 for (String potion : List.of("awkward", "swiftness", "healing")) {
                     source.stack = ParityData.stack("{id:'minecraft:" + kind
