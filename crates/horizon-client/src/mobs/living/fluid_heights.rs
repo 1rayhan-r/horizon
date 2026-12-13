@@ -66,15 +66,18 @@ impl MobWorld<'_> {
                     }
                     let top = f64::from(y) + h;
                     if top >= lo.y {
+                        // Vanilla's tracker height is max(0, surface -
+                        // bbox.minY): a surface inside the 0.001 deflation
+                        // band below the box bottom is not yet in the fluid.
                         let depth = top - bottom;
                         match fluid {
                             Fluid::Water => {
                                 out.water = out.water.max(depth);
-                                out.in_water = true;
+                                out.in_water |= depth > 0.0;
                             }
                             Fluid::Lava => {
                                 out.lava = out.lava.max(depth);
-                                out.in_lava = true;
+                                out.in_lava |= depth > 0.0;
                             }
                             // A mod's fluid is in neither tag: no entity swims in it.
                             Fluid::None | Fluid::Modded => {}

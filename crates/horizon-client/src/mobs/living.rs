@@ -1060,9 +1060,10 @@ impl Mob {
         moved: Vec3,
         events: &mut Vec<MobEvent>,
     ) {
-        if !self.fluids.in_water {
-            self.update_fluids(w, events);
-        }
+        // 26.4 `Entity.updateFallDistanceAndCheckFallDamage` reads the
+        // tick-start fluid interaction state; fluids are not recomputed
+        // after the move (that recomputation, and its splash, moved to
+        // the tick's `updateFluidInteraction`).
         if moved.y < 0.0 {
             self.fall_distance -= moved.y;
         }
