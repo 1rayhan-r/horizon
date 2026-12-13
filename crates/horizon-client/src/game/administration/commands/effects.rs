@@ -283,13 +283,10 @@ impl Game<'_> {
                 (Some(effects), Target::Mob(id)) => {
                     let mut removed = 0;
                     for e in effects {
-                        match self.mobs.iter_mut().find(|m| m.id == id) {
-                            Some(m) => {
-                                if m.retain_effects(|x| x.id != namespaced(e.id)) {
-                                    removed += 1;
-                                }
-                            }
-                            None => {}
+                        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
+                            && m.retain_effects(|x| x.id != namespaced(e.id))
+                        {
+                            removed += 1;
                         }
                     }
                     removed
