@@ -30,9 +30,8 @@ import static dev.horizonlab.parity.VanillaRegistryCollisionScanOracle.*;
  * `playerTouch` by a player (creative or not, with room in the inventory or not).
  * Entities: a box in the way that takes the arrow's damage or refuses it (`onHitEntity`'s
  * REVERSE deflection). Firing weapon: the bow or crossbow the arrow was shot from
- * (`getWeaponItem`), sticking in stone; the hit-block event names it (stock Flame has no
- * `hit_block` effect, so nothing follows it). No rain; sounds, particles, game events, the
- * damage dealt and dropped pickups are recorded in order. */
+ * (`getWeaponItem`), sticking in stone; the hit-block event names it. No rain; sounds,
+ * particles, game events, the damage dealt and dropped pickups are recorded in order. */
 public final class VanillaArrowOracle {
     static final class Border extends WorldBorder {
         @Override public boolean isInsideCloseToBorder(Entity e,AABB b){return false;}
@@ -138,7 +137,6 @@ public final class VanillaArrowOracle {
      * crossbow stack `hitBlockEnchantmentEffects` reads. */
     static final class TestArrow extends Arrow {
         ItemStack weapon=ItemStack.EMPTY;
-        String weaponError;
         TestArrow(Level level,ItemStack ammo){super(level,0,0,0,ammo,null);}
         @Override public ItemStack getWeaponItem(){return weapon;}
     }
@@ -196,15 +194,13 @@ public final class VanillaArrowOracle {
                 a.setCritArrow(row.get("crit").getAsBoolean());a.setNoPhysics(row.get("no_physics").getAsBoolean());
                 // The firing weapon, `item[;enchantment:level...]`, when supplied.
                 if(row.has("weapon")&&!row.get("weapon").isJsonNull()){
-                    try{
-                        var parts=row.get("weapon").getAsString().split(";");
-                        var stack=new ItemStack(net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(parts[0])));
-                        for(int i=1;i<parts.length;i++){
-                            int colon=parts[i].lastIndexOf(':');
-                            stack.enchant(level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT).getOrThrow(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ENCHANTMENT,net.minecraft.resources.Identifier.parse(parts[i].substring(0,colon)))),Integer.parseInt(parts[i].substring(colon+1)));
-                        }
-                        a.weapon=stack;
-                    }catch(Throwable t){a.weaponError=t.getClass().getName()+" "+t.getMessage()+" "+(t.getStackTrace().length>0?t.getStackTrace()[0]:"");}
+                    var parts=row.get("weapon").getAsString().split(";");
+                    var stack=new ItemStack(net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(parts[0])));
+                    for(int i=1;i<parts.length;i++){
+                        int colon=parts[i].lastIndexOf(':');
+                        stack.enchant(level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT).getOrThrow(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ENCHANTMENT,net.minecraft.resources.Identifier.parse(parts[i].substring(0,colon)))),Integer.parseInt(parts[i].substring(colon+1)));
+                    }
+                    a.weapon=stack;
                 }
                 String touched="-";level.target=null;
                 for(var value:row.getAsJsonArray("ops")){
@@ -213,8 +209,7 @@ public final class VanillaArrowOracle {
                         // ServerLevel.tickNonPassenger: old position, tick count, tick.
                         case "tick"->{
                             boolean was=(Boolean)inGround.invoke(a);level.land=null;
-                            if(a.weaponError!=null){level.events.add("oracle-error weapon "+a.weaponError);a.weaponError=null;}
-                            if(!a.isRemoved()){a.setOldPosAndRot();a.tickCount++;try{a.tick();}catch(Throwable t){level.events.add("oracle-error tick "+t.getClass().getName()+" "+t.getMessage()+" "+(t.getStackTrace().length>0?t.getStackTrace()[0]:""));}}
+                            if(!a.isRemoved()){a.setOldPosAndRot();a.tickCount++;a.tick();}
                             // onHitBlock's hit-block enchantment effects run between the
                             // block reaction and the hit sound when the arrow sticks: with
                             // a firing weapon, record that event there (the land pos is

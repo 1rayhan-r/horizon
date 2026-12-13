@@ -24,9 +24,10 @@ Entities: a player-sized box in the way that takes the arrow's damage (the
 arrow is spent with its hit sound) or refuses it (a raised shield: the arrow
 turns back, and drops its pickup when left almost still), struck squarely or
 grazed within ProjectileUtil's margin, crits drawing from the arrow's random.
-Firing weapons: a plain or Flame bow or a crossbow the arrow was shot from,
-sticking in stone (the hit-block event names the weapon; stock Flame has no
-hit_block effect, so nothing follows it). No rain.
+Firing weapons: a plain bow or crossbow the arrow was shot from, sticking
+in stone (the hit-block event names the weapon). Enchanted firing weapons
+are Rust-only coverage: this fake level's registry access has no
+minecraft:enchantment registry to look one up in. No rain.
 """
 import json
 import math
@@ -216,8 +217,9 @@ def corpus():
                 yield arrow((25.199, 4.5, 25.5), (speed, 0, 0), ops)
     # Firing weapon supplied (`getWeaponItem`): the arrow sticks in stone
     # carrying its bow or crossbow; the hit-block event names the weapon
-    # before the hit sound (stock Flame has no hit_block effect).
-    for weapon in ['minecraft:bow', 'minecraft:bow;minecraft:flame:1', 'minecraft:crossbow']:
+    # before the hit sound. (No enchanted weapon here: the oracle's fake
+    # level has no minecraft:enchantment registry to look one up in.)
+    for weapon in ['minecraft:bow', 'minecraft:crossbow']:
         for _ in range(3):
             target = [(25, 9, 25)]
             v = rng.choice([(0, -1.2, 0), (.9, .1, 0), (0, .1, -.9)])
