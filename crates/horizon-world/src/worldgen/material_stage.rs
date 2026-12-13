@@ -813,6 +813,15 @@ impl<B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> MaterialColumn
     fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool {
         self.chunk.same_block(left, right)
     }
+    fn top_block_y(&mut self, min_y: i32, max_y: i32) -> Result<i32, SurfaceError> {
+        for y in (min_y..=max_y).rev() {
+            let state = self.block(y)?;
+            if !self.is_air(state) {
+                return Ok(y);
+            }
+        }
+        Ok(min_y.wrapping_sub(1))
+    }
 }
 
 /// Vanilla 26.4 `NoiseBasedChunkGenerator.buildTerrain` with
