@@ -317,7 +317,8 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
             .to_owned()
         });
     }
-    if version < 4892 {
+    if version < 5117 {
+        // `OptionsForceDefaultGraphicsApiFix`, which 26.4 registers at 5117.
         raw.insert("preferredGraphicsBackend".into(), "default".into());
     }
     if version < 5121 {

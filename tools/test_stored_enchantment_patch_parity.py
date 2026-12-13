@@ -48,11 +48,11 @@ def main():
     report = build / 'report.json'
     report.unlink(missing_ok=True)
 
-    def run(command, label, **kwargs):
+    def run(command, label, timeout=600, **kwargs):
         path = build / (label + '.log')
         with path.open('w', encoding='utf-8') as log:
             result = subprocess.run([str(c) for c in command], stdout=log, stderr=subprocess.STDOUT,
-                                    timeout=600, **kwargs)
+                                    timeout=timeout, **kwargs)
         if result.returncode:
             raise RuntimeError(f'{label} failed ({result.returncode}):\n{path.read_text(encoding="utf-8")[-12000:]}')
         return path
