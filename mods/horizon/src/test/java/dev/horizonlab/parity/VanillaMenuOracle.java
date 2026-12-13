@@ -135,6 +135,12 @@ public final class VanillaMenuOracle {
         @Override public void playSound(net.minecraft.sounds.SoundEvent sound, float volume, float pitch) {
             sounds.add(sound.location().toString());
         }
+        // 26.4: BundleItem's insert-fail sound goes through
+        // Entity.playSound(SoundEvent), whose default reads isSilent
+        // (this stand-in has no entityData).
+        @Override public void playSound(net.minecraft.sounds.SoundEvent sound) {
+            sounds.add(sound.location().toString());
+        }
         @Override public ItemEntity drop(ItemStack stack, boolean thrown, net.minecraft.util.Prediction p) {
             if (!stack.isEmpty()) drops.add(ParityData.canon(stack));
             return null;
