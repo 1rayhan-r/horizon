@@ -68,6 +68,17 @@ fn double(args: &mut std::str::SplitWhitespace<'_>) -> Result<f64, Box<dyn std::
         16,
     )?))
 }
+// Vanilla 26.4 stores X/Z/Y, Horizon stores Z/X/Y. Compare the same
+// coordinates on both sides, including untouched cells after an error.
+// The extra cells after a volume have no coordinates and stay in order.
+fn transpose(index: usize, [outer, height, inner]: [usize; 3]) -> usize {
+    let column = index / height;
+    if column >= outer * inner {
+        return index;
+    }
+    (column % inner * outer + column / inner) * height + index % height
+}
+
 fn bits(v: f32) -> u32 {
     if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
 }
@@ -161,12 +172,16 @@ fn fbm_probe(
             }
             let volume = DensityVolume::new([2, 5, 2], [-17, -64, 32], [4, 1, 4])?;
             let mut buffer = vec![0.0; volume.size() + 2];
-            for (i, v) in buffer.iter_mut().enumerate() {
-                *v = (i as f32 - 10.0) * 0.125;
+            for i in 0..buffer.len() {
+                buffer[transpose(i, volume.sizes())] = (i as f32 - 10.0) * 0.125;
             }
             stack.add_to_volume(&mut buffer, volume, 0.125, 0.25, -0.5)?;
-            for value in buffer {
-                writeln!(out, "fbm-cell {}", bits(value))?;
+            for i in 0..buffer.len() {
+                writeln!(
+                    out,
+                    "fbm-cell {}",
+                    bits(buffer[transpose(i, volume.sizes())])
+                )?;
             }
         }
         Err(_) => writeln!(out, "fbm error")?,
@@ -1056,7 +1071,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(
                     out,
                     "lookup {}",
-                    volume.index_of_block(position).map_or(-1, |v| v as i32)
+                    volume.index_of_block(position).map_or(-1, |v| {
+                        let [x, y, z] = volume.sizes();
+                        transpose(v, [z, y, x]) as i32
+                    })
                 )?;
             }
             "query" => {
@@ -1077,9 +1095,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let repeats = read::<usize>(&mut args)?;
                 let volume = DensityVolume::new(sizes, minimum, steps)?;
                 let mut random = LegacyRandom::new(seed);
-                let mut buffer: Vec<_> = (0..volume.size() + tail)
-                    .map(|_| f32::from_bits(random.next_int() as u32))
-                    .collect();
+                let mut buffer = vec![0.0; volume.size() + tail];
+                for i in 0..buffer.len() {
+                    buffer[transpose(i, volume.sizes())] = f32::from_bits(random.next_int() as u32);
+                }
                 for pass in 0..repeats {
                     let result = sampler.sample_volume(&mut context, &mut buffer, volume);
                     writeln!(
@@ -1087,8 +1106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "volume {pass} {}",
                         if result.is_ok() { "ok" } else { "error" }
                     )?;
-                    for (i, value) in buffer.iter().enumerate() {
-                        writeln!(out, "cell {i} {}", bits(*value))?;
+                    for i in 0..buffer.len() {
+                        writeln!(
+                            out,
+                            "cell {i} {}",
+                            bits(buffer[transpose(i, volume.sizes())])
+                        )?;
                     }
                 }
             }
