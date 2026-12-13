@@ -173,6 +173,11 @@ pub trait FallResetHackWorld {
         fluid: Self::Fluid,
         p: BlockPos,
     ) -> Result<Option<Aabb>, Self::Error>;
+    /// `EntityFluidInteraction.visitedFluidDuringMovement(fluid)` for a fluid
+    /// the swept box collided with; the default records nothing.
+    fn visited_fluid_during_movement(&mut self, _fluid: Self::Fluid) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn reset_fall_distance(&mut self) -> Result<(), Self::Error>;
 }
 #[derive(Debug)]
@@ -198,8 +203,7 @@ pub fn fall_reset_player_box(at: Vec3) -> Aabb {
         Vec3::new(at.x + half, at.y + height, at.z + half),
     )
 }
-/// The bounding box of a shape at `p`, or none when the shape is empty
-/// (`Fluid.getAABB` in 26.4).
+/// The bounding box of a shape at `p`, or none when the shape is empty.
 pub fn shape_bounding_box(shape: &VoxelShape, p: BlockPos) -> Option<Aabb> {
     let mut boxes = shape.boxes().iter();
     let first = boxes.next()?;
@@ -271,7 +275,9 @@ pub fn fall_reset_hack<W: FallResetHackWorld>(
                 .move_by(to.subtract(from))
                 .collided_along_vector(from.subtract(to), &[fluid_box])
         {
-            // EntityFluidInteraction.visitedFluidDuringMovement: no query.
+            world
+                .visited_fluid_during_movement(fluid)
+                .map_err(FallHackError::World)?;
         }
     }
     Ok(resets)

@@ -98,8 +98,30 @@ impl FallResetHackWorld for World<'_> {
         s: usize,
         p: BlockPos,
     ) -> io::Result<Option<horizon_core::geometry::Aabb>> {
-        self.query(format!("fluid-shape {s} {}", pos(p)))?;
-        Ok(shape_bounding_box(&self.shapes[s][4], p))
+        // 26.4 `Fluid.getAABB`: empty fluids have no box; otherwise the box is
+        // the cell column up to the fluid height. `hasSameAbove` reads the
+        // fluid above, then resolves this fluid's holder (`water` query); for
+        // the oracle's fake fluids the holder's value is never the fake fluid
+        // instance above, so the height is always `amount / 9` (float math).
+        if self.predicate("empty", "empty", s)? {
+            return Ok(None);
+        }
+        let above = BlockPos::new(p.x, p.y + 1, p.z);
+        <Self as RayWorld>::fluid_state(self, above)?;
+        self.predicate("water", "water", s)?;
+        let height: f32 = self.f["states"][s]["amount"].as_i64().unwrap() as f32 / 9.0;
+        Ok(Some(Aabb::new(
+            Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+            Vec3::new(
+                f64::from(p.x) + 1.0,
+                f64::from(p.y as f32 + height),
+                f64::from(p.z) + 1.0,
+            ),
+        )))
+    }
+    fn visited_fluid_during_movement(&mut self, s: usize) -> io::Result<()> {
+        self.predicate("water", "water", s)?;
+        Ok(())
     }
     fn reset_fall_distance(&mut self) -> io::Result<()> {
         self.query("reset".into())

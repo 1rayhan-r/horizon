@@ -20,7 +20,21 @@ import net.minecraft.world.phys.*;
 /** Runs registered native landing/bounce methods with controlled observable providers. */
 public final class VanillaBlockLandingOracle {
     static final class Stop extends RuntimeException {}
-    static Object unsafe;static Method allocate;
+    static Object unsafe;static Method allocate;static net.minecraft.core.RegistryAccess ACCESS;
+    static net.minecraft.core.RegistryAccess soundAccess(){
+        var registry=new net.minecraft.core.MappedRegistry<net.minecraft.world.level.block.sounds.BlockSoundSet>(net.minecraft.core.registries.Registries.BLOCK_SOUND_SET,com.mojang.serialization.Lifecycle.stable());
+        var fall=net.minecraft.sounds.SoundEvent.createVariableRangeEvent(net.minecraft.resources.Identifier.withDefaultNamespace("block.honey_block.fall"));
+        var set=new net.minecraft.world.level.block.sounds.BlockSoundSet(1f,1f,java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.of(net.minecraft.core.Holder.direct(fall)));
+        registry.register(net.minecraft.world.level.block.sounds.BlockSoundSets.HONEY_BLOCK,set,net.minecraft.core.RegistrationInfo.BUILT_IN);registry.freeze();
+        var builtin=net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        return new net.minecraft.core.RegistryAccess(){
+            @SuppressWarnings("unchecked") @Override public <E> java.util.Optional<net.minecraft.core.Registry<E>> lookup(net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<? extends E>> key){
+                if(net.minecraft.core.registries.Registries.BLOCK_SOUND_SET.equals(key))return java.util.Optional.of((net.minecraft.core.Registry<E>)(net.minecraft.core.Registry<?>)registry);
+                return builtin.lookup(key);
+            }
+            @Override public java.util.stream.Stream<net.minecraft.core.RegistryAccess.RegistryEntry<?>> registries(){return builtin.registries();}
+        };
+    }
     static <T>T make(Class<T> type){try{return type.cast(allocate.invoke(unsafe,type));}catch(Exception e){throw new AssertionError(e);}}
     static double number(JsonElement v){return Double.longBitsToDouble(Long.parseUnsignedLong(v.getAsString(),16));}
     static float single(JsonElement v){return Float.intBitsToFloat(Integer.parseUnsignedInt(v.getAsString(),16));}
@@ -71,6 +85,7 @@ public final class VanillaBlockLandingOracle {
     }
     static final class ServerWorld extends net.minecraft.server.level.ServerLevel {
         Data d;ServerWorld(){super(null,null,null,null,null,null,List.of(),false);}
+        @Override public net.minecraft.core.RegistryAccess registryAccess(){return ACCESS;}
         @Override public GameRules getGameRules(){d.query("rules");return d.rules;}
 
         @Override public boolean isClientSide(){d.query("client");return d.flag("client");}
@@ -87,6 +102,7 @@ public final class VanillaBlockLandingOracle {
     }
     static final class ClientWorld extends Level {
         Data d;ClientWorld(){super(null,null,null,null,false,0);}
+        @Override public net.minecraft.core.RegistryAccess registryAccess(){return ACCESS;}
 
         @Override public boolean isClientSide(){d.query("client");return d.flag("client");}
         @Override public RandomSource getRandom(){d.query("random");return d.random;}
@@ -132,6 +148,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
     }
     static final class Living extends net.minecraft.world.entity.decoration.ArmorStand {
         Data d;Living(){super(null,null);}
@@ -139,6 +156,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
         @Override public Fallsounds getFallSounds(){d.query("fall-sounds");return new Fallsounds(SoundEvents.GENERIC_SMALL_FALL,SoundEvents.GENERIC_BIG_FALL);}
     }
     static final class Human extends Player {
@@ -147,6 +165,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
         @Override public Fallsounds getFallSounds(){d.query("fall-sounds");return new Fallsounds(SoundEvents.GENERIC_SMALL_FALL,SoundEvents.GENERIC_BIG_FALL);}
         @Override public GameType gameMode(){return GameType.SURVIVAL;}
     }
@@ -156,6 +175,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
         @Override public Fallsounds getFallSounds(){d.query("fall-sounds");return new Fallsounds(SoundEvents.GENERIC_SMALL_FALL,SoundEvents.GENERIC_BIG_FALL);}
     }
     static final class Reptile extends net.minecraft.world.entity.animal.turtle.Turtle {
@@ -164,6 +184,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
         @Override public Fallsounds getFallSounds(){d.query("fall-sounds");return new Fallsounds(SoundEvents.GENERIC_SMALL_FALL,SoundEvents.GENERIC_BIG_FALL);}
     }
     static final class Flying extends net.minecraft.world.entity.ambient.Bat {
@@ -172,6 +193,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
         @Override public Fallsounds getFallSounds(){d.query("fall-sounds");return new Fallsounds(SoundEvents.GENERIC_SMALL_FALL,SoundEvents.GENERIC_BIG_FALL);}
     }
     static final class Item extends net.minecraft.world.entity.item.ItemEntity {
@@ -180,6 +202,7 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
     }
     static final class Tnt extends net.minecraft.world.entity.item.PrimedTnt {
         Data d;Tnt(){super(null,null);}
@@ -187,9 +210,11 @@ public final class VanillaBlockLandingOracle {
         @Override public boolean isSuppressingBounce(){d.query("suppress");return d.flag("suppress");}
         @Override public DamageSources damageSources(){d.query("entity-sources");return d.sources;}
         @Override public void playSound(SoundEvent s,float volume,float pitch){d.entitySound(s,volume,pitch);}
+        @Override public boolean isSilent(){return false;}
     }
     static final class Occupant extends Marker {
         Data d;int id;Occupant(){super(null,null);}
+        @Override public boolean isSilent(){return false;}
         @Override public void teleportRelative(double x,double y,double z){d.query(String.format("teleport %d %016x %016x %016x",id,Double.doubleToLongBits(x),Double.doubleToLongBits(y),Double.doubleToLongBits(z)));setBoundingBox(getBoundingBox().move(x,y,z));if(d.flag("mutate")&&id+1<d.occupants.size()){var next=d.occupants.get(id+1);next.setBoundingBox(next.getBoundingBox().move(0,.125,0));}}
     }
     static void export(Path dir)throws Exception {
@@ -201,7 +226,7 @@ public final class VanillaBlockLandingOracle {
         Files.writeString(dir.resolve("landing-definitions.json"),definitions.toString());Files.writeString(dir.resolve("landing-states.json"),metadata.toString());
     }
     public static void main(String[] args)throws Exception {
-        net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();Path dir=Path.of(args[1]);if(args[0].equals("export")){export(dir);return;}
+        net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();ACCESS=soundAccess();Path dir=Path.of(args[1]);if(args[0].equals("export")){export(dir);return;}
         var allocator=Class.forName("sun.misc.Unsafe");var field=allocator.getDeclaredField("theUnsafe");field.setAccessible(true);unsafe=field.get(null);allocate=allocator.getMethod("allocateInstance",Class.class);var dimensions=Entity.class.getDeclaredField("dimensions");dimensions.setAccessible(true);
         var kinds=new Class<?>[]{Other.class,Living.class,Human.class,Undead.class,Reptile.class,Flying.class,Item.class,Tnt.class};
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var lines=Files.lines(dir.resolve("inputs.txt"))){for(var line:(Iterable<String>)lines::iterator){
