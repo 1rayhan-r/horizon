@@ -858,6 +858,7 @@ pub fn server_ai_step(
         events.push(MobEvent::Darkness {
             at: at(m),
             radius: DARKNESS_RADIUS,
+            source: Some(m.id),
         });
     }
     if m.age.is_multiple_of(20) {
@@ -1259,6 +1260,7 @@ mod tests {
             from: Some(at),
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         let spit = Damage {
             kind: DamageKind::Spit,

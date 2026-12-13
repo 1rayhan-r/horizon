@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 mod loot_conditions;
@@ -222,6 +222,8 @@ pub struct ItemInfo {
     /// `use_cooldown`: the cooldown a use starts (`UseCooldown`).
     pub use_cooldown: Option<crate::cooldowns::UseCooldown>,
     pub model: String,
+    /// `tooltip_style`: the default tooltip background and frame style identifier.
+    pub tooltip_style: Option<String>,
     /// Main-hand `attack_damage` / `attack_speed` modifier amounts.
     pub attack_damage: f32,
     pub attack_speed: f32,
@@ -600,13 +602,15 @@ pub struct Items {
     pub enchantments: Arc<crate::enchant::Enchantments>,
 }
 impl Items {
-    /// This table with a server's block and item tags in place of its own
-    /// (`ClientboundUpdateTagsPacket`): each tag's members in the order sent,
-    /// which is `TagLoader`'s. `None` keeps this table's tags of that kind.
+    /// This table with a server's block, item and entity type tags in place
+    /// of its own (`ClientboundUpdateTagsPacket`): each tag's members in the
+    /// order sent, which is `TagLoader`'s. `None` keeps this table's tags of
+    /// that kind.
     pub fn with_tags(
         &self,
         block_tags: Option<HashMap<String, Vec<String>>>,
         item_tags: Option<HashMap<String, Vec<String>>>,
+        entity_type_tags: Option<HashMap<String, Vec<String>>>,
     ) -> Self {
         let mut items = self.clone();
         if let Some(tags) = block_tags {
@@ -622,6 +626,13 @@ impl Items {
                 .map(|(name, members)| (name.clone(), members.iter().cloned().collect()))
                 .collect();
             items.item_tag_order = tags;
+        }
+        if let Some(tags) = entity_type_tags {
+            items.entity_type_tags = Arc::new(
+                tags.into_iter()
+                    .map(|(name, members)| (name, members.into_iter().collect()))
+                    .collect(),
+            );
         }
         items
     }
@@ -785,11 +796,31 @@ pub(crate) fn load_tag_lists(
             if overlay.hides(namespace, &format!("tags/{kind}/{}.json", file.name)) {
                 continue;
             }
-            let v: Value = serde_json::from_slice(file.bytes()?)?;
-            raw.insert(
-                format!("{namespace}:{}", file.name),
-                TagLayers::from_file(&v),
-            );
+            // One malformed prepared file is skipped with a warning naming
+            // its tag, as in vanilla's `TagLoader.load`; the remaining
+            // files still load.
+            let tag = format!("{namespace}:{}", file.name);
+            let bytes = match file.bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    log::warn!(
+                        "Horizon: tag {tag} from {} skipped: {e}",
+                        file.path.display()
+                    );
+                    continue;
+                }
+            };
+            let v: Value = match serde_json::from_slice(bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!(
+                        "Horizon: tag {tag} from {} skipped: {e}",
+                        file.path.display()
+                    );
+                    continue;
+                }
+            };
+            raw.insert(tag, TagLayers::from_file(&v));
         }
         Ok(())
     }
@@ -808,10 +839,16 @@ pub(crate) fn load_tag_lists(
     // map is keyed by.
     for (id, files) in overlay.tag_kind(kind) {
         for bytes in files {
-            let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                continue;
-            };
-            raw.entry(id.to_owned()).or_default().push(&v);
+            // A malformed pack file is skipped with a warning naming its
+            // tag, as in vanilla's `TagLoader.load`.
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(v) => {
+                    raw.entry(id.to_owned()).or_default().push(&v);
+                }
+                Err(e) => {
+                    log::warn!("Horizon: tag {id} from a data pack skipped: {e}");
+                }
+            }
         }
     }
     let known = frozen_registry_ids(root, kind);
@@ -819,6 +856,24 @@ pub(crate) fn load_tag_lists(
         known.as_ref().is_none_or(|ids| ids.contains(id))
     }))
 }
+/// The fluids the loaded mods declared with `declare_fluid`, plugged in by
+/// the game layer at startup (an engine crate cannot depend on the mod
+/// vocabulary): a tank-only fluid is in no registry export, but vanilla
+/// registers every declared fluid, so a fluid tag may name it.
+static DECLARED_FLUIDS: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+/// Install the declared-fluids source once; a second installation keeps
+/// the first.
+pub fn install_declared_fluids(source: fn() -> Vec<String>) {
+    let _ = DECLARED_FLUIDS.set(source);
+}
+
+fn declared_fluid_ids() -> Vec<String> {
+    DECLARED_FLUIDS
+        .get()
+        .map_or_else(Vec::new, |source| source())
+}
+
 /// The ids of the built-in registry `kind`'s tags name, which a tag's
 /// elements are checked against (`ElementLookup.fromFrozenRegistry`): the
 /// blocks, items and fluids of `command-registries.json`, which content mods'
@@ -859,7 +914,14 @@ fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
         .ok()?;
     let ids: Ids =
         serde_json::from_str(export.by_registry.get(&format!("minecraft:{kind}"))?.get()).ok()?;
-    Some(ids.ids.iter().map(|id| qualify(id)).collect())
+    let mut known: HashSet<String> = ids.ids.iter().map(|id| qualify(id)).collect();
+    if kind == "fluid" {
+        // A tank-only fluid a mod declared with `declare_fluid` is in no
+        // export, but vanilla registers every declared fluid, so a tag may
+        // name it (`c:steam` and its kin).
+        known.extend(declared_fluid_ids());
+    }
+    Some(known)
 }
 /// An entity type id or `#tag` as the set of entity type ids it names.
 fn entity_spec(tags: &HashMap<String, HashSet<String>>, spec: &str) -> HashSet<String> {
@@ -1138,6 +1200,7 @@ impl Items {
                         .as_str()
                         .unwrap_or(name)
                         .to_owned(),
+                    tooltip_style: c["minecraft:tooltip_style"].as_str().map(str::to_owned),
                     glider: c["minecraft:glider"].is_object(),
                     swappable: c["minecraft:equippable"]["swappable"]
                         .as_bool()
@@ -1694,6 +1757,7 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
@@ -1863,6 +1927,7 @@ impl Items {
             properties,
             held: roll.held,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: roll.explosion,
             this_entity: roll.breaker,
             entity_levels: None,
@@ -2011,6 +2076,7 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity,
             entity_levels: None,
@@ -2049,6 +2115,7 @@ impl Items {
             properties,
             held: None,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
@@ -2080,6 +2147,7 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
@@ -2219,6 +2287,7 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: levels,
@@ -2260,8 +2329,14 @@ impl<R: RandomSource> LootContext<'_, R> {
             if !ctx.conditions(pool, random) {
                 continue;
             }
-            // LootPool: rolls.getInt (Mth.randomBetweenInclusive for uniform rolls).
-            let rolls = Self::int_number(&pool["rolls"], random).max(0) as u32;
+            // LootPool.addRandomItems: base rolls before bonus_rolls.
+            let base = Self::int_number(&pool["rolls"], random);
+            let bonus = if pool["bonus_rolls"].is_null() {
+                0.0
+            } else {
+                Self::number(&pool["bonus_rolls"], random)
+            };
+            let rolls = (base + (bonus * ctx.luck).floor() as i32).max(0) as u32;
             for _ in 0..rolls {
                 let mut produced = Vec::new();
                 ctx.choose(
@@ -2364,6 +2439,7 @@ struct LootContext<'a, R> {
     properties: &'a horizon_world::chunk::BlockProperties,
     held: Option<&'a ItemStack>,
     killed_by_player: bool,
+    luck: f32,
     /// `LootContextParams.EXPLOSION_RADIUS`: an explosion that decays drops.
     explosion_radius: Option<f32>,
     /// `LootContextParams.THIS_ENTITY` is set (a player broke the block).
@@ -3950,6 +4026,53 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tag_files_are_skipped_and_valid_ones_still_load() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-tag-malformed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("data/minecraft/tags/worldgen/biome");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("valid.json"),
+            json!({"values": ["minecraft:plains"]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        let files = vec![
+            (
+                "tags/minecraft:worldgen/biome/valid".to_owned(),
+                vec![
+                    json!({"values": ["minecraft:desert"]})
+                        .to_string()
+                        .into_bytes(),
+                ],
+            ),
+            (
+                "tags/minecraft:worldgen/biome/packbroken".to_owned(),
+                vec![
+                    b"{".to_vec(),
+                    json!({"values": ["minecraft:taiga"]})
+                        .to_string()
+                        .into_bytes(),
+                ],
+            ),
+        ];
+        let loaded = load_tag_lists(&root, "worldgen/biome", &PackOverlay::new(&files)).unwrap();
+        assert_eq!(
+            loaded["minecraft:valid"],
+            ["minecraft:plains", "minecraft:desert"]
+        );
+        assert!(!loaded.contains_key("minecraft:broken"), "{loaded:?}");
+        assert_eq!(loaded["minecraft:packbroken"], ["minecraft:taiga"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn attribute_modifiers_come_from_the_stack() {
         let items = Items::for_tests(HashMap::new());
         let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
@@ -5149,6 +5272,7 @@ mod tests {
             properties: props,
             held,
             killed_by_player: block.is_empty(),
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
