@@ -176,7 +176,7 @@ public final class VanillaArrowOracle {
         var vehicleField=entityField("vehicle",Entity.class);var passengersField=entityField("passengers",java.util.List.class);
         Field leftOwnerField;
         try{leftOwnerField=field(net.minecraft.world.entity.projectile.Projectile.class,"leftOwner");}
-        catch(NoSuchFieldException e){leftOwnerField=null;for(var f:net.minecraft.world.entity.projectile.Projectile.class.getDeclaredFields())if(f.getType()==boolean.class&&f.getName().toLowerCase().contains("left")){f.setAccessible(true);leftOwnerField=f;}}
+        catch(NoSuchFieldException e){leftOwnerField=null;for(var lf:net.minecraft.world.entity.projectile.Projectile.class.getDeclaredFields())if(lf.getType()==boolean.class&&lf.getName().toLowerCase().contains("left")){lf.setAccessible(true);leftOwnerField=lf;}}
         if(leftOwnerField==null)throw new AssertionError("no leftOwner field");
         var inGround=AbstractArrow.class.getDeclaredMethod("isInGround");inGround.setAccessible(true);
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var lines=Files.lines(dir.resolve("inputs.txt"))){
