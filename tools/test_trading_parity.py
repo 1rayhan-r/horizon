@@ -20,7 +20,10 @@ same cases:
   level-ups with their new offers and regeneration, offer uses and prices, the
   experience orbs and the merchant's random;
 - nbt: villagers and wandering traders saved by vanilla, read and written back
-  (Offers, Xp, VillagerData, LastRestock, RestocksToday).
+  (Offers, Xp, VillagerData, LastRestock, RestocksToday);
+- nbtpartial: a vanilla villager loaded from a tag carrying only
+  RestocksToday (no Offers, Xp or LastRestock key, as a summon's NBT may),
+  compared on the loaded restock count, xp, last restock and offer count.
 
 Every line of both outputs must match.
 """
@@ -183,6 +186,12 @@ def corpus(wants):
     cases.append('price b3 seed=5 v=fisherman:plains:1 gossip=major_positive:100 hero=4')
     cases.append('price b4 seed=5 v=shepherd:plains:1 gossip=major_positive:100 gossip=major_positive:100 '
                  'hero=1 uses=0:3 uses=1:3')
+    # The partial-NBT load: the tag carries only RestocksToday beside
+    # VillagerData (no Offers, Xp or LastRestock key). Vanilla's reader
+    # restores each field with its own default, so the count survives.
+    cases.append('nbtpartial pb0 seed=3 v=farmer:plains:1 restocks=2')
+    cases.append('nbtpartial pb1 seed=5 v=librarian:plains:3 restocks=2')
+    cases.append('nbtpartial pb2 seed=7 v=farmer:plains:5 restocks=1')
     return cases
 
 

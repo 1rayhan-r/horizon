@@ -116,6 +116,8 @@ import net.minecraft.world.phys.AABB;
  * clicks slots, ticks (the TRADE reputation event) and closes it; the menu, the villager and the
  * orbs it drops are printed after each step.</li>
  * <li>{@code nbt}: the villager as saved (SNBT), for the Rust side to read and write back.</li>
+ * <li>{@code nbtpartial}: a fresh villager loaded from its saved tag stripped to
+ * VillagerData + RestocksToday (no Offers, Xp or LastRestock key).</li>
  * </ul>
  * NBT is printed in a canonical form: sorted compound keys, typed numbers, floats as raw bits.
  */
@@ -487,6 +489,32 @@ public final class VanillaTradingOracle {
                         if (tag.contains(key)) kept.put(key, tag.get(key));
                     }
                     out.println(name + " canon " + canon(kept));
+                }
+                case "nbtpartial" -> {
+                    // A fresh villager (no offers generated) saved, stripped
+                    // to VillagerData + RestocksToday, and loaded back: the
+                    // partial tag a summon's NBT may carry.
+                    String[] p = kv.get("v").split(":");
+                    Villager v = net.minecraft.world.entity.EntityTypes.VILLAGER.create(level, EntitySpawnReason.COMMAND);
+                    Holder<VillagerType> type = BuiltInRegistries.VILLAGER_TYPE.getOrThrow(
+                        ResourceKey.create(Registries.VILLAGER_TYPE, Identifier.withDefaultNamespace(p[1])));
+                    Holder<VillagerProfession> prof = BuiltInRegistries.VILLAGER_PROFESSION.getOrThrow(
+                        ResourceKey.create(Registries.VILLAGER_PROFESSION, Identifier.withDefaultNamespace(p[0])));
+                    v.setVillagerData(new VillagerData(type, prof, 1));
+                    v.snapTo(at[0], at[1], at[2], 0.0F, 0.0F);
+                    field(Villager.class, "numberOfRestocksToday").setInt(v, Integer.parseInt(kv.getOrDefault("restocks", "2")));
+                    TagValueOutput output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, level.registryAccess());
+                    v.saveWithoutId(output);
+                    CompoundTag tag = output.buildResult();
+                    out.println(name + " snbt " + tag);
+                    tag.remove("Offers");
+                    tag.remove("Xp");
+                    tag.remove("LastRestock");
+                    v.load(net.minecraft.world.level.storage.TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), tag));
+                    out.println(name + " rt " + field(Villager.class, "numberOfRestocksToday").getInt(v)
+                        + " xp " + v.getVillagerXp()
+                        + " lr " + field(Villager.class, "lastRestockGameTime").getLong(v)
+                        + " offers " + ((MerchantOffers) field(AbstractVillager.class, "offers").get(v)).size());
                 }
                 case "trade" -> trade(name, kv, level, at);
                 default -> throw new IllegalArgumentException(kind);
