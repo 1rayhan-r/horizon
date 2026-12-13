@@ -204,9 +204,7 @@ fn run<R: RandomSource>(f: Value, out: &mut dyn Write, make: fn(i64) -> R) {
     w.all();
     // 26.4's `Math.clamp` throws on an inverted range, which the oracle
     // catches as `result clamp`; the shared clamp panics the same way.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        effect.apply(&mut w, l)
-    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effect.apply(&mut w, l)));
     match result {
         Ok(result) => writeln!(
             w.out,
