@@ -618,10 +618,10 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for CarverSurface<'_, '_, P> {
             .sample(self.context, quart)
             .map(Arc::from)
             .map_err(|_| MaterialRuleError::BiomeQueryFailed)?;
-        self.trace
-            .lock()
-            .unwrap()
-            .push(format!("quart {} {} {} {name}", quart[0], quart[1], quart[2]));
+        self.trace.lock().unwrap().push(format!(
+            "quart {} {} {} {name}",
+            quart[0], quart[1], quart[2]
+        ));
         self.trace
             .lock()
             .unwrap()

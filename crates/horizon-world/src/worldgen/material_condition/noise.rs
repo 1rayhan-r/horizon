@@ -65,7 +65,8 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
         two_d: bool,
         revision: i64,
     ) -> Result<usize, DecodeError> {
-        self.surface.bind_density_rows(sampler, eager, two_d, revision)
+        self.surface
+            .bind_density_rows(sampler, eager, two_d, revision)
     }
     fn density(
         &mut self,

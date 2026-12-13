@@ -41,13 +41,7 @@ impl World<'_> {
 /// water and lava once with their sources, so their holders share a listing.
 fn swimmable_member(mask: u64, idx: u64) -> bool {
     (0..5u64).any(|i| {
-        mask & (1 << i) != 0
-            && match (i, idx) {
-                (0, 0) => true,
-                (1..=2, 1..=2) => true,
-                (3..=4, 3..=4) => true,
-                _ => false,
-            }
+        mask & (1 << i) != 0 && matches!((i, idx), (0, 0) | (1..=2, 1..=2) | (3..=4, 3..=4))
     })
 }
 impl SwimmingWorld for World<'_> {

@@ -2051,7 +2051,10 @@ impl Mob {
             self.move_relative(0.02, input);
             self.do_move(w, level, events, &mut MoveGate::new());
             // `isFluidDeepEnoughToSwim`: shallow unless lava exceeds the threshold.
-            if !(self.fluids.lava > self.fluid_jump_threshold()) {
+            // NaN lava height counts as shallow, so this is not `<=`.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            let shallow = !(self.fluids.lava > self.fluid_jump_threshold());
+            if shallow {
                 self.velocity = Vec3::new(
                     self.velocity.x * 0.5,
                     self.velocity.y * f64::from(0.8_f32),

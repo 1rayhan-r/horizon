@@ -152,19 +152,18 @@ pub fn update_entity_water(
         .trackers()
         .iter()
         .find(|t| matches!(t.fluid, FluidKind::Water | FluidKind::FlowingWater))
+        && let Some(current) = &tracker.current
     {
-        if let Some(current) = &tracker.current {
-            let mut total = current.impulse(false, 0.014);
-            let velocity = scene.velocity().unwrap_or(Vec3::ZERO);
-            let summed = (velocity.x + total.x, velocity.z + total.z);
-            if summed.0 * summed.0 + summed.1 * summed.1 < 9.0e-6
-                && total.length() > f64::from(1.0e-5f32)
-                && total.length() < 0.0045000000000000005
-            {
-                total = total.normalize().scale(0.0045000000000000005);
-            }
-            let _ = scene.add_delta_movement(total);
+        let mut total = current.impulse(false, 0.014);
+        let velocity = scene.velocity().unwrap_or(Vec3::ZERO);
+        let summed = (velocity.x + total.x, velocity.z + total.z);
+        if summed.0 * summed.0 + summed.1 * summed.1 < 9.0e-6
+            && total.length() > f64::from(1.0e-5f32)
+            && total.length() < 0.0045000000000000005
+        {
+            total = total.normalize().scale(0.0045000000000000005);
         }
+        let _ = scene.add_delta_movement(total);
     }
     water_height
 }

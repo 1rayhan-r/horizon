@@ -167,11 +167,7 @@ fn fbm_probe(
             }
             stack.add_to_volume(&mut buffer, volume, 0.125, 0.25, -0.5)?;
             for i in 0..buffer.len() {
-                writeln!(
-                    out,
-                    "fbm-cell {}",
-                    bits(buffer[i])
-                )?;
+                writeln!(out, "fbm-cell {}", bits(buffer[i]))?;
             }
         }
         Err(_) => writeln!(out, "fbm error")?,
@@ -1104,11 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if result.is_ok() { "ok" } else { "error" }
                     )?;
                     for i in 0..buffer.len() {
-                        writeln!(
-                            out,
-                            "cell {i} {}",
-                            bits(buffer[i])
-                        )?;
+                        writeln!(out, "cell {i} {}", bits(buffer[i]))?;
                     }
                 }
             }

@@ -134,15 +134,18 @@ impl<R: RandomSource> CompiledRule<R> {
                         context.block_revision
                     }
                 };
-                let density = context
-                    .surface
-                    .bind_density_rows(density, true, two_d[0], revision(0))?;
-                let richness = context
-                    .surface
-                    .bind_density_rows(richness, true, two_d[1], revision(1))?;
-                let gap = context
-                    .surface
-                    .bind_density_rows(filler_gap, false, two_d[2], revision(2))?;
+                let density =
+                    context
+                        .surface
+                        .bind_density_rows(density, true, two_d[0], revision(0))?;
+                let richness =
+                    context
+                        .surface
+                        .bind_density_rows(richness, true, two_d[1], revision(1))?;
+                let gap =
+                    context
+                        .surface
+                        .bind_density_rows(filler_gap, false, two_d[2], revision(2))?;
                 let random = root.from_hash_of("minecraft:ore").fork_positional();
                 Self::OreVein {
                     blocks: [ore, raw_ore, filler],
@@ -209,9 +212,10 @@ impl<R: RandomSource> CompiledRule<R> {
                         context.block_revision
                     }
                 };
-                let density = context
-                    .surface
-                    .density(densities[0], context.position, revision(0))?;
+                let density =
+                    context
+                        .surface
+                        .density(densities[0], context.position, revision(0))?;
                 if density <= 0.0 {
                     return Ok(None);
                 }
@@ -219,9 +223,10 @@ impl<R: RandomSource> CompiledRule<R> {
                 if random.next_float() > density {
                     return Ok(None);
                 }
-                let richness = context
-                    .surface
-                    .density(densities[1], context.position, revision(1))?;
+                let richness =
+                    context
+                        .surface
+                        .density(densities[1], context.position, revision(1))?;
                 if random.next_float() < richness
                     && context
                         .surface
@@ -843,9 +848,12 @@ where
             } else {
                 self.context.block_revision
             };
-            self.context
-                .surface
-                .bind_density_rows(Arc::clone(sampler), *eager, *two_d, revision)?;
+            self.context.surface.bind_density_rows(
+                Arc::clone(sampler),
+                *eager,
+                *two_d,
+                revision,
+            )?;
         }
         Ok(())
     }

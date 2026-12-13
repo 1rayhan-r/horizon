@@ -194,11 +194,7 @@ fn normal_probe<R: RandomSource>(
             for (pass, amplitude) in [0.5, -0.25].into_iter().enumerate() {
                 noise.add_to_volume(&mut values, volume, 0.125, 0.25, amplitude)?;
                 for i in 0..values.len() {
-                    writeln!(
-                        out,
-                        "normal-volume {pass} {i} {}",
-                        bits(values[i])
-                    )?;
+                    writeln!(out, "normal-volume {pass} {i} {}", bits(values[i]))?;
                 }
             }
         }

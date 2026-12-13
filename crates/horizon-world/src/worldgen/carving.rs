@@ -1098,7 +1098,7 @@ mod tests {
                     },
                     filler_gap: Arc::clone(&zero),
                     positive_y: [0, 31],
-                two_d: [false, false, false],
+                    two_d: [false, false, false],
                 },
                 MaterialRule::Block(grass),
             ]);

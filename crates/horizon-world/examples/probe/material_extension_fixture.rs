@@ -180,7 +180,9 @@ where
         let z = op[2].as_i64().unwrap() as i32;
         let surface = op[3].as_i64().unwrap() as i32;
         let minimum = op[4].as_i64().unwrap() as i32;
-        let max_y = minimum.wrapping_add(column.values.len() as i32).wrapping_sub(1);
+        let max_y = minimum
+            .wrapping_add(column.values.len() as i32)
+            .wrapping_sub(1);
         let result = match op[0].as_str().unwrap() {
             "badlands" => system.eroded_badlands(&mut column, x, z, minimum, max_y),
             "frozen" => system.frozen_ocean(&mut column, &mut biome, [x, z], surface, minimum),

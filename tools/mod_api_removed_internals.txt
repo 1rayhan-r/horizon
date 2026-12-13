@@ -220,3 +220,7 @@ horizon_client::game::lan_actions::attack_checks::arrow_attackable  #22416
 horizon_client::game::creatures::pickable_projectile_hitboxes_into  #22416
 horizon_client_render::sound_events::Sentinel  #22313
 horizon_world::entity_fluid::FluidTagId  #22313
+horizon_client::game::commands::effects::Game<'_>::effect_arg  #22313
+horizon_client::game::commands::effects::Tracker::changed  kind=field  #22313
+horizon_client::game::commands::effects::effect_name  #22313
+horizon_client::game::screens::reporting_active  #22313
