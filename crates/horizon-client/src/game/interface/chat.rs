@@ -544,6 +544,12 @@ fn overworld_timelines(root: &Path) -> (Vec<(String, Option<i64>)>, Vec<(String,
     (timelines, markers)
 }
 
+/// The built-in recipes under a resources root (vanilla's and the content
+/// mods'), for the pack sync in `functions.rs`: what `build_registries`
+/// lists, without the packs' own recipes, which the store adds.
+pub(in crate::game) fn resource_recipe_ids(root: &Path) -> Vec<String> {
+    resource_ids(root).recipes.clone()
+}
 fn resource_ids(root: &Path) -> Arc<ResourceIds> {
     let mut cache = RESOURCE_IDS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, ids)) = cache.iter().find(|(cached, _)| cached == root) {
@@ -817,6 +823,9 @@ impl Game<'_> {
         reg.permission = permission;
         let ids = resource_ids(&self.options.resources);
         self.ui.registries.recipes = ids.recipes.clone();
+        // The tree in place (a rebuild after it loaded keeps its ids for
+        // `/advancement`); the pack sync replaces them on a pack load.
+        self.sync_advancement_registries();
         self.ui.registries.damage_types = self
             .health_resources
             .damage
@@ -1002,6 +1011,12 @@ impl Game<'_> {
                 uuid: remote.profile,
                 name: remote.profile_name.clone(),
             });
+        // A guest's `/recipe` parses against the server's recipes, which
+        // arrive as syncs, not pack loads: refresh them from the synced
+        // tables (`recipes()` reads those on a guest).
+        if self.remote.is_some() {
+            self.sync_recipe_registries();
+        }
     }
     /// ServerCommandSuggestionsProvider: the completions of a guest's command.
     /// `TagCommand`'s `tag remove` completes from `getTags`, the tags of the

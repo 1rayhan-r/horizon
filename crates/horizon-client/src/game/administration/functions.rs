@@ -600,6 +600,22 @@ impl Game<'_> {
             .extend(pack_tables.map(str::to_owned));
         registries.loot_tables.sort();
         registries.loot_tables.dedup();
+        // The candidate's recipes and advancements (`/recipe`, `/advancement`
+        // parse against them while their functions compile, as `ResourceArgument`
+        // resolves at parse in 26.4).
+        for (field, kind) in [
+            (&mut registries.recipes, "recipe/"),
+            (&mut registries.advancements, "advancement/"),
+        ] {
+            field.extend(
+                store
+                    .files
+                    .keys()
+                    .filter_map(|id| id.strip_prefix(kind).map(str::to_owned)),
+            );
+            field.sort();
+            field.dedup();
+        }
         for (id, ids) in [
             ("minecraft:predicate", &registries.predicates),
             ("minecraft:item_modifier", &registries.item_modifiers),
@@ -730,9 +746,42 @@ impl Game<'_> {
             let _ = std::fs::remove_file(self.world_root.join(datapack::LEGACY_SELECTION_FILE));
         }
     }
+    /// `/recipe`'s ids: the built-in recipes under the resources root, the
+    /// packs' (`recipe/<ns>:<path>` in the store, the built-in pack aside),
+    /// and the loaded tables' (a native mod's, with no file). Recomputed
+    /// from those sources, so a pack a reload drops leaves again.
+    pub(in crate::game) fn sync_recipe_registries(&mut self) {
+        let mut ids = crate::game::chat::resource_recipe_ids(&self.options.resources);
+        ids.extend(
+            self.fns
+                .store
+                .files
+                .keys()
+                .filter_map(|id| id.strip_prefix("recipe/").map(str::to_owned)),
+        );
+        ids.extend(
+            self.recipes()
+                .by_type
+                .values()
+                .flat_map(|recipes| recipes.iter().map(|r| r.id.clone())),
+        );
+        ids.sort();
+        ids.dedup();
+        self.ui.registries.recipes = ids;
+    }
     pub(super) fn sync_function_registries(&mut self, stack: &PackStack) {
         self.sync_schedule_registry();
         self.sync_enchantment_registries();
+        self.sync_recipe_registries();
+        // `/advancement` parses against the tree's ids, and parsing comes
+        // before execution could load it: take the tree now, while the
+        // packs it reads are the ones this load staged. A library-only
+        // load stages no pack tables, so it must not freeze a pack-less
+        // tree in place of the prefetched one.
+        if self.world_tables.is_some() && self.remote.is_none() {
+            self.advancement_tree();
+        }
+        self.sync_advancement_registries();
         let reg = &mut self.ui.registries;
         reg.functions = self.fns.store.functions.keys().cloned().collect();
         reg.function_tags = self.fns.store.function_tags.keys().cloned().collect();

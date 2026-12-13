@@ -558,6 +558,12 @@ impl Game<'_> {
     pub(super) fn no_player_here(&self) -> bool {
         self.options.dedicated.is_some() && self.lan_acting.is_none()
     }
+    /// The ids `/advancement` arguments parse against are the tree's:
+    /// 26.4's `ResourceArgument` resolves while parsing, before
+    /// `cmd_advancement` could load the tree for execution.
+    pub(in crate::game) fn sync_advancement_registries(&mut self) {
+        self.ui.registries.advancements = self.adv.tree.list.iter().map(|a| a.id.clone()).collect();
+    }
     /// The advancement tree, loaded once.
     pub(super) fn advancement_tree(&mut self) -> Arc<Tree> {
         if self.adv.tree.list.is_empty() {
@@ -569,6 +575,7 @@ impl Game<'_> {
                 }
             };
             self.adv.tree = tree;
+            self.sync_advancement_registries();
             // With the tree, while the world loads: built on the first
             // inventory change it cost that tick ~10 ms.
             self.inventory_index();
@@ -646,9 +653,8 @@ impl Game<'_> {
             .unwrap_or_default();
         // The known recipes are the player's own (`recipeBook`), not the
         // rewards of done advancements: /recipe take sticks.
-        let tree = self.adv.tree.clone();
         self.adv.progress = progress;
-        self.ui.registries.advancements = tree.list.iter().map(|a| a.id.clone()).collect();
+        self.sync_advancement_registries();
         // `PlayerAdvancements.checkForAutomaticTriggers` grants the rewards of advancements with
         // no criteria, but `Advancement.CRITERIA_CODEC` refuses such a file, so no loaded tree
         // has one (`advancements::parse`).
@@ -3018,8 +3024,8 @@ impl Game<'_> {
         for (i, a) in tree.list.iter().enumerate() {
             tree.by_id.insert(a.id.clone(), i);
         }
-        self.ui.registries.advancements = tree.list.iter().map(|a| a.id.clone()).collect();
         self.adv.tree = Arc::new(tree);
+        self.sync_advancement_registries();
         self.adv.positions = Some(positions);
         let tree = self.adv.tree.clone();
         for (id, criteria) in p.progress {
