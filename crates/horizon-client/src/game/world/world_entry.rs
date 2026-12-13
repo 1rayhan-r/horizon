@@ -378,6 +378,13 @@ impl Game<'_> {
             None => self.res.stations(),
         }
     }
+    /// The world's painting variants and `#minecraft:placeable` tag, falling back
+    /// to the prepared vanilla table when no world tables are active.
+    pub(super) fn painting_variants(&self) -> &paintings::PaintingVariants {
+        self.world_tables
+            .as_ref()
+            .map_or(&self.painting_variants, |t| &t.painting_variants)
+    }
 
     /// What the chunk and far-terrain workers mesh with: the pack's context,
     /// over the world's biomes when it has its own.
@@ -631,6 +638,11 @@ impl Game<'_> {
                     .registry_order(),
             ));
         drop(registries);
+        let painting_variants = if shared.is_some() {
+            self.painting_variants.clone()
+        } else {
+            paintings::PaintingVariants::load_with_overlay(root, &overlay)
+        };
         conditions.check_errors()?;
         Ok((
             Some(WorldTables {
@@ -646,6 +658,7 @@ impl Game<'_> {
                 reload_sources,
                 data_maps,
                 pack_tags,
+                painting_variants,
             }),
             health,
             datapack_registries,

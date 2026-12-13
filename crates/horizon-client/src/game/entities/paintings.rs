@@ -27,46 +27,142 @@ pub(super) struct Variant {
     pub author: Option<serde_json::Value>,
 }
 /// Variants by id plus the `#minecraft:placeable` list.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct PaintingVariants {
     pub all: Vec<Variant>,
     pub placeable: Vec<Arc<str>>,
 }
+
+fn root_namespaces(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut namespaces = std::collections::BTreeSet::from(["minecraft".to_owned()]);
+    if let Ok(entries) = std::fs::read_dir(root.join("data")) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                namespaces.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    namespaces
+}
+
+fn parse_variant(id: &str, v: &serde_json::Value) -> Option<Variant> {
+    let default_asset = id.split_once(':').map_or(id, |(_, path)| path);
+    let width = v["width"].as_i64().unwrap_or(1) as i32;
+    let height = v["height"].as_i64().unwrap_or(1) as i32;
+    if !(1..=16).contains(&width) || !(1..=16).contains(&height) {
+        log::warn!(
+            "Horizon: painting_variant {id} has out-of-range size {width}x{height}, skipped"
+        );
+        return None;
+    }
+    Some(Variant {
+        id: Arc::from(id),
+        asset: v["asset_id"]
+            .as_str()
+            .unwrap_or(default_asset)
+            .trim_start_matches("minecraft:")
+            .to_owned(),
+        width,
+        height,
+        title: v.get("title").cloned(),
+        author: v.get("author").cloned(),
+    })
+}
+
 impl PaintingVariants {
     pub fn load(root: &std::path::Path) -> Self {
-        let data = root.join("data/minecraft");
-        let mut all = Vec::new();
-        if let Ok(folder) = horizon_world::json_folder::read(&data.join("painting_variant")) {
+        Self::load_with_overlay(root, &horizon_world::loot::PackOverlay::NONE)
+    }
+
+    pub fn load_with_overlay(
+        root: &std::path::Path,
+        overlay: &horizon_world::loot::PackOverlay<'_>,
+    ) -> Self {
+        use horizon_world::{loot::PackOverlay, tag_layers::TagLayers};
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        let namespaces = root_namespaces(root);
+        let mut raw_variants: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for ns in &namespaces {
+            let dir = root.join(format!("data/{ns}/painting_variant"));
+            let Ok(folder) = horizon_world::json_folder::read(&dir) else {
+                continue;
+            };
             for file in &folder.files {
-                let name = file.name.as_str();
+                let id = format!("{ns}:{}", file.name);
+                if overlay.hides_id("painting_variant", &id) {
+                    continue;
+                }
                 let Ok(v) =
                     serde_json::from_slice::<serde_json::Value>(file.bytes().unwrap_or_default())
                 else {
                     continue;
                 };
-                all.push(Variant {
-                    id: Arc::from(format!("minecraft:{name}")),
-                    asset: v["asset_id"]
-                        .as_str()
-                        .unwrap_or(name)
-                        .trim_start_matches("minecraft:")
-                        .to_owned(),
-                    width: v["width"].as_i64().unwrap_or(1) as i32,
-                    height: v["height"].as_i64().unwrap_or(1) as i32,
-                    title: v.get("title").cloned(),
-                    author: v.get("author").cloned(),
-                });
+                raw_variants.insert(id, v);
             }
         }
-        let placeable =
-            horizon_core::prepared_files::read(&data.join("tags/painting_variant/placeable.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| v["values"].as_array().cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|v| v.as_str().map(Arc::from))
-                .collect();
+        for (id, versions) in overlay.kind("painting_variant") {
+            match serde_json::from_slice::<serde_json::Value>(PackOverlay::top(versions)) {
+                Ok(v) => {
+                    raw_variants.insert(id.to_owned(), v);
+                }
+                Err(e) => {
+                    log::warn!("Horizon: data pack painting_variant {id} skipped: {e}");
+                }
+            }
+        }
+        raw_variants.retain(|id, v| overlay.conditions.allows_id(v, "painting_variant", id));
+
+        let all: Vec<Variant> = raw_variants
+            .iter()
+            .filter_map(|(id, v)| parse_variant(id, v))
+            .collect();
+        let known: HashSet<&str> = all.iter().map(|v| &*v.id).collect();
+
+        let mut raw_tags: HashMap<String, TagLayers> = HashMap::new();
+        for ns in &namespaces {
+            let dir = root.join(format!("data/{ns}/tags/painting_variant"));
+            let Ok(folder) = horizon_world::json_folder::read(&dir) else {
+                continue;
+            };
+            for file in &folder.files {
+                if overlay.hides(ns, &format!("tags/painting_variant/{}.json", file.name)) {
+                    continue;
+                }
+                let tag = format!("{ns}:{}", file.name);
+                let Ok(v) =
+                    serde_json::from_slice::<serde_json::Value>(file.bytes().unwrap_or_default())
+                else {
+                    continue;
+                };
+                raw_tags.insert(tag, TagLayers::from_file(&v));
+            }
+        }
+        for (id, versions) in overlay.tag_kind("painting_variant") {
+            for bytes in versions {
+                match serde_json::from_slice::<serde_json::Value>(bytes) {
+                    Ok(v) => {
+                        if overlay
+                            .conditions
+                            .allows_id(&v, "tags/painting_variant", &id)
+                        {
+                            raw_tags.entry(id.clone()).or_default().push(&v);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Horizon: tag {id} from a data pack skipped: {e}");
+                    }
+                }
+            }
+        }
+        let mut resolved = TagLayers::resolve_all(raw_tags, |id| known.contains(id));
+        let placeable = resolved
+            .remove("minecraft:placeable")
+            .unwrap_or_default()
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+
         Self { all, placeable }
     }
     pub fn get(&self, id: &str) -> Option<&Variant> {
@@ -76,6 +172,20 @@ impl PaintingVariants {
     pub fn of_stack(&self, stack: &ItemStack) -> Option<&Variant> {
         let id = horizon_client::save::text(stack.data()?.other("minecraft:painting/variant"))?;
         self.get(&horizon_world::datafix::dynamic::namespaced(&id))
+    }
+    /// The largest `#minecraft:placeable` variants that satisfy `fits` (`Painting.create`).
+    pub fn placeable_candidates(&self, mut fits: impl FnMut(&Variant) -> bool) -> Vec<Variant> {
+        let mut fitting: Vec<Variant> = self
+            .placeable
+            .iter()
+            .filter_map(|id| self.get(id))
+            .filter(|v| fits(v))
+            .cloned()
+            .collect();
+        if let Some(largest) = fitting.iter().map(|v| v.width * v.height).max() {
+            fitting.retain(|v| v.width * v.height >= largest);
+        }
+        fitting
     }
     /// `VariantUtils.readVariant` then `Painting.defineSynchedData`'s
     /// `VariantUtils.getAny`: a saved id that does not resolve, or none at all,
@@ -193,8 +303,8 @@ impl Game<'_> {
             check_interval: 0,
         };
         let mut any = false;
-        for id in &self.painting_variants.placeable {
-            let Some(v) = self.painting_variants.get(id) else {
+        for id in &self.painting_variants().placeable {
+            let Some(v) = self.painting_variants().get(id) else {
                 continue;
             };
             (candidate.width, candidate.height) = (v.width, v.height);
@@ -206,7 +316,7 @@ impl Game<'_> {
         if !any {
             return false;
         }
-        if let Some(v) = self.painting_variants.of_stack(stack).cloned() {
+        if let Some(v) = self.painting_variants().of_stack(stack).cloned() {
             (candidate.variant, candidate.width, candidate.height) = (v.id, v.width, v.height);
             return self.painting_survives(&candidate);
         }
@@ -240,22 +350,15 @@ impl Game<'_> {
             check_interval: 0,
         };
         // Painting.create: the largest placeable variants that survive, one at random.
-        let mut fitting: Vec<Variant> = Vec::new();
-        for id in self.painting_variants.placeable.clone() {
-            let Some(v) = self.painting_variants.get(&id).cloned() else {
-                continue;
-            };
+        let fitting = self.painting_variants().placeable_candidates(|v| {
             (candidate.width, candidate.height) = (v.width, v.height);
-            if self.painting_survives(&candidate) {
-                fitting.push(v);
-            }
-        }
+            self.painting_survives(&candidate)
+        });
         // Nothing fits: CONSUME, which ItemStack.useOn still counts as a use.
-        let Some(largest) = fitting.iter().map(|v| v.width * v.height).max() else {
+        if fitting.is_empty() {
             self.award_stat("used", &stack.item, 1);
             return true;
-        };
-        fitting.retain(|v| v.width * v.height >= largest);
+        }
         // Util.getRandomSafe(variants, candidate.random): the painting's own random.
         let pick = random_source::entity()
             .next_int_bound(fitting.len() as i32)
@@ -265,7 +368,7 @@ impl Game<'_> {
         // EntityType.createDefaultStackConfig -> Painting.applyImplicitComponents:
         // the stack's `painting/variant` replaces the random pick, and that
         // painting has to survive where it goes (else the use is CONSUME).
-        if let Some(v) = self.painting_variants.of_stack(stack).cloned() {
+        if let Some(v) = self.painting_variants().of_stack(stack).cloned() {
             (candidate.variant, candidate.width, candidate.height) = (v.id, v.width, v.height);
             if !self.painting_survives(&candidate) {
                 self.award_stat("used", &stack.item, 1);
@@ -284,7 +387,7 @@ impl Game<'_> {
         if let Some((_, _, Some(variant))) = horizon_client::entity_nbt::painting_from_nbt(&raw)
             && *candidate.variant != *variant
             && let Some(v) = self
-                .painting_variants
+                .painting_variants()
                 .get(&horizon_world::datafix::dynamic::namespaced(&variant))
                 .cloned()
         {
@@ -490,7 +593,7 @@ impl Game<'_> {
             if culling.hides_entity() {
                 continue;
             }
-            let Some(v) = self.painting_variants.get(&p.variant) else {
+            let Some(v) = self.painting_variants().get(&p.variant) else {
                 continue;
             };
             key.clear();
@@ -686,6 +789,102 @@ mod tests {
         assert!(!painting_use_on_swings([0, 1, 0], true));
         assert!(!painting_use_on_swings([0, -1, 0], true));
         assert!(!painting_use_on_swings([0, 0, 1], false));
+    }
+
+    fn write_file(path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn datapack_painting_variants_and_placeable_tag_replacement() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("prepared");
+        write_file(
+            &root.join("data/minecraft/painting_variant/kebab.json"),
+            r#"{"asset_id":"minecraft:kebab","width":1,"height":1}"#,
+        );
+        write_file(
+            &root.join("data/minecraft/tags/painting_variant/placeable.json"),
+            r#"{"values":["minecraft:kebab"]}"#,
+        );
+
+        let packs_dir = scratch.path().join("datapacks");
+        let pack_a = packs_dir.join("a_custom");
+        write_file(
+            &pack_a.join("pack.mcmeta"),
+            r#"{"pack":{"description":"Custom painting"}}"#,
+        );
+        write_file(
+            &pack_a.join("data/demo/painting_variant/mural.json"),
+            r#"{"asset_id":"demo:mural","width":2,"height":1}"#,
+        );
+        write_file(
+            &pack_a.join("data/demo/tags/painting_variant/custom.json"),
+            r#"{"values":["demo:mural"]}"#,
+        );
+        write_file(
+            &pack_a.join("data/minecraft/tags/painting_variant/placeable.json"),
+            r##"{"replace":true,"values":["#demo:custom"]}"##,
+        );
+
+        let packs = horizon_client::datapack::discover_folder(&packs_dir);
+        let refs: Vec<&_> = packs.iter().collect();
+        let store = horizon_client::datapack::DataStore::load(&refs);
+        let files: Vec<_> = store.files.into_iter().collect();
+        let overlay = horizon_world::loot::PackOverlay::new(&files);
+        let loaded = PaintingVariants::load_with_overlay(&root, &overlay);
+
+        let mural = loaded
+            .get("demo:mural")
+            .expect("custom data-pack painting variant loaded");
+        assert_eq!((mural.width, mural.height), (2, 1));
+        assert_eq!(mural.asset, "demo:mural");
+        assert!(loaded.get("minecraft:kebab").is_some());
+        let placeable: Vec<&str> = loaded.placeable.iter().map(AsRef::as_ref).collect();
+        assert_eq!(placeable, vec!["demo:mural"]);
+        let picked = loaded.placeable_candidates(|_| true);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(&*picked[0].id, "demo:mural");
+
+        // Higher-priority pack overrides variant dimensions and appends to placeable.
+        let pack_b = packs_dir.join("b_override");
+        write_file(
+            &pack_b.join("pack.mcmeta"),
+            r#"{"pack":{"description":"Override painting"}}"#,
+        );
+        write_file(
+            &pack_b.join("data/demo/painting_variant/mural.json"),
+            r#"{"asset_id":"minecraft:kebab","width":3,"height":2}"#,
+        );
+        write_file(
+            &pack_b.join("data/minecraft/tags/painting_variant/placeable.json"),
+            r#"{"values":["minecraft:kebab"]}"#,
+        );
+
+        let mut packs = horizon_client::datapack::discover_folder(&packs_dir);
+        packs.sort_by(|a, b| a.id.cmp(&b.id));
+        let refs: Vec<&_> = packs.iter().collect();
+        let store = horizon_client::datapack::DataStore::load(&refs);
+        let files: Vec<_> = store.files.into_iter().collect();
+        let overlay = horizon_world::loot::PackOverlay::new(&files);
+        let layered = PaintingVariants::load_with_overlay(&root, &overlay);
+
+        let mural = layered.get("demo:mural").expect("overridden mural present");
+        assert_eq!((mural.width, mural.height), (3, 2));
+        assert_eq!(mural.asset, "kebab");
+        let placeable: Vec<&str> = layered.placeable.iter().map(AsRef::as_ref).collect();
+        assert_eq!(placeable, vec!["demo:mural", "minecraft:kebab"]);
+
+        // Reloading without the packs drops the custom variant and restores vanilla placeable.
+        let vanilla =
+            PaintingVariants::load_with_overlay(&root, &horizon_world::loot::PackOverlay::NONE);
+        assert!(vanilla.get("demo:mural").is_none());
+        let placeable: Vec<&str> = vanilla.placeable.iter().map(AsRef::as_ref).collect();
+        assert_eq!(placeable, vec!["minecraft:kebab"]);
+        let picked = vanilla.placeable_candidates(|_| true);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(&*picked[0].id, "minecraft:kebab");
     }
 }
 
