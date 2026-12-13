@@ -92,7 +92,7 @@ public final class VanillaActiveEffectTickOracle {
    default->effect=new PlaySoundConsumeEffect(Holder.direct(n(op,"sound")==0?SoundEvents.GENERIC_EAT.value():SoundEvents.PLAYER_BURP));
   }result=Boolean.toString(effect.apply(d.levels[n(op,"level")],ItemStack.EMPTY,d.actor));}
   case "add"->result=Boolean.toString(d.actor.addEffect(d.pool[a],src));case "force"->d.actor.forceAddEffect(d.pool[a],src);case "remove"->result=Boolean.toString(d.actor.removeEffect(d.keys.get(a)));case "remove-raw"->{var e=d.actor.removeEffectNoUpdate(d.keys.get(a));result=e==null?"none":Integer.toString(d.id(e));}case "all"->result=Boolean.toString(d.actor.removeAllEffects());case "has"->result=Boolean.toString(d.actor.hasEffect(d.keys.get(a)));case "get"->{var e=d.actor.getEffect(d.keys.get(a));result=e==null?"none":Integer.toString(d.id(e));}case "blend"->result=Long.toString(bits(d.actor.getEffectBlendFactor(d.keys.get(a),fl(op,"partial"))));case "put","drop","clear","copy","alias"->d.raw(op);default->throw new AssertionError();
- }}catch(Stop e){result="callback";}catch(ConcurrentModificationException e){result="concurrent";}out.println("result "+result);d.all();}
+ }}catch(Stop e){result="callback";}catch(ConcurrentModificationException e){result="concurrent";}catch(IllegalArgumentException e){result="clamp";}out.println("result "+result);d.all();}
  for(int i=0;i<2;i++)out.println("random "+i+" "+d.random[i].nextLong()+" "+d.random[i].nextLong());
  }}
  }
