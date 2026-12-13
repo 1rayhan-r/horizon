@@ -119,9 +119,12 @@ public final class VanillaPackScreenOracle {
         JsonArray draws;
         Matrix3x2fStack stack;
         int width, height;
+        int mouseX, mouseY;
         private Capture() { super(null, null, 0, 0); }
         @Override public int guiWidth() { return width; }
         @Override public int guiHeight() { return height; }
+        @Override public int mouseX() { return mouseX; }
+        @Override public int mouseY() { return mouseY; }
         @Override public Matrix3x2fStack pose() { return stack; }
         @Override public void nextStratum() { add("stratum"); }
         @Override public void requestCursor(com.mojang.blaze3d.platform.cursor.CursorType type) { }
@@ -398,7 +401,9 @@ public final class VanillaPackScreenOracle {
         g.stack = new Matrix3x2fStack(16);
         g.width = width;
         g.height = height;
-        shown.extractRenderState(g, c.getAsJsonArray("mouse").get(0).getAsInt(), c.getAsJsonArray("mouse").get(1).getAsInt(), 1.0F);
+        g.mouseX = c.getAsJsonArray("mouse").get(0).getAsInt();
+        g.mouseY = c.getAsJsonArray("mouse").get(1).getAsInt();
+        shown.extractRenderState(g);
         var result = new JsonObject();
         result.addProperty("screen", shown == screen ? "packs" : shown instanceof ConfirmScreen ? "confirm" : shown.getClass().getSimpleName());
         result.add("draws", g.draws);
