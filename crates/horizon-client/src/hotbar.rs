@@ -60,12 +60,14 @@ pub fn from_tag(mut tag: Tag, known: &dyn Fn(&str) -> bool) -> Vec<Hotbar> {
         Some(Tag::Int(v)) => *v,
         _ => 1343,
     };
-    // Until the last fixer that rewrites item stacks (`UnfilledBuriedTreasureMapFix`,
-    // 5016) the fixers read each row as a list of stacks: an entry that is
-    // none is dropped from its row (a bare item id is a stack from 3818.5 on)
-    // and a row that is no list ends the reading. After that fixer nothing
-    // reads the rows and bare ids are no stacks.
-    const LAST_STACK_FIXER: i32 = 5016;
+    // Until the last fixer that rewrites item stacks (26.4's data-components
+    // fixer at 5125, after 26.3's `UnfilledBuriedTreasureMapFix` at 5016) the
+    // fixers read each row as a
+    // list of stacks: an entry that is none is dropped from its row (a bare
+    // item id is a stack from 3818.5 on) and a row that is no list ends the
+    // reading. After that fixer nothing reads the rows and bare ids are no
+    // stacks.
+    const LAST_STACK_FIXER: i32 = 5125;
     if version < horizon_world::WORLD_DATA_VERSION
         && let Tag::Compound(rows) = &mut tag
     {
