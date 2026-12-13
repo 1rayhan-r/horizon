@@ -2501,10 +2501,14 @@ fn tooltip_display(value: &Tag, reg: &Registries) -> Result<Tag, String> {
             hidden.push(tag);
         }
     }
-    Ok(Tag::compound([
-        ("hide_tooltip", Tag::Byte(i8::from(display.hide_tooltip))),
-        ("hidden_components", Tag::List(hidden)),
-    ]))
+    // As the codec's `optionalFieldOf`, a default `split_lines` stays out.
+    let mut fields = Vec::new();
+    if !display.split_lines {
+        fields.push(("split_lines", Tag::Byte(0)));
+    }
+    fields.push(("hide_tooltip", Tag::Byte(i8::from(display.hide_tooltip))));
+    fields.push(("hidden_components", Tag::List(hidden)));
+    Ok(Tag::compound(fields))
 }
 
 /// `SeededContainerLoot.CODEC`: a resource key (not a registry lookup) and a long.
