@@ -5279,7 +5279,7 @@ impl Game<'_> {
         // shot from, a thrown trident's own stack. A projectile with no
         // weapon stack (a fireball, a spit) has no attacker loop.
         let weapon = match p.kind {
-            ProjectileKind::Trident => p.arrow.as_ref().map(|a| a.pickup_item.clone()),
+            ProjectileKind::Trident { .. } => p.arrow.as_ref().map(|a| a.pickup_item.clone()),
             _ => p
                 .arrow
                 .as_ref()

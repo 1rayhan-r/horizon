@@ -1234,7 +1234,7 @@ impl Ticker<'_, '_, '_, '_> {
         // effects after the block reaction, before the arrow backs off.
         if !self.client {
             let weapon = match self.p.kind {
-                ProjectileKind::Trident => Some(self.st.pickup_item.clone()),
+                ProjectileKind::Trident { .. } => Some(self.st.pickup_item.clone()),
                 _ => self.st.fired_from_weapon.clone(),
             };
             if let Some(weapon) = weapon {
