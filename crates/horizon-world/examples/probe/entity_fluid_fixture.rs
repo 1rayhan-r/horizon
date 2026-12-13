@@ -261,7 +261,7 @@ impl EntityFluidTickWorld for World<'_> {
     fn first_tick(&self) -> bool {
         self.tick.first
     }
-    fn water_splash(&mut self) -> io::Result<()> {
+    fn water_splash(&mut self, _fluid_pos: Option<BlockPos>) -> io::Result<()> {
         self.query("splash".into())
     }
 }

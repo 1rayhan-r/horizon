@@ -219,6 +219,14 @@ impl EntityFluidInteraction {
         let index = self.get_or_create_tracker(fluid);
         self.trackers[index].touched_while_moving = true;
     }
+    /// `EntityFluidInteraction.getFluidPos(FluidTags.WATER)`: the first
+    /// water tracker's last scanned position, if any.
+    pub fn fluid_pos(&self) -> Option<BlockPos> {
+        self.trackers
+            .iter()
+            .find(|t| matches!(t.fluid, FluidKind::Water | FluidKind::FlowingWater))
+            .and_then(|t| t.pos)
+    }
     pub fn fluid_height<W: FluidMembership>(&self, tags: &W, tag: FluidTagId) -> f64 {
         let mut height = 0.0;
         for t in &self.trackers {

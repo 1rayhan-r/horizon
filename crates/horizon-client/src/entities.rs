@@ -327,7 +327,7 @@ pub fn water_splash_effect(
         random,
         splash,
     };
-    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000);
+    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000, None);
 }
 struct ItemWater<'a, F> {
     position: Vec3,

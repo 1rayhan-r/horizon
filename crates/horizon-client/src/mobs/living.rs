@@ -1169,6 +1169,7 @@ impl Mob {
                 let _ = horizon_world::water_splash::water_splash(
                     &mut Splash { mob: self, events },
                     1_000_000,
+                    None,
                 );
             }
         }
@@ -2455,6 +2456,7 @@ pub fn client_water_splash(mob: &mut Mob, out: &mut Vec<MobEvent>) {
             events: &mut events,
         },
         1_000_000,
+        None,
     );
     out.extend(
         events

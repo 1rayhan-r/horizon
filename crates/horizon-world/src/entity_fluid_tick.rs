@@ -3,13 +3,16 @@ use crate::entity_fluid::{
     CurrentTarget, EntityFluidInteraction, FluidInteractionError, FluidInteractionWorld,
 };
 use crate::fluid::FluidKind;
+use horizon_core::position::BlockPos;
 type WorldError<W> = <W as FluidInteractionWorld>::Error;
 pub trait EntityFluidTickWorld:
     FluidInteractionWorld + CurrentTarget<Error = WorldError<Self>>
 {
     fn is_pushed_by_fluid(&mut self) -> Result<bool, WorldError<Self>>;
     fn first_tick(&self) -> bool;
-    fn water_splash(&mut self) -> Result<(), WorldError<Self>>;
+    /// `Entity.onEnterFluid` for water: `fluid_pos` is the water tracker's
+    /// `getFluidPos(FluidTags.WATER)` position (null when it has none).
+    fn water_splash(&mut self, fluid_pos: Option<BlockPos>) -> Result<(), WorldError<Self>>;
 }
 /// `Entity.updateFluidInteraction`: the immersion update with currents
 /// ignored while not pushed, then water-entry splashes (skipped on the first
@@ -29,7 +32,10 @@ pub fn update<W: EntityFluidTickWorld>(
                 && tracker.height > 0.0
                 && matches!(tracker.fluid, FluidKind::Water | FluidKind::FlowingWater)
             {
-                world.water_splash().map_err(FluidInteractionError::World)?;
+                let fluid_pos = interaction.fluid_pos();
+                world
+                    .water_splash(fluid_pos)
+                    .map_err(FluidInteractionError::World)?;
             }
         }
     }

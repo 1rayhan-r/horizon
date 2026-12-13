@@ -643,12 +643,12 @@ impl EntityFluidTickWorld for MotionWorld<'_, '_, '_> {
     fn first_tick(&self) -> bool {
         self.player.fluids.first_tick
     }
-    fn water_splash(&mut self) -> Result<()> {
+    fn water_splash(&mut self, fluid_pos: Option<BlockPos>) -> Result<()> {
         // `Player.doWaterSplashEffect`: spectators skip the effect (and its random draws).
         if self.player.spectator {
             return Ok(());
         }
-        water_splash::water_splash(self, 1_000_000).map_err(|e| e.to_string())?;
+        water_splash::water_splash(self, 1_000_000, fluid_pos).map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -730,5 +730,13 @@ impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
         // The SPLASH game event: sculk listens to the player's moves itself.
         self.player.events.push(MotionEvent::SplashEvent);
         Ok(())
+    }
+    /// `Entity.doWaterSplashEffect` (26.4): the fluid height at the water
+    /// tracker's position, or at the player's block position without one.
+    fn splash_y(&mut self, fluid_pos: Option<BlockPos>) -> Result<f32> {
+        let pos = fluid_pos.unwrap_or_else(|| BlockPos::containing(self.player.position));
+        let state = self.fluid_at(pos);
+        let height = state.height_at(self, [pos.x, pos.y, pos.z])?;
+        Ok(((pos.y as f32) as f64).floor() as i32 as f32 + height)
     }
 }

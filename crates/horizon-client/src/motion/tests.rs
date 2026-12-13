@@ -1977,7 +1977,7 @@ fn a_spectator_entering_water_makes_no_splash() {
             resources,
             health: &resources.health,
         };
-        horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w).unwrap();
+        horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w, None).unwrap();
         assert_eq!(w.player.events.is_empty(), spectator);
     }
 }
