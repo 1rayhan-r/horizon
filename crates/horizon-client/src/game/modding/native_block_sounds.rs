@@ -91,12 +91,16 @@ impl Game<'_> {
     }
     /// `LevelEventHandler`'s break sound (level event 2001, which a client's predicted break
     /// also plays): the block's break sound at its centre, at `(volume + 1) / 2` and pitch × 0.8.
-    /// None for air.
+    /// None for air, and none when the block's sound set has no break sound (26.4's
+    /// `BlockSoundSet.breakSound` is optional, and the handler plays it only if present).
     pub(in crate::game) fn play_break_sound(&mut self, pos: [i32; 3], state: BlockStateId) {
         if self.res.facts().is_air(state) {
             return;
         }
         let sound = self.block_sound_type(pos, state, None, BlockSoundCause::Break);
+        if sound.break_sound.is_empty() {
+            return;
+        }
         self.audio.play(
             &sound.break_sound,
             Some(pos.map(|v| f64::from(v) + 0.5)),
