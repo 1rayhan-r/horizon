@@ -1910,8 +1910,13 @@ impl Entities {
                 synced: false,
             })
             .collect();
-        let (pairs, is_moved, synced_ranges, joined, deferred_first) =
-            (&*pairs, &*is_moved, &*synced_ranges, &*joined, &*deferred_first);
+        let (pairs, is_moved, synced_ranges, joined, deferred_first) = (
+            &*pairs,
+            &*is_moved,
+            &*synced_ranges,
+            &*joined,
+            &*deferred_first,
+        );
         let lanes = crate::parallel::worker_lanes();
         crate::parallel::par_chunks_mut_on(&mut made, 64, lanes, |part| {
             let mut packets = Vec::new();
@@ -3149,7 +3154,10 @@ mod tests {
         // Not yet fallen at pairing: its first update is the next pass's,
         // with its first tick's move and motion; then tick 20 waits.
         for synced in [vec![(i32::MIN, 7)], vec![(i32::MIN, 3), (5, 9)]] {
-            assert_eq!(passes(synced), (vec![], vec![motion.clone(), move_by(-164)]));
+            assert_eq!(
+                passes(synced),
+                (vec![], vec![motion.clone(), move_by(-164)])
+            );
         }
         // Its first update is the next pass's, after it fell.
         for synced in [vec![], vec![(i32::MIN, 6)], vec![(7, 9)]] {

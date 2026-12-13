@@ -325,12 +325,7 @@ fn guest_offhand_snowball_throws_on_the_use_item_packet() {
             before + 1,
             "the UseItem packet throws the snowball"
         );
-        let offhand = game
-            .lan
-            .as_ref()
-            .unwrap()
-            .hub
-            .guests[0]
+        let offhand = game.lan.as_ref().unwrap().hub.guests[0]
             .offhand
             .as_ref()
             .map(|s| s.count);
