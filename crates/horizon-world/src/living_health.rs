@@ -69,12 +69,10 @@ pub fn heal<W: HealthWorld>(world: &mut W, amount: f32) -> Result<(), W::Error> 
 }
 pub fn heal_naturally<W: HealthWorld>(world: &mut W, amount: f32) -> Result<(), W::Error> {
     // Java's fcmpl treats NaN as greater than 0.0f, so a NaN amount proceeds.
-    if amount > 0.0 || amount.is_nan() {
-        if can_heal_naturally(world)? {
-            let health = world.health()?;
-            let maximum = world.max_health_attribute()? as f32;
-            world.dispatch_set_health(java_min(health + amount, maximum))?;
-        }
+    if (amount > 0.0 || amount.is_nan()) && can_heal_naturally(world)? {
+        let health = world.health()?;
+        let maximum = world.max_health_attribute()? as f32;
+        world.dispatch_set_health(java_min(health + amount, maximum))?;
     }
     Ok(())
 }
