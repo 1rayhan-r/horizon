@@ -47,6 +47,10 @@ public final class VanillaBoatRiderOracle {
         @Override public void baseTick(){}
         @Override public void move(MoverType t,Vec3 m){}
         @Override protected void applyEffectsFromBlocks(){}
+        // 26.4's AbstractBoat.tick also calls this overload; reaching checkInsideBlocks
+        // NPEs on the stand-in level's null server (debug subscribers), so isolate it
+        // with the no-arg overload above, as the empty stand-in level intends.
+        @Override protected void applyEffectsFromBlocks(java.util.List<net.minecraft.world.entity.Entity.Movement> movements,boolean fallDamage){}
         @Override protected void positionRider(Entity e, Entity.MoveFunction f){}
         @Override public float getGroundFriction(){return 0;}
         @Override public net.minecraft.world.scores.PlayerTeam getTeam(){return null;}
