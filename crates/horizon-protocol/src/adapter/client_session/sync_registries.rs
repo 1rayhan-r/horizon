@@ -627,10 +627,7 @@ pub mod v26_2 {
 }
 
 pub mod v26_3 {
-    pub const ABSENT: &[&str] = &[
-        "minecraft:block_sound_set",
-        "minecraft:dispense_behavior",
-    ];
+    pub const ABSENT: &[&str] = &["minecraft:block_sound_set", "minecraft:dispense_behavior"];
     pub const LACKING: &[(&str, &[&str])] = &[
         ("minecraft:worldgen/biome", &["minecraft:ice_caves"]),
         ("minecraft:sulfur_cube_archetype", &["minecraft:cold"]),
