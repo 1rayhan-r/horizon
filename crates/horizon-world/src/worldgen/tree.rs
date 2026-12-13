@@ -734,7 +734,9 @@ fn inside(low: [i32; 3], high: [i32; 3], p: [i32; 3]) -> bool {
 /// TreeFeature.updateLeaves (26.4): layered breadth-first distance pass over
 /// two lists. The current layer is popped from the end (LIFO); leaves are
 /// rewritten with distance = layer + 1 as they are discovered, and pushed to
-/// the next layer while that distance is below 7.
+/// the next layer while that distance is below 7. Afterwards every foliage
+/// position is filled into the shape (TreeFeature.place's lambda), including
+/// leaves the pass never reached, before the edge shape update.
 fn update_leaves<W: FeatureWorld, R>(
     run: &mut Run<'_, W, R>,
     blocks: &TreeBlocks,
@@ -786,6 +788,14 @@ fn update_leaves<W: FeatureWorld, R>(
                     next.push(neighbor);
                 }
             }
+        }
+    }
+    // TreeFeature.place fills every foliage position into the shape after the
+    // leaf pass, so leaves it never reached (distance 7+, or persistent
+    // leaves the pass skips) are not mistaken for outer faces at the edge.
+    for p in run.sets.foliage.to_vec() {
+        if inside(low, high, p) {
+            shape.fill(local(p));
         }
     }
     Ok(shape)
