@@ -135,10 +135,10 @@ public final class VanillaTabListOracle {
         var uris = new ArrayList<String>();
         for (var u : c.getAsJsonArray("validUris")) uris.add(u.getAsString());
         var endpoints = new Endpoints(Map.of("getTexture", new Endpoint(null, uris)));
-        var response = new DiscoveryResponse("prod", "minecraft", new Discovery("minecraft", Endpoints.empty(), Endpoints.empty(), Endpoints.empty(), endpoints, Endpoints.empty()));
-        var dc = MinecraftServicesDiscoveryService.class.getDeclaredConstructor(java.net.Proxy.class, boolean.class, java.util.function.Supplier.class);
+        var response = new DiscoveryResponse("prod", "minecraft", new Discovery("minecraft", Endpoints.empty(), Endpoints.empty(), Endpoints.empty(), endpoints, Endpoints.empty(), Endpoints.empty()));
+        var dc = MinecraftServicesDiscoveryService.class.getDeclaredConstructor(java.net.Proxy.class, boolean.class, java.util.function.Supplier.class, String.class);
         dc.setAccessible(true);
-        var discovery = dc.newInstance(java.net.Proxy.NO_PROXY, false, (java.util.function.Supplier<DiscoveryResponse>) () -> response);
+        var discovery = dc.newInstance(java.net.Proxy.NO_PROXY, false, (java.util.function.Supplier<DiscoveryResponse>) () -> response, "");
         var key = (ServicesKeyInfo) Proxy.newProxyInstance(ServicesKeyInfo.class.getClassLoader(), new Class<?>[] {ServicesKeyInfo.class},
             (proxy, method, a) -> switch (method.getName()) {
                 case "validateProperty" -> "valid".equals(((Property) a[0]).signature());
@@ -231,6 +231,11 @@ public final class VanillaTabListOracle {
         unsafe = unsafeField.get(null);
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         Font font = ParityFont.createDefault(ParityFont.resources(Path.of(args[2])));
+        // 26.4's public extractRenderState reads visibility from the key mapping and the
+        // scoreboard from the level; this oracle drives the drawing method directly and
+        // manages visibility itself, as it did with the 26.3 public method.
+        var contents = PlayerTabOverlay.class.getDeclaredMethod("extractContents", GuiGraphicsExtractor.class, int.class, Scoreboard.class, Objective.class);
+        contents.setAccessible(true);
         var gson = new Gson();
         var out = new StringBuilder();
         for (String line : Files.readAllLines(Path.of(args[0]))) {
@@ -355,7 +360,7 @@ public final class VanillaTabListOracle {
                         put(overlay, PlayerTabOverlay.class, "visible", visible);
                     }
                     draws = new JsonArray();
-                    if (visible) overlay.extractRenderState(capture, width, board, objective);
+                    if (visible) contents.invoke(overlay, capture, width, board, objective);
                     frames.add(draws);
                 }
                 result.add("frames", frames);

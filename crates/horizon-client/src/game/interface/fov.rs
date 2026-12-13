@@ -361,16 +361,17 @@ impl Game<'_> {
         self.audio
             .play("minecraft:item.spyglass.stop_using", at, 1.0, 1.0);
     }
-    /// `Hud.extractCameraOverlays`: the spyglass scope, its size easing
-    /// towards 1.125 by half the frame's game ticks and reset to 0.5 while
-    /// not scoping in first person.
+    /// `Hud.update` and the spyglass scope of `Hud.extractCameraOverlays`:
+    /// the size eases towards 1.125 by half the frame's game ticks while
+    /// scoping in first person and is reset to 0.5 otherwise.
     pub(super) fn draw_spyglass(&mut self, batch: &mut HudBatch) {
-        self.scope_scale += 0.5 * self.frame_ticks * (1.125 - self.scope_scale);
-        if !self.camera_type.is_first_person() {
-            return;
-        }
-        if !self.scoping() {
-            self.scope_scale = 0.5;
+        hud_overlays::update_scope_scale(
+            &mut self.scope_scale,
+            self.camera_type.is_first_person(),
+            self.scoping(),
+            self.frame_ticks,
+        );
+        if !self.camera_type.is_first_person() || !self.scoping() {
             return;
         }
         let draws =

@@ -21,7 +21,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.WorldBorderRenderer;
 import net.minecraft.client.renderer.state.level.WorldBorderRenderState;
-import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureHandle;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
@@ -182,8 +182,15 @@ public final class VanillaWorldBorderRenderOracle {
                 put(renderer, WorldBorderRenderer.class, "worldBorderBuffer", buffer);
                 put(renderer, WorldBorderRenderer.class, "indices", alloc(indicesType));
                 var textures = alloc(TextureManager.class);
-                var byPath = new HashMap<Identifier, AbstractTexture>();
-                byPath.put(WorldBorderRenderer.FORCEFIELD_LOCATION, alloc(net.minecraft.client.renderer.texture.SimpleTexture.class));
+                // 26.4: byPath holds TextureManager.Entry records whose current handle is
+                // what getTexture returns (prepare stores it, draw does not read it here).
+                var entryType = Class.forName("net.minecraft.client.renderer.texture.TextureManager$Entry");
+                var entry = alloc(entryType);
+                var handle = (TextureHandle) Proxy.newProxyInstance(TextureHandle.class.getClassLoader(),
+                    new Class<?>[] {TextureHandle.class}, (p, m, a) -> null);
+                put(entry, entryType, "current", handle);
+                var byPath = new HashMap<Identifier, Object>();
+                byPath.put(WorldBorderRenderer.FORCEFIELD_LOCATION, entry);
                 put(textures, TextureManager.class, "byPath", byPath);
                 put(renderer, WorldBorderRenderer.class, "textureManager", textures);
                 var state = new WorldBorderRenderState();
