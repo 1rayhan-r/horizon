@@ -2404,6 +2404,154 @@ mod inventory_add_tests {
         ));
         assert_eq!(incoming.count, 3);
     }
+
+    /// The game-side path against vanilla `Inventory.add`
+    /// (tools/test_inventory_add_parity.py): the oracle prints each stack
+    /// kind's damaged classification and where equal-damaged, first-free,
+    /// full, merging and unbreakable stacks land. This side recomputes the
+    /// classification from each stack's own components the way
+    /// `add_stack_to_inventory` does, then runs the same placements through
+    /// `inventory_add` and compares slot counts, damage, the leftover
+    /// count and the off hand.
+    #[test]
+    #[ignore = "parity harness: tools/test_inventory_add_parity.py runs it"]
+    fn inventory_add_matches_the_vanilla_oracle() {
+        let Some(path) = std::env::var_os("HORIZON_INVENTORY_ADD_ORACLE") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "horizon-inventory-add-oracle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:iron_sword":{"minecraft:max_stack_size":1,"minecraft:max_damage":250,"minecraft:damage":0},"minecraft:stick":{"minecraft:max_stack_size":16},"minecraft:stone":{"minecraft:max_stack_size":64}}"#,
+        )
+        .unwrap();
+        let items = horizon_items::items::Items::catalog(
+            &root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+        )
+        .unwrap();
+        let stack = |snbt: &str| horizon_items::item_data::parse_stack(snbt).unwrap().unwrap();
+        let sword = |count: u32, damage: u32, unbreakable: bool| {
+            let components = match (damage > 0, unbreakable) {
+                (true, true) => r#",components:{"minecraft:damage":5,"minecraft:unbreakable":{}}"#,
+                (true, false) => r#",components:{"minecraft:damage":5}"#,
+                (false, true) => r#",components:{"minecraft:unbreakable":{}}"#,
+                (false, false) => "",
+            };
+            stack(&format!(
+                r#"{{id:"minecraft:iron_sword",count:{count}{components}}}"#
+            ))
+        };
+        let stick = |count: u32, unbreakable: bool| {
+            let unbreakable = if unbreakable {
+                r#","minecraft:unbreakable":{}"#
+            } else {
+                ""
+            };
+            stack(&format!(
+                r#"{{id:"minecraft:stick",count:{count},components:{{"minecraft:max_stack_size":16,"minecraft:max_damage":10,"minecraft:damage":5{unbreakable}}}}}"#
+            ))
+        };
+        let is_damaged = |s: &ItemStack| {
+            s.damage > 0 && crate::stations::is_damageable(&items, s)
+        };
+        let line = |head: &str, name: &str| {
+            text.lines()
+                .find(|l| l.starts_with(&format!("{head} {name} ")))
+                .unwrap_or_else(|| panic!("oracle {head} {name} line"))
+                .split_whitespace()
+                .skip(2)
+                .collect::<Vec<_>>()
+        };
+        for (name, built) in [
+            ("sword_damaged", sword(1, 5, false)),
+            ("sword_undamaged", sword(1, 0, false)),
+            ("sword_unbreakable", sword(1, 5, true)),
+            (
+                "stick_damage_only",
+                stack(r#"{id:"minecraft:stick",count:1,components:{"minecraft:damage":5}}"#),
+            ),
+        ] {
+            let want = line("classify", name);
+            assert_eq!(
+                is_damaged(&built).to_string(),
+                want[0],
+                "{name}: damaged classification"
+            );
+            assert_eq!(
+                crate::stations::is_damageable(&items, &built).to_string(),
+                want[1],
+                "{name}: damageable classification"
+            );
+        }
+        let damaged_sword = |count: u32| sword(count, 5, false);
+        let count = |inv: &[Option<ItemStack>], i: usize| {
+            inv[i].as_ref().map_or(0, |s| s.count)
+        };
+        let damage = |inv: &[Option<ItemStack>], i: usize| {
+            inv[i].as_ref().map_or(0, |s| s.damage)
+        };
+        let run = |mut inventory: [Option<ItemStack>; 36], incoming: &ItemStack, max: u32| {
+            let damaged = is_damaged(incoming);
+            let mut incoming = incoming.clone();
+            let mut offhand = None;
+            inventory_add(
+                &mut inventory,
+                &mut offhand,
+                0,
+                max,
+                damaged,
+                &mut incoming,
+            );
+            assert!(offhand.is_none(), "off hand stays empty");
+            (
+                count(&inventory, 0),
+                count(&inventory, 1),
+                count(&inventory, 2),
+                incoming.count,
+                damage(&inventory, 0),
+                damage(&inventory, 1),
+            )
+        };
+        let check = |name: &str, got: (u32, u32, u32, u32, u32, u32)| {
+            let raw = line("case", name);
+            assert_eq!(raw.len(), 7, "{name}: oracle case values");
+            let want: Vec<u32> = raw.iter().map(|v| v.parse().unwrap()).collect();
+            assert_eq!(
+                (got.0, got.1, got.2, got.3, got.4, got.5),
+                (want[0], want[1], want[2], want[3], want[4], want[5]),
+                "{name}: placement"
+            );
+            assert_eq!(want[6], 0, "{name}: off hand stays empty");
+        };
+        let mut inv = [const { None }; 36];
+        inv[0] = Some(damaged_sword(2));
+        check("equal_damaged", run(inv, &damaged_sword(3), 1));
+        let mut inv = [const { None }; 36];
+        inv[0] = Some(ItemStack::new("minecraft:stone", 1));
+        inv[2] = Some(damaged_sword(2));
+        check("first_free", run(inv, &damaged_sword(3), 1));
+        let mut inv = [const { None }; 36];
+        inv.fill(Some(damaged_sword(2)));
+        check("full", run(inv, &damaged_sword(3), 1));
+        let mut inv = [const { None }; 36];
+        inv[0] = Some(ItemStack::new("minecraft:stone", 60));
+        check(
+            "undamaged_merge",
+            run(inv, &ItemStack::new("minecraft:stone", 10), 64),
+        );
+        let mut inv = [const { None }; 36];
+        inv[0] = Some(stick(2, true));
+        check("unbreakable_merges", run(inv, &stick(3, true), 16));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 fn facing_offset(facing: &str) -> [i32; 3] {

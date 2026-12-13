@@ -1896,8 +1896,34 @@ fn a_glide_that_is_not_diving_keeps_the_fall_distance_at_one() {
 #[test]
 #[ignore = "daily"]
 fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
+    let oracle = std::env::var_os("HORIZON_FLIGHT_FALL_ORACLE");
     let Some(v) = crate::test_fixtures::vanilla() else {
+        assert!(
+            oracle.is_none(),
+            "flight-reset oracle supplied but no prepared resources"
+        );
         return;
+    };
+    // Vanilla's own answers for both passenger states, when the harness
+    // supplies them (tools/test_flight_fall_reset_parity.py): whether
+    // Player.aiStep reset the fall distance, and the distance it kept.
+    let expected = |passenger: bool| -> Option<(bool, f64)> {
+        let path = oracle.as_ref()?;
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = if passenger {
+            "flying_passenger"
+        } else {
+            "flying_nonpassenger"
+        };
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .expect("oracle flight-reset line");
+        let mut parts = line.split_whitespace();
+        assert_eq!(parts.next(), Some(name));
+        let reset: bool = parts.next().unwrap().parse().unwrap();
+        let bits = u64::from_str_radix(parts.next().unwrap(), 16).unwrap();
+        Some((reset, f64::from_bits(bits)))
     };
     let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
     // `Player.aiStep`: the flying reset is `flying && !isPassenger()`.
@@ -1922,7 +1948,21 @@ fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
             health: &resources.health,
         };
         w.player_movement_tick([0.0, 0.0], false).unwrap();
-        if passenger {
+        if let Some((reset, want_fall)) = expected(passenger) {
+            if reset {
+                assert_eq!(
+                    w.player.fall_distance, want_fall,
+                    "a flying player resets like vanilla: {}",
+                    w.player.fall_distance
+                );
+            } else {
+                assert!(
+                    w.player.fall_distance >= want_fall,
+                    "a flying passenger keeps its fall distance like vanilla: {}",
+                    w.player.fall_distance
+                );
+            }
+        } else if passenger {
             assert!(
                 w.player.fall_distance >= 30.0,
                 "a flying passenger is not reset: {}",

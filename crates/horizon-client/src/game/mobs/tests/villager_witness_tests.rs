@@ -99,10 +99,30 @@ fn murder_by_the_trading_player_refreshes_the_witnesss_special_prices() {
             villager_brain::tick(&mut victim, &world, &mut level.level(), &mut events);
         }
         game.villager_murdered(&victim, true, None);
-        assert_eq!(game.villager_reputation_of(92, player), -125);
+        // The witness oracle's price line, when the harness supplies it: the
+        // diff and reputation vanilla's onReputationEventFrom produced for
+        // this same event (a 0.05-multiplier offer, VILLAGER_KILLED by the
+        // trading player). Without it, the same values are asserted directly.
+        let (want_diff, want_rep) = match std::env::var_os("HORIZON_REPUTATION_ORACLE") {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).unwrap();
+                let line = text
+                    .lines()
+                    .find(|l| l.starts_with("price "))
+                    .expect("oracle price line");
+                let mut parts = line.split_whitespace();
+                assert_eq!(parts.next(), Some("price"));
+                let d: i32 = parts.next().unwrap().parse().unwrap();
+                assert_eq!(parts.next(), Some("rep"));
+                let r: i32 = parts.next().unwrap().parse().unwrap();
+                (d, r)
+            }
+            None => (7, -125),
+        };
+        assert_eq!(game.villager_reputation_of(92, player), want_rep);
         assert_eq!(
             diff(game),
-            Some(7),
+            Some(want_diff),
             "-floor(-125 * 0.05) widens the trading killer's price at once"
         );
     });
