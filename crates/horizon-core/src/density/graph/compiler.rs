@@ -261,10 +261,18 @@ impl DensityCompiler {
                     .iter()
                     .map(|id| self.compile_raw(*id))
                     .collect::<Result<Vec<_>, _>>()?;
-                Arc::new(
+                Arc::new(if thresholds.len() == 1 && branches.len() == 2 {
+                    let mut branches = branches.into_iter();
+                    IntervalSelectSampler::new_single_threshold(
+                        input,
+                        thresholds[0],
+                        branches.next().expect("two branches"),
+                        branches.next().expect("two branches"),
+                    )
+                } else {
                     IntervalSelectSampler::new(input, thresholds.to_vec(), branches)
-                        .map_err(|_| CompileError::InvalidIntervals)?,
-                )
+                        .map_err(|_| CompileError::InvalidIntervals)?
+                })
             }
             GraphNode::Gradient {
                 axis,

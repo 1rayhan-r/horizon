@@ -227,9 +227,12 @@ fn bulk_choice_takes_each_value_from_its_branch_bit_for_bit() {
 }
 
 #[test]
-fn interval_branch_errors_keep_selector_output_and_return_scratch() {
+fn interval_unselected_branch_is_never_sampled_in_bulk() {
+    // Vanilla writes the first cell's branch straight into the output and
+    // samples another branch only at a cell that selects it, so a failing
+    // unselected branch cannot fail the volume.
     let mut context = SamplerContext::default();
-    let volume = DensityVolume::new([1; 3], [0; 3], [1; 3]).unwrap();
+    let volume = DensityVolume::new([2, 1, 1], [0; 3], [1; 3]).unwrap();
     let selector = IntervalSelectSampler::new(
         Arc::new(ConstantSampler(-3.0)),
         vec![0.0],
@@ -247,14 +250,9 @@ fn interval_branch_errors_keep_selector_output_and_return_scratch() {
     )
     .unwrap();
     assert_eq!(selector.sample_value(&mut context, [0; 3]), Ok(7.0));
-    let mut buffer = [19.0];
-    assert_eq!(
-        selector.sample_volume(&mut context, &mut buffer, volume),
-        Err(SampleError::ZeroGradientPeriod)
-    );
-    assert_eq!(buffer, [-3.0]);
-    assert_eq!(context.scratch.len(), 1);
-    assert_eq!(context.scratch[0].len(), 2);
+    let mut buffer = [19.0, 19.0];
+    assert_eq!(selector.sample_volume(&mut context, &mut buffer, volume), Ok(()));
+    assert_eq!(buffer, [7.0, 7.0]);
     assert!(IntervalSelectSampler::new(Arc::new(ConstantSampler(0.0)), vec![], vec![]).is_err());
 }
 

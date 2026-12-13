@@ -196,6 +196,25 @@ impl DensitySampler for UpscaleSampler {
         output: &mut [f32],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
+        // Vanilla's `sampleAndUpscale` delegates straight to the input when
+        // every axis plan is exactly aligned: the effective step (the cell
+        // size for a single-sample axis) and the minimum are multiples of the
+        // cell size and the mode is exact on vertices. The input then writes
+        // the output buffer itself, buffer tail included.
+        let aligned = (0..3).all(|axis| {
+            let cell_size = self.axes[axis].cell_size;
+            let step = if volume.sizes()[axis] == 1 {
+                cell_size
+            } else {
+                volume.steps()[axis]
+            };
+            step % cell_size == 0
+                && volume.minimum()[axis] % cell_size == 0
+                && self.axes[axis].mode.exact_value_on_vertex()
+        });
+        if aligned {
+            return self.input.sample_volume(context, output, volume);
+        }
         if let Some(linear) = &self.linear {
             return linear.sample_volume(context, output, volume);
         }

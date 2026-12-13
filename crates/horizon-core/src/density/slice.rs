@@ -68,6 +68,41 @@ impl DensitySampler for SliceSampler {
         if reduced == volume {
             return self.input.sample_volume(context, buffer, volume);
         }
+        // Vanilla's X and XZ slices sample the reduced volume into the first
+        // cells of the output buffer itself, then copy that prefix along the
+        // fixed axis; a failure midway therefore leaves the prefix writes in
+        // place. In vanilla's X-major order the prefix is the volume's first
+        // X slab, so sample into scratch pre-filled from that slab (cells the
+        // input never writes keep the output's previous values) and scatter
+        // it back on failure. Y and Z slices sample into scratch instead and
+        // leave the output untouched on failure.
+        if matches!(self.axes, SliceAxes::X(_) | SliceAxes::Xz { .. }) {
+            let [sx, sy, _] = volume.sizes();
+            let [_, ry, rz] = reduced.sizes();
+            return context.with_buffer(reduced.size(), |context, samples| {
+                for z in 0..rz {
+                    let source = z * sx * sy;
+                    let target = z * ry;
+                    samples[target..target + ry]
+                        .copy_from_slice(&buffer[source..source + sy]);
+                }
+                match self.input.sample_volume(context, samples, reduced) {
+                    Ok(()) => {
+                        spread(fixed, volume, reduced, samples, buffer);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        for z in 0..rz {
+                            let source = z * ry;
+                            let target = z * sx * sy;
+                            buffer[target..target + sy]
+                                .copy_from_slice(&samples[source..source + ry]);
+                        }
+                        Err(error)
+                    }
+                }
+            });
+        }
         let plane = (fixed[1].is_some() && context.planes.is_some()).then(|| {
             let [rx, _, rz] = reduced.sizes();
             let [step_x, _, step_z] = volume.steps();

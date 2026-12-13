@@ -207,12 +207,27 @@ impl InterpolatedSampler {
                 let (far_0, far_1) = (column(cell_x + 1, cell_z), column(cell_x + 1, cell_z + 1));
                 // `PolymorphicUpscaler.fillCell` blends X, then Z, then
                 // evaluates each Y as `low + step * y`.
+                let y_step = if size_y == 1 {
+                    self.cell_size[1]
+                } else {
+                    volume.steps()[1]
+                };
+                let y_aligned = y_step % self.cell_size[1] == 0
+                    && volume.minimum()[1].rem_euclid(self.cell_size[1]) == 0;
+                let affine_z = y_aligned && !(z % cell[2] == 0 && coarse.sizes()[2] == 1);
+                let inv_z = 1.0 / self.cell_size[2] as f32;
                 let level = |y: usize| -> [f32; 4] {
                     let near: [f32; 4] =
                         std::array::from_fn(|lane| lerp(alpha_x[lane], near_0[y], far_0[y]));
                     let far: [f32; 4] =
                         std::array::from_fn(|lane| lerp(alpha_x[lane], near_1[y], far_1[y]));
-                    std::array::from_fn(|lane| lerp(alpha_z, near[lane], far[lane]))
+                    std::array::from_fn(|lane| {
+                        if affine_z {
+                            near[lane] + (far[lane] - near[lane]) * inv_z * (z % cell[2]) as f32
+                        } else {
+                            lerp(alpha_z, near[lane], far[lane])
+                        }
+                    })
                 };
                 let block = &mut output[(x + z * size_x) * size_y..][..4 * size_y];
                 let (a, rest) = block.split_at_mut(size_y);
@@ -461,8 +476,31 @@ impl InterpolatedSampler {
                 let near_high = lerp(alpha_x, corners[2], corners[3]);
                 let far_low = lerp(alpha_x, corners[4], corners[5]);
                 let far_high = lerp(alpha_x, corners[6], corners[7]);
-                let low = lerp(alpha_z, near_low, far_low);
-                let high = lerp(alpha_z, near_high, far_high);
+                // Bulk Z evaluation is affine from the near layer when the
+                // Y plan is exactly aligned (single-Y-layer loop in the
+                // generated delegate), except when the coarse grid has a
+                // single Z sample: there the far corner is the clamped
+                // duplicate of the near one and the coefficient blend (which
+                // keeps a -0.0 near value) applies.
+                let y_step = if volume.sizes()[1] == 1 {
+                    self.cell_size[1]
+                } else {
+                    volume.steps()[1]
+                };
+                let y_aligned = y_step % self.cell_size[1] == 0
+                    && volume.minimum()[1].rem_euclid(self.cell_size[1]) == 0;
+                let (low, high) = if !y_aligned || (z == 0 && coarse.sizes()[2] == 1) {
+                    (
+                        lerp(alpha_z, near_low, far_low),
+                        lerp(alpha_z, near_high, far_high),
+                    )
+                } else {
+                    let inv_z = 1.0 / self.cell_size[2] as f32;
+                    (
+                        near_low + (far_low - near_low) * inv_z * z as f32,
+                        near_high + (far_high - near_high) * inv_z * z as f32,
+                    )
+                };
                 let increment = (high - low) * self.inverse[1];
                 let index = volume
                     .index([
@@ -487,8 +525,13 @@ impl InterpolatedSampler {
                     let [a, b, c, d] = rows;
                     for y in 0..length {
                         let local_y = (start[1] + y as i32) as f32;
-                        [a[y], b[y], c[y], d[y]] =
-                            std::array::from_fn(|lane| lows[lane] + increments[lane] * local_y);
+                        [a[y], b[y], c[y], d[y]] = std::array::from_fn(|lane| {
+                            if self.cell_size[1] == 1 {
+                                lows[lane]
+                            } else {
+                                lows[lane] + increments[lane] * local_y
+                            }
+                        });
                     }
                     continue;
                 }
@@ -498,7 +541,11 @@ impl InterpolatedSampler {
                 let index = index.ok_or(DensityError::VolumeTooLarge)?;
                 for (y, output) in output[index..index + length].iter_mut().enumerate() {
                     let local_y = (start[1] + y as i32) as f32;
-                    *output = low + increment * local_y;
+                    *output = if self.cell_size[1] == 1 {
+                        low
+                    } else {
+                        low + increment * local_y
+                    };
                 }
             }
         }
@@ -615,8 +662,17 @@ impl DensitySampler for InterpolatedSampler {
                 Ok(())
             });
         }
+        // Vanilla's exactly-aligned plans: the effective step (the cell size
+        // on a single-sample axis) and the minimum are multiples of the cell
+        // size, so every output sample is a lattice vertex and the input is
+        // sampled directly into the output buffer.
         if (0..3).all(|i| {
-            (volume.steps()[i] == self.cell_size[i] || volume.sizes()[i] == 1)
+            let step = if volume.sizes()[i] == 1 {
+                self.cell_size[i]
+            } else {
+                volume.steps()[i]
+            };
+            step % self.cell_size[i] == 0
                 && volume.minimum()[i].rem_euclid(self.cell_size[i]) == 0
         }) {
             self.input.sample_volume(context, output, volume)?;
