@@ -1322,6 +1322,14 @@ impl Game<'_> {
         // Its steps as spans for `horizon-report` (nothing is read while spans are off).
         let mut laps = horizon_client::spans::laps();
         let blocked = self.mobs_below_off_level();
+        // `ServerLevel.tickPassenger`: a mounted mob ticks only inside its
+        // vehicle's tick. A passenger a piston pushed into a ticking chunk
+        // while its vehicle stayed lazy does not tick on its own (it would
+        // fall under gravity away from the vehicle it still rides).
+        let lazy_passengers = {
+            let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
+            self.lazy_vehicle_passengers(&none_ticked)
+        };
         let level_id = self.dim.id();
         if let Some(pending) = self.creatures.pending.get_mut(level_id)
             && (pending.refusal_logged || pending.retained_passes >= MAX_PENDING_MOB_PASSES)
@@ -1370,7 +1378,11 @@ impl Game<'_> {
             let mut i = 0;
             while let Some(m) = self.mobs.get(i) {
                 let (x, z) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
-                if !blocked.contains(&m.id) && self.world.loaded(x, z) && ticking(x, z) {
+                if !blocked.contains(&m.id)
+                    && !lazy_passengers.contains(&m.id)
+                    && self.world.loaded(x, z)
+                    && ticking(x, z)
+                {
                     if round.each(&m.kind.id) {
                         i += 1;
                         continue;
@@ -1386,7 +1398,7 @@ impl Game<'_> {
         // LivingEntity.baseTick's enchantment effects (Frost Walker, Soul Speed) of
         // what the mobs wear, from where their last move left them: not for a mob whose
         // tick a mod canceled.
-        self.mob_location_effects(&round);
+        self.mob_location_effects(&round, &lazy_passengers);
         self.init_sulfur_attribute_maps();
         let uuid = self.level.player_uuid;
         // LivingEntity.isPushable reads onClimbable live; a mob's cached one
@@ -1453,6 +1465,7 @@ impl Game<'_> {
             snapshot: &mut snapshot,
             passenger_objects: &passenger_objects,
             blocked: &blocked,
+            lazy_passengers: &lazy_passengers,
             events: &mut events,
             pushes: &mut pending.pushes,
             dead: &mut dead,
@@ -4817,6 +4830,8 @@ impl Game<'_> {
         let mut projectiles = self.creatures.projectiles.lift();
         let ticking = self.entity_ticking_area();
         let mut hits = Vec::new();
+        // Shulker bullets a fire hurt destroyed in their tick.
+        let mut burned = Vec::new();
         // The breezes that deflected a projectile, and where.
         let mut deflections: Vec<(u32, [f64; 3])> = Vec::new();
         let mut arrow_events = Vec::new();
@@ -5013,6 +5028,9 @@ impl Game<'_> {
                     if let Some(at) = p.take_shoot_event() {
                         shoot_events.push((p.owner, p.guest, [at.x, at.y, at.z]));
                     }
+                    if p.take_fire_destroyed() {
+                        burned.push(p.clone());
+                    }
                     // AbstractHurtingProjectile.tick ends with createParticleTrail.
                     if super::remote_projectiles::has_smoke_trail(&p.kind) {
                         trails.push(p.position);
@@ -5204,6 +5222,28 @@ impl Game<'_> {
             horizon_client::join_seq::RestoreOrder::SpawnsFirst,
         );
         section_steps::finish(self, section_steps);
+        for mut p in burned {
+            // `ShulkerBullet.hurtServer`: the hurt sound and crit burst, then
+            // `destroy` (its entity_damage game event) as the bullet goes.
+            let at = [p.position.x, p.position.y, p.position.z];
+            self.audio
+                .play("minecraft:entity.shulker_bullet.hurt", Some(at), 1.0, 1.0);
+            if let Some(ty) = horizon_client::particles::ParticleType::from_name("crit") {
+                let options = horizon_client::particles::ParticleOptions::simple(ty);
+                self.particles
+                    .send_particles(&options, at, [0.2, 0.2, 0.2], 0.0, 15);
+                self.lan_level_particles(&options, at, [0.2, 0.2, 0.2], 0.0, 15, None);
+            }
+            self.shulker_bullet_destroyed(&p);
+            if p.take_lava_destroyed() {
+                // `Entity.lavaHurt` after the hurt took: the generic burn,
+                // pitched off the bullet's own random — one draw from a
+                // bullet nothing draws from again.
+                let pitch = 2.0 + p.entity_random().next_float() * 0.4;
+                self.audio
+                    .play("minecraft:entity.generic.burn", Some(at), 0.4, pitch);
+            }
+        }
         for (p, hit) in hits {
             let Some((p, hit)) = self.broken_vehicle_retick(p, hit, &mut vehicle_winds) else {
                 continue;

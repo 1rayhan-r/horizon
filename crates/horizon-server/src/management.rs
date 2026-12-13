@@ -103,7 +103,17 @@ pub fn notify(shared: &Shared, short: &str, params: Option<Value>) {
     }
 }
 
-/// `NotificationService.serverStarted`, after the game's `Done`: a new run of the game.
+/// Test hook: capture what `notify` sends instead of broadcasting it to sockets.
+#[cfg(test)]
+pub(crate) fn test_outbox(shared: &Shared) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    *shared.management.outbox.lock().unwrap() = Some(tx);
+    rx
+}
+
+/// `NotificationService.serverStarted`: a new run of the game. Sent by the supervisor's readiness
+/// probe once the game answers after its post-`Done` initial save, as vanilla sends it after
+/// `saveEverything` at the end of `initServer` — not at the `Done` log line.
 pub fn started(shared: &Shared) {
     shared
         .management
@@ -604,31 +614,38 @@ fn identifier(name: &str) -> Option<String> {
     (ok(namespace, b"") && ok(path, b"/")).then(|| format!("{namespace}:{path}"))
 }
 
-/// Whether the game counts as initialized, as vanilla 26.4's `Connection.dispatchIncomingRequest`
-/// decides it: a method is refused with "pre server initialization" only when a `NotificationManager`
-/// exists, its `server()` is still null and the method was not built with `allowPreServerInit` (the
-/// builder's default is false; only `rpc.discover` sets it). `Main`
-/// calls `setServer` right after constructing the `DedicatedServer`, before `initServer` prints `Done`,
-/// and every other method is `runOnMainThread`: dispatch submits it to the server thread and joins, so
-/// an answer asked for while the server is still coming up waits for that thread rather than refusing.
-/// Here the game runs as a process under the supervisor: [`Phase::Starting`] with a pid is that window
-/// (its `Done` is printed, its first tick has not answered yet), so wait for [`Phase::Running`] as
-/// vanilla's join waits; no pid, or the game gone, is `server()` null: refused at once.
-fn server_initialized(shared: &Shared) -> bool {
+/// How long a dispatch that arrives after the game's `Done` line waits for the readiness probe to
+/// flip the phase to `Running` (the initial save plus the startup-control handover). Vanilla blocks
+/// in `submit(...).join()` with no bound; the supervisor outlives the game, so the wait is bounded
+/// and the client may retry once it runs out.
+const STARTUP_DONE_WAIT: Duration = Duration::from_secs(30);
+
+/// True when the game is dispatchable: already `Running`, or it becomes `Running` within `wait`
+/// while it sits in the post-`Done` window (`Phase::Starting` with `done_seen`, still the same
+/// engine). False at once before `Done`, and at once when the run leaves `Starting` (the save
+/// failed, the game crashed) or the wait runs out. Woken by `phase_changed` on every phase change;
+/// the short slices are only a backstop for state changed without it.
+fn await_running(shared: &Shared, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
     let mut state = shared.state.lock().unwrap();
-    while state.phase == Phase::Starting {
-        let Some(pid) = state.engine_pid else {
+    loop {
+        if state.phase == Phase::Running {
+            return true;
+        }
+        if state.phase != Phase::Starting || !state.done_seen || state.engine_pid.is_none() {
             return false;
-        };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(250));
         let (guard, _) = shared
-            .event_added
-            .wait_timeout_while(state, Duration::from_secs(1), |state| {
-                state.phase == Phase::Starting && state.engine_pid == Some(pid)
-            })
-            .unwrap();
+            .phase_changed
+            .wait_timeout(state, slice)
+            .expect("state mutex poisoned");
         state = guard;
     }
-    state.phase == Phase::Running
 }
 
 /// `Connection.dispatchIncomingRequest` and `IncomingRpcMethod.apply`.
@@ -661,7 +678,13 @@ fn dispatch(
     };
     // Only `rpc.discover` answers before vanilla's server is up. The game restarts under this server, so
     // `server/status` answers then too: `started` false, as vanilla's heartbeat says before it is up.
-    if !matches!(short, "rpc.discover" | "server/status") && !server_initialized(shared) {
+    // Every other method waits out the post-`Done` startup window (`await_running`): vanilla's
+    // `Done` -> `saveEverything` -> `serverStarted` -> tick loop only *answers* after that save, and
+    // its main-thread methods block on `submit(...).join()` until the tick loop runs them. Before
+    // `Done` (or if the run ends / the wait runs out) the pre-initialization refusal stands.
+    if !matches!(short, "rpc.discover" | "server/status")
+        && !await_running(shared, STARTUP_DONE_WAIT)
+    {
         return Err((
             INVALID_REQUEST,
             Some(format!(
@@ -840,51 +863,64 @@ mod tests {
         assert!(reply("[1]").unwrap().is_err());
     }
 
-    /// Vanilla 26.4 dispatch: the server counts as initialized from `setServer` (the `DedicatedServer`
-    /// exists, long before its first tick), and a main-thread method asked for in that window waits on
-    /// the server thread (`submit(...).join()`) instead of being refused pre-initialization. Here that
-    /// window is [`Phase::Starting`] with a pid: the call waits for [`Phase::Running`], and a game that
-    /// goes away wakes it with the refusal.
     #[test]
-    fn a_call_while_the_game_is_starting_waits_for_it_rather_than_refusing() {
-        let ask = |for_wait: &Arc<Shared>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let waiting = for_wait.clone();
-            let thread = std::thread::spawn(move || {
-                let reply = receive(
-                    &waiting,
-                    1,
-                    r#"{"id":"x","method":"minecraft:serversettings/status_replies"}"#,
-                );
-                tx.send(reply.unwrap().unwrap()).unwrap();
-            });
-            (rx, thread)
-        };
-        let starting = shared();
-        starting.state.lock().unwrap().engine_pid = Some(7);
-        let (rx, thread) = ask(&starting);
+    fn dispatch_before_done_is_refused_at_once_and_status_stays_honest() {
+        let shared = shared();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.phase = Phase::Starting;
+            state.engine_pid = Some(42);
+            state.done_seen = false;
+        }
+        let at = Instant::now();
+        let reply = receive(
+            &shared,
+            1,
+            r#"{"jsonrpc":"2.0","id":1,"method":"minecraft:players"}"#,
+        )
+        .unwrap()
+        .unwrap();
         assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "no answer while the game is still starting"
+            at.elapsed() < Duration::from_secs(2),
+            "before `Done` the refusal is immediate"
         );
-        starting.set_phase(Phase::Running);
-        let reply = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        // Dispatched once running, not refused: with no game to answer, an internal error says so.
-        assert_eq!(reply["error"]["code"], INTERNAL_ERROR, "{reply}");
-        thread.join().unwrap();
-
-        let gone = shared();
-        gone.state.lock().unwrap().engine_pid = Some(7);
-        let (rx, thread) = ask(&gone);
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-        gone.set_phase(Phase::Stopped);
-        let reply = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             reply["error"]["data"],
-            "Method cannot be dispatched pre server initialization: minecraft:serversettings/status_replies",
-            "{reply}"
+            "Method cannot be dispatched pre server initialization: minecraft:players"
         );
-        thread.join().unwrap();
+        // `server/status` still answers in the window, honestly not started.
+        let status = receive(
+            &shared,
+            1,
+            r#"{"jsonrpc":"2.0","id":2,"method":"minecraft:server/status"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status["result"]["started"], false);
+    }
+
+    #[test]
+    fn awaiting_running_times_out_and_wakes_on_the_phase_change() {
+        let shared = shared();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.phase = Phase::Starting;
+            state.engine_pid = Some(42);
+            state.done_seen = true;
+        }
+        // Post-`Done` but never ready: the bounded wait runs out.
+        assert!(!await_running(&shared, Duration::from_millis(100)));
+        // A run that ends instead of becoming ready wakes the waiter at once.
+        let waiting = shared.clone();
+        let waiter = std::thread::spawn(move || await_running(&waiting, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(100));
+        let at = Instant::now();
+        shared.set_phase(Phase::Restarting);
+        assert!(!waiter.join().unwrap());
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "the phase change wakes the waiter, no timeout"
+        );
     }
 
     /// A client's text frame, masked.
