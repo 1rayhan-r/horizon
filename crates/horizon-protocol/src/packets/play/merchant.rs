@@ -220,8 +220,8 @@ mod tests {
     use super::*;
     use crate::adapter::{ServerVersion, ids::Way};
 
-    /// A 1.21.11 server's emerald is item 899 there and 1013 in the pinned version (whose 899 is the
-    /// bamboo door): a trade's costs are renumbered on read, as stack items are.
+    /// A 1.21.11 server's emerald is item 899 there and 1036 in the pinned version (whose 899 is the
+    /// spruce pressure plate): a trade's costs are renumbered on read, as stack items are.
     #[test]
     fn an_older_servers_trade_costs_are_renumbered() {
         let offers = vec![NetOffer {
@@ -248,8 +248,8 @@ mod tests {
         Offers::write(&offers, &mut w);
         let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
         let read = Offers::read(&mut Reader::new(&w.data)).unwrap();
-        assert_eq!(read[0].cost_a.item, 1013);
-        assert_eq!(read[0].cost_b.as_ref().unwrap().item, 1013);
-        assert_eq!(read[0].result.item, 1013);
+        assert_eq!(read[0].cost_a.item, 1036);
+        assert_eq!(read[0].cost_b.as_ref().unwrap().item, 1036);
+        assert_eq!(read[0].result.item, 1036);
     }
 }
