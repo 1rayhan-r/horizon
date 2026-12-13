@@ -243,8 +243,7 @@ impl InterpolatedSampler {
                     for local in 0..cell[1] {
                         let y = cell_y * cell[1] + local;
                         for lane in 0..4 {
-                            output[col(lane) + y] =
-                                bottom[lane] + increment[lane] * local as f32;
+                            output[col(lane) + y] = bottom[lane] + increment[lane] * local as f32;
                         }
                     }
                     bottom = top;
