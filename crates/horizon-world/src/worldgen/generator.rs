@@ -6518,7 +6518,11 @@ mod tests {
                         "false_at_and_above": {"absolute": 4}
                     },
                     "then_run": {"type": "minecraft:block", "result_state": "minecraft:deepslate"}
-                }
+                },
+                // Vanilla's overworld rule ends in stone; 26.4's fused fill
+                // writes nothing where the rule returns null, so the
+                // synthetic rule must be total or its underground is air.
+                {"type": "minecraft:block", "result_state": "minecraft:stone"}
             ]
         });
         write_bundle(
