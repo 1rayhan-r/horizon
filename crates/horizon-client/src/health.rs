@@ -1584,6 +1584,9 @@ impl horizon_world::blocking_rules::TypeMatchWorld for MatchedSets {
     fn source_in_set(&mut self, set: bool) -> io::Result<bool> {
         Ok(set)
     }
+    fn invalid_damage_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid damage clamp range")
+    }
 }
 impl Environment<'_> {
     fn event(&mut self, event: HealthEvent) {

@@ -63,6 +63,9 @@ impl TypeMatchWorld for World<'_> {
             _ => panic!("set"),
         })
     }
+    fn invalid_damage_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid damage clamp range")
+    }
 }
 impl ItemBlockingWorld for World<'_> {
     type Error = io::Error;

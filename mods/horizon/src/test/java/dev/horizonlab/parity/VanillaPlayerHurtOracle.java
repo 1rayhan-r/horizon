@@ -41,6 +41,7 @@ public final class VanillaPlayerHurtOracle {
         @Override public void dealDefaultKnockback(DamageSource s,float v,boolean b){d.event("knockback "+bits(v)+" "+b);}
         @Override public ItemStack getItemInHand(InteractionHand h){d.event("hand "+h.ordinal());return ItemStack.EMPTY;}
         @Override protected SoundEvent getDeathSound(){d.event("death-sound");return null;}
+        @Override public boolean isSilent(){return false;}
         @Override public void makeSound(SoundEvent e){d.event("make-sound");}
         @Override public void die(DamageSource s){d.event("die");}
         @Override protected void playHurtSound(DamageSource s){d.event("hurt-sound");}
@@ -67,6 +68,7 @@ public final class VanillaPlayerHurtOracle {
         @Override public void dealDefaultKnockback(DamageSource s,float v,boolean b){d.event("knockback "+bits(v)+" "+b);}
         @Override public ItemStack getItemInHand(InteractionHand h){d.event("hand "+h.ordinal());return ItemStack.EMPTY;}
         @Override protected SoundEvent getDeathSound(){d.event("death-sound");return null;}
+        @Override public boolean isSilent(){return false;}
         @Override public void makeSound(SoundEvent e){d.event("make-sound");}
         @Override public void die(DamageSource s){d.event("die");}
         @Override protected void playHurtSound(DamageSource s){d.event("hurt-sound");}

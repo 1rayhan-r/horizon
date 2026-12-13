@@ -44,6 +44,9 @@ impl TypeMatchWorld for World<'_> {
             _ => panic!("set"),
         })
     }
+    fn invalid_damage_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid damage clamp range")
+    }
 }
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).unwrap();
