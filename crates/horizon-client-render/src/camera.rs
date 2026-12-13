@@ -1267,8 +1267,10 @@ mod tests {
             living: None,
             mount: None,
         };
-        let mut camera = Camera::default();
-        camera.fov_option = 70.0;
+        let mut camera = Camera {
+            fov_option: 70.0,
+            ..Default::default()
+        };
         camera.setup_perspective(70.0, 1600.0, 900.0);
         camera.align_with_entity(&entity, 1.0, CameraType::ThirdPersonBack, |_, _| None);
         assert!((camera.position[2] + 4.0).abs() < 1e-6);
@@ -1296,8 +1298,10 @@ mod tests {
             mount: Some((3.0, 4.0)),
         };
         for kind in [CameraType::ThirdPersonBack, CameraType::ThirdPersonFront] {
-            let mut camera = Camera::default();
-            camera.fov_option = 70.0;
+            let mut camera = Camera {
+                fov_option: 70.0,
+                ..Default::default()
+            };
             camera.setup_perspective(70.0, 1600.0, 900.0);
             let mut calls = 0;
             let mut rays = 0;
