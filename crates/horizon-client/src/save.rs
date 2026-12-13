@@ -783,7 +783,7 @@ fn fluid_id(name: &str) -> Option<u32> {
     use horizon_world::fluid::FluidKind;
     FluidKind::from_name(name)
         .filter(|kind| *kind != FluidKind::Empty)
-        .map(FluidKind::tick_id)
+        .map(FluidKind::tick_type_id)
 }
 
 pub use horizon_items::item_nbt::{

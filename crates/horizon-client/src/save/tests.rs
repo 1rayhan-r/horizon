@@ -3274,8 +3274,10 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
         },
     });
     let fluid = fluid.unwrap();
+    // Scheduled fluid ticks carry the fluid's unified type id (26.4 has one registry
+    // entry per fluid), so a flowing kind's tick saves and loads as its fluid.
     let tick = |kind: FluidKind| SavedTick {
-        kind: horizon_core::ticks::TickTypeId(kind.tick_id()),
+        kind: horizon_core::ticks::TickTypeId(kind.tick_type_id()),
         pos: BlockPos::new(1, 64, 2),
         delay: 3,
         priority: horizon_core::ticks::TickPriority::Normal,
@@ -3294,9 +3296,9 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
     assert_eq!(
         names,
         [
-            "savetest:flowing_oil",
             "savetest:oil",
-            "minecraft:flowing_water",
+            "savetest:oil",
+            "minecraft:water",
             "minecraft:lava"
         ]
     );

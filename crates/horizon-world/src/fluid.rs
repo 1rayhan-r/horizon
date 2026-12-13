@@ -241,6 +241,19 @@ impl FluidKind {
             Self::Lava => 4,
         }
     }
+    /// The scheduled fluid tick's type id: 26.4's fluid registry holds one entry per
+    /// fluid, its flowing levels ticking as their fluid (`Level.scheduleTick(pos,
+    /// fluid, delay)`), so a flowing kind shares its source kind's id. The tick queue's
+    /// (type, position) dedupe then keeps one tick per fluid and position, as vanilla's
+    /// `LevelChunkTicks` does.
+    pub const fn tick_type_id(self) -> u32 {
+        match self {
+            Self::Empty => Self::Empty.tick_id(),
+            Self::FlowingWater | Self::Water => Self::Water.tick_id(),
+            Self::FlowingLava | Self::Lava => Self::Lava.tick_id(),
+            Self::Mod(fluid) | Self::ModFlowing(fluid) => Self::Mod(fluid).tick_id(),
+        }
+    }
     /// The kind whose [`Self::tick_id`] is `id`.
     pub fn from_tick_id(id: u32) -> Option<Self> {
         if let Some(&kind) = Self::ALL.get(id as usize) {
@@ -764,6 +777,24 @@ mod mod_fluid_tests {
             assert_eq!(FluidKind::from_tick_id(kind.tick_id()), Some(kind));
             assert_eq!(kind.vanilla_index(), None);
         }
+        // Scheduled ticks carry the fluid, not the level: flowing kinds share their
+        // source kind's tick type id, so the queue dedupes them per position.
+        assert_eq!(
+            FluidKind::FlowingWater.tick_type_id(),
+            FluidKind::Water.tick_type_id()
+        );
+        assert_eq!(
+            FluidKind::FlowingLava.tick_type_id(),
+            FluidKind::Lava.tick_type_id()
+        );
+        assert_eq!(
+            FluidKind::ModFlowing(fluid).tick_type_id(),
+            FluidKind::Mod(fluid).tick_type_id()
+        );
+        assert_ne!(
+            FluidKind::Water.tick_type_id(),
+            FluidKind::Lava.tick_type_id()
+        );
         assert_eq!(FluidKind::from_tick_id(u32::MAX), None);
         assert_eq!(FluidKind::from_name("test:unregistered"), None);
     }
