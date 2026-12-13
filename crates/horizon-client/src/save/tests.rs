@@ -2447,10 +2447,10 @@ fn campfire_block_entity_round_trips() {
     let update = crate::lan::chunks::entity_tag(&campfire, false).expect("update tag");
     assert!(update.get("Items").is_some() && update.get("CookingTimes").is_none());
 }
-/// `LecternBlockEntity.loadAdditional`: `Page` is clamped to
-/// `0..getPageCount(book) - 1`, so a stored page outside the book loads as
-/// the first or last page the block holds. A bookless lectern counts no
-/// pages and loads page -1.
+/// `LecternBlockEntity.loadAdditional`: `Page` goes through
+/// `getPageInRange` (`Math.clamp(Page, 0, Math.max(pageCount - 1, 0))`), so
+/// a stored page outside the book loads as the first or last page the block
+/// holds. A bookless lectern counts no pages and loads page 0.
 #[test]
 fn a_lecterns_page_loads_within_its_book() {
     let page_of = |tag: &str| {
@@ -2483,10 +2483,10 @@ fn a_lecterns_page_loads_within_its_book() {
         )),
         0
     );
-    // No book counts no pages, so any page loads as -1, as vanilla's.
+    // No book counts no pages, so any page loads as 0, as vanilla's.
     assert_eq!(
         page_of(r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:4}"#),
-        -1
+        0
     );
     // A page already inside the book is kept, and saved back as it is.
     let tag = format!(
@@ -2561,14 +2561,14 @@ fn a_loaded_lecterns_page_saves_clamped() {
     let full = full_block_entity_data(pos, &entity, "minecraft:lectern", Some(&source), None, None);
     assert_eq!(number(full.get("Page")), Some(1));
     // A loaded pageless book counts 0 pages, so `loadAdditional`'s clamp loads
-    // page -1 and the save writes -1; a freshly placed pageless book starts at
-    // page 0 (`setBook`) and saves 0. The encode writes the field as it stands.
+    // page 0 and the save writes 0, like a freshly placed pageless book
+    // (`setBook` starts at page 0). The encode writes the field as it stands.
     let pageless = r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:3,Book:{id:"minecraft:writable_book",count:1}}"#;
-    assert_eq!(saved_page(pageless, None), Some(-1));
+    assert_eq!(saved_page(pageless, None), Some(0));
     let source = horizon_core::nbt::parse_snbt(pageless).unwrap().0;
     let (pos, entity) = decode_block_entity(&source).expect("lectern");
     let encoded = block_entity_encode::encode(pos, &entity, "minecraft:lectern");
-    assert_eq!(number(encoded.get("Page")), Some(-1));
+    assert_eq!(number(encoded.get("Page")), Some(0));
     let crate::containers::BlockEntity::Lectern(mut l) = entity else {
         panic!("not a lectern");
     };

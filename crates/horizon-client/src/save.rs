@@ -1214,17 +1214,17 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
         return Some((pos, BlockEntity::CreakingHeart(Box::new(heart))));
     }
     if id == "minecraft:lectern" {
-        // `LecternBlockEntity.loadAdditional`: the page is `Mth.clamp(Page, 0,
-        // getPageCount(book) - 1)`, so a stored page before the book's first
-        // page or past its last comes back as the page the block holds. No
-        // book, or a book with no pages, counts 0 pages: the maximum is then
-        // -1, and `Mth.clamp` (`Math.min(Math.max(value, min), max)`) answers
-        // it, -1.
+        // `LecternBlockEntity.loadAdditional`: the page is
+        // `LecternBlockEntity.getPageInRange(Page)` =
+        // `Math.clamp(Page, 0, Math.max(getPageCount(book) - 1, 0))`, so a
+        // stored page before the book's first page or past its last comes
+        // back as the page the block holds. No book, or a book with no
+        // pages, counts 0 pages: the maximum is then 0, and the page is 0.
         let book = tag.get("Book").and_then(item_from_nbt);
         let count = book.as_ref().map_or(0, crate::menu::book_pages) as i32;
         let lectern = crate::containers::Lectern {
             book,
-            page: int("Page").unwrap_or(0).max(0).min(count - 1),
+            page: int("Page").unwrap_or(0).max(0).min((count - 1).max(0)),
         };
         return Some((pos, BlockEntity::Lectern(lectern)));
     }
