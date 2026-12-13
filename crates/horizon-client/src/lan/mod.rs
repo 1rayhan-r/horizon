@@ -345,11 +345,11 @@ pub struct NetConfig {
     /// client whose `minecraft:brand` isn't Horizon's is turned away during
     /// configuration. A brand can be spoofed: a gate, not security.
     pub horizon_clients_only: bool,
-    /// `horizon-accept-older-clients` (off): a client of 1.20.5 to 26.2 joins too, its packets translated
+    /// `horizon-accept-older-clients` (off): a client of 1.20.5 to 26.3 joins too, its packets translated
     /// (horizon_protocol::adapter::ClientSession). Off, it is turned away as vanilla turns it away.
     pub accept_older_clients: bool,
     /// Lets an older client past configuration into play. A dedicated server sets it with
-    /// `accept_older_clients` (every release from 1.20.5 to 26.2 is translated); a LAN host leaves it off.
+    /// `accept_older_clients` (every release from 1.20.5 to 26.3 is translated); a LAN host leaves it off.
     /// False, such a client is told [`OLDER_CLIENTS_UNFINISHED`] before any registry data, tag or play
     /// packet would reach it.
     pub older_clients_play: bool,

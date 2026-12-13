@@ -202,7 +202,7 @@ max_viewed_ticking_chunks = 441
 max_viewed_loaded_chunks_per_level = 16384
 max_viewed_ticking_chunks_per_level = 3528
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...]); false: only the log
-accept_older_clients = false # true: 26.2 clients join too (see below; work in progress)
+accept_older_clients = false # true: older clients can join (see below; work in progress)
 
 [world]
 name = "world"
@@ -258,15 +258,12 @@ while each operator still reads their own command's answer.
 
 ### Older clients: `accept_older_clients`
 
-Off by default, a Horizon setting with no vanilla equivalent: a vanilla server, and Horizon's, turn away a client of
-any other release. With `accept_older_clients = true` a 26.2 client may join too. Horizon renumbers its packets and
-the blocks, items, entities, particles and sounds in them both ways, with no proxy in between; what 26.4 added and
-26.2 lacks is shown as the nearest thing 26.2 has (a poplar log as a birch log, a wool slab as a stone slab), and
-what has no such thing (a cushion) isn't shown. The server list shows the server as joinable for 26.2.
+By default, the server accepts only 26.4 clients. Set `accept_older_clients = true` to let clients from
+1.20.5 through 26.3 join a dedicated server. The server list then shows a compatible version to each of those
+clients. Horizon translates packet layouts and registry IDs for each connection.
 
-This is work in progress (#10404): the packets whose layout changed between 26.2 and 26.4 aren't translated yet,
-so for now a 26.2 player gets through the login and is then told that 26.2 can't be translated yet, before the
-server sends anything it would misread. 26.4 clients are served exactly as before, whatever the setting.
+Compatibility is still in progress (#10404). Older clients may show a substitute for content their version
+lacks, or omit it altogether. Test your world's content with the client versions you plan to support.
 
 ### Seeing further: `max_view_distance`
 

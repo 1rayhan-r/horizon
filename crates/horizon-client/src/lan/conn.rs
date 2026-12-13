@@ -1398,7 +1398,7 @@ fn typed_address(intention: &handshake::Intention, memory: bool) -> Option<(Arc<
 }
 
 /// The older release a client's handshake states, when this server lets it join
-/// (`horizon-accept-older-clients`): 26.2 down to 1.20.5. The client-direction adapter
+/// (`horizon-accept-older-clients`): 26.3 down to 1.20.5. The client-direction adapter
 /// also knows older releases whose server-direction layouts are not implemented.
 fn older_client(
     shared: &Shared,
@@ -1407,7 +1407,7 @@ fn older_client(
     use horizon_protocol::adapter::ServerVersion;
     let version = ServerVersion::from_protocol(protocol)?;
     (shared.config.accept_older_clients
-        && version.at_most(ServerVersion::V26_2)
+        && version.at_most(ServerVersion::V26_3)
         && !version.at_most(ServerVersion::V1_20_3))
     .then_some(version)
 }

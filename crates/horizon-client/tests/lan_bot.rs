@@ -2387,7 +2387,7 @@ fn a_26_2_clients_walk_dig_swing_and_teleport_confirmations_read_as_26_3s() {
     assert_eq!(punches, 1);
 }
 
-/// A client of each older release the adapter knows (26.1 down to 1.20.5) gets past configuration and is sent chunks without being
+/// A client of each older release the adapter knows (26.3 down to 1.20.5) gets past configuration and is sent chunks without being
 /// disconnected, on a server that accepts older clients.
 #[test]
 fn older_clients_of_each_release_join_and_are_sent_chunks() {
@@ -2395,6 +2395,7 @@ fn older_clients_of_each_release_join_and_are_sent_chunks() {
         return;
     };
     for version in [
+        ServerVersion::V26_3,
         ServerVersion::V26_1,
         ServerVersion::V1_21_11,
         ServerVersion::V1_21_10,
