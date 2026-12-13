@@ -100,7 +100,8 @@ public final class VanillaMaterialStageOracle {
     }
     private static void fillFromNoise(NoiseChunk noise,ProtoChunk chunk,BlockState defaultBlock){
         var volume=noise.volume();
-        for(int lz=0;lz<volume.sizeZ();lz++)for(int lx=0;lx<volume.sizeX();lx++){
+        // 26.4 ChunkTerrainBuilder.fillChunk visits columns X-outermost.
+        for(int lx=0;lx<volume.sizeX();lx++)for(int lz=0;lz<volume.sizeZ();lz++){
             var column=noise.prepareColumn(lx,lz);
             int x=volume.blockX(lx),z=volume.blockZ(lz);
             for(int i=column.topIndexY();i>=0;i--){
