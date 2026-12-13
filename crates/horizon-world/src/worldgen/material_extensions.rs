@@ -185,9 +185,6 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
             let fill = if air {
                 true
             } else {
-                // The second getBlock is observable even when the first read
-                // found air but failed its height or random test.
-                let state = column.block(y)?;
                 column.same_block(state, self.blocks.water)
                     && y > (bottom as i32)
                     && y < self.sea_level
