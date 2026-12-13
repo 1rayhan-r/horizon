@@ -497,7 +497,7 @@ impl MotionWorld<'_, '_, '_> {
     }
 
     /// `Entity.baseTick`'s fluid phase: `wasEyeInWater`, `updateFluidInteraction`,
-    /// swimming and remaining fire, lava's fall halving, then the first-tick clear.
+    /// swimming and remaining fire, then the first-tick clear.
     pub fn fluid_base_tick(&mut self) -> Result<()> {
         if self.is_dry_air_fast() {
             self.player.fluids.previous_swimmable_eye = None;
@@ -523,9 +523,8 @@ impl MotionWorld<'_, '_, '_> {
                 )
             };
         self.tick_remaining_fire()?;
-        if self.player.is_in_lava() {
-            self.player.fall_distance *= 0.5;
-        }
+        // No fall halving here any more: since 26.4 the fall update scales
+        // the whole fall by the lava multiplier (0.5) after adding the drop.
         self.player.fluids.first_tick = false;
         Ok(())
     }
@@ -536,21 +535,6 @@ impl MotionWorld<'_, '_, '_> {
         let result = entity_fluid_tick::update(&mut interaction, self, WATER, LAVA, 1_000_000);
         self.player.fluids.interaction = interaction;
         result.map_err(|e| e.to_string().into())
-    }
-    /// `ClipContext.Fluid.WATER` in a fall-reset ray: the water's shape.
-    pub(super) fn water_clip(&mut self, from: Vec3, to: Vec3, p: BlockPos) -> Result<bool> {
-        let fluid = self.fluid_at(p);
-        if !is_tagged(fluid.kind(), WATER) {
-            return Ok(false);
-        }
-        let resources = self.resources;
-        let shape = resources
-            .fluids
-            .shapes
-            .lock()
-            .map_err(|_| "fluid shape cache poisoned")?
-            .shape(self, fluid, p)?;
-        Ok(shape.clip(from, to, p).is_some())
     }
 }
 impl FluidMembership for MotionWorld<'_, '_, '_> {

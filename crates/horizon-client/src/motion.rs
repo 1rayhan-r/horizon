@@ -8,7 +8,7 @@ use crate::{
     world::World,
 };
 use horizon_core::{
-    geometry::{Aabb, Direction, Vec3, VoxelShape, traverse_blocks, trig},
+    geometry::{Aabb, Direction, Vec3, VoxelShape, trig},
     position::BlockPos,
     random::RandomSource,
 };
@@ -2113,6 +2113,7 @@ impl MotionWorld<'_, '_, '_> {
                 }
             }
         }
+        let had_history = !self.player.history.records().is_empty();
         movements.clear();
         movements.extend(self.player.history.records().iter().copied());
         if pass != BlockPass::ServerStuck {
@@ -2291,6 +2292,9 @@ impl MotionWorld<'_, '_, '_> {
             });
         }
         let planned_list = effects.take_planned();
+        // `applyEffectsFromBlocks` sums the tick's movement records for the
+        // fall update it runs after the inside blocks.
+        let fall_dy: f64 = movements.iter().map(|m| m.to.y - m.from.y).sum();
         drop(Restore(movements, visited, effects));
         sweep_result?;
         // `applyAndClear`: the plan applies in order, in this tick, until the
@@ -2317,6 +2321,17 @@ impl MotionWorld<'_, '_, '_> {
                 PlannedInside::Effect(_) => {}
                 PlannedInside::Write(write) => self.apply_entity_write(write)?,
             }
+        }
+        // `Entity.applyEffectsFromBlocks`: after the inside blocks, a locally
+        // authoritative entity's fall from this tick's recorded moves is
+        // updated and checked. A server's player gets its fall check per
+        // client move instead (the ServerStuck/ServerDamage passes keep
+        // theirs out of here).
+        if pass == BlockPass::Client && had_history && self.locally_authoritative()? {
+            let on_ground = self.player.ground.on_ground;
+            let pos = self.legacy_on_position()?;
+            let state = self.block(pos);
+            self.check_fall_damage(fall_dy, on_ground, state, pos)?;
         }
         Ok(())
     }
@@ -2863,6 +2878,48 @@ impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
         self.no_player_collision(bounds)
     }
 }
+impl MotionWorld<'_, '_, '_> {
+    /// `Entity.updateFallDistanceAndCheckFallDamage` for the player: the
+    /// move's drop accumulates (in double) and scales by the fluids
+    /// multiplier, then the landing check runs (`ServerPlayer`'s smash
+    /// particles first, then `LivingEntity`'s and the base handling). Since
+    /// 26.4 this runs from `applyEffectsFromBlocks`, not from `Entity.move`;
+    /// a server's player still gets it per client move from `guest_body`.
+    pub fn check_fall_damage(
+        &mut self,
+        dy: f64,
+        grounded: bool,
+        state: BlockStateId,
+        position: BlockPos,
+    ) -> Result<()> {
+        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
+        // distance every tick, so landing under either does not hurt.
+        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
+            self.player.fall_distance = 0.0;
+        }
+        horizon_world::fall_damage::accumulate_fall_distance(self, dy)?;
+        // LivingEntity.checkFallDamage: a landing runs onChangedBlock.
+        if grounded && self.player.fall_distance > 0.0 {
+            self.player.location_effects.landed = true;
+        }
+        if self.player.spawn_extra_particles_on_fall && grounded && self.player.fall_distance > 0.0
+        {
+            self.player.events.push(MotionEvent::SmashLanding {
+                state,
+                position,
+                fall_distance: self.player.fall_distance,
+            });
+            self.player.spawn_extra_particles_on_fall = false;
+        }
+        self.player.events.push(MotionEvent::Landing {
+            dy,
+            grounded,
+            state,
+            position,
+        });
+        horizon_world::living_landing::check_living_fall_damage(self, grounded, state, position)
+    }
+}
 impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     fn no_physics(&self) -> bool {
@@ -2954,30 +3011,6 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             },
         )?)
     }
-    fn fall_distance(&self) -> f64 {
-        self.player.fall_distance
-    }
-    fn fall_reset_clip(&mut self, from: Vec3, to: Vec3) -> Result<bool> {
-        // ClipContext.Block.FALLDAMAGE_RESETTING: tagged reset blocks are a full
-        // block, not their collider; ClipContext.Fluid.WATER: the water's shape.
-        // Both shapes are queried for every visited block (the water's first
-        // query fixes its cached shape), either one hitting ends the ray.
-        let hit = traverse_blocks(from, to, 1_000_000, |p| {
-            let water = match self.water_clip(from, to, p) {
-                Ok(hit) => hit,
-                Err(e) => return Some(Err(e)),
-            };
-            let name = &self.assets.registry.state(self.block(p)).unwrap().name;
-            let reset = self.resources.fall_reset.contains(name)
-                && VoxelShape::block().clip(from, to, p).is_some();
-            (water || reset).then_some(Ok(()))
-        })?;
-        hit.transpose().map(|h| h.is_some())
-    }
-    fn reset_fall_distance(&mut self) -> Result<()> {
-        self.player.fall_distance = 0.0;
-        Ok(())
-    }
     fn movement_history(&mut self) -> &mut MovementHistory {
         &mut self.player.history
     }
@@ -3028,45 +3061,6 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     }
     fn block_state(&mut self, p: BlockPos) -> Result<BlockStateId> {
         Ok(self.block(p))
-    }
-    fn on_ground(&mut self) -> Result<bool> {
-        Ok(self.player.ground.on_ground)
-    }
-    fn check_fall_damage(
-        &mut self,
-        dy: f64,
-        grounded: bool,
-        state: BlockStateId,
-        position: BlockPos,
-    ) -> Result<()> {
-        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
-        // distance every tick, so landing under either does not hurt.
-        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
-            self.player.fall_distance = 0.0;
-        }
-        // LivingEntity.checkFallDamage: a landing runs onChangedBlock.
-        if grounded && self.player.fall_distance > 0.0 {
-            self.player.location_effects.landed = true;
-        }
-        if self.player.spawn_extra_particles_on_fall && grounded && self.player.fall_distance > 0.0
-        {
-            self.player.events.push(MotionEvent::SmashLanding {
-                state,
-                position,
-                fall_distance: self.player.fall_distance,
-            });
-            self.player.spawn_extra_particles_on_fall = false;
-        }
-        self.player.events.push(MotionEvent::Landing {
-            dy,
-            grounded,
-            state,
-            position,
-        });
-        horizon_world::living_landing::check_living_fall_damage(self, dy, grounded, state, position)
-    }
-    fn removed(&mut self) -> Result<bool> {
-        Ok(false)
     }
     fn can_simulate(&mut self) -> Result<bool> {
         Ok(true)

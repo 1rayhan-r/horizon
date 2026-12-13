@@ -831,10 +831,6 @@ impl Mob {
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
         let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
         if length > 1.0e-7 || wanted_length - length < 1.0e-7 {
-            if self.fall_distance != 0.0 && length >= 1.0 && fall_reset_hit(w, self.position, moved)
-            {
-                self.fall_distance = 0.0;
-            }
             self.position = Vec3::new(
                 self.position.x + moved.x,
                 self.position.y + moved.y,
@@ -861,13 +857,10 @@ impl Mob {
         // Entity.setOnGroundWithMovement's checkSupportingBlock, before
         // checkFallDamage reads the landing block (getOnPosLegacy).
         self.supporting = self.supporting_block(w, moved);
-        // Strider.checkFallDamage: lava breaks any fall, and the fluid state
-        // waits for the next baseTick; Bat and Bee.checkFallDamage do nothing.
-        if self.kind.flags.lava_walker && self.fluids.in_lava {
-            self.fall_distance = 0.0;
-        } else if !matches!(self.kind.species, super::Species::Bat | super::Species::Bee) {
-            self.check_fall_damage(w, level, moved, events);
-        }
+        // `Entity.updateFallDistanceAndCheckFallDamage` then the species'
+        // `checkFallDamage`: Strider's lava breaks the fall, and Bat and
+        // Bee's do nothing (the accumulation still happened).
+        self.check_fall_damage(w, level, moved, events);
         self.restitute_movement(w, level, wanted, moved);
         self.movement_emission(w, moved, events);
         // Entity.move's last step: soul sand, honey and the like slow the
@@ -987,11 +980,7 @@ impl Mob {
         moved: Vec3,
         events: &mut Vec<MobEvent>,
     ) {
-        if self.kind.flags.lava_walker && self.fluids.in_lava {
-            self.fall_distance = 0.0;
-        } else if !matches!(self.kind.species, super::Species::Bat | super::Species::Bee) {
-            self.check_fall_damage(w, level, moved, events);
-        }
+        self.check_fall_damage(w, level, moved, events);
     }
     /// `handleMoveVehicle` for a mount its rider's client moves, after the move:
     /// `setOnGroundWithMovement` with the client's ground (`checkSupportingBlock`),
@@ -1037,8 +1026,10 @@ impl Mob {
         self.movement_emission(w, movement, events);
         self.position = before;
     }
-    /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
-    /// (touching water resets the fall), then Entity.checkFallDamage.
+    /// `Entity.updateFallDistanceAndCheckFallDamage(moved.y, onGround, …)`
+    /// dispatching to the species' `checkFallDamage`: the drop accumulates
+    /// in double and scales by the fluids multiplier (water 0, lava 0.5)
+    /// before any species' landing logic reads the fall.
     fn check_fall_damage(
         &mut self,
         w: &MobWorld,
@@ -1049,6 +1040,21 @@ impl Mob {
         if !self.fluids.in_water {
             self.update_fluids(w, events);
         }
+        if moved.y < 0.0 {
+            self.fall_distance -= moved.y;
+        }
+        self.fall_distance *= if self.fluids.in_water {
+            0.0
+        } else if self.fluids.in_lava {
+            0.5
+        } else {
+            1.0
+        };
+        // Bat.checkFallDamage and Bee.checkFallDamage do nothing: the fall
+        // they accumulated above is left standing.
+        if matches!(self.species(), super::Species::Bat | super::Species::Bee) {
+            return;
+        }
         // Strider.checkFallDamage: in lava the fall is reset and the base never
         // runs, so a strider that drops into a lava sea lands with no damage and
         // no dust, and walks out of it owing nothing.
@@ -1056,14 +1062,10 @@ impl Mob {
             self.fall_distance = 0.0;
             return;
         }
-        let fallen = self.fall_distance;
-        if !self.fluids.in_water && moved.y < 0.0 {
-            self.fall_distance -= f64::from(moved.y as f32);
-        }
         if self.on_ground {
             // LivingEntity.checkFallDamage: landing runs the worn enchantments'
             // location effects (`onChangedBlock`), which the game does for the mob.
-            if fallen > 0.0
+            if self.fall_distance > 0.0
                 && let Some(location) = self.extra.location_effects.as_mut()
             {
                 location.landed = true;
@@ -4208,25 +4210,8 @@ mod horse_fall_sound_tests;
 #[path = "ice_friction_tests.rs"]
 mod ice_friction_tests;
 #[cfg(test)]
-#[path = "splash_sound_tests.rs"]
-mod splash_sound_tests;
-/// `Entity.move`'s fall-reset ray for a mob, with the world's
-/// `minecraft:fall_damage_resetting` blocks.
-fn fall_reset_hit(w: &MobWorld, from: Vec3, moved: Vec3) -> bool {
-    let reset = w.block_tags.get("minecraft:fall_damage_resetting");
-    crate::entities::fall_reset_hit(
-        w.loop_context,
-        w.world,
-        w.fluid_tables,
-        |p| {
-            let name = &w.facts.get(w.world.block(p.x, p.y, p.z)).name;
-            reset.is_some_and(|t| t.contains(&**name))
-        },
-        from,
-        moved,
-    )
-}
-
-#[cfg(test)]
 #[path = "name_tag_nbt_tests.rs"]
 mod name_tag_nbt_tests;
+#[cfg(test)]
+#[path = "splash_sound_tests.rs"]
+mod splash_sound_tests;

@@ -492,8 +492,7 @@ pub fn main() -> Result<()> {
                         p[2].as_i64().unwrap() as i32,
                     );
                     let state = world.scene.block(p.x, p.y, p.z);
-                    horizon_world::entity_move::EntityMoveWorld::check_fall_damage(
-                        &mut world,
+                    world.check_fall_damage(
                         number(&op["value"]),
                         op["ground"].as_bool().unwrap(),
                         state,
