@@ -2063,7 +2063,7 @@ mod tests {
             )])),
         );
         assert_eq!(
-            stack.consumable(None).and_then(|c| c.sound),
+            stack.consumable(None).and_then(|c| c.sound.clone()),
             Some("minecraft:entity.generic.drink".to_owned())
         );
         stack.data_mut().set_other(
