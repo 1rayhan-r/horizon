@@ -87,7 +87,7 @@ public final class VanillaDecorationRegionOracle {
                         if((x+z)%3!=0)chunk.setBlockState(new BlockPos((pos.x()<<4)+x,-48,(pos.z()<<4)+z),Blocks.DIRT.defaultBlockState(),3);
                     }
                     final var values=palettes.get(ordinal++).getAsJsonArray();
-                    chunk.fillNoiseBiomesFromNoise(factory,(x,y,z)->holders.get(values.get(Math.floorMod((y-(min>>2))*16+(z&3)*4+(x&3),values.size())).getAsInt()));chunks.put(pos,chunk);
+                    chunk.fillNoiseBiomesFromNoise(factory,(x,y,z)->holders.get(values.get(Math.floorMod((y-(min>>2))*16+(z&3)*4+(x&3),values.size())).getAsInt()));chunk.fillBiomes((bx,by,bz)->chunk.getNoiseBiomeChunk().getNoiseBiome(bx>>2,by>>2,bz>>2));chunks.put(pos,chunk);
                 }
                 var zoom=new BiomeManager((x,y,z)->{var chunk=chunks.get(new ChunkPos(x>>2,z>>2));if(chunk==null)throw new Stop();return chunk.getNoiseBiomeChunk().getNoiseBiome(x,y,z);},BiomeManager.obfuscateSeed(f.get("seed").getAsLong()));
                 var access=new RegistryAccess.ImmutableRegistryAccess(List.of(structures,placed)).freeze();
