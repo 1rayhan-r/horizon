@@ -813,7 +813,9 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     }
 }
 
-/// Evaluate final density in bulk before writes, then visit Z/X/descending Y.
+/// Evaluate final density in bulk before writes, then visit X/Z/descending Y,
+/// matching 26.4 `ChunkTerrainBuilder.fillChunk`/`fillColumn` (also the order
+/// in which fluid cells are marked for post-processing).
 /// The aquifer and final density must share this already prepared sampler context.
 /// Failures retain earlier writes and aquifer/cache state; there is no rollback.
 /// Regular gameplay only: developer preliminary-surface markers are not applied.
@@ -890,10 +892,10 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     let solid_runs = default_block != chunk.blocks.air && !default_props.has_fluid();
     const MAPS: [HeightmapType; 2] = [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg];
     let default_opaque = MAPS.map(|kind| kind.is_opaque(default_props));
-    for z in 0..sz {
-        let world_z = bz.wrapping_add(z as i32);
-        for x in 0..sx {
-            let world_x = bx.wrapping_add(x as i32);
+    for x in 0..sx {
+        let world_x = bx.wrapping_add(x as i32);
+        for z in 0..sz {
+            let world_z = bz.wrapping_add(z as i32);
             let col_base = (z + x * sz) * sy;
             let col_density = &density[col_base..col_base + sy];
             // Heightmap updates at or below first-available - 2 are no-ops. In a
@@ -949,8 +951,8 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                 if solid {
                     aquifer.note_skipped();
                 }
-                let state = if solid {
-                    default_block
+                let (state, from_aquifer) = if solid {
+                    (default_block, false)
                 } else if let Some(limit) = air_above.filter(|&limit| world_y > limit) {
                     // Air above the aquifer's level, and so is the run of
                     // non-positive densities below that stays above it: nothing is
@@ -968,13 +970,20 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     y -= run - 1;
                     continue;
                 } else {
-                    aquifer
-                        .compute_substance(context, [world_x, world_y, world_z], f64::from(value))?
-                        .unwrap_or(default_block)
+                    match aquifer.compute_substance(
+                        context,
+                        [world_x, world_y, world_z],
+                        f64::from(value),
+                    )? {
+                        // The aquifer's air is the column's AIR sentinel:
+                        // `fillColumn` writes nothing for it. A `None` is the
+                        // SOLID sentinel instead, whose rule result (the
+                        // default block here) is written even when it is air.
+                        Some(state) if state == chunk.blocks.air => continue,
+                        Some(state) => (state, true),
+                        None => (default_block, false),
+                    }
                 };
-                if state == chunk.blocks.air {
-                    continue;
-                }
                 chunk.set_block_raw(x as i32, world_y, z as i32, state)?;
                 let props = chunk.blocks.properties.heightmap_state(state);
                 for (slot, kind) in MAPS.into_iter().enumerate() {
@@ -993,7 +1002,15 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                             .map(|first| first.wrapping_sub(2));
                     }
                 }
-                if aquifer.should_schedule_fluid_update() && props.has_fluid() {
+                // `fillColumn` marks an aquifer substance when its pending
+                // fluid update is set (whatever the state), and a rule result
+                // when it contains a fluid; the two conditions are not swapped.
+                let mark = if from_aquifer {
+                    aquifer.should_schedule_fluid_update()
+                } else {
+                    props.has_fluid()
+                };
+                if mark {
                     chunk.mark_postprocessing(world_x, world_y, world_z);
                 }
             }
