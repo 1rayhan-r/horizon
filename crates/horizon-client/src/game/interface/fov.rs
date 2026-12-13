@@ -365,13 +365,15 @@ impl Game<'_> {
     /// the size eases towards 1.125 by half the frame's game ticks while
     /// scoping in first person and is reset to 0.5 otherwise.
     pub(super) fn draw_spyglass(&mut self, batch: &mut HudBatch) {
+        let first_person = self.camera_type.is_first_person();
+        let scoping = self.scoping();
         hud_overlays::update_scope_scale(
             &mut self.scope_scale,
-            self.camera_type.is_first_person(),
-            self.scoping(),
+            first_person,
+            scoping,
             self.frame_ticks,
         );
-        if !self.camera_type.is_first_person() || !self.scoping() {
+        if !first_person || !scoping {
             return;
         }
         let draws =
