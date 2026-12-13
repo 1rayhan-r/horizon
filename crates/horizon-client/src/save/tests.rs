@@ -5054,7 +5054,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
     let chunk_tag = |(x, z): (i32, i32), extra: Option<Tag>| {
         let mut fields = vec![
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(x)),
             ("zPos", Tag::Int(z)),
             ("yPos", Tag::Int(0)),
@@ -5085,7 +5085,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
                 .iter()
                 .map(|&(x, z)| {
                     let tag = Tag::compound([
-                        ("DataVersion", Tag::Int(DATA_VERSION)),
+                        ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
                         ("Sections", Tag::Compound(Default::default())),
                     ]);
                     (
