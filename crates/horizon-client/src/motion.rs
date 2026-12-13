@@ -3018,6 +3018,22 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     fn on_ground(&mut self) -> Result<bool> {
         Ok(self.player.ground.on_ground)
     }
+    /// `Entity.touchingUnloadedChunk`: the player's box inflated by one
+    /// block reaches a chunk with no resident column here.
+    fn touching_unloaded_chunk(&mut self) -> Result<bool> {
+        let half = f64::from(self.player.dimensions.width) / 2.0 + 1.0;
+        let at = self.player.position;
+        let section = |v: f64| (v as i32) >> 4;
+        let (x0, x1) = (
+            section((at.x - half).floor()),
+            section((at.x + half).ceil()),
+        );
+        let (z0, z1) = (
+            section((at.z - half).floor()),
+            section((at.z + half).ceil()),
+        );
+        Ok(!(x0..=x1).all(|x| (z0..=z1).all(|z| self.scene.chunks.contains_key(&(x, z)))))
+    }
     fn check_fall_damage(
         &mut self,
         dy: f64,

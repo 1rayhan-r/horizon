@@ -1377,6 +1377,16 @@ struct Game<'a> {
     spawn_spiral: horizon_client::world_spawn::ChunkSpiral,
     /// A new player's spawn search, while its candidates' chunks load.
     player_spawn: Option<horizon_client::world_spawn::PlayerSpawnFinder>,
+    /// Joins waiting on a new player's spawn search
+    /// (`ServerPlayer.adjustSpawnLocation`): connection, the finder held
+    /// between tries, the entity snapshot for their placement, and the
+    /// world spawn feet the search started from.
+    pending_spawns: Vec<(
+        u32,
+        Option<horizon_client::world_spawn::PlayerSpawnFinder>,
+        Vec<horizon_client::lan::entity::EntityState>,
+        [f64; 3],
+    )>,
     /// Chunks a respawn search waits for this tick, kept loading beside the
     /// player's own (taken by `update_world`).
     spawn_wait: Vec<(i32, i32)>,
@@ -11877,6 +11887,7 @@ impl<'a> Game<'a> {
             world_spawn_pending: false,
             spawn_spiral: Default::default(),
             player_spawn: None,
+            pending_spawns: Vec::new(),
             spawn_wait: Vec::new(),
             mobs: Default::default(),
             stand_states: Default::default(),

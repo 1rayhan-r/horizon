@@ -397,31 +397,20 @@ impl Game<'_> {
     /// ServerPlayer.adjustSpawnLocation for a server's new player: where
     /// PlayerSpawnFinder.findSpawn puts their feet around the world spawn
     /// (`spawn`, the feet there), so that players new to a world don't all
-    /// stand in one spot. Vanilla waits for each candidate's chunk; a server
-    /// tick can't, so a candidate in a chunk not loaded yet is passed over,
-    /// and `spawn` stays when the search never reaches a loaded column.
-    pub(super) fn server_player_spawn(&mut self, spawn: [f64; 3]) -> [f64; 3] {
-        let suggestion = spawn.map(|v| v.floor() as i32);
-        let mut finder = self.spawn_finder(suggestion);
-        while let Some(candidate) = finder.next_candidate() {
-            let (x, z) = match candidate {
-                SpawnCandidate::Column(x, z) => (x, z),
-                SpawnCandidate::Suggestion => (suggestion[0], suggestion[2]),
-            };
-            if !self.streaming.is_lit(x >> 4, z >> 4) {
-                continue;
-            }
-            let feet = match candidate {
-                SpawnCandidate::Column(x, z) => level_respawn_pos(&self.spawn_columns(), x, z)
-                    .filter(|&pos| self.player_fits(pos))
-                    .map(bottom_center),
-                SpawnCandidate::Suggestion => Some(self.fixup_spawn_height(suggestion)),
-            };
-            if let Some(feet) = feet {
-                return [feet.x, feet.y, feet.z];
-            }
-        }
-        spawn
+    /// stand in one spot. As in vanilla, each candidate's chunk is waited
+    /// for rather than passed over: `Err` is the chunk to load (kept in
+    /// `state`'s finder, retried by the caller), `Ok` the feet.
+    pub(super) fn server_player_spawn(
+        &mut self,
+        spawn: [f64; 3],
+        state: &mut Option<PlayerSpawnFinder>,
+    ) -> std::result::Result<[f64; 3], (i32, i32)> {
+        let suggestion = state.as_ref().map_or_else(
+            || spawn.map(|v| v.floor() as i32),
+            |finder| finder.suggestion,
+        );
+        self.search_spawn(suggestion, state)
+            .map(|feet| [feet.x, feet.y, feet.z])
     }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
@@ -588,5 +577,49 @@ mod preset_spawn_tests {
         ] {
             assert!(install_parts(&[ModEntry::new("test", Box::new(Registers(names)))]).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod server_spawn_tests {
+    use crate::game::native_guest_turn_tests::with_guests;
+
+    /// `ServerPlayer.adjustSpawnLocation` waits for each candidate's chunk:
+    /// a new guest whose spawn columns are unloaded is not placed (passed
+    /// over) — the join waits, then places at the suggestion once the
+    /// chunks around it are in.
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_guest_waits_for_its_spawn_chunk() {
+        with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.placed = false)
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(!guest.placed, "the join waits on the spawn search");
+            assert_eq!(game.pending_spawns.len(), 1);
+            assert!(
+                !game.spawn_wait.is_empty(),
+                "the candidate chunk is kept loading"
+            );
+            for x in 61..=63 {
+                for z in 61..=63 {
+                    game.streaming.insert_remote(
+                        &mut game.world,
+                        horizon_client::chunk::Chunk::empty(x, z),
+                    );
+                }
+            }
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the finished search places the guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
     }
 }

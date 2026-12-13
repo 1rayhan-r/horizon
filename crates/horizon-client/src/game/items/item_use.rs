@@ -115,6 +115,7 @@ impl Game<'_> {
         self.use_start = super::using_item::UseStart {
             ticks_set,
             item: Some(stack.clone()),
+            dropped: false,
         };
         // `LivingEntity.startUsingItem`: `causeUseVibration(ITEM_INTERACT_START)`
         // when the use effects of the stack ask for interaction vibrations.

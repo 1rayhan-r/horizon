@@ -2258,6 +2258,8 @@ impl Game<'_> {
         // the fork's borrow shape), so the host is put back for the match and taken out
         // again on the way through.
         self.lan = Some(host);
+        // Joins held on a spawn search place before this batch's events.
+        self.resume_pending_spawns();
         let mut timings = EventTimings::new(horizon_client::spans::NOTE_MS);
         let mut kinds = KindTotals::default();
         for event in events {
@@ -3247,7 +3249,6 @@ impl Game<'_> {
         let default_mode = host.hub.config.default_game_mode;
         let force = host.hub.config.force_game_mode;
         let root = self.world_root.clone();
-        let in_place = host.hub.config.dimension.clone();
         let levels = host.hub.config.levels;
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
@@ -3302,32 +3303,91 @@ impl Game<'_> {
             // ServerPlayer.adjustSpawnLocation: a player new to the world
             // stands where PlayerSpawnFinder puts them, not all on one spot
             // (it reads the loaded level, which holds the spawn when it is
-            // the overworld).
+            // the overworld). Vanilla waits for each candidate's chunk
+            // (`managedBlock`); the join waits with it, resuming from
+            // `resume_pending_spawns` once the chunk is in.
             let feet = if self.dim == super::Dim::Overworld {
-                self.server_player_spawn(spawn)
+                let mut state = None;
+                match self.server_player_spawn(spawn, &mut state) {
+                    Ok(feet) => feet,
+                    Err(chunk) => {
+                        self.spawn_wait.push(chunk);
+                        self.pending_spawns
+                            .push((conn, state, entities.to_vec(), spawn));
+                        return;
+                    }
+                }
             } else {
                 spawn
             };
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            if host
-                .hub
-                .update_guest(conn, |g| {
-                    g.position = feet;
-                    g.previous_position = feet;
-                    // Ready.spawn uses the world spawn's yaw and pitch.
-                    [g.yaw, g.pitch] = self.level.world_spawn_angle;
-                    g.head_yaw = g.yaw;
-                    g.health = 20.0;
-                    g.food = 20;
-                    g.dimension = super::Dim::Overworld.id().into();
-                })
-                .is_none()
-            {
+            if !self.place_new_guest_at(conn, feet) {
                 return;
             }
         }
+        self.finish_guest_joined(conn, entities, spawn);
+    }
+
+    /// A new player's feet and facing at the world spawn: false when the
+    /// guest is already gone.
+    fn place_new_guest_at(&mut self, conn: u32, feet: [f64; 3]) -> bool {
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        host.hub
+            .update_guest(conn, |g| {
+                g.position = feet;
+                g.previous_position = feet;
+                // The spawn facing is the world spawn's yaw and pitch.
+                [g.yaw, g.pitch] = self.level.world_spawn_angle;
+                g.head_yaw = g.yaw;
+                g.health = 20.0;
+                g.food = 20;
+                g.dimension = super::Dim::Overworld.id().into();
+            })
+            .is_some()
+    }
+
+    /// Joins whose spawn search is waiting on a chunk
+    /// (`ServerPlayer.adjustSpawnLocation`'s `managedBlock`): each tick the
+    /// search runs again, and a finished one places its player. A guest who
+    /// left while waiting is dropped with the search.
+    pub(in crate::game) fn resume_pending_spawns(&mut self) {
+        if self.pending_spawns.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_spawns);
+        for (conn, mut state, entities, spawn) in pending {
+            let waiting = self.lan.as_ref().and_then(|host| host.hub.guest(conn)).is_some_and(|g| {
+                !g.disconnect_pending && !g.placed
+            });
+            if !waiting {
+                continue;
+            }
+            if self.dim != super::Dim::Overworld {
+                self.pending_spawns.push((conn, state, entities, spawn));
+                continue;
+            }
+            match self.server_player_spawn(spawn, &mut state) {
+                Ok(feet) => {
+                    if self.place_new_guest_at(conn, feet) {
+                        self.finish_guest_joined(conn, &entities, spawn);
+                    }
+                }
+                Err(chunk) => {
+                    self.spawn_wait.push(chunk);
+                    self.pending_spawns.push((conn, state, entities, spawn));
+                }
+            }
+        }
+    }
+
+    /// The rest of `lan_guest_joined` once a new player's spawn is settled:
+    /// mods may still move them, then they are placed in their level.
+    fn finish_guest_joined(&mut self, conn: u32, entities: &[EntityState], spawn: [f64; 3]) {
+        let in_place = match self.lan.as_ref() {
+            Some(host) => host.hub.config.dimension.clone(),
+            None => return,
+        };
         self.mods_place_joining_player(conn);
         // A server places each player in their own level (`PlayerList.placeNewPlayer`).
         let Some(host) = self.lan.as_mut() else {

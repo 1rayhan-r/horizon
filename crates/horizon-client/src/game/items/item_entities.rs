@@ -1129,9 +1129,24 @@ impl Game<'_> {
             all,
             spectator,
         ) else {
+            // `ServerPlayer.drop` ends `resetAttackStrengthTicker` whether
+            // or not the selected slot held anything to throw.
+            if !spectator {
+                self.reset_attack_strength();
+            }
             return false;
         };
+        // Dropping the whole stack the hand is using empties the use's slot:
+        // the use ends at its next tick, on the intact dropped stack.
+        let emptied_using = self.using.is_some_and(|(slot, _)| {
+            slot == self.selected && self.inventory[self.selected].is_none()
+        });
         self.player_drop(thrown);
+        // `ServerPlayer.drop` ends `resetAttackStrengthTicker`.
+        self.reset_attack_strength();
+        if emptied_using {
+            self.use_start.dropped = true;
+        }
         false
     }
 

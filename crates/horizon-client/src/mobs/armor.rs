@@ -197,6 +197,36 @@ pub fn safe_fall_distance(mob: &Mob) -> f64 {
     (default + bonus).clamp(-1024.0, 1024.0)
 }
 
+/// A mob's effective `minecraft:waypoint_transmit_range`
+/// (`LivingEntity.getAttributeValue`): its live attribute map first when
+/// built, then a save's or spawn-time `armor_attributes` map, then the type
+/// default (0 for every kind but players). Effect modifiers are not read
+/// here (mobs keep few); the locator bar skips an invisible mob itself.
+pub fn waypoint_transmit_range(mob: &Mob) -> f64 {
+    let default = mob
+        .kind
+        .attributes
+        .get("minecraft:waypoint_transmit_range")
+        .copied()
+        .unwrap_or(0.0);
+    if let Some(value) =
+        mob.extra.live.built().and_then(|live| {
+            effective_live(live, "minecraft:waypoint_transmit_range", default, 0.0)
+        })
+    {
+        return value;
+    }
+    if let Some(value) = mob
+        .extra
+        .armor_attributes
+        .as_deref()
+        .and_then(|map| effective(Some(map), "minecraft:waypoint_transmit_range", default, 0.0))
+    {
+        return value;
+    }
+    default
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
