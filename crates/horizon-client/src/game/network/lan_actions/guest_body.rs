@@ -230,6 +230,11 @@ impl Game<'_> {
             if w.player.flying && !riding {
                 w.player.fall_distance = 0.0;
             }
+            // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
+            // distance every tick, outside the unloaded-chunk guard below.
+            if w.player.status.slow_falling || w.player.status.levitation.is_some() {
+                w.player.fall_distance = 0.0;
+            }
             let travelled: Vec<[f64; 3]> = moves.iter().map(|m| m.delta()).collect();
             // The tick's whole movement, for the delta movement a glide's wall
             // hit reads (`handleMovePlayer` gives the server copy the client's

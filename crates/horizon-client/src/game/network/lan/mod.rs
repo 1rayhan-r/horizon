@@ -3267,7 +3267,7 @@ impl Game<'_> {
                 match self.server_player_spawn(spawn, &mut state) {
                     Ok(feet) => feet,
                     Err(chunk) => {
-                        self.spawn_wait.push(chunk);
+                        self.spawn_wait.push((super::Dim::Overworld, chunk));
                         self.pending_spawns
                             .push((conn, state, entities.to_vec(), spawn, None));
                         return;
@@ -3413,7 +3413,7 @@ impl Game<'_> {
                     }
                 }
                 Err(chunk) => {
-                    self.spawn_wait.push(chunk);
+                    self.spawn_wait.push((super::Dim::Overworld, chunk));
                     self.pending_spawns
                         .push((conn, state, entities, spawn, renamed));
                 }
