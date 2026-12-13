@@ -1240,14 +1240,13 @@ where
             }
             chunk
                 .prime_heightmaps(&[
-                    HeightmapType::WorldSurfaceWg,
-                    HeightmapType::OceanFloorWg,
                     HeightmapType::MotionBlocking,
                     HeightmapType::MotionBlockingNoLeaves,
                     HeightmapType::OceanFloor,
                     HeightmapType::WorldSurface,
                 ])
                 .map_err(stage("heightmaps"))?;
+            chunk.drop_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg]);
             chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
             chunk.set_generation_stage(PreLightChunkStage::Terrain);
             return Ok(ProtoChunk {
@@ -1401,12 +1400,6 @@ where
             .map_err(stage("noise"))?;
             context.clear_lattice();
             worker.timings.noise += lap(&mut clock);
-            // The fused walk writes sections directly and never updates the
-            // worldgen heightmaps; prime them from the finished terrain, as
-            // a lazy prime on first read would.
-            chunk
-                .prime_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg])
-                .map_err(stage("heightmaps"))?;
         } else {
             let filled = match &self.mod_terrain {
                 Some(terrain) if terrain.owns(pos) => terrain.fill(
@@ -1514,6 +1507,7 @@ where
                 HeightmapType::WorldSurface,
             ])
             .map_err(stage("heightmaps"))?;
+        chunk.drop_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::OceanFloorWg]);
         chunk.update_retro_gen_status(PreLightChunkStage::Terrain.status());
         chunk.set_generation_stage(PreLightChunkStage::Terrain);
         let _ = sea;
@@ -7760,9 +7754,17 @@ mod tests {
         }
 
         fn snapshot(worker: &mut GeneratorWorker, pos: ChunkPos) -> ChunkSnapshot {
-            let chunk = worker
+            let mut chunk = worker
                 .generate_proto(pos)
                 .expect("synthetic proto chunk generates");
+            // The `*_WG` maps are left unprimed after the terrain stage (vanilla
+            // primes them on the first decoration read); prime them here, over
+            // the terrain blocks, as that read would.
+            for kind in HeightmapType::ALL {
+                if chunk.terrain.heightmap(kind).is_none() {
+                    chunk.terrain.prime_heightmaps(&[kind]).unwrap();
+                }
+            }
             let direct_starts = serialize_starts(worker.structure_starts(pos));
             let min_y = chunk.terrain.min_y();
             let height = chunk.terrain.height();

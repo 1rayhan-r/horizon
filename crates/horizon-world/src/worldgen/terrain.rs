@@ -657,6 +657,15 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 .expect("validated chunk range")
         })
     }
+    /// Forget the given heightmaps: the next read primes them again from the
+    /// blocks then present. The worldgen (`*_WG`) maps are dropped at the end
+    /// of the terrain stage because vanilla primes them lazily, on the first
+    /// decoration query, over every block placed by then (ChunkAccess.getHeightmap).
+    pub fn drop_heightmaps(&mut self, kinds: &[HeightmapType]) {
+        for &kind in kinds {
+            self.heightmaps[kind as usize] = None;
+        }
+    }
     /// Section write only. The caller chooses which generation-stage maps to update.
     pub fn set_block_raw(
         &mut self,
@@ -1180,6 +1189,55 @@ mod tests {
                 assert_eq!(world_surface.first_available(x, z).unwrap(), 320);
             }
         }
+    }
+
+    /// Vanilla primes the `*_WG` heightmaps lazily, on the first decoration
+    /// query, over the blocks present then (ChunkAccess.getHeightmap), so a
+    /// block written during decoration before that query raises the map.
+    /// Dropping the maps at the terrain stage boundary gives that snapshot:
+    /// a re-prime after a later write sees the write, a stale primed map
+    /// does not.
+    #[test]
+    fn dropped_wg_heightmap_reprimes_from_current_blocks() {
+        let registry = test_registry();
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        chunk.set_block_raw(3, 10, 3, BlockStateId(2)).unwrap();
+        chunk
+            .prime_heightmaps(&[HeightmapType::WorldSurfaceWg, HeightmapType::MotionBlocking])
+            .unwrap();
+        assert_eq!(
+            chunk
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .first_available(3, 3)
+                .unwrap(),
+            11
+        );
+        chunk.set_block_raw(3, 20, 3, BlockStateId(2)).unwrap();
+        // The primed map is a snapshot: the later write is invisible to it.
+        assert_eq!(
+            chunk
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .first_available(3, 3)
+                .unwrap(),
+            11
+        );
+        chunk.drop_heightmaps(&[HeightmapType::WorldSurfaceWg]);
+        assert!(chunk.heightmap(HeightmapType::WorldSurfaceWg).is_none());
+        assert!(chunk.heightmap(HeightmapType::MotionBlocking).is_some());
+        chunk
+            .prime_heightmaps(&[HeightmapType::WorldSurfaceWg])
+            .unwrap();
+        assert_eq!(
+            chunk
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .first_available(3, 3)
+                .unwrap(),
+            21
+        );
     }
 
     #[test]
