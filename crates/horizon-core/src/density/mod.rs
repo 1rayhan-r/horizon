@@ -393,6 +393,19 @@ pub struct GradientSampler {
     factor: f32,
 }
 impl GradientSampler {
+    /// GradientFunction.compileSampler gives coincident endpoints a one-block span.
+    pub fn compile(
+        axis: Axis,
+        tiling: TilingMode,
+        from: i32,
+        to: i32,
+        from_value: f32,
+        to_value: f32,
+    ) -> Self {
+        let to = if from == to { from.wrapping_add(1) } else { to };
+        Self::new(axis, tiling, from, to, from_value, to_value)
+    }
+
     pub fn new(
         axis: Axis,
         tiling: TilingMode,

@@ -219,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let to = read(&mut args)?;
                 let low = float(&mut args)?;
                 let high = float(&mut args)?;
-                samplers.push(Arc::new(GradientSampler::new(
+                samplers.push(Arc::new(GradientSampler::compile(
                     axis, tiling, from, to, low, high,
                 )));
                 writeln!(out, "create {}", samplers.len() - 1)?;

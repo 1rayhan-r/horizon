@@ -806,13 +806,14 @@ impl DensityGraph {
         else {
             return Ok(None);
         };
-        let (first, last) = (from.min(to), from.max(to));
+        let gradient =
+            GradientSampler::compile(Axis::Y, TilingMode::ClampToEdge, from, to, low, high);
+        let (first, last) = (from.min(gradient.to), from.max(gradient.to));
         if i64::from(last) - i64::from(first) > 1 << 16 {
             return Ok(None);
         }
         // The compiled sampler's own arithmetic, at every y it varies over;
         // beyond them the clamped value is that of the nearer end.
-        let gradient = GradientSampler::new(Axis::Y, TilingMode::ClampToEdge, from, to, low, high);
         let inside = |y| -> Result<bool, CompileError> {
             let value = gradient.compute(y)?;
             Ok(value >= min && value < max)

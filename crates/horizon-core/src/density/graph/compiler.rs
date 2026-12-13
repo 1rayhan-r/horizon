@@ -273,7 +273,7 @@ impl DensityCompiler {
                 to,
                 low,
                 high,
-            } => Arc::new(GradientSampler::new(axis, tiling, from, to, low, high)),
+            } => Arc::new(GradientSampler::compile(axis, tiling, from, to, low, high)),
             GraphNode::Unary { kind, input } => Arc::new(UnarySampler {
                 input: self.compile_raw(input)?,
                 operation: kind.operation(),
