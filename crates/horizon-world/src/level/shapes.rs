@@ -143,7 +143,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
             Class::AbstractCrystalCluster | Class::AmethystCluster | Class::ShelfMushroom => {
-                if matches!(class, Class::AbstractCrystalCluster | Class::AmethystCluster) {
+                if matches!(
+                    class,
+                    Class::AbstractCrystalCluster | Class::AmethystCluster
+                ) {
                     self.waterlogged_tick(state, pos);
                 }
                 survive_or_air!(dir == b.facing(state).opposite())
