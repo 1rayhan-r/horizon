@@ -47,7 +47,7 @@ public final class VanillaLevelEnvironmentReadsOracle {
             var chunk = new ProtoChunk(pos, UpgradeData.EMPTY,
                 LevelHeightAccessor.create(dimension.minY(), dimension.height()), factory, null);
             chunk.fillNoiseBiomesFromNoise(factory, (x, y, z) -> lookup.getOrThrow(ResourceKey.create(
-                Registries.BIOME, Identifier.parse(BIOMES[Math.floorMod(x * 31 + y * 7 + z * 17, BIOMES.length)])));
+                Registries.BIOME, Identifier.parse(BIOMES[Math.floorMod(x * 31 + y * 7 + z * 17, BIOMES.length)]))));
             chunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES);
             chunks.put(pos, chunk);
         }
