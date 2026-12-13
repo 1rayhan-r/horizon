@@ -2437,7 +2437,11 @@ mod inventory_add_tests {
             &horizon_world::item_defaults::read(&root).unwrap(),
         )
         .unwrap();
-        let stack = |snbt: &str| horizon_items::item_data::parse_stack(snbt).unwrap().unwrap();
+        let stack = |snbt: &str| {
+            horizon_items::item_data::parse_stack(snbt)
+                .unwrap()
+                .unwrap()
+        };
         let sword = |count: u32, damage: u32, unbreakable: bool| {
             let components = match (damage > 0, unbreakable) {
                 (true, true) => r#",components:{"minecraft:damage":5,"minecraft:unbreakable":{}}"#,
@@ -2459,9 +2463,7 @@ mod inventory_add_tests {
                 r#"{{id:"minecraft:stick",count:{count},components:{{"minecraft:max_stack_size":16,"minecraft:max_damage":10,"minecraft:damage":5{unbreakable}}}}}"#
             ))
         };
-        let is_damaged = |s: &ItemStack| {
-            s.damage > 0 && crate::stations::is_damageable(&items, s)
-        };
+        let is_damaged = |s: &ItemStack| s.damage > 0 && crate::stations::is_damageable(&items, s);
         let line = |head: &str, name: &str| {
             text.lines()
                 .find(|l| l.starts_with(&format!("{head} {name} ")))
@@ -2492,24 +2494,13 @@ mod inventory_add_tests {
             );
         }
         let damaged_sword = |count: u32| sword(count, 5, false);
-        let count = |inv: &[Option<ItemStack>], i: usize| {
-            inv[i].as_ref().map_or(0, |s| s.count)
-        };
-        let damage = |inv: &[Option<ItemStack>], i: usize| {
-            inv[i].as_ref().map_or(0, |s| s.damage)
-        };
+        let count = |inv: &[Option<ItemStack>], i: usize| inv[i].as_ref().map_or(0, |s| s.count);
+        let damage = |inv: &[Option<ItemStack>], i: usize| inv[i].as_ref().map_or(0, |s| s.damage);
         let run = |mut inventory: [Option<ItemStack>; 36], incoming: &ItemStack, max: u32| {
             let damaged = is_damaged(incoming);
             let mut incoming = incoming.clone();
             let mut offhand = None;
-            inventory_add(
-                &mut inventory,
-                &mut offhand,
-                0,
-                max,
-                damaged,
-                &mut incoming,
-            );
+            inventory_add(&mut inventory, &mut offhand, 0, max, damaged, &mut incoming);
             assert!(offhand.is_none(), "off hand stays empty");
             (
                 count(&inventory, 0),
