@@ -14,9 +14,7 @@ use {
     horizon_world::{
         active_effects::{ActiveEffects, EffectHooks},
         effect_notifications as notify,
-        effect_notifications::{
-            EffectPacket, EligibilityWorld, ImmunityTag, NotificationWorld,
-        },
+        effect_notifications::{EffectPacket, EligibilityWorld, ImmunityTag, NotificationWorld},
         object_open_set::{CursorError, ObjectKey, ObjectOpenSet},
         status_effect::{BlendState, Details, EffectInstance},
     },

@@ -1906,7 +1906,10 @@ mod tests {
         let decoded = decode_consumable_bytes_with(&consumable_bytes, Some(&builtin))
             .expect("decoded with builtin");
         assert_eq!(decoded.animation, UseAnimation::Drink);
-        assert_eq!(decoded.sound.as_deref(), Some("minecraft:entity.generic.drink"));
+        assert_eq!(
+            decoded.sound.as_deref(),
+            Some("minecraft:entity.generic.drink")
+        );
         let effects = vec![
             ConsumeEffect::ClearAllEffects,
             ConsumeEffect::RemoveEffects(vec!["minecraft:poison".into()]),
@@ -1923,7 +1926,10 @@ mod tests {
         let net_stack = from_network(&s, &builtin, &synced);
         let net_c = consumable(&net_stack, &items).expect("network stack consumable");
         assert_eq!(net_c.animation, UseAnimation::Drink);
-        assert_eq!(net_c.sound.as_deref(), Some("minecraft:entity.generic.drink"));
+        assert_eq!(
+            net_c.sound.as_deref(),
+            Some("minecraft:entity.generic.drink")
+        );
         assert_eq!(net_c.effects, effects);
     }
 
@@ -2116,7 +2122,10 @@ mod tests {
         let previous = stack.consumable(None).unwrap();
         assert_eq!(previous.seconds, 2.0);
         assert_eq!(previous.animation, UseAnimation::Drink);
-        assert_eq!(previous.sound.as_deref(), Some("minecraft:item.honey_bottle.drink"));
+        assert_eq!(
+            previous.sound.as_deref(),
+            Some("minecraft:item.honey_bottle.drink")
+        );
         assert!(!previous.particles);
         assert_eq!(previous.effects, [ConsumeEffect::ClearAllEffects]);
         stack.data_mut().set_other(

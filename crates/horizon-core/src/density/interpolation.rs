@@ -691,8 +691,7 @@ impl DensitySampler for InterpolatedSampler {
             } else {
                 volume.steps()[i]
             };
-            step % self.cell_size[i] == 0
-                && volume.minimum()[i].rem_euclid(self.cell_size[i]) == 0
+            step % self.cell_size[i] == 0 && volume.minimum()[i].rem_euclid(self.cell_size[i]) == 0
         });
         if aligned.iter().all(|&a| a) {
             self.input.sample_volume(context, output, volume)?;

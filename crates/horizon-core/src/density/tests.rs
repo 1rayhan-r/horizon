@@ -251,7 +251,10 @@ fn interval_unselected_branch_is_never_sampled_in_bulk() {
     .unwrap();
     assert_eq!(selector.sample_value(&mut context, [0; 3]), Ok(7.0));
     let mut buffer = [19.0, 19.0];
-    assert_eq!(selector.sample_volume(&mut context, &mut buffer, volume), Ok(()));
+    assert_eq!(
+        selector.sample_volume(&mut context, &mut buffer, volume),
+        Ok(())
+    );
     assert_eq!(buffer, [7.0, 7.0]);
     assert!(IntervalSelectSampler::new(Arc::new(ConstantSampler(0.0)), vec![], vec![]).is_err());
 }
@@ -1311,7 +1314,11 @@ fn choices_read_their_branches_only_where_they_ask_for_them() {
         // Leaves 7 and 8 sit under the lerp, whose own endpoint masks spoil
         // independently of the path taken here.
         for (leaf, &count) in spoiled.iter().enumerate().skip(3).take(4) {
-            assert_eq!(count > 0, masks && inside, "noise {leaf} of {sizes:?}: {count}");
+            assert_eq!(
+                count > 0,
+                masks && inside,
+                "noise {leaf} of {sizes:?}: {count}"
+            );
         }
     }
 }

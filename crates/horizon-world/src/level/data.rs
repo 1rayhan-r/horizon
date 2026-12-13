@@ -613,7 +613,11 @@ fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetT
     Some(SetType {
         // 26.4's BlockSetType record has no name component (a blockSoundSet
         // key instead); nothing reads the name.
-        name: value.get("name").and_then(Value::as_str).unwrap_or("").into(),
+        name: value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
         can_open_by_hand: value.get("canOpenByHand")?.as_bool()?,
         can_open_by_wind_charge: value.get("canOpenByWindCharge")?.as_bool()?,
         arrows: value.get("canButtonBeActivatedByArrows")?.as_bool()?,

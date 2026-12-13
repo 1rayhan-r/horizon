@@ -83,8 +83,7 @@ impl DensitySampler for SliceSampler {
                 for z in 0..rz {
                     let source = z * sx * sy;
                     let target = z * ry;
-                    samples[target..target + ry]
-                        .copy_from_slice(&buffer[source..source + sy]);
+                    samples[target..target + ry].copy_from_slice(&buffer[source..source + sy]);
                 }
                 match self.input.sample_volume(context, samples, reduced) {
                     Ok(()) => {

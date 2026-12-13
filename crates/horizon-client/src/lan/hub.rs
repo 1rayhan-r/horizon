@@ -5124,8 +5124,7 @@ impl Hub {
                         main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
                     };
                     self.guests.update(i, |g| {
-                        let stops =
-                            p.action == 6 || p.action == 7 || (p.action == 8 && swapped(g));
+                        let stops = p.action == 6 || p.action == 7 || (p.action == 8 && swapped(g));
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
                             if let Some(record) = g.record.as_mut() {

@@ -40,11 +40,7 @@ pub fn travel<W: PlayerTravelWorld>(world: &mut W, input: Vec3) -> Result<(), W:
             let v = world.velocity();
             let delta = Vec3::new(0.0, (look_y - v.y) * scale, 0.0);
             if delta.is_finite() {
-                world.set_velocity(Vec3::new(
-                    v.x + delta.x,
-                    v.y + delta.y,
-                    v.z + delta.z,
-                ))?;
+                world.set_velocity(Vec3::new(v.x + delta.x, v.y + delta.y, v.z + delta.z))?;
             }
         }
     }

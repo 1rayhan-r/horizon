@@ -417,20 +417,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let branches = (0..=count)
                     .map(|_| read::<usize>(&mut args).map(|id| samplers[id].clone()))
                     .collect::<Result<Vec<_>, _>>()?;
-                samplers.push(Arc::new(if specialization == 1
-                    && thresholds.len() == 1
-                    && branches.len() == 2
-                {
-                    let mut branches = branches.into_iter();
-                    IntervalSelectSampler::new_single_threshold(
-                        input,
-                        thresholds[0],
-                        branches.next().expect("two branches"),
-                        branches.next().expect("two branches"),
-                    )
-                } else {
-                    IntervalSelectSampler::new(input, thresholds, branches)?
-                }));
+                samplers.push(Arc::new(
+                    if specialization == 1 && thresholds.len() == 1 && branches.len() == 2 {
+                        let mut branches = branches.into_iter();
+                        IntervalSelectSampler::new_single_threshold(
+                            input,
+                            thresholds[0],
+                            branches.next().expect("two branches"),
+                            branches.next().expect("two branches"),
+                        )
+                    } else {
+                        IntervalSelectSampler::new(input, thresholds, branches)?
+                    },
+                ));
                 writeln!(out, "create {}", samplers.len() - 1)?;
             }
             "bounds" => {

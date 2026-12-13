@@ -1624,12 +1624,7 @@ pub fn mob_to_nbt(
         // ConversionTracker.addAdditionalSaveData reads isAfflicted at save
         // time. Zombie supplies its cached isEyeInFluid(WATER), even with NoAI.
         // Only the species whose water tracker is saved (convertsInWater).
-        if !m.fluids.eye_in_water
-            && matches!(
-                m.species(),
-                S::Zombie | S::Husk | S::Frostbite
-            )
-        {
+        if !m.fluids.eye_in_water && matches!(m.species(), S::Zombie | S::Husk | S::Frostbite) {
             map.insert("InWaterTime".into(), Tag::Int(-1));
         }
     }

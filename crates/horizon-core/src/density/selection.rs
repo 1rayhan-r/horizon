@@ -434,8 +434,7 @@ impl IntervalSelectSampler {
                     };
                     if !sampled[selected] {
                         sampled[selected] = true;
-                        let chunk =
-                            &mut values[slot * volume_size..(slot + 1) * volume_size];
+                        let chunk = &mut values[slot * volume_size..(slot + 1) * volume_size];
                         sample_with(&*self.branches[selected], context, chunk, volume, None)?;
                     }
                     buffer[index] = values[slot * volume_size + index];
