@@ -2168,17 +2168,17 @@ impl ParticleEngine {
                         )
                     }
                     _ => {
-                        // WhiteAshParticle.Provider draws the motion.
+                        // WhiteAshParticle.Provider draws the motion; since 26.4
+                        // the x/z draws are `randomDirection` (2F * nextFloat - 1F).
                         let pr = &mut self.random;
-                        let xa =
-                            f64::from(pr.next_float()) * -1.9 * f64::from(pr.next_float()) * 0.1;
+                        let dir = |pr: &mut LegacyRandom| f64::from(2.0 * pr.next_float() - 1.0);
+                        let xa = dir(pr) * -1.9 * dir(pr) * 0.1;
                         let ya = f64::from(pr.next_float())
                             * -0.5
                             * f64::from(pr.next_float())
                             * 0.1
                             * 5.0;
-                        let za =
-                            f64::from(pr.next_float()) * -1.9 * f64::from(pr.next_float()) * 0.1;
+                        let za = dir(pr) * -1.9 * dir(pr) * 0.1;
                         ([0.1, -0.1, 0.1], 1.0, 0.0, 20, 0.0125, false, [xa, ya, za])
                     }
                 };
@@ -2532,10 +2532,13 @@ impl ParticleEngine {
                     }
                     _ => {}
                 }
-                if matches!(
-                    ty,
-                    T::DrippingObsidianTear | T::FallingObsidianTear | T::LandingObsidianTear
-                ) {
+                // Since 26.4 the lava providers set `isGlowing`, like the tears.
+                if fluid == Fluid::Lava
+                    || matches!(
+                        ty,
+                        T::DrippingObsidianTear | T::FallingObsidianTear | T::LandingObsidianTear
+                    )
+                {
                     q.light = Light::Block15;
                 }
                 if let Some(c) = color {
@@ -4473,6 +4476,8 @@ impl ParticleEngine {
                         for c in &mut p.velocity {
                             *c *= f;
                         }
+                        // FallingParticle.tick increments age at the end (26.4).
+                        p.age += 1;
                     }
                 }
                 p.behaviour = Behaviour::Leaves {
