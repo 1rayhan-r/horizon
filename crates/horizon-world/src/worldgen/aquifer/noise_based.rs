@@ -353,8 +353,11 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             .map_err(|_| AquiferError::Allocation)?;
         let mut maximum = i32::MIN;
         let mut index = 0;
-        for z in 0..sizes[1] {
-            for x in 0..sizes[0] {
+        // 26.4 `DensityVolume` is X-outermost (`z + x * sizeZ` at sizeY 1):
+        // the sampled buffer runs z-fastest within each x, as vanilla's
+        // `indexUnchecked(x, 0, z)` reads in `maxSurfaceLevel`.
+        for x in 0..sizes[0] {
+            for z in 0..sizes[1] {
                 let value = (buffer[index] as f64).floor() as i32;
                 index += 1;
                 self.surfaces.insert(

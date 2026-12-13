@@ -1089,7 +1089,9 @@ where
                                     if let Some(state) = rule_result
                                         && blocks.is_dirt(state)?
                                     {
-                                        worker.update_y(1, 1, water, y);
+                                        // Vanilla `fillColumn` re-applies the rule
+                                        // with this cell's depth, not 1.
+                                        worker.update_y(1, depth, water, y);
                                         rule_result =
                                             worker.try_apply(rule_id, BlockPos::new(bx, y, bz))?;
                                     }
