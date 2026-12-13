@@ -622,14 +622,23 @@ pub fn serverbound(
                 Ok(Some((accept_id, accept_payload)))
             }
         }
-        // 26.3 inserted CHANGE_DESTROY_DIRECTION at 1; 26.2 has no such action.
-        (State::Play, sb::PLAYER_ACTION) if session.version.at_most(ServerVersion::V26_2) => {
+        // 26.4 inserted CANCEL_USE_ITEM at 7, which 26.3 has no action for (its client sent nothing when
+        // pausing); 26.3 inserted CHANGE_DESTROY_DIRECTION at 1 and STAB at 8, which 26.2 has neither of.
+        (State::Play, sb::PLAYER_ACTION) if session.version.at_most(ServerVersion::V26_3) => {
             let mut r = Reader::new(payload);
-            let action = r.varint()?;
-            let action = match action {
-                0 => 0,
-                1 | 8 => return Ok(None),
-                n => n - 1,
+            let action = match r.varint()? {
+                7 => return Ok(None),
+                n if n > 7 => n - 1,
+                n => n,
+            };
+            let action = if session.version.at_most(ServerVersion::V26_2) {
+                match action {
+                    0 => 0,
+                    1 | 8 => return Ok(None),
+                    n => n - 1,
+                }
+            } else {
+                action
             };
             let mut w = Writer::new();
             w.varint(action);
@@ -3121,6 +3130,32 @@ mod tests {
         assert!(l.light.empty_sky_mask.is_empty());
     }
 
+    fn sent_action(version: super::super::ServerVersion, n: i32) -> Option<u8> {
+        let session = Session::new(version);
+        let mut w = Writer::new();
+        w.varint(n);
+        w.i64(0);
+        w.u8(1);
+        serverbound(
+            &session,
+            State::Play,
+            packet_ids::play::serverbound::PLAYER_ACTION,
+            &w.data,
+        )
+        .unwrap()
+        .map(|(_, payload)| payload[0])
+    }
+
+    #[test]
+    fn a_26_4_use_cancel_is_not_sent_to_26_3_and_later_actions_are_one_down() {
+        let action = |n| sent_action(super::super::ServerVersion::V26_3, n);
+        assert_eq!(action(1), Some(1)); // change_destroy_direction, same in both
+        assert_eq!(action(5), Some(5)); // release_use_item, same in both
+        assert_eq!(action(7), None); // cancel_use_item, new in 26.4
+        assert_eq!(action(8), Some(7)); // swap held items: 8 in 26.4, 7 in 26.3
+        assert_eq!(action(9), Some(8)); // stab: 9 in 26.4, 8 in 26.3
+    }
+
     #[test]
     fn a_26_3_destroy_direction_change_is_not_sent_to_26_2() {
         let session = Session::new(super::super::ServerVersion::V26_2);
@@ -3141,7 +3176,9 @@ mod tests {
         assert_eq!(action(0), Some(0)); // start destroying
         assert_eq!(action(1), None); // change_destroy_direction, new in 26.3
         assert_eq!(action(3), Some(2)); // stop destroying: 3 in 26.3, 2 in 26.2
-        assert_eq!(action(8), None); // stab, new in 26.3
+        assert_eq!(action(7), None); // cancel_use_item, new in 26.4
+        assert_eq!(action(8), Some(6)); // swap held items: 8 in 26.4, 6 in 26.2
+        assert_eq!(action(9), None); // stab, new in 26.3
     }
 }
 

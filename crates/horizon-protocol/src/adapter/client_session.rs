@@ -484,16 +484,19 @@ impl ClientSession {
                 }
                 accept
             }
-            // 26.3 inserted CHANGE_DESTROY_DIRECTION at 1: 26.2's actions past 0 are one up.
+            // 26.3 inserted CHANGE_DESTROY_DIRECTION at 1 (26.2's actions past 0 are one up), and 26.4
+            // inserted CANCEL_USE_ITEM at 7 (26.3's SWAP_ITEM_WITH_OFFHAND and STAB are one up).
             (State::Play, sb::PLAYER_ACTION) => {
                 let mut r = Reader::new(&payload);
-                let action = r.varint()?;
+                let mut action = r.varint()?;
+                if self.version.at_most(ServerVersion::V26_2) && action != 0 {
+                    action = action.wrapping_add(1);
+                }
+                if action >= 7 {
+                    action = action.wrapping_add(1);
+                }
                 let mut w = Writer::new();
-                w.varint(if action == 0 {
-                    0
-                } else {
-                    action.wrapping_add(1)
-                });
+                w.varint(action);
                 w.bytes(r.rest());
                 w.data
             }
@@ -2860,7 +2863,33 @@ mod tests {
         assert_eq!(action(0), 0); // start destroying
         assert_eq!(action(1), 2); // abort: 1 in 26.2, 2 in 26.3
         assert_eq!(action(2), 3); // stop destroying
-        assert_eq!(action(6), 7); // swap held items
+        assert_eq!(action(6), 8); // swap held items: 6 in 26.2, 8 in 26.4
+    }
+
+    #[test]
+    fn a_26_3_swap_and_stab_are_one_up() {
+        let s = ClientSession::new(ServerVersion::V26_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let action = |n: i32| {
+            let mut w = Writer::new();
+            w.varint(n);
+            w.i64(crate::buf::pack_block_pos([1, 2, 3]));
+            w.u8(1);
+            w.varint(9);
+            let sent = ServerVersion::V26_3
+                .serverbound_id(State::Play, packet_ids::play::serverbound::PLAYER_ACTION)
+                .unwrap();
+            let (id, payload) = s.serverbound(sent, w.data).unwrap().unwrap();
+            match play::Serverbound::decode(id, &payload).unwrap() {
+                play::Serverbound::PlayerAction(p) => p.action,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(action(1), 1); // change_destroy_direction, same in both
+        assert_eq!(action(5), 5); // release_use_item, same in both
+        assert_eq!(action(7), 8); // swap held items: 7 in 26.3, 8 in 26.4
+        assert_eq!(action(8), 9); // stab: 8 in 26.3, 9 in 26.4
     }
 
     /// An older client follows each accepted teleport with a move to the same place; 26.3 doesn't (its
