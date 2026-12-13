@@ -1705,6 +1705,15 @@ impl PlacementContext for World<'_> {
         self.region.schedule_block_tick(position, block, delay)
     }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        // Vanilla `ChunkAccess.getBiome` clamps Y to the level height before
+        // the stored-biome lookup, so an above-limit position (emerald
+        // attempts reach y 480) resolves as the top row's biome, with the
+        // zoom corner pick made at the clamped Y.
+        let position = [
+            position[0],
+            position[1].clamp(self.build.0, self.build.1 - 1),
+            position[2],
+        ];
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
         }
