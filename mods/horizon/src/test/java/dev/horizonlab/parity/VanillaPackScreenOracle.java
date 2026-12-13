@@ -204,6 +204,10 @@ public final class VanillaPackScreenOracle {
             return collector(1.0F);
         }
         @Override public void setTooltipForNextFrame(Font font, List<FormattedCharSequence> lines, Optional<TooltipComponent> image,
+                                                     ClientTooltipPositioner positioner, int x, int y, boolean replace, Identifier style, int extraSpace) {
+            setTooltipForNextFrame(font, lines, image, positioner, x, y, replace, style);
+        }
+        @Override public void setTooltipForNextFrame(Font font, List<FormattedCharSequence> lines, Optional<TooltipComponent> image,
                                                      ClientTooltipPositioner positioner, int x, int y, boolean replace, Identifier style) {
             var o = add("tooltip");
             var a = new JsonArray();
@@ -352,13 +356,17 @@ public final class VanillaPackScreenOracle {
         gui.setScreen(screen);
         // PackSelectionScreen.loadPackIcon: a pack with a pack.png gets its own texture.
         @SuppressWarnings("unchecked")
-        var iconMap = (Map<String, Identifier>) field(PackSelectionScreen.class, "packIcons").get(screen);
+        var iconMap = (Map<String, Object>) field(PackSelectionScreen.class, "packIcons").get(screen);
         iconMap.clear();
+        var iconClass = Class.forName("net.minecraft.client.gui.screens.packs.PackSelectionScreen$PackIcon");
+        var iconCtor = iconClass.getDeclaredConstructor(Class.forName("net.minecraft.client.renderer.texture.TextureResources"), Identifier.class);
+        iconCtor.setAccessible(true);
         for (var e : icons.entrySet()) {
             String id = e.getKey();
-            iconMap.put(id, e.getValue()
+            var location = e.getValue()
                 ? Identifier.withDefaultNamespace("pack/" + Util.sanitizeName(id, Identifier::validPathChar) + "/" + com.google.common.hash.Hashing.sha1().hashUnencodedChars(id) + "/icon")
-                : Identifier.withDefaultNamespace("textures/misc/unknown_pack.png"));
+                : Identifier.withDefaultNamespace("textures/misc/unknown_pack.png");
+            iconMap.put(id, iconCtor.newInstance(null, location));
         }
         var search = (EditBox) field(PackSelectionScreen.class, "search").get(screen);
         var info = new MouseButtonInfo(1, 0);
