@@ -118,7 +118,8 @@ fn a_multishot_bow_fires_three_arrows_ten_degrees_apart() {
 #[ignore = "daily"]
 fn a_bow_without_ammunition_fails_instead_of_starting() {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let mut game = game_with_player(&root);
+    let mut resources = None;
+    let mut game = game_with_player(&root, &mut resources);
     game.creative = false;
     *game.held_mut() = Some(ItemStack::new("minecraft:bow", 1));
     assert!(game.use_hand(None).unwrap(), "FAIL ends the click");

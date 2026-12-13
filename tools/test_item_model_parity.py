@@ -123,6 +123,18 @@ def corpus(prototypes):
             for context in ('firstperson_righthand', 'thirdperson_righthand'):
                 add(item, context, owner=owner(True, remaining))
         add(item, 'firstperson_righthand', owner=owner(False, 5))
+    # Bundle contents the flat count/max-stack sum mis-weighs: a beehive
+    # carrying bees, a nested bundle (its contents plus 1/16, an empty one
+    # 1/16) and an overfull bundle. The range_fullness cases in
+    # definition_cases are the ones that select on the weight; these run the
+    # same stacks through the real bundle definition.
+    beehive = {'id': 'minecraft:beehive', 'count': 1, 'components': {'minecraft:bees': [
+        {'entity_data': {'id': 'minecraft:bee'}, 'ticks_in_hive': 0, 'min_ticks_in_hive': 600}]}}
+    for contents in ([], [{'id': 'minecraft:stone', 'count': 16}], [beehive],
+                     [{'id': 'minecraft:bundle', 'count': 1, 'components': {
+                         'minecraft:bundle_contents': [{'id': 'minecraft:stone', 'count': 32}]}}],
+                     [{'id': 'minecraft:bundle', 'count': 1}], [beehive, beehive]):
+        add('minecraft:bundle', 'gui', components={'minecraft:bundle_contents': contents})
     # Item definitions with every shape the codec accepts and rejects.
     return cases
 
@@ -354,6 +366,21 @@ def definition_cases(rows):
                             case['bundle_selected'] = stack_index % 2
                         case['local_time'] = '12-25' if stack_index % 2 else '01-01'
                         cases.append(case)
+    # The bundle/fullness range dispatch selects on the typed contents
+    # weight (thresholds 0 and 0.5 in `range_fullness`): empty 0, 16 stone
+    # 0.25, a beehive with bees 1, a nested bundle 0.5 + 1/16, an empty
+    # nested bundle 1/16, two bee-filled beehives overfull. A flat
+    # count/max-stack sum picks the wrong side of 0.5 for the beehive,
+    # empty-nested and overfull rows.
+    beehive = {'id': 'minecraft:beehive', 'count': 1, 'components': {'minecraft:bees': [
+        {'entity_data': {'id': 'minecraft:bee'}, 'ticks_in_hive': 0, 'min_ticks_in_hive': 600}]}}
+    for contents in ([], [{'id': 'minecraft:stone', 'count': 16}], [beehive],
+                     [{'id': 'minecraft:bundle', 'count': 1, 'components': {
+                         'minecraft:bundle_contents': [{'id': 'minecraft:stone', 'count': 32}]}}],
+                     [{'id': 'minecraft:bundle', 'count': 1}], [beehive, beehive]):
+        cases.append({'id': f'd{len(cases)}', 'item': 'minecraft:bundle', 'count': 1, 'context': 'gui',
+                      'components': {'minecraft:bundle_contents': contents,
+                                     'minecraft:item_model': 'horizon:range_fullness'}})
     return cases
 
 
