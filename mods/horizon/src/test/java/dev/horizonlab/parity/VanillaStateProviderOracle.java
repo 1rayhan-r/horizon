@@ -12,7 +12,6 @@ import net.minecraft.resources.*;
 import net.minecraft.util.RandomSource;
 import net.minecraft.tags.*;
 import net.minecraft.world.level.material.Fluid;
-import net.minecraft.world.level.material.FlowingFluid;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
@@ -75,7 +74,7 @@ public final class VanillaStateProviderOracle {
         providers.freeze();
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt"),StandardCharsets.UTF_8));var inputs=Files.lines(dir.resolve("inputs.txt"))) {
             for(var state:Block.BLOCK_STATE_REGISTRY) {
-                var fluid=state.getFluidState();boolean falling=fluid.hasProperty(FlowingFluid.FALLING)&&fluid.getValue(FlowingFluid.FALLING);
+                var fluid=state.getFluidState();boolean falling=fluid.isFalling();
                 out.println("fluid "+Block.getId(state)+" "+BuiltInRegistries.FLUID.getKey(fluid.getType())+" "+fluid.getAmount()+" "+falling+" "+fluid.isSource()+" "+Integer.toUnsignedString(Float.floatToRawIntBits(fluid.getOwnHeight())));
             }
             for(var line:(Iterable<String>)inputs::iterator) {
