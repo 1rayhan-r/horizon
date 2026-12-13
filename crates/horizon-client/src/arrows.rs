@@ -967,10 +967,11 @@ impl Ticker<'_, '_, '_, '_> {
             }
             self.st.has_been_shot = true;
         }
-        self.st.was_eye_in_water = self.st.fluids.is_eye_in_fluid(&Tags, WATER);
         let mut fluids = std::mem::take(&mut self.st.fluids);
         let _ = entity_fluid_tick::update(&mut fluids, self, 1_000_000);
         self.st.was_touching_water = fluids.is_in_fluid(&Tags, WATER);
+        // `Entity.isUnderWater` reads the trackers this update just filled.
+        self.st.was_eye_in_water = fluids.is_eye_in_fluid(&Tags, WATER);
         self.st.fluids = fluids;
         if self.client {
             self.st.clear_fire();

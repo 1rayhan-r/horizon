@@ -734,11 +734,15 @@ impl Mob {
         );
         let angle = f64::from(self.yaw * trig::DEG_TO_RAD);
         let (s, c) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-        self.velocity = Vec3::new(
-            self.velocity.x + (v.x * c - v.z * s),
-            self.velocity.y + v.y,
-            self.velocity.z + (v.z * c + v.x * s),
-        );
+        // 26.4 `Entity.addDeltaMovement` drops a non-finite delta entirely.
+        let rotated = Vec3::new(v.x * c - v.z * s, v.y, v.z * c + v.x * s);
+        if rotated.is_finite() {
+            self.velocity = Vec3::new(
+                self.velocity.x + rotated.x,
+                self.velocity.y + rotated.y,
+                self.velocity.z + rotated.z,
+            );
+        }
     }
     /// Entity.move with block collisions and step-up; updates collision flags
     /// and fall distance (Entity.checkFallDamage).
@@ -2041,7 +2045,8 @@ impl Mob {
         } else {
             self.move_relative(0.02, input);
             self.do_move(w, level, events, &mut MoveGate::new());
-            if self.fluids.lava <= self.fluid_jump_threshold() {
+            // `isFluidDeepEnoughToSwim`: shallow unless lava exceeds the threshold.
+            if !(self.fluids.lava > self.fluid_jump_threshold()) {
                 self.velocity = Vec3::new(
                     self.velocity.x * 0.5,
                     self.velocity.y * f64::from(0.8_f32),
@@ -2056,11 +2061,13 @@ impl Mob {
                     self.velocity.z * 0.5,
                 );
             }
-            if gravity != 0.0 {
+            // `addDeltaMovement(0, -gravity / 4, 0)`: dropped when non-finite (26.4).
+            if gravity != 0.0 && (gravity / 4.0).is_finite() {
                 self.velocity.y -= gravity / 4.0;
             }
         }
-        // jumpOutOfFluid: Entity.isFree wants the box dry and clear of the
+        // jumpOutOfFluid (26.4 gates it on jumping, swimming or a controlling
+        // passenger): Entity.isFree wants the box dry and clear of the
         // entities a mob collides with (canBeCollidedWith: living shulkers).
         let m = self.velocity;
         let ahead = self.bounds().move_by(Vec3::new(
@@ -2069,7 +2076,11 @@ impl Mob {
             m.z,
         ));
         let wide = ahead.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        if self.horizontal_collision
+        if (self.ai.jumping
+            || self.fluids_swimming()
+            || self.rider.is_some()
+            || self.extra.rider.is_some())
+            && self.horizontal_collision
             && w.no_collision(ahead)
             && !w.contains_any_liquid(ahead)
             && !w.others_near(wide).any(|s| {

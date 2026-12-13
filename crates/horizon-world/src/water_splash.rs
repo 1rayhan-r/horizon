@@ -80,17 +80,19 @@ pub fn water_splash<W: WaterSplashWorld>(
         .play_sound(sound, volume, pitch)
         .map_err(SplashError::World)?;
     let surface = world.position().y.floor() as i32 as f32;
+    // Vanilla caches the width once (`dimensions.width()`) before the loops.
+    let width = world.width();
     for kind in [SplashParticle::Bubble, SplashParticle::Splash] {
         let mut i = 0i32;
-        while (i as f32) < 1.0 + world.width() * 20.0 {
+        while (i as f32) < 1.0 + width * 20.0 {
             if budget == 0 {
                 return Err(SplashError::BudgetExceeded);
             }
             budget -= 1;
-            let dx = (world.random_double().map_err(SplashError::World)? * 2.0 - 1.0)
-                * f64::from(world.width());
-            let dz = (world.random_double().map_err(SplashError::World)? * 2.0 - 1.0)
-                * f64::from(world.width());
+            let dx =
+                (world.random_double().map_err(SplashError::World)? * 2.0 - 1.0) * f64::from(width);
+            let dz =
+                (world.random_double().map_err(SplashError::World)? * 2.0 - 1.0) * f64::from(width);
             let position = Vec3::new(
                 world.position().x + dx,
                 f64::from(surface + 1.0),
