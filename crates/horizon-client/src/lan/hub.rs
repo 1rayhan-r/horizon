@@ -5108,22 +5108,24 @@ impl Hub {
                 // bow's arrow, a trident, a spear) and a stab use the player's
                 // position and known movement now (#8423): shot after the move, an
                 // arrow left the position of the tick after the release, a tick
-                // ahead of the camera's instead of a tick behind it. A STAB (8) does
+                // ahead of the camera's instead of a tick behind it. A STAB (9) does
                 // not hold the move: held a tick, the jump the move carries
                 // (handlePlayerPositionChange's jumpFromGround) ran a tick after the
                 // Lunge's impulse, and the server took two moves in the next tick
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
-                    let stab = p.action == 8;
-                    // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
-                    // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
-                    // goes on using only the same item (`LivingEntity.updatingUsingItem`).
+                    let stab = p.action == 9;
+                    // RELEASE_USE_ITEM and CANCEL_USE_ITEM, for the prediction's record: in the
+                    // tick being heard. SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's
+                    // item, and the client goes on using only the same item
+                    // (`LivingEntity.updatingUsingItem`).
                     let swapped = |g: &Guest| {
                         let main = g.inventory.get(g.selected).and_then(Option::as_ref);
                         main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
                     };
                     self.guests.update(i, |g| {
-                        let stops = p.action == 6 || (p.action == 7 && swapped(g));
+                        let stops =
+                            p.action == 6 || p.action == 7 || (p.action == 8 && swapped(g));
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
                             if let Some(record) = g.record.as_mut() {
