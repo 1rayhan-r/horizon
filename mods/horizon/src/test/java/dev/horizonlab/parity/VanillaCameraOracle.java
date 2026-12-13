@@ -256,6 +256,8 @@ public final class VanillaCameraOracle {
         var align = method(Camera.class, "alignWithEntity", float.class);
         var fov = method(Camera.class, "calculateFov", float.class);
         var hud = method(Camera.class, "calculateHudFov", float.class);
+        var setupPerspective = method(Camera.class, "setupPerspective", float.class, float.class, float.class, float.class, float.class);
+        var fovField = field(Camera.class, "fov");
         var panoramic = field(Camera.class, "isPanoramicMode");
         var eye = field(Camera.class, "eyeHeight");
         var eyeOld = field(Camera.class, "eyeHeightOld");
@@ -285,8 +287,14 @@ public final class VanillaCameraOracle {
                     camera.fluid = net.minecraft.world.level.material.FogType.valueOf(
                         new String[] {"NONE", "WATER", "LAVA", "POWDER_SNOW"}[op.get(2).getAsInt()]);
                     panoramic.setBoolean(camera, op.get(3).getAsBoolean());
-                    align.invoke(camera, pt);
+                    float w = f(op.get(4)), h = f(op.get(5)), far = f(op.get(6));
+                    // Camera.update order: store calculateFov, set up the
+                    // projection at the window size, then align (getMaxZoom
+                    // reads both), then calculateHudFov.
                     float fv = (float) fov.invoke(camera, pt);
+                    fovField.setFloat(camera, fv);
+                    setupPerspective.invoke(camera, 0.05F, far, fv, w, h);
+                    align.invoke(camera, pt);
                     float hv = (float) hud.invoke(camera, pt);
                     var p = camera.position();
                     var q = camera.rotation();
@@ -301,7 +309,6 @@ public final class VanillaCameraOracle {
                         + " " + camera.isDetached() + " " + fb(fv) + " " + fb(hv));
                     // Camera.setupPerspective and GameRenderer.render3dHud's hudProjection:
                     // Projection.getMatrix's setPerspective (planes reversed, zero-to-one depth).
-                    float w = f(op.get(4)), h = f(op.get(5)), far = f(op.get(6));
                     out.println("projection" + matrix(new Matrix4f().setPerspective(fv * (float) (Math.PI / 180.0), w / h, far, 0.05F, true))
                         + matrix(new Matrix4f().setPerspective(hv * (float) (Math.PI / 180.0), w / h, far, 0.05F, true)));
                 }
