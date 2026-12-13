@@ -318,19 +318,20 @@ pub(super) fn pickable_projectile_hit(id: u32) -> Option<usize> {
         .then(|| (id - PICKABLE_PROJECTILE_IDS) as usize)
 }
 
-fn pickable_projectile_hitboxes_into(
+fn pickable_projectile_hitboxes_with_tags_into(
     projectiles: &[Projectile],
     alive: &[bool],
     skip: usize,
+    redirectable: &std::collections::HashSet<String>,
     out: &mut Vec<(Who, Aabb)>,
 ) {
     out.clear();
     out.extend(
-        projectiles
-            .iter()
-            .enumerate()
-            .filter(|(j, q)| *j != skip && alive[*j] && super::deflect::redirectable(q))
-            .map(|(j, q)| (Who::Mob(PICKABLE_PROJECTILE_IDS + j as u32), q.aabb())),
+        projectiles.iter().enumerate().filter(|(j, q)| {
+            *j != skip
+                && alive[*j]
+                && super::deflect::redirectable_in(q, redirectable)
+        }).map(|(j, q)| (Who::Mob(PICKABLE_PROJECTILE_IDS + j as u32), q.aabb())),
     );
 }
 
@@ -339,9 +340,10 @@ fn pickable_projectile_hitboxes(
     projectiles: &[Projectile],
     alive: &[bool],
     skip: usize,
+    redirectable: &std::collections::HashSet<String>,
 ) -> Vec<(Who, Aabb)> {
     let mut out = Vec::new();
-    pickable_projectile_hitboxes_into(projectiles, alive, skip, &mut out);
+    pickable_projectile_hitboxes_with_tags_into(projectiles, alive, skip, redirectable, &mut out);
     out
 }
 
@@ -1320,6 +1322,14 @@ impl Game<'_> {
         // Its steps as spans for `horizon-report` (nothing is read while spans are off).
         let mut laps = horizon_client::spans::laps();
         let blocked = self.mobs_below_off_level();
+        // `ServerLevel.tickPassenger`: a mounted mob ticks only inside its
+        // vehicle's tick. A passenger a piston pushed into a ticking chunk
+        // while its vehicle stayed lazy does not tick on its own (it would
+        // fall under gravity away from the vehicle it still rides).
+        let lazy_passengers = {
+            let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
+            self.lazy_vehicle_passengers(&none_ticked)
+        };
         let level_id = self.dim.id();
         if let Some(pending) = self.creatures.pending.get_mut(level_id)
             && (pending.refusal_logged || pending.retained_passes >= MAX_PENDING_MOB_PASSES)
@@ -1368,7 +1378,11 @@ impl Game<'_> {
             let mut i = 0;
             while let Some(m) = self.mobs.get(i) {
                 let (x, z) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
-                if !blocked.contains(&m.id) && self.world.loaded(x, z) && ticking(x, z) {
+                if !blocked.contains(&m.id)
+                    && !lazy_passengers.contains(&m.id)
+                    && self.world.loaded(x, z)
+                    && ticking(x, z)
+                {
                     if round.each(&m.kind.id) {
                         i += 1;
                         continue;
@@ -1384,7 +1398,7 @@ impl Game<'_> {
         // LivingEntity.baseTick's enchantment effects (Frost Walker, Soul Speed) of
         // what the mobs wear, from where their last move left them: not for a mob whose
         // tick a mod canceled.
-        self.mob_location_effects(&round);
+        self.mob_location_effects(&round, &lazy_passengers);
         self.init_sulfur_attribute_maps();
         let uuid = self.level.player_uuid;
         // LivingEntity.isPushable reads onClimbable live; a mob's cached one
@@ -1451,6 +1465,7 @@ impl Game<'_> {
             snapshot: &mut snapshot,
             passenger_objects: &passenger_objects,
             blocked: &blocked,
+            lazy_passengers: &lazy_passengers,
             events: &mut events,
             pushes: &mut pending.pushes,
             dead: &mut dead,
@@ -3026,6 +3041,7 @@ impl Game<'_> {
                                 from: Some(from),
                                 attacker_species: Some(Species::Warden),
                                 direct: true,
+                                direct_on_fire: false,
                             };
                             let hurt = self.mob_hits_mob(id, 10.0, source);
                             let resistance = self
@@ -4800,6 +4816,8 @@ impl Game<'_> {
         let mut projectiles = self.creatures.projectiles.lift();
         let ticking = self.entity_ticking_area();
         let mut hits = Vec::new();
+        // Shulker bullets a fire hurt destroyed in their tick.
+        let mut burned = Vec::new();
         // The breezes that deflected a projectile, and where.
         let mut deflections: Vec<(u32, [f64; 3])> = Vec::new();
         let mut arrow_events = Vec::new();
@@ -4864,6 +4882,9 @@ impl Game<'_> {
         // tick's entity pass (a mob's shot) first ticks on the next one; a
         // player's or a dispenser's, which join before the pass, tick now.
         let through = self.ticked_entities_through;
+        // `#minecraft:redirectable_projectile`'s members this tick: what a
+        // pearl, arrow or trident may strike (`Projectile.isPickable`).
+        let redirectable_types = self.redirectable_types();
         for i in 0..projectiles.len() {
             if projectiles[i].id > through {
                 continue;
@@ -4871,6 +4892,17 @@ impl Game<'_> {
             // ServerLevel.tick: losing an entity-ticking ticket must not
             // advance projectile flags or motion while its chunk unloads.
             let at = projectiles[i].position;
+            // `AbstractHurtingProjectile.tick`'s discard, applied here
+            // because a projectile outside the ticking area never reaches
+            // its tick: on the server a hurting projectile in a chunk that
+            // is gone is discarded, not frozen until the chunk returns.
+            if self.remote.is_none()
+                && projectiles[i].is_hurting()
+                && !self.world.loaded(at.x.floor() as i32, at.z.floor() as i32)
+            {
+                keep_flags[i] = false;
+                continue;
+            }
             if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
                 projectiles.update(i, |p| p.previous = at);
                 continue;
@@ -4884,7 +4916,13 @@ impl Game<'_> {
                 || projectiles[i].arrow.is_some()
                     && horizon_client::arrows::reads_targets(&projectiles[i])
             {
-                pickable_projectile_hitboxes_into(&projectiles, &keep_flags, i, &mut winds);
+                pickable_projectile_hitboxes_with_tags_into(
+                    &projectiles,
+                    &keep_flags,
+                    i,
+                    &redirectable_types,
+                    &mut winds,
+                );
             }
             let mut redirect = None;
             {
@@ -4986,6 +5024,9 @@ impl Game<'_> {
                     }
                     if let Some(at) = p.take_shoot_event() {
                         shoot_events.push((p.owner, p.guest, [at.x, at.y, at.z]));
+                    }
+                    if p.take_fire_destroyed() {
+                        burned.push(p.clone());
                     }
                     // AbstractHurtingProjectile.tick ends with createParticleTrail.
                     if super::remote_projectiles::has_smoke_trail(&p.kind) {
@@ -5178,6 +5219,28 @@ impl Game<'_> {
             horizon_client::join_seq::RestoreOrder::SpawnsFirst,
         );
         section_steps::finish(self, section_steps);
+        for mut p in burned {
+            // `ShulkerBullet.hurtServer`: the hurt sound and crit burst, then
+            // `destroy` (its entity_damage game event) as the bullet goes.
+            let at = [p.position.x, p.position.y, p.position.z];
+            self.audio
+                .play("minecraft:entity.shulker_bullet.hurt", Some(at), 1.0, 1.0);
+            if let Some(ty) = horizon_client::particles::ParticleType::from_name("crit") {
+                let options = horizon_client::particles::ParticleOptions::simple(ty);
+                self.particles
+                    .send_particles(&options, at, [0.2, 0.2, 0.2], 0.0, 15);
+                self.lan_level_particles(&options, at, [0.2, 0.2, 0.2], 0.0, 15, None);
+            }
+            self.shulker_bullet_destroyed(&p);
+            if p.take_lava_destroyed() {
+                // `Entity.lavaHurt` after the hurt took: the generic burn,
+                // pitched off the bullet's own random — one draw from a
+                // bullet nothing draws from again.
+                let pitch = 2.0 + p.entity_random().next_float() * 0.4;
+                self.audio
+                    .play("minecraft:entity.generic.burn", Some(at), 0.4, pitch);
+            }
+        }
         for (p, hit) in hits {
             let Some((p, hit)) = self.broken_vehicle_retick(p, hit, &mut vehicle_winds) else {
                 continue;
@@ -5301,6 +5364,7 @@ impl Game<'_> {
             from: None,
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         });
         if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             let kind = self.boats[i].entity_type();
@@ -5974,12 +6038,21 @@ impl Game<'_> {
             Some(Who::Mob(id)) => self.mobs.iter().find(|m| m.id == id).map(|m| m.species()),
             _ => None,
         };
+        // `SulfurCube.hurtServer`: a direct hit by a burning `AbstractArrow`
+        // (an arrow or a thrown trident on fire) lights an explosive cube
+        // inside the hurt, without making the damage type fire. The flag
+        // reads the projectile's own on-fire state and its arrow state.
+        let direct_on_fire = matches!(
+            p.kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
+        ) && (p.on_fire() || p.arrow.as_ref().is_some_and(|a| a.on_fire()));
         let source = Damage {
             kind: source_kind,
             attacker: p.owner,
             from: Some([p.previous.x, p.previous.y, p.previous.z]),
             attacker_species,
             direct: true,
+            direct_on_fire,
         };
         let aim = self.attacker_aim(source.attacker);
         match (&p.kind, hit) {
@@ -6010,7 +6083,6 @@ impl Game<'_> {
                 } else {
                     EntityHit::Refused
                 };
-                self.burning_arrow_primes(p, who);
                 self.finish_arrow_hit(trident, outcome);
             }
             // AbstractArrow.onHitBlock plays its sound itself (ArrowEvent).
@@ -6128,7 +6200,6 @@ impl Game<'_> {
                         hurt
                     }
                 };
-                self.burning_arrow_primes(p, who);
                 // doKnockback: Punch pushes along the flight, less the target's
                 // knockback resistance.
                 let flight = (p.velocity.x * p.velocity.x + p.velocity.z * p.velocity.z).sqrt();
@@ -10401,6 +10472,7 @@ mod damage_type_tests {
                     from: None,
                     attacker_species: None,
                     direct: false,
+                    direct_on_fire: false,
                 }),
                 "example:fan_fire"
             );
@@ -10424,6 +10496,7 @@ mod damage_type_tests {
                     from: None,
                     attacker_species: None,
                     direct: false,
+                    direct_on_fire: false,
                 }),
                 ty
             );
@@ -10453,6 +10526,7 @@ mod damage_type_tests {
                         from,
                         attacker_species: None,
                         direct: false,
+                        direct_on_fire: false,
                     },
                 ));
                 assert_eq!(mob.health, 8.0, "the source still bypasses armor");
@@ -10545,6 +10619,7 @@ mod damage_type_tests {
             from: Some([0.0; 3]),
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         let creeper = blast(Some(Who::Mob(7)));
         assert_eq!(source_damage_type(creeper), "minecraft:player_explosion");
@@ -11115,10 +11190,14 @@ mod pickable_projectile_tests {
         }
     }
 
+    fn members(names: &[&str]) -> std::collections::HashSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
     /// Which of `list` another projectile (the one at 0) can strike.
-    fn struck(list: &[Projectile]) -> Vec<usize> {
+    fn struck(list: &[Projectile], redirectable: &std::collections::HashSet<String>) -> Vec<usize> {
         let alive = vec![true; list.len()];
-        pickable_projectile_hitboxes(list, &alive, 0)
+        pickable_projectile_hitboxes(list, &alive, 0, redirectable)
             .iter()
             .map(|(who, _)| match who {
                 Who::Mob(id) => pickable_projectile_hit(*id).expect("a pickable projectile id"),
@@ -11145,7 +11224,26 @@ mod pickable_projectile_tests {
             fired(ProjectileKind::SmallFireball),
             stuck,
         ];
-        assert_eq!(struck(&list), vec![1, 2, 3]);
+        let vanilla = members(&[
+            "minecraft:fireball",
+            "minecraft:wind_charge",
+            "minecraft:breeze_wind_charge",
+        ]);
+        assert_eq!(struck(&list, &vanilla), vec![1, 2, 3]);
+        // A pack's tag decides: with the wind charges dropped and an arrow
+        // added, only the fireball and the arrow are struck.
+        let mut list = list;
+        list.push(Projectile::new(
+            ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect: None,
+            },
+            at,
+            None,
+        ));
+        let packed = members(&["minecraft:arrow", "minecraft:fireball"]);
+        assert_eq!(struck(&list, &packed), vec![1, 6]);
     }
 
     /// A pearl thrown through a ghast's fireball strikes it (`Projectile.onHit`
@@ -11166,7 +11264,8 @@ mod pickable_projectile_tests {
         );
         let list = vec![pearl, fireball];
         let alive = vec![true; list.len()];
-        let world = Open(pickable_projectile_hitboxes(&list, &alive, 0));
+        let vanilla = members(&["minecraft:fireball"]);
+        let world = Open(pickable_projectile_hitboxes(&list, &alive, 0, &vanilla));
         let mut pearl = list[0].clone();
         let (keep, hit) = pearl.tick(&world);
         assert!(!keep, "the pearl is spent on the hit");
@@ -11298,6 +11397,9 @@ mod chorus_projectile_drop_tests;
 
 #[cfg(test)]
 mod projectile_hit_effect_tests;
+
+#[cfg(test)]
+mod hurting_projectile_discard_tests;
 
 #[cfg(test)]
 mod shulker_bullet_impact_tests;

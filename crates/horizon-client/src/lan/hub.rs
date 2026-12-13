@@ -24,7 +24,7 @@ use crate::{
 use horizon_core::random::LegacyRandom;
 use horizon_protocol::ids::play::clientbound as ids;
 use horizon_protocol::{
-    entity_data::{Particle, ParticleData, Value, serializer},
+    entity_data::{Particle, ParticleData, Value, encode_optional_unsigned_int, serializer},
     packets::play::{self, Clientbound as C, Serverbound as S},
     text::{literal, translatable},
 };
@@ -645,9 +645,11 @@ const PLAYER_META_DEFAULTS: usize = 9;
 fn shoulder_meta(state: &mut EntityState, shoulders: [Option<i32>; 2]) {
     for (index, variant) in [(19, shoulders[0]), (20, shoulders[1])] {
         if let Some(v) = variant {
-            state
-                .meta
-                .push((index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(v + 1)));
+            state.meta.push((
+                index,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(encode_optional_unsigned_int(Some(v))),
+            ));
         }
         state
             .defaults
@@ -662,7 +664,7 @@ fn shoulder_changes(now: [Option<i32>; 2], sent: [Option<i32>; 2]) -> Vec<(u8, i
         .zip(now.into_iter().zip(sent))
         .filter(|(_, (now, sent))| now != sent)
         .map(|(index, (now, _))| {
-            let id = now.map_or(0, |v| v + 1);
+            let id = encode_optional_unsigned_int(now);
             (index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(id))
         })
         .collect()
@@ -2779,6 +2781,28 @@ impl Hub {
                         .find_index_by_uuid(j.uuid, |g| !g.participates_online())
                     {
                         let guest = self.guests.remove(i);
+                        events.push(self.leave_event(guest));
+                    }
+                    // An older participating guest with this profile does not
+                    // survive the new login either (vanilla's duplicate-login
+                    // takeover): `try_admit`'s kick is only queued while the
+                    // profile holds its place, and the old connection's Left
+                    // can be lost with it, so without this the two rows would
+                    // load and save the same player as ghosts of each other.
+                    while let Some(i) = self
+                        .guests
+                        .find_index_by_uuid(j.uuid, |g| g.conn != j.conn && g.participates_online())
+                    {
+                        let conn = self.guests[i].conn;
+                        let reason = translatable("multiplayer.disconnect.duplicate_login", &[]);
+                        let text = self.english(&reason);
+                        let queued = self.pending_kicks.len();
+                        self.kick(conn, reason);
+                        // The kick is published before the leave that ends
+                        // the connection (its documented order), not at the
+                        // next poll's drain.
+                        events.extend(self.pending_kicks.drain(queued..));
+                        let guest = self.remove_guest(i, &text);
                         events.push(self.leave_event(guest));
                     }
                     let conn = self.admit(*j, ctx);

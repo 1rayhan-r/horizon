@@ -332,13 +332,57 @@ impl Game<'_> {
     }
     /// The entity lists' entities whose boxes meet `bounds`, in list order.
     fn listed_entities_in(&self, bounds: Aabb) -> Vec<u32> {
+        macro_rules! scan {
+            ($lists:expr, $ids:expr) => {
+                for_each_entity!($lists, entity => {
+                    // The join flush assigns zero IDs later; a handle could alias another entity.
+                    if entity.id() != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()) {
+                        $ids.push(entity.id());
+                    }
+                });
+            };
+        }
+        let all = entity_lists_of!(self);
+        // The primed TNT, which can number in the tens of thousands, come from the TNT list's cell grid: only
+        // those whose position is within a block of the box are looked at, each checked as the walk checks it, and
+        // they stand in the list order between the lists before and after theirs.
+        let candidates = {
+            let (lo, hi) = (bounds.min_position(), bounds.max_position());
+            self.tnts.grid_indices(
+                [lo.x, lo.y, lo.z],
+                [hi.x, hi.y, hi.z],
+                horizon_gameplay::tnt::PrimedTnt::SIZE + 0.02,
+            )
+        };
         let mut ids = Vec::new();
-        for_each_entity!(entity_lists_of!(self), entity => {
-            // The join flush assigns zero IDs later; a handle could alias another entity.
+        let Some(candidates) = candidates else {
+            scan!(all, ids);
+            return ids;
+        };
+        let (mut head, mut tail) = (all, all);
+        // Before the TNT list: mobs, items, boats, carts, armor stands.
+        head.tnts = &[];
+        head.falling = &[];
+        head.orbs = &[];
+        head.projectiles = &[];
+        head.rockets = &[];
+        head.tridents = &[];
+        head.general = &[];
+        // After it: falling blocks, orbs, projectiles, rockets, tridents, general rows.
+        tail.mobs = &[];
+        tail.dropped = &[];
+        tail.boats = &[];
+        tail.carts = &[];
+        tail.armor_stands = &[];
+        tail.tnts = &[];
+        scan!(head, ids);
+        for i in candidates {
+            let entity = &self.tnts[i];
             if entity.id() != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()) {
                 ids.push(entity.id());
             }
-        });
+        }
+        scan!(tail, ids);
         ids
     }
     /// `ClientLevel.getEntities` for `level_entities_in`: the entities the server
@@ -4985,8 +5029,8 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
-            game.spawn_entity(16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(16, 16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level
@@ -5053,7 +5097,7 @@ pub(super) mod tests {
                 .unwrap();
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let add_player = |game: &mut crate::game::Game<'_>, id, uuid, x| {
                 game.handle_packet(C::AddEntity(AddEntity {
                     id,
@@ -5134,7 +5178,7 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level
