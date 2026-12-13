@@ -667,6 +667,18 @@ fn freezing_conversion_time(m: &Mob) -> i32 {
         -1
     }
 }
+/// Both `ConversionTracker` tag pairs, for the zombie species that convert
+/// neither in water nor when freezing and so save neither tracker.
+fn remove_zombie_tracker_tags(map: &mut Compound) {
+    for key in [
+        "DrownedConversionTime",
+        "InWaterTime",
+        "FrostbiteConversionTime",
+        "FreezingTime",
+    ] {
+        map.remove(&key.into());
+    }
+}
 /// `BlockState.CODEC`: the block's name when the state is that block's
 /// default, `{id, properties}` for any other state.
 pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
@@ -1266,6 +1278,9 @@ pub fn mob_to_nbt(
             map.insert("Xp".into(), Tag::Int(xp));
             put_offers(map, m);
             crate::mobs::zombie_villager::write_nbt(m, map);
+            // Converts neither in water nor when freezing: neither tracker
+            // is saved (see the drowned arm below).
+            remove_zombie_tracker_tags(map);
         }
         "minecraft:villager" => {
             map.insert("VillagerData".into(), villager_data(m));
@@ -1544,6 +1559,8 @@ pub fn mob_to_nbt(
             ] {
                 map.insert(key.into(), Tag::Int(value));
             }
+            map.remove(&"FrostbiteConversionTime".into());
+            map.remove(&"FreezingTime".into());
         }
         "minecraft:skeleton" => {
             for (key, value) in [
@@ -1553,25 +1570,24 @@ pub fn mob_to_nbt(
                 map.insert(key.into(), Tag::Int(value));
             }
         }
-        // Drowned.convertsInWater is false, so its tracker never ticks: vanilla
-        // saves -1 for both.
+        // Drowned.convertsInWater is false: 26.4's
+        // Zombie.addAdditionalSaveData saves the drowning tracker only when
+        // the species converts in water, so a drowned saves no water tags at
+        // all (a loaded InWaterTime does not come back). Its freezing
+        // tracker is saved.
         "minecraft:drowned" => {
-            for (key, value) in [
-                ("DrownedConversionTime", Tag::Int(-1)),
-                ("InWaterTime", Tag::Int(-1)),
-                (
-                    "FrostbiteConversionTime",
-                    Tag::Int(freezing_conversion_time(m)),
-                ),
-                ("FreezingTime", Tag::Int(freezing_time(m))),
-            ] {
-                // The water fields stay as loaded; the freezing tracker is live.
-                if key.starts_with("Fr") {
-                    map.insert(key.into(), value);
-                } else {
-                    map.entry(key.into()).or_insert(value);
-                }
-            }
+            map.insert(
+                "FrostbiteConversionTime".into(),
+                Tag::Int(freezing_conversion_time(m)),
+            );
+            map.insert("FreezingTime".into(), Tag::Int(freezing_time(m)));
+            map.remove(&"DrownedConversionTime".into());
+            map.remove(&"InWaterTime".into());
+        }
+        // ZombifiedPiglin converts neither in water nor when freezing, so
+        // neither tracker is saved for it.
+        "minecraft:zombified_piglin" => {
+            remove_zombie_tracker_tags(map);
         }
         // Sheep.addAdditionalSaveData: its wool as it is now.
         "minecraft:sheep" => {
@@ -1607,14 +1623,14 @@ pub fn mob_to_nbt(
         );
         // ConversionTracker.addAdditionalSaveData reads isAfflicted at save
         // time. Zombie supplies its cached isEyeInFluid(WATER), even with NoAI.
-        if !m.fluids.eye_in_water {
+        // Only the species whose water tracker is saved (convertsInWater).
+        if !m.fluids.eye_in_water
+            && matches!(
+                m.species(),
+                S::Zombie | S::Husk | S::Frostbite
+            )
+        {
             map.insert("InWaterTime".into(), Tag::Int(-1));
-        }
-        // ZombieVillager and ZombifiedPiglin save Zombie's tracker too; Horizon
-        // never starts their water conversion, so its time is -1.
-        if matches!(m.species(), S::ZombieVillager | S::ZombifiedPiglin) {
-            map.entry("DrownedConversionTime".into())
-                .or_insert(Tag::Int(-1));
         }
     }
     // Skeleton supplies its cached isInPowderSnow to the same isAfflicted check.

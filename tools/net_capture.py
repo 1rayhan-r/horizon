@@ -164,7 +164,7 @@ class Session:
             # acknowledgment is still a play packet. Switch its direction only
             # after recording configuration_acknowledged above.
             s["clientbound"] = "configuration"
-        elif s["clientbound"] == "login" and name == "login_compression":
+        elif s["clientbound"] == "login" and name in ("login_compression", "setup_compression"):
             self.pending_threshold = read_varint(payload, 0)[0]
 
 
