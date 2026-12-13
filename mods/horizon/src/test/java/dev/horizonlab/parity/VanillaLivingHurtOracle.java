@@ -27,7 +27,7 @@ public final class VanillaLivingHurtOracle {
         @Override public boolean isSleeping(){d.event("sleeping");return d.flag("sleeping");}
         @Override public void stopSleeping(){d.event("wake");}
         @Override public ItemStack getUseItem(){d.event("use-item");return d.flag("component")?shield:ItemStack.EMPTY;}
-        @Override public float applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));return single(d.op.get("blocked"));}
+        @Override public Optional<Float> applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));var b=d.op.get("blocked");return b.isJsonNull()?Optional.empty():Optional.of(single(b));}
         @Override public boolean is(TagKey<EntityType<?>> tag){if(tag!=EntityTypeTags.FREEZE_HURTS_EXTRA_TYPES)throw new AssertionError();d.event("freeze-extra");return d.flag("freeze_extra");}
         @Override public ItemStack getItemBySlot(EquipmentSlot slot){if(slot!=EquipmentSlot.HEAD)throw new AssertionError();d.event("helmet");return d.flag("helmet")?plain:ItemStack.EMPTY;}
         @Override protected void hurtHelmet(DamageSource s,float v){d.event("hurt-helmet "+bits(v));}
@@ -53,7 +53,7 @@ public final class VanillaLivingHurtOracle {
         @Override public boolean isSleeping(){d.event("sleeping");return d.flag("sleeping");}
         @Override public void stopSleeping(){d.event("wake");}
         @Override public ItemStack getUseItem(){d.event("use-item");return d.flag("component")?shield:ItemStack.EMPTY;}
-        @Override public float applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));return single(d.op.get("blocked"));}
+        @Override public Optional<Float> applyItemBlocking(ServerLevel l,DamageSource s,float v){d.event("blocking "+bits(v));var b=d.op.get("blocked");return b.isJsonNull()?Optional.empty():Optional.of(single(b));}
         @Override public boolean is(TagKey<EntityType<?>> tag){if(tag!=EntityTypeTags.FREEZE_HURTS_EXTRA_TYPES)throw new AssertionError();d.event("freeze-extra");return d.flag("freeze_extra");}
         @Override public ItemStack getItemBySlot(EquipmentSlot slot){if(slot!=EquipmentSlot.HEAD)throw new AssertionError();d.event("helmet");return d.flag("helmet")?plain:ItemStack.EMPTY;}
         @Override protected void hurtHelmet(DamageSource s,float v){d.event("hurt-helmet "+bits(v));}
