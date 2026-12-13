@@ -16,6 +16,10 @@ pub trait MaterialColumn {
     fn set_block(&mut self, y: i32, state: BlockStateId) -> Result<(), Self::Error>;
     fn is_air(&self, state: BlockStateId) -> bool;
     fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool;
+    /// Vanilla 26.4 `NoiseColumn.topBlockY`: the highest non-air cell in
+    /// `[min_y, max_y]`, or `min_y - 1` when the column is all air. This is
+    /// a field read in vanilla, not a traced block read.
+    fn top_block_y(&mut self, min_y: i32, max_y: i32) -> Result<i32, Self::Error>;
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ExtensionBlocks {
@@ -89,8 +93,8 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
         column: &mut C,
         x: i32,
         z: i32,
-        surface_y: i32,
         min_y: i32,
+        max_y: i32,
     ) -> Result<(), ExtensionError<C::Error>> {
         let x = f64::from(x);
         let z = f64::from(z);
@@ -102,9 +106,10 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
             return Ok(());
         }
         let roof = (f64::from(self.noises.badlands_roof.get3(x * 0.75, 0.0, z * 0.75)) * 1.5).abs();
-        let top = (64.0 + java_min(amplitude * amplitude * 2.5, (roof * 50.0).ceil() + 24.0))
-            .floor() as i32;
-        if surface_y > top {
+        let top = ((64.0 + java_min(amplitude * amplitude * 2.5, (roof * 50.0).ceil() + 24.0))
+            .floor() as i32)
+            .min(max_y);
+        if column.top_block_y(min_y, max_y)?.wrapping_add(1) > top {
             return Ok(());
         }
         let mut budget = 1 << 20;

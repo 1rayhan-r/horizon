@@ -307,6 +307,15 @@ impl<B: TerrainBlockStates> MaterialColumn for Column<'_, '_, B> {
     fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool {
         self.chunk.same_block(left, right)
     }
+    fn top_block_y(&mut self, min_y: i32, max_y: i32) -> Result<i32, SurfaceError> {
+        for y in (min_y..=max_y).rev() {
+            let state = self.block(y)?;
+            if !self.is_air(state) {
+                return Ok(y);
+            }
+        }
+        Ok(min_y.wrapping_sub(1))
+    }
 }
 fn first_available<B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
@@ -539,6 +548,7 @@ where
                         .biome_at(BlockPos::new(x, original_top, z))?
                         .ok_or(MaterialRuleError::MissingBiome)?;
                     if biome.as_ref() == "minecraft:eroded_badlands" {
+                        let chunk_max = min.wrapping_add(chunk.height()).wrapping_sub(1);
                         extensions.eroded_badlands(
                             &mut Column::new(
                                 chunk,
@@ -551,8 +561,8 @@ where
                             ),
                             x,
                             z,
-                            original_top,
                             min,
+                            chunk_max,
                         )?;
                         tops[cell_idx] = first_available(chunk, lx, lz)?;
                     }
