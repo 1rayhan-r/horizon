@@ -366,7 +366,7 @@ def main():
         catalog_resources={name.removeprefix('data/minecraft/worldgen/block_state_provider/').removesuffix('.json'):json.dumps(value,separators=(',',':')) for name,value in provider_resources.items()}
         catalog_resources={'minecraft:'+name:value for name,value in catalog_resources.items()}
         catalog_resources['horizon:empty']=json.dumps({'type':'random_block','blocks':[]})
-        catalog_resources['horizon:tagged']=json.dumps({'type':'rule_based','rules':[{'if_true':{'type':'matching_block_tag','tag':'minecraft:logs'},'then':'minecraft:cave_vines'}],'fallback':'horizon:empty'})
+        catalog_resources['horizon:tagged']=json.dumps({'type':'rule_based','rules':[{'if_true':{'type':'matching_block_tag','tag':'minecraft:logs'},'then':'minecraft:cave_vines_head'}],'fallback':'horizon:empty'})
         for depth in range(12):
             catalog_resources['horizon:chain_'+str(depth)]=json.dumps({'type':'copy_properties','source':'horizon:chain_'+str(depth-1) if depth else 'horizon:tagged'})
         (build/'catalog.json').write_text(json.dumps(catalog_resources,separators=(',',':')),encoding='utf-8')
