@@ -212,11 +212,13 @@ impl DensitySampler for TracedDensity {
             "{} volume {sx} {sy} {sz} {x} {y} {z} {dx} {dy} {dz}",
             self.label()
         ));
-        // Vanilla 26.4 sampleVolumeNaive order: X outer, Z middle, Y inner.
+        // Vanilla 26.4 sampleVolumeNaive order: X outer, Z middle, Y inner,
+        // filling sequentially, i.e. at DensityVolume.indexUnchecked's
+        // y + (z + x * sizeZ) * sizeY (26.3 had the transposed layout).
         for ix in 0..sx {
             for iz in 0..sz {
                 for iy in 0..sy {
-                    buffer[iy + (ix + iz * sx) * sy] = self.sample_value(
+                    buffer[volume.index([ix, iy, iz]).unwrap()] = self.sample_value(
                         context,
                         [
                             x.wrapping_add((ix as i32).wrapping_mul(dx)),
