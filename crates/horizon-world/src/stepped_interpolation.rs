@@ -179,15 +179,16 @@ impl SteppedInterpolation {
     /// handler resets). The client moves the entity only this way, so the
     /// target never needs the deltas `adjustInterpolationTargetFromDeltas`
     /// would add.
-    pub fn interpolate(&mut self) -> Option<PosRot> {
+    pub fn interpolate(&mut self, relative_tick_speed: f32) -> Option<PosRot> {
         if !self.active() {
             self.cancel();
             return None;
         }
         // doInterpolate: getNewPositionAndRotation, then advance by the
-        // level's relative tick speed (1 at the normal tick rate).
+        // level's relative tick speed (1 at the normal tick rate; a remote
+        // server ticking faster than 20 a second speeds the walk up).
         let at = self.new_position();
-        self.advance(1.0);
+        self.advance(relative_tick_speed);
         Some(at)
     }
     /// `InterpolationData.addStep`.
@@ -291,7 +292,7 @@ mod tests {
         let mut entity = at(0.0);
         h.interpolate_to(entity, Some(Path::Linear([0.3, 0.0, 0.0])), None);
         let mut seen = Vec::new();
-        while let Some(p) = h.interpolate() {
+        while let Some(p) = h.interpolate(1.0) {
             entity = p;
             seen.push((p.position[0] * 1000.0).round() / 1000.0);
         }
@@ -307,18 +308,36 @@ mod tests {
         let mut ticks = 0;
         for k in 1..=4 {
             h.interpolate_to(entity, Some(Path::Linear([f64::from(k), 0.0, 0.0])), None);
-            if let Some(p) = h.interpolate() {
+            if let Some(p) = h.interpolate(1.0) {
                 entity = p;
             }
             ticks += 1;
         }
-        while let Some(p) = h.interpolate() {
+        while let Some(p) = h.interpolate(1.0) {
             entity = p;
             ticks += 1;
         }
         // Four packets a tick apart: 12 ticks of steps, walked in fewer.
         assert!(ticks < 12, "{ticks}");
         assert_eq!(entity.position[0], 4.0);
+    }
+
+    #[test]
+    fn a_hotter_relative_tick_speed_walks_faster() {
+        // `ClientLevel.getRelativeTickSpeed` at a 40/s tick rate is 2: the
+        // three-tick walk reaches its end on the second call, where the
+        // normal rate needs three (see `a_position_takes_the_update_interval`).
+        let mut h = SteppedInterpolation::new(3);
+        let mut entity = at(0.0);
+        h.interpolate_to(entity, Some(Path::Linear([0.3, 0.0, 0.0])), None);
+        let mut seen = Vec::new();
+        while let Some(p) = h.interpolate(2.0) {
+            entity = p;
+            seen.push((p.position[0] * 1000.0).round() / 1000.0);
+        }
+        assert_eq!(seen, [0.1, 0.3]);
+        assert!(!h.active());
+        assert_eq!(entity.position[0], 0.3);
     }
 
     #[test]

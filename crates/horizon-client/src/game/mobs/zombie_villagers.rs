@@ -92,6 +92,9 @@ impl Game<'_> {
             return;
         };
         convert_to_zombie_villager(&old, z);
+        // `Mob.convertTo`'s convertCommon: the risen zombie villager keeps
+        // the villager's portal cooldown (id-keyed in the level's portal state).
+        self.transfer_portal_cooldown(old.id, id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -171,6 +174,9 @@ impl Game<'_> {
             return;
         };
         let drops = convert_to_villager(&old, v, nausea, &world_stations!(self).enchantments);
+        // `ZombieVillager.finishConversion`'s convertCommon: the cured
+        // villager keeps the portal cooldown, as the zombie villager did.
+        self.transfer_portal_cooldown(old.id, vid);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);

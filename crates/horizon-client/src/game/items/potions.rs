@@ -117,8 +117,8 @@ pub(super) const LINGERING_WAIT: i32 = 10;
 const REAPPLICATION_DELAY: i32 = 20;
 /// `AreaEffectCloud.readAdditionalSaveData` for the fields a client cloud keeps:
 /// its position, lifetime, radius and use settings, and the potion it carries.
-/// The custom particle and the owner reference are not modelled on a client
-/// cloud, and the entity id is the caller's (`load_potion_cloud`).
+/// The owner is kept as its stored UUID; the live owner resolves from it in
+/// `load_potion_cloud_transferred`. The entity id is the caller's.
 pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
     use horizon_client::save::{float, number, text};
     let at = horizon_client::entity_nbt::position(tag)?;
@@ -191,6 +191,9 @@ pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
                 owner: None,
                 guest: None,
+                owner_uuid: horizon_client::entity_nbt::owner_uuid(tag),
+                has_custom_color: contents.and_then(|c| c.get("custom_color")).is_some(),
+                custom_name: contents.and_then(|c| c.get("custom_name")).cloned(),
             }),
         },
     ))
@@ -199,8 +202,7 @@ pub(super) fn potion_cloud_from_nbt(tag: &Tag) -> Option<(Vec3, Breath)> {
 /// `AreaEffectCloud.addAdditionalSaveData`: the lifetime, radius and use
 /// settings with the effects the cloud applies, as `custom_effects` with the
 /// colour they were drawn in. The client keeps no potion id, so a cloud that
-/// came from a named potion is written effect by effect; the custom particle
-/// and the owner have no counterpart here.
+/// came from a named potion is written effect by effect.
 pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     use horizon_core::nbt::Compound;
     let Some(potion) = &c.potion else {
@@ -238,7 +240,12 @@ pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>)
         .collect();
     let mut contents = Compound::new();
     contents.insert("custom_effects".into(), Tag::List(custom));
-    contents.insert("custom_color".into(), Tag::Int(potion.color as i32));
+    if potion.has_custom_color {
+        contents.insert("custom_color".into(), Tag::Int(potion.color as i32));
+    }
+    if let Some(name) = &potion.custom_name {
+        contents.insert("custom_name".into(), name.clone());
+    }
     let Tag::Compound(map) = &mut tag else {
         return tag;
     };
@@ -270,11 +277,16 @@ pub(super) fn potion_cloud_to_nbt(c: &Breath, uuid: [i32; 4], raw: Option<&Tag>)
         Tag::Float(potion.settings.duration_scale.to_bits()),
     );
     // Vanilla writes the key only while the contents differ from
-    // PotionContents.EMPTY: no effects and the default water colour.
-    if !(potion.effects.is_empty()
-        && potion.color == horizon_client_core::potions::BASE_POTION_COLOR)
-    {
+    // PotionContents.EMPTY (`PotionContents.equals`): a custom colour or
+    // name present counts even at the default water colour / with no
+    // effects, because present is not equal to absent.
+    if !(potion.effects.is_empty() && !potion.has_custom_color && potion.custom_name.is_none()) {
         map.insert("potion_contents".into(), Tag::Compound(contents));
+    }
+    // `EntityReference.store(owner, output, "Owner")`: the owner's UUID,
+    // written while the cloud has one.
+    if let Some(uuid) = potion.owner_uuid {
+        map.insert("Owner".into(), Tag::IntArray(uuid.to_vec()));
     }
     tag
 }
@@ -311,6 +323,15 @@ pub(super) struct PotionCloud {
     owner: Option<Who>,
     /// On a server, the guest (by connection) who threw it.
     guest: Option<u32>,
+    /// `AreaEffectCloud.owner`'s stored UUID (`EntityReference`): the live
+    /// `owner`/`guest` it resolves to at load, and again at each dose while
+    /// unresolved (the owner may load after the cloud).
+    owner_uuid: Option<[i32; 4]>,
+    /// `PotionContents.customColor` is present, even at the base colour:
+    /// present is not equal to absent, so the save gate writes it.
+    has_custom_color: bool,
+    /// `PotionContents.customName` as saved, written back verbatim.
+    custom_name: Option<Tag>,
 }
 impl PotionCloud {
     /// `AreaEffectCloud.updateParticle`: the custom particle when one is set,
@@ -2075,11 +2096,34 @@ impl Game<'_> {
         let (_, mut cloud) = potion_cloud_from_nbt(tag)?;
         let id = self.take_entity_id();
         cloud.id = id;
+        // `EntityReference.read` keeps the owner as its UUID; `getOwner`
+        // resolves it against the level, so a loaded cloud whose thrower is
+        // in place kills and is named as a live cloud's does. The tick
+        // re-resolves while it is still missing (the owner may load later).
+        if let Some(potion) = cloud.potion.as_mut()
+            && let Some(uuid) = potion.owner_uuid
+        {
+            let (owner, guest) = self.resolve_cloud_owner(uuid);
+            potion.owner = owner;
+            potion.guest = guest;
+        }
         if let Some(state) = transferred {
             self.adopt_transferred_entity_state(id, state);
         }
         self.breath_clouds.push(cloud);
         Some(id)
+    }
+    /// `EntityReference.getEntity` for a cloud's owner UUID: the player in
+    /// place, a hosted guest by connection, or the mob with that UUID;
+    /// nothing for any other entity (vanilla's owner is a `LivingEntity`).
+    fn resolve_cloud_owner(&self, uuid: [i32; 4]) -> (Option<Who>, Option<u32>) {
+        use crate::game::commands::Target;
+        match self.target_with_uuid(uuid) {
+            Some(Target::Player) => (Some(Who::Player), None),
+            Some(Target::Guest(conn)) => (Some(Who::Player), Some(conn)),
+            Some(Target::Mob(id)) => (Some(Who::Mob(id)), None),
+            _ => (None, None),
+        }
     }
     /// `AreaEffectCloud.tick` for the lingering potions' clouds: the client
     /// tick's particles, then the server tick.
@@ -2180,6 +2224,16 @@ impl Game<'_> {
             Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
         );
         let effects = potion.effects.clone();
+        // An owner that was not in place at load resolves now, as vanilla's
+        // `EntityReference` does at each `getOwner`.
+        if potion.owner.is_none()
+            && potion.guest.is_none()
+            && let Some(uuid) = potion.owner_uuid
+        {
+            let (owner, guest) = self.resolve_cloud_owner(uuid);
+            potion.owner = owner;
+            potion.guest = guest;
+        }
         let mut inside = Vec::new();
         // Players are taken like the mobs below: only when at least one of
         // the cloud's effects can affect them
@@ -2288,6 +2342,9 @@ impl Game<'_> {
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
                 owner: None,
                 guest: None,
+                owner_uuid: None,
+                has_custom_color: false,
+                custom_name: None,
             }),
         });
     }
@@ -2378,6 +2435,14 @@ impl Game<'_> {
                             } else {
                                 m.heal(&self.loop_context, amount(4));
                             }
+                        }
+                        _ if brewing::effect(id).is_some_and(|d| d.instant) => {
+                            // `AreaEffectCloud.serverTick` branches on
+                            // `MobEffect.isInstantaneous` for mobs too:
+                            // saturation (which eats for a player only) and a
+                            // custom instantaneous effect apply once instead
+                            // of landing as a timed effect, and neither does
+                            // anything to a mob here.
                         }
                         _ => {
                             // `LivingEntity.addEffect` refuses what the mob
@@ -2688,6 +2753,17 @@ impl Game<'_> {
             // radius 3, wait 10, 600 ticks, shrinking to nothing, with the
             // stack's `potion_contents` and `potion_duration_scale`.
             let at = mob.unwrap_or(at);
+            // `ThrownLingeringPotion.onHitAsPotion` sets the cloud's owner to
+            // the thrower: kept as its UUID so the save writes it, as the
+            // live `owner`/`guest` below resolve from it after a reload.
+            let owner_uuid = match owner.who() {
+                Some(Who::Mob(id)) => self.save_who_uuid(Who::Mob(id)),
+                Some(Who::Player) => owner
+                    .guest
+                    .and_then(|g| self.player_uuid_of(Some(g)))
+                    .or_else(|| self.save_who_uuid(Who::Player)),
+                None => None,
+            };
             let id = self.take_entity_id();
             self.breath_clouds.push(Breath {
                 attachment_lifetime: Default::default(),
@@ -2717,6 +2793,16 @@ impl Game<'_> {
                     }),
                     owner: owner.who(),
                     guest: owner.guest,
+                    owner_uuid,
+                    has_custom_color: stack
+                        .data()
+                        .is_some_and(|d| d.potion_extra.iter().any(|(k, _)| k == "custom_color")),
+                    custom_name: stack.data().and_then(|d| {
+                        d.potion_extra
+                            .iter()
+                            .find(|(k, _)| k == "custom_name")
+                            .map(|(_, v)| v.clone())
+                    }),
                 }),
             });
             return;
@@ -3180,6 +3266,86 @@ mod tests {
         });
     }
 
+    /// A loaded cloud's owner is an `EntityReference`: its UUID resolves to
+    /// the live thrower in place (here a mob), so the cloud's instant damage
+    /// keeps its kill credit after a reload, and the UUID still saves.
+    #[test]
+    #[ignore = "daily"]
+    fn a_loaded_cloud_resolves_its_owner_uuid_to_the_live_mob() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.breath_clouds.clear();
+            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            game.mobs
+                .push(Mob::new(500, kind, Vec3::new(8.5, 64.0, 8.5), 0.0));
+            let uuid = game.uuid_for(500);
+            let (tag, _) = horizon_core::nbt::parse_snbt(&format!(
+                "{{Pos:[0.5d,64d,0.5d],Owner:[I;{},{},{},{}],\
+                 potion_contents:{{custom_effects:[{{id:\"minecraft:poison\",duration:100,amplifier:0}}]}}}}",
+                uuid[0], uuid[1], uuid[2], uuid[3]
+            ))
+            .unwrap();
+            let id = game.load_potion_cloud(&tag).unwrap();
+            let cloud = game.breath_clouds.iter().find(|c| c.id == id).unwrap();
+            let potion = cloud.potion.as_ref().expect("a potion cloud");
+            assert_eq!(potion.owner, Some(Who::Mob(500)), "the live thrower");
+            assert_eq!(potion.guest, None);
+            assert_eq!(potion.owner_uuid, Some(uuid), "the stored reference");
+            let saved = potion_cloud_to_nbt(cloud, uuid, None);
+            assert_eq!(
+                saved.get("Owner"),
+                Some(&Tag::IntArray(uuid.to_vec())),
+                "the owner reference saves back"
+            );
+            // An owner nowhere in place stays unresolved, UUID retained.
+            let (tag, _) =
+                horizon_core::nbt::parse_snbt("{Pos:[0.5d,64d,0.5d],Owner:[I;9,9,9,9]}").unwrap();
+            let id = game.load_potion_cloud(&tag).unwrap();
+            let potion = game
+                .breath_clouds
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .potion
+                .as_ref()
+                .unwrap();
+            assert_eq!(potion.owner, None);
+            assert_eq!(potion.owner_uuid, Some([9, 9, 9, 9]));
+        });
+    }
+
+    /// `AreaEffectCloud.serverTick` branches on `MobEffect.isInstantaneous`
+    /// for mobs too: saturation beside speed in a loaded cloud applies once
+    /// (a no-op on the cow) instead of landing as a timed effect, while the
+    /// speed lands timed as usual.
+    #[test]
+    #[ignore = "daily"]
+    fn a_cloud_applies_instantaneous_effects_once_not_timed_on_mobs() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.breath_clouds.clear();
+            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            game.mobs
+                .push(Mob::new(500, kind, Vec3::new(0.5, 64.0, 0.5), 0.0));
+            let (tag, _) = horizon_core::nbt::parse_snbt(
+                "{Pos:[0.5d,64d,0.5d],Age:4,Duration:600,WaitTime:0,Radius:3f,\
+                 potion_contents:{custom_effects:[\
+                 {id:\"minecraft:saturation\",duration:600,amplifier:0},\
+                 {id:\"minecraft:speed\",duration:600,amplifier:0}]}}",
+            )
+            .unwrap();
+            game.load_potion_cloud(&tag).unwrap();
+            game.tick_potion_clouds();
+            let cow = &game.mobs[0];
+            assert!(
+                cow.has_effect("minecraft:speed"),
+                "the timed effect reached the mob"
+            );
+            assert!(
+                !cow.has_effect("minecraft:saturation"),
+                "an instantaneous effect must not land on a mob as a timed effect"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn residency_cloud_load_expiry_bottling_and_late_ids() {
@@ -3478,6 +3644,9 @@ mod tests {
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
                 owner: None,
                 guest: None,
+                owner_uuid: None,
+                has_custom_color: true,
+                custom_name: None,
             }),
         };
         let tag = potion_cloud_to_nbt(&cloud, [1, 2, 3, 4], None);
@@ -3523,6 +3692,47 @@ mod tests {
         assert_eq!(
             horizon_client::entity_nbt::kind(&tag).as_deref(),
             Some("minecraft:area_effect_cloud")
+        );
+    }
+
+    /// `PotionContents.equals(EMPTY)` is record equality: contents carrying
+    /// only a custom colour at the base water colour, or only a custom name,
+    /// are not EMPTY, so the save writes `potion_contents` for them (and a
+    /// reload reads the same presence back). Truly empty contents skip it.
+    #[test]
+    fn a_cloud_with_only_a_base_custom_colour_or_a_custom_name_still_saves_its_contents() {
+        use horizon_client_core::potions::BASE_POTION_COLOR;
+        let round_trip = |contents: &str| {
+            let (tag, _) = horizon_core::nbt::parse_snbt(&format!(
+                "{{Pos:[0.5d,64d,0.5d],potion_contents:{contents}}}"
+            ))
+            .unwrap();
+            let (_, cloud) = potion_cloud_from_nbt(&tag).expect("the cloud reads");
+            potion_cloud_to_nbt(&cloud, [1, 2, 3, 4], None)
+        };
+        // Only the base colour, present: written, with the colour in it.
+        let saved = round_trip(&format!("{{custom_color:{BASE_POTION_COLOR}}}"));
+        let contents = saved
+            .get("potion_contents")
+            .expect("a present base colour is not EMPTY");
+        assert_eq!(
+            horizon_client::save::number(contents.get("custom_color")),
+            Some(i64::from(BASE_POTION_COLOR))
+        );
+        // Only a custom name: written, with the name in it.
+        let saved = round_trip("{custom_name:'\"Murky\"'}");
+        let contents = saved
+            .get("potion_contents")
+            .expect("a present custom name is not EMPTY");
+        assert_eq!(
+            contents.get("custom_name"),
+            Some(&Tag::String("\"Murky\"".into()))
+        );
+        // Nothing at all: still skipped, as EMPTY's.
+        let saved = round_trip("{}");
+        assert!(
+            saved.get("potion_contents").is_none(),
+            "empty contents write no potion_contents"
         );
     }
 
@@ -3721,6 +3931,9 @@ mod tests {
                 source: Text::empty(),
                 owner: None,
                 guest: None,
+                owner_uuid: None,
+                has_custom_color: false,
+                custom_name: None,
             }),
         }]
         .into_iter()

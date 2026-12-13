@@ -67,7 +67,7 @@ pub fn main() {
                     Start::Interpolating => "i",
                 }
             }
-            "tick" => match handler.interpolate() {
+            "tick" => match handler.interpolate(1.0) {
                 Some(at) => {
                     entity.position = at.position;
                     set_rot(&mut entity, at.yaw, at.pitch);
