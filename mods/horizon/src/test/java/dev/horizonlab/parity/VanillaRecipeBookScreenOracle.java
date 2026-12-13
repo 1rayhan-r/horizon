@@ -409,6 +409,11 @@ public final class VanillaRecipeBookScreenOracle {
         put(level, ClientLevel.class, "connection", connection);
         put(mc, Minecraft.class, "level", level);
         var player = alloc(LocalPlayer.class);
+        // 26.4: a hovered stack's tooltip reads the player's attribute base
+        // values (ItemAttributeModifiers), which need a real AttributeMap.
+        put(player, net.minecraft.world.entity.LivingEntity.class, "attributes",
+            new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                net.minecraft.world.entity.player.Player.createAttributes().build()));
         put(player, LocalPlayer.class, "recipeBook", new ClientRecipeBook());
         // RecipeButton.createTooltip reads the player's level for the stack's tooltip.
         put(player, net.minecraft.world.entity.Entity.class, "level", level);
