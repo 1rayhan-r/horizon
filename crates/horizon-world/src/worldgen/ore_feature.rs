@@ -91,7 +91,11 @@ impl ScatteredOreFeature {
                         }
                     }
                     if exposed {
-                        continue;
+                        // 26.4 `AbstractOreFeature.checkAirExposure`: the
+                        // first matching target decides the attempt, so an
+                        // air-exposed match ends it instead of falling
+                        // through to later targets.
+                        break;
                     }
                 }
                 world
