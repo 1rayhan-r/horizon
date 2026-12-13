@@ -513,7 +513,7 @@ fn advancement(d: &mut Dispatcher, root: usize) {
         let t = d.argument(a, "targets", PLAYERS);
         for mode in ["only", "from", "until", "through"] {
             let m = d.literal(t, mode);
-            let id = d.argument(m, "advancement", ArgType::ResKey("minecraft:advancement"));
+            let id = d.argument(m, "advancement", ArgType::Res("minecraft:advancement"));
             d.executes(id, "advancement");
             if mode == "only" {
                 let c = d.argument(id, "criterion", ArgType::Greedy);

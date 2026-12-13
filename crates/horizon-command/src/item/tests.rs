@@ -471,7 +471,7 @@ fn fox_variant_codec_accepts_only_exact_persistent_names() {
                 &Tag::String(name.into()),
                 &registry
             ),
-            Err(format!("Unknown element name:{name}"))
+            Err(format!("Unknown element name: {name}"))
         );
     }
     for units in [vec![0xd800], vec![114, 101, 100, 0xdc00]] {

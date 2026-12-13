@@ -127,7 +127,7 @@ fn recipe(d: &mut Dispatcher, root: usize) {
     for (word, id) in [("give", "recipe.give"), ("take", "recipe.take")] {
         let w = d.literal(recipe, word);
         let t = d.argument(w, "targets", PLAYERS);
-        let r = d.argument(t, "recipe", ArgType::ResKey("minecraft:recipe"));
+        let r = d.argument(t, "recipe", ArgType::Res("minecraft:recipe"));
         d.executes(r, id);
         let all = d.literal(t, "*");
         d.executes(all, id);

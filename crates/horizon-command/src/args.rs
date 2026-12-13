@@ -358,6 +358,8 @@ impl Coord {
 pub enum Coordinates {
     World([Coord; 3]),
     Local([f64; 3]),
+    /// `LocalCoordinates.XZ`: [left, forwards], turned by yaw alone.
+    LocalXZ([f64; 2]),
 }
 impl Coordinates {
     /// WorldCoordinates/LocalCoordinates.getPosition from the source position
@@ -365,6 +367,19 @@ impl Coordinates {
     pub fn position(&self, pos: [f64; 3], rot: [f32; 2]) -> [f64; 3] {
         match self {
             Coordinates::World(c) => [c[0].get(pos[0]), c[1].get(pos[1]), c[2].get(pos[2])],
+            // `LocalCoordinates.XZ.apply`: the (cos, sin) of yaw + 90 degrees in the
+            // XZ plane, left = -(forwards2d x up) = (sin, 0, -cos) of that angle.
+            Coordinates::LocalXZ([left, forwards]) => {
+                use horizon_core::geometry::trig;
+                let d = trig::DEG_TO_RAD;
+                let cx = f64::from(trig::cos(f64::from((rot[0] + 90.0) * d)));
+                let cz = f64::from(trig::sin(f64::from((rot[0] + 90.0) * d)));
+                [
+                    pos[0] + (cx * forwards + cz * left),
+                    pos[1],
+                    pos[2] + (cz * forwards - cx * left),
+                ]
+            }
             Coordinates::Local([left, up, forwards]) => {
                 use horizon_core::geometry::trig;
                 // `LocalCoordinates.apply`: widen the f32 angle for Mth's table,
@@ -416,7 +431,7 @@ impl Coordinates {
                 c[0].get(f64::from(rot[0])) as f32,
                 c[1].get(f64::from(rot[1])) as f32,
             ],
-            Coordinates::Local(_) => rot,
+            Coordinates::Local(_) | Coordinates::LocalXZ(_) => rot,
         }
     }
 }
@@ -901,6 +916,41 @@ fn parse_local(reader: &mut Reader) -> CmdResult<Coordinates> {
         };
     }
     Ok(Coordinates::Local(v))
+}
+/// `LocalCoordinates.parseXZ` / `readDouble`: two `^` doubles, left then forwards.
+fn parse_local_xz(reader: &mut Reader) -> CmdResult<Coordinates> {
+    let start = reader.cursor;
+    let read_local = |reader: &mut Reader| -> CmdResult<f64> {
+        if !reader.can_read() {
+            return Err(CommandError::tr_at(
+                "argument.pos.missing.double",
+                &[],
+                reader,
+            ));
+        }
+        if reader.peek() != '^' {
+            reader.cursor = start;
+            return Err(CommandError::tr_at("argument.pos.mixed", &[], reader));
+        }
+        reader.skip();
+        Ok(if reader.can_read() && reader.peek() != ' ' {
+            reader.read_double()?
+        } else {
+            0.0
+        })
+    };
+    let left = read_local(reader)?;
+    if !reader.can_read() || reader.peek() != ' ' {
+        reader.cursor = start;
+        return Err(CommandError::tr_at(
+            "argument.pos2d.incomplete",
+            &[],
+            reader,
+        ));
+    }
+    reader.skip();
+    let forwards = read_local(reader)?;
+    Ok(Coordinates::LocalXZ([left, forwards]))
 }
 fn parse_world(reader: &mut Reader, block: bool, center: bool) -> CmdResult<Coordinates> {
     let start = reader.cursor;
@@ -1831,6 +1881,10 @@ impl ArgType {
             ArgType::FloatRange => Arg::DoubleRange(read_double_bounds(reader)?),
             ArgType::Name(_) => Arg::Str(reader.read_string()?),
             ArgType::Vec2 { .. } | ArgType::ColumnPos => {
+                // `Coordinates.parseXZ`: a leading '^' is a local XZ pair.
+                if reader.can_read() && reader.peek() == '^' {
+                    return Ok(Arg::Coords(parse_local_xz(reader)?));
+                }
                 let center = match self {
                     ArgType::Vec2 { center } => Some(*center),
                     _ => None,

@@ -300,7 +300,7 @@ fn decode_component_depth(id: &str, t: &Tag, reg: &Registries, depth: usize) -> 
                 {
                     Ok(())
                 } else {
-                    Err(format!("Unknown element name:{}", name.to_string_lossy()))
+                    Err(format!("Unknown element name: {}", name.to_string_lossy()))
                 }
             }
             _ => Err("Not a string".into()),
@@ -581,7 +581,7 @@ fn dye_color(t: &Tag) -> Result<&'static str, String> {
         .iter()
         .find(|(name, _)| value.0.iter().copied().eq(name.encode_utf16()))
         .map(|(name, _)| *name)
-        .ok_or_else(|| format!("Unknown element name:{}", value.to_string_lossy()))
+        .ok_or_else(|| format!("Unknown element name: {}", value.to_string_lossy()))
 }
 /// `ItemEnchantments.CODEC`: registry keys and boxed-number levels in 1..=255.
 /// `UnboundedMapCodec` reports failed entries; commands do not retain its partial map.
@@ -595,7 +595,7 @@ fn string_enum(t: &Tag, names: &[&str]) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err(format!("Unknown element name:{}", value.to_string_lossy()))
+        Err(format!("Unknown element name: {}", value.to_string_lossy()))
     }
 }
 fn use_cooldown(value: &Tag) -> Result<Tag, String> {

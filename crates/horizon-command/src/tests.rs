@@ -96,6 +96,12 @@ fn reg() -> Registries {
             "minecraft:stone",
         ],
     );
+    registry("minecraft:recipe", &["minecraft:stick"]);
+    registry("minecraft:advancement", &["minecraft:story/root"]);
+    registry(
+        "minecraft:worldgen/structure",
+        &["minecraft:village_plains"],
+    );
     r
 }
 fn run(input: &str) -> CmdResult<(String, Vec<String>)> {
@@ -746,6 +752,10 @@ fn local_coordinates_follow_view() {
         },
     ]);
     assert_eq!(w.position([10.0, 64.0, 3.0], [0.0, 0.0]), [11.0, 5.0, 3.0]);
+    // `Coordinates.parseXZ` (26.4): '^' pairs are local XZ, turned by yaw alone.
+    assert_eq!(run("forceload add ^ ^").unwrap().0, "forceload.add");
+    let p = Coordinates::LocalXZ([0.0, 2.0]).position([0.0, 64.0, 0.0], [0.0, 45.0]);
+    assert!((p[2] - 2.0).abs() < 1e-6 && p[1] == 64.0, "{p:?}");
 }
 
 #[test]
@@ -1397,7 +1407,7 @@ fn a_dedicated_servers_admins_set_the_idle_timeout() {
 }
 
 #[test]
-fn time_argument_rounds_like_math_round_float() {
+fn time_argument_rounds_like_math_round_double() {
     let ticks = |input: &str| {
         let reg = reg();
         let parse = vanilla::dispatcher().parse(input, &reg);
@@ -1407,10 +1417,67 @@ fn time_argument_rounds_like_math_round_float() {
             ref other => panic!("{other:?}"),
         }
     };
-    // 0.49999997 + 0.5 rounds up to 1.0 in f32, but Java's float rounding is exact.
+    // 26.4 reads a double and rounds with Math.round(double): 0.49999997 + 0.5 stays below 1.
     assert_eq!(ticks("time set 0.49999997t"), 0);
     assert_eq!(ticks("time set 0.5t"), 1);
     assert_eq!(ticks("time add -2.5t"), -2);
+}
+
+#[test]
+fn time_argument_errors_are_the_double_ones() {
+    // No number at all: Brigadier's readDouble, not readFloat.
+    let e = vanilla::dispatcher()
+        .parse("weather clear abc", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "parsing.double.expected");
+    // The tick count is a long: 2147483648 is past the i32 bound, not clamped to it.
+    let e = vanilla::dispatcher()
+        .parse("weather clear 2147483648", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "argument.time.tick_count_too_high");
+}
+
+#[test]
+fn recipe_advancement_and_structure_arguments_check_the_registry_at_parse() {
+    // 26.4 removed resource_key and resource_or_tag_key: these arguments are
+    // ResourceArgument / ResourceOrTagArgument, so an unknown id (or tag, for
+    // locate structure) fails while parsing, not when the command runs.
+    for (line, key) in [
+        (
+            "recipe give @s minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "advancement grant @s only minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure #minecraft:nope",
+            "argument.resource_tag.not_found",
+        ),
+    ] {
+        let e = vanilla::dispatcher()
+            .parse(line, &reg())
+            .executable()
+            .unwrap_err();
+        assert_eq!(e.message.plain(), key, "{line}");
+    }
+    assert_eq!(
+        run("locate structure minecraft:village_plains").unwrap().0,
+        "locate.structure"
+    );
+    assert_eq!(
+        run("advancement grant @s only minecraft:story/root")
+            .unwrap()
+            .0,
+        "advancement"
+    );
 }
 
 #[test]
