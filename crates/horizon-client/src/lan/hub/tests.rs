@@ -2608,7 +2608,7 @@ fn a_release_shoots_before_the_move_behind_it() {
 /// carries came a tick after the Lunge's impulse (lunge_motion).
 #[test]
 fn a_stab_keeps_the_move_behind_it_in_its_tick() {
-    let (hub, handled, before) = drain_action_then_move(8);
+    let (hub, handled, before) = drain_action_then_move(9);
     assert!(
         matches!(handled[..], [S::PlayerAction(_)]),
         "the game was handed {handled:?}"

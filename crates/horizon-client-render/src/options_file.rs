@@ -485,6 +485,18 @@ fn read_list(text: &str) -> Result<Vec<String>, java_text::SyntaxError> {
     Ok(java_text::parse_strict_string_list(text)?.unwrap_or_default())
 }
 
+/// The bare name inside a quoted enum value (`"off"`), or the text itself
+/// when it is not a quoted string: `horizonBetterGrass` is stored bare
+/// everywhere except in the file, where it is written quoted.
+fn unquote(text: &str) -> String {
+    if text.starts_with('"')
+        && let Ok(Json::String(s)) = java_text::parse_lenient(text)
+    {
+        return s;
+    }
+    text.to_owned()
+}
+
 /// All option values in `processOptions` order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionsFile {
@@ -493,9 +505,10 @@ pub struct OptionsFile {
     pub fullscreen_resolution: Option<String>,
     /// Startup-only wasm compile setting, preserved verbatim, validated by the mod host.
     pub wasm_compile_timeout_secs: Option<String>,
-    /// Horizon's Better Grass mode (`horizonBetterGrass`), preserved verbatim
-    /// like `wasm_compile_timeout_secs`: vanilla has no such key, so it is
-    /// written only when a file (or `Settings`) carries it, never by default.
+    /// Horizon's Better Grass mode (`horizonBetterGrass`), stored as its
+    /// bare name and written quoted like the other Named options: vanilla
+    /// has no such key, so it is written only when a file (or `Settings`)
+    /// carries a non-default value, never by default.
     pub horizon_better_grass: Option<String>,
 }
 
@@ -552,7 +565,8 @@ impl OptionsFile {
         if key == "horizonBetterGrass" {
             return self
                 .horizon_better_grass
-                .clone()
+                .as_deref()
+                .map(unquote)
                 .unwrap_or_else(|| "auto".to_owned());
         }
         let Some(i) = Self::index(key) else {
@@ -622,7 +636,7 @@ impl OptionsFile {
             }
         }
         file.wasm_compile_timeout_secs = raw.get("wasm.compile_timeout_secs").cloned();
-        file.horizon_better_grass = raw.get("horizonBetterGrass").cloned();
+        file.horizon_better_grass = raw.get("horizonBetterGrass").map(|v| unquote(v));
         let version = raw
             .get("version")
             .and_then(|v| crate::options_fixes::java_parse_int(v))
@@ -724,12 +738,15 @@ impl OptionsFile {
             out.push(':');
             out.push_str(&rendered);
             out.push('\n');
-            // Horizon's own key sits where the table entry was, after musicFrequency.
+            // Horizon's own key sits where the table entry was, after
+            // musicFrequency, as a quoted enum name like the other Named
+            // options; the default (`auto`) stays out of the file.
             if d.key == "musicFrequency"
                 && let Some(value) = &self.horizon_better_grass
+                && unquote(value) != "auto"
             {
                 out.push_str("horizonBetterGrass:");
-                out.push_str(value);
+                out.push_str(&java_text::gson_string(&unquote(value)));
                 out.push('\n');
             }
         }

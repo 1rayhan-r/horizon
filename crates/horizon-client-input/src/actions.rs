@@ -59,6 +59,7 @@ actions! {
     SpectatorOutlines, "key.spectatorOutlines", None;
     SpectatorHotbar, "key.spectatorHotbar", None;
     SwapOffhand, "key.swapOffhand", Some(KeyCode::KeyF);
+    RepeatRecipeOrTrade, "key.repeatRecipeOrTrade", Some(KeyCode::KeyR);
     SaveToolbarActivator, "key.saveToolbarActivator", Some(KeyCode::KeyC);
     LoadToolbarActivator, "key.loadToolbarActivator", Some(KeyCode::KeyX);
     Advancements, "key.advancements", Some(KeyCode::KeyL);
