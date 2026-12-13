@@ -1545,9 +1545,12 @@ pub fn tick_static_mannequin(m: &mut Mob, world_revision: u64, bottom_y: i32) ->
 /// that hurt, hold or slide a mob: the cactus (`CactusBlock.entityInside`, 1),
 /// the cobweb (stuck at 0.25, 0.05, 0.25), the sweet berry bush
 /// (`SweetBerryBushBlock.entityInside`: stuck at 0.8, 0.75, 0.8, and a grown bush pricks for 1 when the mob moved at least 0.003 on X
-/// or Z this tick) and the honey block (`honey_slide`). The blocks are those
-/// vanilla's own sweep reaches along the mob's move this tick, on the shared
-/// inside walk; a part's contact fires mid-walk there.
+/// or Z this tick), the honey block (`honey_slide`), the lava cauldron
+/// (`LavaCauldronBlock.entityInside`: clear freeze, ignite for 15 s, then
+/// lava hurt 4) and the layered cauldrons (`LayeredCauldronBlock.entityInside`:
+/// extinguish). The blocks are those vanilla's own sweep reaches along the
+/// mob's move this tick, on the shared inside walk; a part's contact fires
+/// mid-walk there.
 pub(crate) fn effects_from_blocks(
     m: &mut Mob,
     w: &MobWorld,
@@ -1644,7 +1647,8 @@ pub(crate) fn effects_from_blocks(
     // The box's own cells at the start, as the tick's first movement would
     // visit them (a hurt that teleports leaves the old position as the
     // path's start, #9607).
-    let start_box = m.bounds_at(start).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    let start_bounds = m.bounds_at(start);
+    let start_box = start_bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut inside = MobInside {
         m,
         w,
@@ -1653,9 +1657,15 @@ pub(crate) fn effects_from_blocks(
     };
     let lo = start_box.min_position();
     let hi = start_box.max_position();
-    for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+    'start_scan: for x in lo.x.floor_i32()..=hi.x.floor_i32() {
         for y in lo.y.floor_i32()..=hi.y.floor_i32() {
             for z in lo.z.floor_i32()..=hi.z.floor_i32() {
+                // `Entity.checkInsideBlocks` stops the moment the entity
+                // dies: a dead mob is not walked, nor re-ignited while its
+                // death ticks run down.
+                if !inside.m.alive() {
+                    break 'start_scan;
+                }
                 let at = horizon_core::position::BlockPos::new(x, y, z);
                 let state = w.world.block(x, y, z);
                 let solid = w.registry.state(state).is_none_or(|d| {
@@ -1664,7 +1674,19 @@ pub(crate) fn effects_from_blocks(
                         "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
                     )
                 });
-                if solid
+                // The start box at a standstill: inside only where the shape
+                // says so (a cauldron's filled shape, not its whole cell), as
+                // the sweep below decides for the move itself.
+                let inside_start = solid
+                    && match crate::block_contact::InsideWalk::inside_shape(&mut inside, state, at)
+                    {
+                        crate::block_contact::InsideShape::Full => true,
+                        crate::block_contact::InsideShape::Empty => false,
+                        crate::block_contact::InsideShape::Boxes(boxes) => {
+                            start_bounds.collided_along_vector(Vec3::ZERO, &boxes)
+                        }
+                    };
+                if inside_start
                     && visited.insert(at.pack())
                     && let Ok(()) = crate::block_contact::InsideWalk::entity_inside(
                         &mut inside,
@@ -1856,6 +1878,27 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                 };
                 self.m
                     .damage(self.level, damage, Damage::of(DamageKind::Campfire));
+            }
+            // LavaCauldronBlock.entityInside: CLEAR_FREEZE, LAVA_IGNITE
+            // (Entity.lavaIgnite, 15 s) and then Entity.lavaHurt (lava, 4)
+            // after the ignite, as ordinary lava does. The walk has already
+            // swept the cauldron's filled shape along this tick's move, so a
+            // mob that only crosses it between its endpoints burns here, in
+            // step order with the blocks around it.
+            "minecraft:lava_cauldron" => {
+                self.m.ticks_frozen = 0;
+                if !self.m.kind.flags.fire_immune {
+                    self.m.ignite_for_ticks(300);
+                    self.m.damage(self.level, 4.0, Damage::of(DamageKind::Lava));
+                    // Enderman.hurtServer / Shulker.hurtServer teleport
+                    // inside the hurt, as in lava.
+                    hurt_teleports(self.m, self.w, self.events);
+                }
+            }
+            // LayeredCauldronBlock.entityInside: EXTINGUISH, in this step's
+            // order against the lava cauldron's ignite above.
+            "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
+                self.m.extinguish_fire();
             }
             // WebBlock.entityInside -> makeStuckInBlock, which a
             // spider ignores for cobwebs and a wither always.
@@ -2258,7 +2301,10 @@ fn base_tick(
         if m.kind.flags.fire_immune {
             m.fire_ticks = 0;
         } else {
-            if m.fire_ticks % 20 == 0 && !m.fluids.in_lava {
+            // `Entity.isInLava` is false on the first tick (`!firstTick && ...`),
+            // and `firstTick` clears below, after this check: a mob loaded
+            // burning into lava takes this hit on tick 1 only.
+            if m.fire_ticks % 20 == 0 && (m.first_tick || !m.fluids.in_lava) {
                 m.damage(level, 1.0, Damage::of(DamageKind::OnFire));
                 // Entity.baseTick's hurt teleports before later contact is
                 // checked, so the old spot's fire cannot ignite the landing.
@@ -2375,8 +2421,6 @@ fn base_tick(
             touches_lava(m, w),
         )
     };
-    // LavaCauldronBlock.entityInside: LAVA_IGNITE and lavaHurt, as in lava.
-    let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.registry, m.bounds()) > 0;
     // A dead mob's fire is not lit again, and a death from this contact is
     // counted from the next tick: the parity fuzzer's rows show a pig killed
     // in fire with DeathTime 0 on that tick and its Fire running down after.
@@ -3709,8 +3753,13 @@ pub fn feed_animal_with_love_decision(
     Some(sound)
 }
 /// `AgeableMob.canAgeUp`: a baby that no age lock holds back.
+/// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false` outright,
+/// so a baby undead horse never ticks or feeds its way to adulthood (it can
+/// still be a baby: neither overrides `canBeABaby`).
 pub fn can_age_up(m: &Mob) -> bool {
-    m.is_baby() && !m.extra.age_locked
+    m.is_baby()
+        && !m.extra.age_locked
+        && !matches!(m.species(), Species::SkeletonHorse | Species::ZombieHorse)
 }
 /// `AgeableMob.canUseGoldenDandelion`: a golden dandelion in hand, a baby
 /// whose particle timer has run out, and a type outside
@@ -6148,6 +6197,49 @@ mod feed_tests {
         assert_eq!(cow.extra.age, -24_000 + 120 * 20, "it grows a tenth");
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`:
+    /// `Animal.mobInteract`'s growing branch never takes a baby undead
+    /// horse's food, however negative its `Age` (it is still a baby, so the
+    /// age saves). A baby horse at the same age takes the food and grows a
+    /// tenth.
+    #[test]
+    fn feeding_a_baby_undead_horse_never_ages_it_up() {
+        let mob = |id: &str, species: Species, age: i32| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let k = Arc::make_mut(&mut kind);
+            k.id = id.into();
+            k.species = species;
+            let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+            m.extra.age = age;
+            m
+        };
+        let mut level = crate::health::TestLevel::new(0);
+        for (id, species) in [
+            ("minecraft:skeleton_horse", Species::SkeletonHorse),
+            ("minecraft:zombie_horse", Species::ZombieHorse),
+        ] {
+            let mut m = mob(id, species, -24_000);
+            assert!(m.is_baby(), "{id}: a baby undead horse is a baby");
+            assert!(!can_age_up(&m), "{id}: canAgeUp is false");
+            assert!(!takes_food(&m), "{id}: the growing branch refuses its food");
+            assert!(feed_animal(&mut m, level.random(), None).is_none(), "{id}");
+            assert_eq!(m.extra.age, -24_000, "{id}: feeding does not age it");
+            assert_eq!(m.extra.forced_age, 0, "{id}: no forced age accrues");
+        }
+
+        let mut horse = mob("minecraft:horse", Species::Horse, -24_000);
+        assert!(horse.is_baby());
+        assert!(can_age_up(&horse), "a baby horse can age up");
+        assert!(takes_food(&horse));
+        assert!(feed_animal(&mut horse, level.random(), None).is_some());
+        // getSpeedUpSecondsWhenFeeding(24000): a tenth of 1200 seconds.
+        assert_eq!(
+            horse.extra.age,
+            -24_000 + 120 * 20,
+            "a baby horse grows a tenth"
+        );
+    }
+
     /// `Turtle.canFallInLove` (#8612): a turtle that already carries an egg
     /// cannot fall in love, so `Animal.mobInteract` refuses its food — it is
     /// neither eaten nor turned into love mode.
@@ -6622,6 +6714,38 @@ mod age_up_tests {
         }
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`, so
+    /// `AgeableMob.aiStep` never ticks a baby undead horse older: it stays a
+    /// baby however long it ticks. A baby horse on its last ticks grows up.
+    #[test]
+    #[ignore = "daily"]
+    fn baby_undead_horses_never_grow_up_on_their_ticks() {
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            for (species, expected) in [
+                ("skeleton_horse", [-2, -2, -2, -2]),
+                ("zombie_horse", [-2, -2, -2, -2]),
+                ("horse", [-1, 0, 0, 0]),
+            ] {
+                let kind = Arc::new(types.types[&format!("minecraft:{species}")].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(4.0, 220.0, 4.0), 0.0);
+                m.no_gravity = true;
+                m.persistent = true;
+                super::super::finalize::set_age(&mut m, -2, None);
+                assert!(m.is_baby(), "{species}: starts a baby");
+                let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                let level = &mut test_level.level();
+                for expected_age in expected {
+                    tick(&mut m, w, level, &mut events);
+                    assert_eq!(m.extra.age, expected_age, "{species}");
+                }
+                assert_eq!(m.is_baby(), expected[3] < 0, "{species}");
+            }
+        });
+        if !ran {
+            eprintln!("undead horse aging regression needs prepared vanilla resources");
+        }
+    }
+
     /// A baby goat `age` ticks from adulthood, from no vanilla data.
     fn baby_goat(age: i32) -> Mob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
@@ -6934,6 +7058,57 @@ mod burn_and_rose_tests {
         assert!(ran, "the vanilla test resources must be available");
     }
 
+    /// `Entity.baseTick`: `isInLava()` is false while `firstTick` holds, so a
+    /// mob loaded burning (Fire a multiple of 20) into lava takes the 1-point
+    /// on-fire hit on its first tick; the lava contact after it then lands
+    /// only the excess over that hit (4 - 1) inside the hurt cooldown. From
+    /// the second tick the periodic hit is suppressed in lava again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_mob_loaded_into_lava_takes_on_fire_damage_on_its_first_tick() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:lava"),
+            |w, types| {
+                let mut m = golem(types);
+                assert!(m.first_tick);
+                m.fire_ticks = 20;
+                let mut events = Vec::new();
+                let start = m.health;
+                base_tick(&mut m, w, level, &mut events);
+                let hits: Vec<(DamageKind, f32)> = m
+                    .combat
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.source.kind, entry.damage))
+                    .collect();
+                assert_eq!(
+                    hits,
+                    [(DamageKind::OnFire, 1.0), (DamageKind::Lava, 3.0)],
+                    "tick 1: on-fire hit, then lava's excess"
+                );
+                assert_eq!(
+                    m.health,
+                    start - 4.0,
+                    "one plus the excess is the lava hit's 4"
+                );
+                assert_eq!(
+                    m.fire_ticks, 300,
+                    "lava contact re-ignites to the full time"
+                );
+                assert!(!m.first_tick);
+                // Second tick: in lava for good now, so no periodic hit, and
+                // the lava hit is refused inside the first tick's cooldown.
+                base_tick(&mut m, w, level, &mut events);
+                assert_eq!(m.combat.entries.len(), 2, "no new hit on tick 2");
+                assert_eq!(m.health, start - 4.0);
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
     /// A mob killed by a fire block's hit starts counting its death on the
     /// next tick, and the fire it lies in does not light it again: its Fire
     /// runs down from 160.
@@ -6964,7 +7139,8 @@ mod burn_and_rose_tests {
     }
 
     /// `LavaCauldronBlock.entityInside` ignites and hurts a mob standing in a
-    /// lava cauldron as lava does (#13100: a chicken farm's cauldron).
+    /// lava cauldron as lava does (#13100: a chicken farm's cauldron), through
+    /// the inside-block sweep `applyEffectsFromBlocks` runs after the move.
     #[test]
     #[ignore = "daily"]
     fn a_lava_cauldron_burns_the_mob_inside_it() {
@@ -6973,11 +7149,143 @@ mod burn_and_rose_tests {
         let level = &mut test_level.level();
         let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let mut m = golem(types);
+            m.previous = m.position;
             let mut events = Vec::new();
             let start = m.health;
-            base_tick(&mut m, w, level, &mut events);
+            effects_from_blocks(&mut m, w, level, &mut events);
             assert_eq!(m.health, start - 4.0, "one lava hit");
             assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// A dead mob is not walked (`Entity.checkInsideBlocks` stops when
+    /// `!isAlive()`): a corpse in a lava cauldron is neither hurt nor
+    /// re-ignited while its death ticks run down.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_mob_in_a_lava_cauldron_is_not_reignited() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = golem(types);
+            m.previous = m.position;
+            m.health = 0.0;
+            m.fire_ticks = 7;
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert_eq!(m.health, 0.0, "no lava hit on a dead mob");
+            assert_eq!(m.fire_ticks, 7, "not re-ignited");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// Two cauldrons in a row on the stone floor: `first` at x=2, `second` at
+    /// x=4, both at y=64.
+    fn build_two_cauldrons(
+        first: &'static str,
+        second: &'static str,
+    ) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
+        move |world, registry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -4..8 {
+                for z in -4..4 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            world
+                .set(2, 64, 0, registry.default_state(first).unwrap())
+                .unwrap();
+            world
+                .set(4, 64, 0, registry.default_state(second).unwrap())
+                .unwrap();
+        }
+    }
+
+    /// `Entity.checkInsideBlocks` sweeps the move: a zombie crossing a lava
+    /// cauldron between its start and end boxes (neither box inside the
+    /// cauldron at (0, 64, 0)) is ignited and hurt, as `LavaCauldronBlock`
+    /// 's filled shape is swept along the move.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_crossing_a_lava_cauldron_between_its_endpoints_burns() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = zombie(types);
+            m.previous = Vec3::new(-2.5, 64.0, 0.5);
+            m.position = Vec3::new(2.5, 64.0, 0.5);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let start = m.health;
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert!(m.health < start, "the lava hit landed on the way past");
+            assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
+            assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// The cauldrons' effects land in step order along the move: crossing a
+    /// lava cauldron then a water cauldron ignites, hurts, and is put out;
+    /// crossing them the other way round ends burning.
+    #[test]
+    #[ignore = "daily"]
+    fn lava_and_water_cauldrons_apply_in_the_order_crossed() {
+        for (first, second, burning) in [
+            ("minecraft:lava_cauldron", "minecraft:water_cauldron", false),
+            ("minecraft:water_cauldron", "minecraft:lava_cauldron", true),
+        ] {
+            let ran = crate::mobs::world::with_built_test_world(
+                &[],
+                build_two_cauldrons(first, second),
+                |w, types| {
+                    let mut m = zombie(types);
+                    m.previous = Vec3::new(0.5, 64.0, 0.5);
+                    m.position = Vec3::new(5.5, 64.0, 0.5);
+                    let mut test_level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    let start = m.health;
+                    effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+                    assert!(m.health < start, "the lava hit landed either way round");
+                    assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
+                    assert_eq!(
+                        m.fire_ticks > 0,
+                        burning,
+                        "burning after {first} then {second}"
+                    );
+                    if burning {
+                        assert_eq!(m.fire_ticks, 300, "ignited last, to the full time");
+                    }
+                },
+            );
+            assert!(ran, "the vanilla test resources must be available");
+        }
+    }
+
+    /// Above the lava content (15/16) and clear of the walls, the filled
+    /// shape is not swept: a zombie hovering with its feet at 64.97 over the
+    /// cauldron at (0, 64, 0) does not burn.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_above_a_lava_cauldrons_content_does_not_burn() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = zombie(types);
+            m.previous = Vec3::new(0.5, 64.97, 0.5);
+            m.position = Vec3::new(0.5, 64.97, 0.5);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let start = m.health;
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert_eq!(m.health, start, "no lava hit above the content");
+            assert_eq!(m.fire_ticks, 0, "not ignited");
         });
         assert!(ran, "the vanilla test resources must be available");
     }
