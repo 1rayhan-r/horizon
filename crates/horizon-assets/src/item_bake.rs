@@ -397,8 +397,12 @@ fn side_faces(mask: &SpriteMask, material: &Material, layer: i32) -> Result<Vec<
     let max_z = 8.5 + layer_offset;
     let mut quads = Vec::new();
     for (side, start_x0, start_y0, end_x0, end_y0) in faces {
-        let (mut start_x, mut start_y, mut end_x, mut end_y) =
-            (start_x0 as f32, start_y0 as f32, end_x0 as f32, end_y0 as f32);
+        let (mut start_x, mut start_y, mut end_x, mut end_y) = (
+            start_x0 as f32,
+            start_y0 as f32,
+            end_x0 as f32,
+            end_y0 as f32,
+        );
         let u0 = start_x + 0.01;
         let u1 = end_x + 1.0 - 0.01;
         let (v0, v1) = if matches!(side, Side::Up | Side::Down) {
