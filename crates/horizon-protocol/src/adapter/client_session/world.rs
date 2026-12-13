@@ -6,7 +6,7 @@ use super::{Sent, state_down};
 use crate::{
     Result,
     adapter::ids::{self, Ids, Way, down_or_substitute},
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Opt, Reader, Vec3d, Writer},
     chunk::{self, Paletted, Section, Strategy},
     entity_data::{Particle, ParticleData},
     ids as packet_ids,
@@ -191,37 +191,53 @@ fn particles(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
 }
 
 /// 26.2's explode is 26.3's without the trailing "sound plays" flag: 26.2 always plays the sound, so a
-/// silent blast names `SoundEvents.EMPTY`. Its particles and sound take 26.2's ids; a scattered particle
-/// 26.2 has nothing for is left out.
+/// silent blast names `SoundEvents.EMPTY`. The knockback is empty here, as 26.4 sends the push as
+/// its own packet. Its particles and sound take 26.2's ids; a scattered particle 26.2 has nothing
+/// for is left out.
 fn explode(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
-    let mut e = play::Explode::read(&mut Reader::new(payload))?;
-    let Some(particle) = particle_down(ids, &e.particle) else {
+    let e = play::Explode::read(&mut Reader::new(payload))?;
+    let Some(particle) = e.particle.as_ref().and_then(|p| particle_down(ids, p)) else {
         return Ok(Sent::Dropped);
     };
-    e.particle = particle;
-    e.block_particles = std::mem::take(&mut e.block_particles)
-        .into_iter()
-        .filter_map(|mut b| {
-            b.particle = particle_down(ids, &b.particle)?;
-            Some(b)
+    let block_particles = e
+        .block_particles
+        .iter()
+        .filter_map(|b| {
+            Some(play::ExplosionParticle {
+                particle: particle_down(ids, &b.particle)?,
+                scaling: b.scaling,
+                speed: b.speed,
+                weight: b.weight,
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
     let silent = || (-1, Some((SILENT.to_string(), None)));
-    if !e.play_sound {
-        e.sound = silent();
-    } else if e.sound.1.is_none() {
+    let sound = match &e.sound {
+        None => silent(),
         // An inline sound is named, not numbered.
-        match down_or_substitute(ids.sound_event, ids.substitutes.sound_event, e.sound.0) {
-            Some(id) => e.sound.0 = id,
-            None => e.sound = silent(),
-        }
-    }
+        Some(s) if s.1.is_some() => s.clone(),
+        Some(s) => match down_or_substitute(ids.sound_event, ids.substitutes.sound_event, s.0) {
+            Some(id) => (id, None),
+            None => silent(),
+        },
+    };
     let mut w = Writer::new();
     {
         let _down = ids::renumbering(ids, Way::Down);
-        play::Explode::write(&e, &mut w);
+        Vec3d::write(&e.center, &mut w);
+        w.f32(e.radius);
+        w.i32(e.block_count);
+        <Opt<Vec3d>>::write(&None, &mut w);
+        particle.write(&mut w);
+        play::SoundHolder::write(&sound, &mut w);
+        w.varint(block_particles.len() as i32);
+        for b in &block_particles {
+            b.particle.write(&mut w);
+            w.f32(b.scaling);
+            w.f32(b.speed);
+            w.varint(b.weight);
+        }
     }
-    w.data.pop();
     Ok(Sent::Rewritten(w.data))
 }
 
@@ -641,17 +657,16 @@ mod tests {
         assert_eq!(r.i32().unwrap(), 0);
     }
 
-    fn blast(play_sound: bool, sound: i32) -> play::Explode {
+    fn blast(silent: bool, sound: i32) -> play::Explode {
         play::Explode {
             center: [10.0, 70.0, -4.0],
             radius: 4.0,
             block_count: 17,
-            knockback: Some([0.1, 0.2, 0.3]),
-            particle: Particle {
+            particle: Some(Particle {
                 id: 28,
                 data: Some(ParticleData::Color(-1)),
-            },
-            sound: (sound, None),
+            }),
+            sound: (!silent).then_some((sound, None)),
             block_particles: vec![
                 play::ExplosionParticle {
                     particle: Particle {
@@ -673,15 +688,16 @@ mod tests {
                     weight: 1,
                 },
             ],
-            play_sound,
         }
     }
 
-    /// 26.2's explode read back as `translate` reads it: the flag 26.2 lacks appended, ids renumbered up.
+    /// 26.2's explode read back as `translate` reads it: the flag 26.2 lacks appended, then
+    /// 26.3's layout converted to 26.4's.
     fn explode_up(old: &[u8]) -> play::Explode {
         let mut body = old.to_vec();
         body.push(1);
-        let _up = ids::renumbering(ids(), Way::Up);
+        let session = Session::new(ServerVersion::V26_2);
+        let body = translate::explode_from_26_3(&session, &body).unwrap();
         play::Explode::read(&mut Reader::new(&body)).unwrap()
     }
 
@@ -692,7 +708,7 @@ mod tests {
         let sound = (0..400)
             .find(|&s| ids.sound_event.down(s) == Some(s))
             .unwrap();
-        let e = blast(true, sound);
+        let e = blast(false, sound);
         let old =
             rewritten(down(ids, packet_ids::play::clientbound::EXPLODE, &encode(&e)).unwrap());
         assert_eq!(
@@ -717,13 +733,13 @@ mod tests {
             down(
                 ids,
                 packet_ids::play::clientbound::EXPLODE,
-                &encode(&blast(false, 0)),
+                &encode(&blast(true, 0)),
             )
             .unwrap(),
         );
         assert_eq!(
             explode_up(&old).sound,
-            (-1, Some((SILENT.to_string(), None)))
+            Some((-1, Some((SILENT.to_string(), None))))
         );
     }
 

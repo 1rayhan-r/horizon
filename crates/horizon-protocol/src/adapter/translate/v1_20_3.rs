@@ -1068,11 +1068,10 @@ mod tests {
             (p.center, p.radius, p.block_count),
             ([1.25, 64.0, -2.75], 4.0, 1)
         );
-        assert_eq!(p.knockback, Some([0.25, 0.5, -0.75]));
-        assert_eq!(p.particle.id, 29);
+        assert_eq!(p.particle.as_ref().unwrap().id, 29);
         assert_eq!(
             p.sound,
-            (-1, Some(("minecraft:entity.generic.explode".into(), None)))
+            Some((-1, Some(("minecraft:entity.generic.explode".into(), None))))
         );
         let (id, body) = session.next_incoming().unwrap();
         let play::Clientbound::BlockUpdate(p) = play::Clientbound::decode(id, &body).unwrap()

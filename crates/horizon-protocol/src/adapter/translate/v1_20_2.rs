@@ -442,13 +442,11 @@ mod tests {
         let p = play::Explode::read(&mut Reader::new(&body)).unwrap();
         assert_eq!(p.center, [1.25, 64.0, -2.75]);
         assert_eq!((p.radius, p.block_count), (4.0, 1));
-        assert_eq!(p.knockback, Some([0.25, 0.5, -0.75]));
-        assert_eq!(p.particle.id, 29);
+        assert_eq!(p.particle.as_ref().unwrap().id, 29);
         assert_eq!(
-            p.sound.1,
+            p.sound.as_ref().unwrap().1,
             Some(("minecraft:entity.generic.explode".into(), None))
         );
-        assert!(p.play_sound);
         let (id, bytes) = session.next_incoming().unwrap();
         assert_eq!(id, packet_ids::play::clientbound::BLOCK_UPDATE);
         let p = play::BlockUpdate::read(&mut Reader::new(&bytes)).unwrap();

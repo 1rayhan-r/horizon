@@ -572,7 +572,8 @@ impl Game<'_> {
 
     /// `ClientPacketListener.handleExplosion`: the blast's particles (its
     /// block particles as the packet lists them) and its sound, when the
-    /// packet carries it, then the player's push.
+    /// packet carries them. The player's push comes as its own
+    /// ClientboundAddEntityMotionPacket, which the packet handler applies.
     pub(super) fn remote_explode(&mut self, p: &play::Explode) {
         // A blast near this player's own body shakes its pad (a server's pads are not this
         // window's: the client half is where a player feels it).
@@ -588,7 +589,7 @@ impl Game<'_> {
                 radius: p.radius,
             });
         }
-        if p.play_sound {
+        if let Some(sound) = &p.sound {
             let pitch = (1.0
                 + (self.particles.random().next_float() - self.particles.random().next_float())
                     * 0.2)
@@ -596,7 +597,7 @@ impl Game<'_> {
             // The packet's explosionSound: a wind charge's burst, a bed's
             // or anchor's blast, a modded sound.
             let sound = self
-                .remote_sound_name(&p.sound)
+                .remote_sound_name(sound)
                 .unwrap_or_else(|| "minecraft:entity.generic.explode".to_owned());
             self.audio.play_on(
                 mod_api::SoundSource::Blocks as usize,
@@ -606,7 +607,9 @@ impl Game<'_> {
                 pitch,
             );
         }
-        if let Some(options) = self.received_particle(&p.particle, p.center) {
+        if let Some(particle) = &p.particle
+            && let Some(options) = self.received_particle(particle, p.center)
+        {
             self.particles.add(&options, p.center, [1.0, 0.0, 0.0]);
         }
         // A wind charge's burst lists none, and one this client can't draw is left out.
@@ -628,14 +631,6 @@ impl Game<'_> {
             p.block_count.max(0) as usize,
             &block_particles,
         );
-        // Entity.pushFromExplosion.
-        if let (Some(push), Some(player)) = (p.knockback, self.player.as_mut()) {
-            player.velocity = Vec3::new(
-                player.velocity.x + push[0],
-                player.velocity.y + push[1],
-                player.velocity.z + push[2],
-            );
-        }
     }
 
     /// `ServerLevel.sendParticles` for the players a server serves: one
@@ -831,7 +826,6 @@ impl Game<'_> {
                 radius,
                 block_count,
                 effects.emitter(small),
-                &effects.sound,
                 &effects.block_particles,
             )
         });
@@ -862,7 +856,6 @@ impl Game<'_> {
         &self,
         center: [f64; 3],
         radius: f32,
-        sound: &str,
         block_count: usize,
         pushed: &[(u32, [f64; 3])],
     ) {
@@ -871,17 +864,20 @@ impl Game<'_> {
         } else {
             ParticleType::GustEmitterLarge
         });
-        let packet = self.lan.as_ref().and_then(|lan| {
-            explosion_packet(&lan.hub, center, radius, block_count, &emitter, sound, &[])
-        });
+        let packet = self
+            .lan
+            .as_ref()
+            .and_then(|lan| explosion_packet(&lan.hub, center, radius, block_count, &emitter, &[]));
         if let Some(packet) = packet {
             self.send_explosion(packet, pushed);
         }
     }
 
     /// `packet` to each player within 64 blocks of its centre, with the push
-    /// `pushed` holds for them.
-    fn send_explosion(&self, mut packet: play::Explode, pushed: &[(u32, [f64; 3])]) {
+    /// `pushed` holds for them sent ahead of it as an
+    /// `ClientboundAddEntityMotionPacket` (26.4's `ServerExplosion.hurtEntities`
+    /// sends the push before `ServerLevel.explode`'s packet loop).
+    fn send_explosion(&self, packet: play::Explode, pushed: &[(u32, [f64; 3])]) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -893,7 +889,10 @@ impl Game<'_> {
         {
             match pushed.iter().find(|(conn, _)| *conn == g.conn) {
                 Some((_, push)) => {
-                    packet.knockback = Some(*push);
+                    g.send(&C::AddEntityMotion(play::AddEntityMotion {
+                        id: g.entity_id,
+                        impulse: *push,
+                    }));
                     g.send(&C::Explode(packet.clone()));
                 }
                 None => g.sender.send(plain.clone()),
@@ -937,16 +936,15 @@ fn explosion_near(host: &LanHost, g: &horizon_client::lan::guest::Guest, center:
     host.hub.here(g) && d < 4096.0
 }
 
-/// `ClientboundExplodePacket` without a push, or None while not serving.
-/// The sound is the level's, which the players hear already, so it isn't
-/// played from the packet.
+/// `ClientboundExplodePacket`, or None while not serving. The sound is the
+/// level's, which the players hear already, so the packet carries none
+/// (26.4's empty sound); the push is sent separately (see `send_explosion`).
 fn explosion_packet(
     hub: &Hub,
     center: [f64; 3],
     radius: f32,
     block_count: usize,
     emitter: &ParticleOptions,
-    sound: &str,
     block_particles: &[ExplosionParticle],
 ) -> Option<play::Explode> {
     let block_particles = block_particles
@@ -964,14 +962,9 @@ fn explosion_packet(
         center,
         radius,
         block_count: block_count as i32,
-        knockback: None,
-        particle: hub.particle(emitter, None)?,
-        sound: match hub.registry_id("minecraft:sound_event", sound) {
-            Some(id) => (id, None),
-            None => (-1, Some((sound.into(), None))),
-        },
+        particle: Some(hub.particle(emitter, None)?),
+        sound: None,
         block_particles,
-        play_sound: false,
     })
 }
 
@@ -1174,9 +1167,10 @@ pub(in crate::game) mod tests {
     }
 
     /// A blast's effects reach `ClientboundExplodePacket` as given: its centre
-    /// particle, its weighted block particles and its sound.
+    /// particle and its weighted block particles. Its sound is the level's,
+    /// sent on its own, so the packet carries none.
     #[test]
-    fn an_explosion_packet_carries_the_blasts_particles_and_sound() {
+    fn an_explosion_packet_carries_the_blasts_particles() {
         let names = vec!["minecraft:flame".into(), "minecraft:end_rod".into()];
         let (hub, _near, _far) = test_hub("ExplosionEffectsTest", names, None);
         let block_particles = [ExplosionParticle {
@@ -1186,21 +1180,15 @@ pub(in crate::game) mod tests {
             weight: 3,
         }];
         let flame = ParticleOptions::simple(ParticleType::Flame);
-        let packet = explosion_packet(
-            &hub,
-            [1.0, 64.0, 2.0],
-            5.0,
-            7,
-            &flame,
-            "test:fuel_tank_burst",
-            &block_particles,
-        )
-        .unwrap();
+        let packet =
+            explosion_packet(&hub, [1.0, 64.0, 2.0], 5.0, 7, &flame, &block_particles).unwrap();
         assert_eq!(
             (packet.center, packet.radius, packet.block_count),
             ([1.0, 64.0, 2.0], 5.0, 7)
         );
-        assert_eq!((packet.particle.id, packet.particle.data), (0, None));
+        let particle = packet.particle.as_ref().unwrap();
+        assert_eq!(particle.id, 0);
+        assert!(particle.data.is_none());
         let [b] = packet.block_particles.as_slice() else {
             panic!("one block particle: {:?}", packet.block_particles);
         };
@@ -1208,10 +1196,7 @@ pub(in crate::game) mod tests {
             (b.particle.id, b.scaling, b.speed, b.weight),
             (1, 0.25, 2.0, 3)
         );
-        assert_eq!(
-            packet.sound,
-            (-1, Some(("test:fuel_tank_burst".to_owned(), None)))
-        );
+        assert_eq!(packet.sound, None);
     }
 
     /// The one `ClientboundLevelParticlesPacket` a guest receives.

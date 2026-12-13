@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Result, State,
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Opt, Reader, Vec3d, Writer},
     chunk::{Paletted, Section, Strategy},
     ids as packet_ids,
     packets::{configuration, play},
@@ -280,14 +280,14 @@ pub fn clientbound(
             }
         }
         (State::Play, cb::EXPLODE) => {
+            // 26.4's explode carries no knockback and no sound flag; the steps above
+            // end in 26.3's layout (26.2's, for a 26.2 or older server, with the flag
+            // 26.3 adds last appended: 26.2 always played the sound).
+            let mut body = payload.to_vec();
             if session.version.at_most(ServerVersion::V26_2) {
-                // 26.3 adds whether the blast's sound plays, last; 26.2 always played it.
-                let mut body = payload.to_vec();
                 body.push(1);
-                redecode(ids, id, &body)?
-            } else {
-                redecode(ids, id, payload)?
             }
+            explode_from_26_3(session, &body)?
         }
         (State::Play, cb::MOVE_ENTITY_POS) if session.version.at_most(ServerVersion::V26_2) => {
             move_entity(payload, true, false)?
@@ -733,6 +733,72 @@ fn decode_play(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<play::Clien
 fn redecode(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Vec<u8>> {
     let p = decode_play(ids, id, payload)?;
     Ok(strip_id(p.encode()))
+}
+
+/// 26.3's explode (the layout every older release's steps end in, 26.2's with its
+/// trailing flag appended) as 26.4's: the knockback goes to the local player as an
+/// AddEntityMotionPacket queued behind this one, and a blast whose sound does not
+/// play carries no sound.
+pub(super) fn explode_from_26_3(session: &Session, payload: &[u8]) -> Result<Vec<u8>> {
+    let (center, radius, block_count, knockback, particle, sound, block_particles, play_sound) = {
+        let _up = ids::renumbering(session.version.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(payload);
+        let center = Vec3d::read(&mut r)?;
+        let radius = r.f32()?;
+        let block_count = r.i32()?;
+        let knockback = <Opt<Vec3d>>::read(&mut r)?;
+        let particle = crate::entity_data::Particle::read(&mut r)?;
+        let sound = play::SoundHolder::read(&mut r)?;
+        let n = r.varint()?;
+        let mut block_particles = Vec::new();
+        for _ in 0..n {
+            block_particles.push(play::ExplosionParticle {
+                particle: crate::entity_data::Particle::read(&mut r)?,
+                scaling: r.f32()?,
+                speed: r.f32()?,
+                weight: r.varint()?,
+            });
+        }
+        let play_sound = r.bool()?;
+        (
+            center,
+            radius,
+            block_count,
+            knockback,
+            particle,
+            sound,
+            block_particles,
+            play_sound,
+        )
+    };
+    if let Some(push) = knockback {
+        queue_explosion_push(session, push);
+    }
+    let packet = play::Clientbound::Explode(play::Explode {
+        center,
+        radius,
+        block_count,
+        particle: Some(particle),
+        sound: play_sound.then_some(sound),
+        block_particles,
+    });
+    Ok(strip_id(packet.encode()))
+}
+
+/// An older blast's push to the local player, as 26.4 sends it (queued behind the
+/// explode packet itself, which the older client applied it with).
+pub(super) fn queue_explosion_push(session: &Session, push: [f64; 3]) {
+    let Some((player, _)) = *session.local_player.lock().unwrap() else {
+        return;
+    };
+    let packet = play::Clientbound::AddEntityMotion(play::AddEntityMotion {
+        id: player,
+        impulse: push,
+    });
+    session.incoming.lock().unwrap().push_back((
+        packet_ids::play::clientbound::ADD_ENTITY_MOTION,
+        strip_id(packet.encode()),
+    ));
 }
 
 fn strip_id(body: Vec<u8>) -> Vec<u8> {

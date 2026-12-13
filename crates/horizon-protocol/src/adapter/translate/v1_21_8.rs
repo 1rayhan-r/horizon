@@ -34,7 +34,7 @@ pub(super) fn clientbound(
             angles.iter().for_each(|&angle| w.i8(angle));
             w.varint(data);
         }
-        cb::SET_ENTITY_MOTION => {
+        cb::SET_ENTITY_MOTION | cb::ADD_ENTITY_MOTION => {
             w.varint(r.varint()?);
             crate::buf::LpVec3::write(&velocity(&mut r)?, &mut w);
         }
@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn an_explosion_keeps_its_push_particle_and_custom_sound() {
+    fn an_explosion_keeps_its_particle_and_custom_sound() {
         let mut w = Writer::new();
         crate::buf::Vec3d::write(&[1.0, 64.0, -2.0], &mut w);
         w.bool(true);
@@ -288,13 +288,12 @@ mod tests {
             panic!("explosion");
         };
         assert_eq!(p.center, [1.0, 64.0, -2.0]);
-        assert_eq!(p.knockback, Some([0.5, -1.0, 2.0]));
-        assert_eq!(p.particle.id, 30);
+        assert_eq!(p.particle.as_ref().unwrap().id, 30);
         assert_eq!(
             p.sound,
-            (-1, Some(("minecraft:entity.generic.explode".into(), None)))
+            Some((-1, Some(("minecraft:entity.generic.explode".into(), None))))
         );
-        assert!(p.play_sound && p.block_particles.is_empty());
+        assert!(p.block_particles.is_empty());
         assert_eq!((p.radius, p.block_count), (0.0, 0));
     }
 

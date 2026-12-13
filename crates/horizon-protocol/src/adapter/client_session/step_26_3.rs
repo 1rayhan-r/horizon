@@ -1,22 +1,28 @@
 //! The pinned (26.4) clientbound packets a client through 26.3 reads in another layout: 26.4 dropped the
-//! hashed biome seed and `isDebug` from the spawn info, and sends a biome per block where 26.3 sent one per
-//! quart cell.
+//! hashed biome seed and `isDebug` from the spawn info, sends a biome per block where 26.3 sent one per
+//! quart cell, and dropped the explode packet's knockback and sound flag (the push is a separate
+//! ClientboundAddEntityMotionPacket, which older clients handle as they are sent it).
 use crate::{
     Result, State,
-    buf::{Codec, Reader, Writer},
+    adapter::pinned_ids::particle_type,
+    buf::{Codec, Opt, Reader, Vec3d, Writer},
     chunk::{self, Paletted, Section, Strategy},
+    entity_data::Particle,
     ids as packet_ids,
-    packets::play,
+    packets::play::{self, SoundHolder},
 };
 
 /// The pinned clientbound packet `id` in 26.3's layout; `None` when 26.3 lays it out alike. `spawn_info`
-/// is false when the login or respawn is already in an older layout (`layout_26_2` wrote it).
+/// is false when the login or respawn is already in an older layout (`layout_26_2` wrote it), and
+/// `explode` when an explode payload is still in 26.4's (a 26.3 client's, which `world`'s 26.2
+/// conversion is skipped for).
 pub(super) fn clientbound(
     state: State,
     id: i32,
     payload: &[u8],
     spawn_info: bool,
     biome_bits: u8,
+    explode: bool,
 ) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
     if state != State::Play {
@@ -27,8 +33,43 @@ pub(super) fn clientbound(
         cb::RESPAWN if spawn_info => Some(spawn_info_down(payload, false)?),
         cb::LEVEL_CHUNK_WITH_LIGHT => Some(level_chunk(payload, biome_bits)?),
         cb::CHUNKS_BIOMES => Some(chunks_biomes(payload, biome_bits)?),
+        cb::EXPLODE if explode => Some(explode_down(payload)?),
         _ => None,
     })
+}
+
+/// 26.4's explode in 26.3's layout (still in the pinned ids where it starts): the knockback is
+/// empty here, as 26.4 sends the push as its own packet; a missing particle or sound takes the
+/// explosion particle and the empty sound 26.3's packet always carries, with its flag saying
+/// whether the sound plays.
+fn explode_down(payload: &[u8]) -> Result<Vec<u8>> {
+    let e = play::Explode::read(&mut Reader::new(payload))?;
+    let plays = e.sound.is_some();
+    Ok(super::write_in_client_ids(|w| {
+        Vec3d::write(&e.center, w);
+        w.f32(e.radius);
+        w.i32(e.block_count);
+        <Opt<Vec3d>>::write(&None, w);
+        e.particle
+            .unwrap_or(Particle {
+                id: particle_type::EXPLOSION,
+                data: None,
+            })
+            .write(w);
+        SoundHolder::write(
+            &e.sound
+                .unwrap_or((-1, Some(("minecraft:intentionally_empty".into(), None)))),
+            w,
+        );
+        w.varint(e.block_particles.len() as i32);
+        for b in &e.block_particles {
+            b.particle.write(w);
+            w.f32(b.scaling);
+            w.f32(b.speed);
+            w.varint(b.weight);
+        }
+        w.bool(plays);
+    }))
 }
 
 /// 26.3's CommonPlayerSpawnInfo carries the hashed seed after the dimension and `isDebug` after the previous
@@ -124,7 +165,7 @@ mod tests {
             },
             &mut w,
         );
-        let down = clientbound(State::Play, cb::RESPAWN, &w.data, true, 7)
+        let down = clientbound(State::Play, cb::RESPAWN, &w.data, true, 7, false)
             .unwrap()
             .unwrap();
         let mut r = Reader::new(&down);

@@ -983,6 +983,9 @@ impl ClientSession {
         // Every older client is through 26.3: the spawn info and the chunks' biomes first go back to its layout
         // (a login or respawn `layout_26_2` wrote is in 26.2's already).
         let spawn_info = !(v.at_most(ServerVersion::V26_2) && layout_26_2::enabled());
+        // A 26.3 client's explode still arrives in 26.4's layout (`world`'s 26.2 conversion
+        // is skipped for it in [`down`]); older clients' arrives from `world` in 26.2's.
+        let explode = v == ServerVersion::V26_3;
         if v != ServerVersion::Current
             && let Some(next) = step_26_3::clientbound(
                 state,
@@ -990,6 +993,7 @@ impl ClientSession {
                 &payload,
                 spawn_info,
                 self.biome_bits.load(Ordering::Acquire),
+                explode,
             )?
         {
             payload = next;
@@ -1018,7 +1022,7 @@ impl ClientSession {
         {
             return Ok(None);
         }
-        // 26.3's explode carries the radius right after the centre; 1.21.8 dropped it, so it is kept here for
+        // The pinned explode carries the radius right after the centre; 1.21.8 dropped it, so it is kept here for
         // 1.21.1's strength (written at the same place, after the centre).
         let explode_radius = (v.at_most(ServerVersion::V1_21_1)
             && (state, id) == (State::Play, packet_ids::play::clientbound::EXPLODE))
@@ -1243,7 +1247,7 @@ fn layout_then_ids(
             layout_26_2::Out::Dropped => return Ok(Sent::Dropped),
         }
     }
-    down(ids, state, id, payload)
+    down(version, ids, state, id, payload)
 }
 
 impl ClientSession {
@@ -1533,7 +1537,13 @@ fn with_flowing_fluid(id: i32) -> impl Iterator<Item = i32> {
 }
 
 /// The registry ids in a pinned clientbound packet, renumbered for the older client.
-fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent> {
+fn down(
+    version: ServerVersion,
+    ids: &'static Ids,
+    state: State,
+    id: i32,
+    payload: &[u8],
+) -> Result<Sent> {
     use packet_ids::play::clientbound as cb;
     let tags = |registries: &mut [configuration::RegistryTags]| {
         for registry in registries {
@@ -1564,8 +1574,12 @@ fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent
     if state != State::Play {
         return Ok(Sent::AsIs);
     }
-    // Packets whose layout 26.2 has differently (world.rs).
-    if let Some(sent) = world::down(ids, id, payload)? {
+    // Packets whose layout 26.2 has differently (world.rs). A 26.3 client's explode is
+    // 26.4's still here: step_26_3 puts it in 26.3's layout.
+    let is_explode = (state, id) == (State::Play, cb::EXPLODE);
+    if (!is_explode || version.at_most(ServerVersion::V26_2))
+        && let Some(sent) = world::down(ids, id, payload)?
+    {
         return Ok(sent);
     }
     match id {
@@ -1978,6 +1992,7 @@ mod tests {
 
     fn book_down(version: ServerVersion, payload: &[u8]) -> Option<Vec<u8>> {
         match down(
+            version,
             version.ids().unwrap(),
             State::Play,
             packet_ids::play::clientbound::RECIPE_BOOK_ADD,
@@ -2164,6 +2179,7 @@ mod tests {
             w.varint(result);
             w.varint(0);
             down(
+                ServerVersion::V26_1,
                 ServerVersion::V26_1.ids().unwrap(),
                 State::Play,
                 packet_ids::play::clientbound::PLACE_GHOST_RECIPE,
@@ -2559,11 +2575,9 @@ mod tests {
             center: [1.0, 2.0, 3.0],
             radius: 6.5,
             block_count: 12,
-            knockback: Some([0.5, 0.1, 0.0]),
-            particle: crate::entity_data::Particle { id: 29, data: None },
-            sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
+            particle: Some(crate::entity_data::Particle { id: 29, data: None }),
+            sound: Some((-1, Some(("minecraft:entity.generic.explode".into(), None)))),
             block_particles: Vec::new(),
-            play_sound: true,
         })
         .encode();
         // Every older client is sent it (1.21.8 and older used to fail on reading it back).
@@ -4035,11 +4049,9 @@ mod tests {
                 center: [1.0, 2.0, 3.0],
                 radius: 3.0,
                 block_count: 0,
-                knockback: None,
-                particle,
-                sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
+                particle: Some(particle),
+                sound: Some((-1, Some(("minecraft:entity.generic.explode".into(), None)))),
                 block_particles: Vec::new(),
-                play_sound: true,
             })
             .encode();
             let s = ClientSession::new(version);

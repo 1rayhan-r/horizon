@@ -1163,10 +1163,9 @@ impl Guest {
             C::SetEntityMotion(p) if own(p.id) => {
                 Change::Velocity(horizon_protocol::buf::LpVec3::quantize(p.velocity))
             }
-            C::Explode(p) => match p.knockback {
-                Some(k) => Change::Knockback(k),
-                None => return,
-            },
+            // An explosion's push (26.4 sends it as its own packet, ahead of the
+            // explode packet): the impulse added to the player's velocity.
+            C::AddEntityMotion(p) if own(p.id) => Change::Knockback(p.impulse),
             C::UpdateAttributes(p) if own(p.id) => {
                 let speed = self.motion.as_ref().and_then(|m| {
                     m.attributes

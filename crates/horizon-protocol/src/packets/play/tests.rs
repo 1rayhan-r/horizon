@@ -753,16 +753,14 @@ fn clientbound_round_trips() {
             center: [1.0, 2.0, 3.0],
             radius: 4.0,
             block_count: 12,
-            knockback: Some([0.5, 0.1, 0.0]),
-            particle: Particle { id: 29, data: None },
-            sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
+            particle: Some(Particle { id: 29, data: None }),
+            sound: Some((-1, Some(("minecraft:entity.generic.explode".into(), None)))),
             block_particles: vec![ExplosionParticle {
                 particle: Particle { id: 69, data: None },
                 scaling: 0.5,
                 speed: 1.0,
                 weight: 1,
             }],
-            play_sound: true,
         }),
         Clientbound::ProjectilePower(ProjectilePower { id: 4, power: 0.1 }),
         Clientbound::SetEquipment(SetEquipment {
