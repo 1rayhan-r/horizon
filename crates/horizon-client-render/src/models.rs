@@ -271,6 +271,7 @@ pub fn load_visibility(
             let skip = match v["rule"].as_str().ok_or("missing render rule")? {
                 "never" => SkipRendering::Never,
                 "same_block" => SkipRendering::SameBlock,
+                "ice" => SkipRendering::Ice,
                 "bars" => SkipRendering::Bars,
                 "leaves" => SkipRendering::Leaves,
                 "liquid" => SkipRendering::Liquid,
@@ -283,6 +284,9 @@ pub fn load_visibility(
                     skip,
                     can_occlude: v["can_occlude"].as_bool().ok_or("missing occlusion flag")?,
                     bars_tag: v["bars_tag"].as_bool().ok_or("missing bars tag")?,
+                    face_occluding_ice_tag: v["face_occluding_ice_tag"]
+                        .as_bool()
+                        .ok_or("missing ice tag")?,
                 },
             ))
         })
