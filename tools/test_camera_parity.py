@@ -205,7 +205,8 @@ def main():
              'AbstractClientPlayer.getFieldOfViewModifier with real Abilities, attribute maps and item stacks, '
              'ClientAvatarState walk/bob history with AbstractClientPlayer.updateBob, and GameRenderer.bobHurt/bobView '
              'as the full JOML pose matrix with its property flags. The camera entity is a shell with controlled '
-             'queries; getFluidInCamera is supplied (the fog harnesses cover fluid detection) and the new-minecart '
+             'queries; getFogType is supplied per frame (26.4 calculates the fog type in tick and stores it; '
+             'the fog harnesses cover fluid detection) and the new-minecart '
              'interpolation branch is not exercised.')
     harness.differential(
         'rust-camera-parity', 'VanillaCameraOracle', 'camera_probe', make_cases, scope,

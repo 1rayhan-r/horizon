@@ -226,7 +226,9 @@ public final class VanillaPlayerTickOracle {
         var factory = new net.minecraft.world.level.chunk.PalettedContainerFactory(
             net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY),
             Blocks.AIR.defaultBlockState(), null,
-            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), biome, null);
+            biome,
+            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), null,
+            net.minecraft.world.level.chunk.Strategy.createForBiomes(ids), null);
         scene.chunk = new net.minecraft.world.level.chunk.ProtoChunk(
             new net.minecraft.world.level.ChunkPos(0, 0),
             net.minecraft.world.level.chunk.UpgradeData.EMPTY,

@@ -109,7 +109,7 @@ public final class VanillaCameraOracle {
     static final class StubCamera extends Camera {
         net.minecraft.world.level.material.FogType fluid = net.minecraft.world.level.material.FogType.NONE;
 
-        @Override public net.minecraft.world.level.material.FogType getFluidInCamera() { return fluid; }
+        @Override public net.minecraft.world.level.material.FogType getFogType() { return fluid; }
     }
 
     // ---- camera entities ----------------------------------------------------------------
