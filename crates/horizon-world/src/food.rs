@@ -41,8 +41,11 @@ fn max(a: f32, b: f32) -> f32 {
         a.max(b)
     }
 }
+/// `java.lang.Math.clamp` (26.4): `min(max(v, lo), hi)`, so clamping -0.0
+/// into [0, hi] yields +0.0. Bounds here are 0 and the clamped food level,
+/// so the inverted-range exception is unreachable.
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
-    if v < lo { lo } else { min(v, hi) }
+    min(max(v, lo), hi)
 }
 impl FoodData {
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
