@@ -231,6 +231,26 @@ impl EntityFluidInteraction {
     pub fn is_in_fluid<W: FluidMembership>(&self, tags: &W, tag: FluidTagId) -> bool {
         self.fluid_height(tags, tag) > 0.0
     }
+    /// `EntityFluidInteraction.getFallDistanceMultiplier`: water zeroes a
+    /// fall (at once when touched while moving), lava halves it, the
+    /// smallest multiplier among fluids with height wins.
+    pub fn fall_distance_multiplier(&self) -> f32 {
+        let mut result = 1.0f32;
+        for t in &self.trackers {
+            let multiplier = match t.fluid {
+                FluidKind::Water => 0.0,
+                FluidKind::Lava => 0.5,
+                _ => 1.0,
+            };
+            if t.touched_while_moving && multiplier == 0.0 {
+                return 0.0;
+            }
+            if t.height > 0.0 {
+                result = result.min(multiplier);
+            }
+        }
+        result
+    }
     pub fn is_eye_in_fluid<W: FluidMembership>(&self, tags: &W, tag: FluidTagId) -> bool {
         self.trackers
             .iter()

@@ -546,9 +546,13 @@ impl Game<'_> {
         let extinguished = {
             let rain = self.arrow_rain();
             // Block-contact hooks are already delivered by the game's inside pass.
-            let (ticks, extinguished) =
-                self.arrow_scene(&rain)
-                    .apply_block_effects(from, to, t.fall_distance, t.fire_ticks, |_, _, _| {});
+            let (ticks, extinguished, _) = self.arrow_scene(&rain).apply_block_effects(
+                from,
+                to,
+                t.fall_distance,
+                t.fire_ticks,
+                |_, _, _| {},
+            );
             t.fire_ticks = ticks;
             extinguished
         };
@@ -1322,8 +1326,7 @@ mod tests {
                 .clone();
             let mut mob = Mob::new(101, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             mob.extra.set_body(Some("minecraft:tnt".into()));
-            mob.extra.armor_attributes =
-                game.motion.attributes.create(&mob.kind.id).map(Box::new);
+            mob.extra.armor_attributes = game.motion.attributes.create(&mob.kind.id).map(Box::new);
             sulfur_cube::adopt_body(&mut mob);
             game.mobs.push(mob);
             let mut t = super::ThrownTrident::remote(102, Vec3::new(0.5, 64.9, 3.5), 0.0, 0.0);
