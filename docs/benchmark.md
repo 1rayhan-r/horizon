@@ -149,6 +149,24 @@ For a before/after comparison, use the same input, release profile, allocator
 and CPU affinity. Run the programs one at a time on an idle machine. Recheck
 their output counts; a faster run that did less work is not a baseline.
 
+### Run the headless baseline on Blacksmith
+
+The repository includes a testbox wrapper for the asset-free baseline. It uses the existing benchmark JSON, pins the
+timed commands to one CPU, records the commit and runner metadata, and downloads the raw outputs before the testbox
+stops. It refuses to run unless the command is executing on a testbox with HORIZON_TESTBOX=1.
+
+```sh
+tools/testbox_headless_baseline.sh refactor-baseline
+```
+
+Use --skip-tests for the shorter example-only pass. The testbox workflow runs on a testbox/* ref, uses the warm
+verification build folder as its starting point, and discards anything it builds when the session ends. Keep the same
+testbox session for repeated measurements and compare runs from the same runner. The downloaded directory contains
+baseline.json, summary.md, the individual command logs, and the generated compression captures.
+
+GPU, vanilla-client, and resource-dependent server measurements belong on a runner prepared with the required local
+resources. The stock testbox is intended for these deterministic headless engine baselines.
+
 ## Frame pacing
 
 `tools/pacing_bench.py` measures smoothness rather than throughput: every frame of the sessions where players see
