@@ -3815,7 +3815,9 @@ impl Hub {
             T::EntityEffect | T::TintedLeaves | T::Flash => Some(ParticleData::Color(
                 (((c[3].clamp(0.0, 1.0) * 255.0).round() as i32) << 24) | rgb,
             )),
-            T::DragonBreath | T::SculkCharge => Some(ParticleData::Scalar(options.scale)),
+            T::DragonBreath | T::SculkCharge | T::BubbleColumnUp | T::CurrentDown => {
+                Some(ParticleData::Scalar(options.scale))
+            }
             T::Shriek => Some(ParticleData::Delay(options.scale as i32)),
             T::Geyser | T::GeyserPlume => Some(ParticleData::Geyser(options.geyser?.0)),
             T::GeyserBase | T::GeyserPoof => {

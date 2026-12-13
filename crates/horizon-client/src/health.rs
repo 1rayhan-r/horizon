@@ -2070,6 +2070,12 @@ impl PlayerHurtWorld for Environment<'_> {
     fn difficulty(&mut self, _: &mut State) -> io::Result<Difficulty> {
         Ok(self.rules.difficulty)
     }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut State) -> io::Result<bool> {
+        // The direct entity's weapon (`DamageSource.getWeaponItem`) is not
+        // carried to this boundary with its item tags; only the snowball's
+        // zero-damage hits take that branch in vanilla (see `Blocking`).
+        Ok(false)
+    }
 }
 impl ServerPlayerHurtWorld for Environment<'_> {
     type Player = ();

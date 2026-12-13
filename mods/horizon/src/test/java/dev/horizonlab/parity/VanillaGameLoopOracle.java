@@ -282,6 +282,7 @@ public final class VanillaGameLoopOracle {
         field(Minecraft.class, "window").set(mc, window);
         field(Minecraft.class, "options").set(mc, options);
         field(Minecraft.class, "framerateLimitTracker").set(mc, make(FramerateLimitTracker.class));
+        field(Minecraft.class, "gui").set(mc, make(Gui.class));
         field(Minecraft.class, "tutorial").set(mc, make(Tutorial.class));
         StubPlayer player = make(StubPlayer.class);
         player.scoping = c.get("scoping").getAsBoolean();
@@ -343,6 +344,7 @@ public final class VanillaGameLoopOracle {
         options.discreteMouseScroll().set(c.get("discrete").getAsBoolean());
         options.mouseWheelSensitivity().set(d(c.get("sens")));
         MouseHandler h = handler(mc);
+        field(Minecraft.class, "mouseHandler").set(mc, h);
         out.println("scroll");
         for (var e : c.getAsJsonArray("ops")) {
             var op = e.getAsJsonArray();

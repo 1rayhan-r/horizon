@@ -205,7 +205,11 @@ impl HurtWorld for Env<'_> {
     fn apply_blocking(&mut self, s: &mut HurtState<()>, v: f32) -> io::Result<f32> {
         Ok(self.apply_blocking_optional(s, v)?.unwrap_or(0.0))
     }
-    fn apply_blocking_optional(&mut self, _: &mut HurtState<()>, v: f32) -> io::Result<Option<f32>> {
+    fn apply_blocking_optional(
+        &mut self,
+        _: &mut HurtState<()>,
+        v: f32,
+    ) -> io::Result<Option<f32>> {
         self.event(&format!("blocking {:08x}", f32_bits(v)))?;
         // 26.4: `blocked` is null for "nothing blocked" (`Optional.empty()`),
         // otherwise the hex bits of the present blocked amount.
@@ -312,6 +316,10 @@ impl PlayerHurtWorld for Env<'_> {
             Difficulty::Normal,
             Difficulty::Hard,
         ][v as usize])
+    }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut HurtState<()>) -> io::Result<bool> {
+        self.event("weapon")?;
+        Ok(false)
     }
 }
 impl ServerPlayerHurtWorld for Env<'_> {

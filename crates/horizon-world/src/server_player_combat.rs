@@ -364,6 +364,13 @@ impl<A: HealthAttributes, E: CombatEnvironment<A>> PlayerHurtWorld
     ) -> Result<Difficulty, Self::Error> {
         PlayerHurtWorld::difficulty(self.environment, state).map_err(ServerDamageError::Environment)
     }
+    fn weapon_knocks_back_on_zero_hit(
+        &mut self,
+        state: &mut HurtState<Self::Source>,
+    ) -> Result<bool, Self::Error> {
+        PlayerHurtWorld::weapon_knocks_back_on_zero_hit(self.environment, state)
+            .map_err(ServerDamageError::Environment)
+    }
 }
 impl<A: HealthAttributes, E: CombatEnvironment<A>> ServerPlayerHurtWorld
     for ServerPlayerCombat<'_, E, A>

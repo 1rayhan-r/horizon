@@ -140,9 +140,12 @@ enum Behaviour {
         done: bool,
     },
     BubblePop,
-    BubbleColumnUp,
+    BubbleColumnUp {
+        pop_chance: f32,
+    },
     CurrentDown {
         angle: f32,
+        radius: f32,
     },
     SuspendedTown,
     Portal {
@@ -2579,7 +2582,9 @@ impl ParticleEngine {
                     q.gravity = -0.125;
                     q.friction = 0.85;
                     q.lifetime = (40.0 / (f64::from(r.next_float()) * 0.8 + 0.2)) as i32;
-                    q.behaviour = Behaviour::BubbleColumnUp;
+                    q.behaviour = Behaviour::BubbleColumnUp {
+                        pop_chance: o.scale,
+                    };
                 }
                 q
             }
@@ -2621,7 +2626,10 @@ impl ParticleEngine {
                 q.set_size(0.02, 0.02);
                 q.size *= r.next_float() * 0.6 + 0.2;
                 q.gravity = 0.002;
-                q.behaviour = Behaviour::CurrentDown { angle: 0.0 };
+                q.behaviour = Behaviour::CurrentDown {
+                    angle: 0.0,
+                    radius: o.scale,
+                };
                 q
             }
             T::Underwater | T::CrimsonSpore | T::WarpedSpore | T::SporeBlossomAir => {
@@ -4139,12 +4147,28 @@ impl ParticleEngine {
                     done,
                 };
             }
-            Behaviour::BubbleColumnUp => {
+            Behaviour::BubbleColumnUp { pop_chance } => {
                 p.base_tick(level);
                 if !p.removed
                     && level.fluid_kind(ParticleLevel::block_at(p.position)) != Fluid::Water
                 {
                     p.removed = true;
+                    if self.level_random.next_float() < pop_chance {
+                        self.add_with(
+                            &ParticleOptions::simple(ParticleType::BubblePop),
+                            p.position,
+                            [0.0; 3],
+                            false,
+                            true,
+                        );
+                        self.sounds.push((
+                            "minecraft:block.bubble_column.bubble_pop",
+                            p.position,
+                            1.0,
+                            1.0,
+                            false,
+                        ));
+                    }
                 }
             }
             Behaviour::BubblePop => {
@@ -4159,7 +4183,7 @@ impl ParticleEngine {
                 p.move_by(level, p.velocity);
                 self.sprite_from_age(p);
             }
-            Behaviour::CurrentDown { angle } => {
+            Behaviour::CurrentDown { angle, radius } => {
                 p.previous = p.position;
                 let age = p.age;
                 p.age += 1;
@@ -4167,8 +4191,8 @@ impl ParticleEngine {
                     p.removed = true;
                     return;
                 }
-                p.velocity[0] += f64::from(0.6 * angle.cos());
-                p.velocity[2] += f64::from(0.6 * angle.sin());
+                p.velocity[0] += f64::from(radius * angle.cos());
+                p.velocity[2] += f64::from(radius * angle.sin());
                 p.velocity[0] *= 0.07;
                 p.velocity[2] *= 0.07;
                 p.move_by(level, p.velocity);
@@ -4179,6 +4203,7 @@ impl ParticleEngine {
                 }
                 p.behaviour = Behaviour::CurrentDown {
                     angle: angle + 0.08,
+                    radius,
                 };
             }
             Behaviour::SuspendedTown => {

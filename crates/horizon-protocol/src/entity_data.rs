@@ -291,6 +291,9 @@ impl Particle {
                 Some(ParticleData::Scalar(1.0))
             }
             particle_type::DRAGON_BREATH | 49 => Some(ParticleData::Scalar(r.f32()?)),
+            // 26.4 `bubble_column_up` (84) and `current_down` (83) carry a
+            // float option (`popChance` / `radius`); they were simple in 26.3.
+            83 | 84 => Some(ParticleData::Scalar(r.f32()?)),
             115 => Some(ParticleData::Delay(r.varint()?)),
             60 => {
                 let at = [r.f64()?, r.f64()?, r.f64()?];

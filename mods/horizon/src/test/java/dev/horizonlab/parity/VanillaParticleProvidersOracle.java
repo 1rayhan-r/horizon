@@ -141,6 +141,8 @@ public final class VanillaParticleProvidersOracle {
         if (type == ParticleTypes.EFFECT || type == ParticleTypes.INSTANT_EFFECT)
             return SpellParticleOption.create(castSpell(type), color, scale);
         if (type == ParticleTypes.DRAGON_BREATH) return PowerParticleOption.create(ParticleTypes.DRAGON_BREATH, scale);
+        if (type == ParticleTypes.BUBBLE_COLUMN_UP) return BubbleColumnUpParticleOptions.HALF_POP;
+        if (type == ParticleTypes.CURRENT_DOWN) return WaterCurrentDownParticleOptions.DEFAULT;
         if (type == ParticleTypes.SCULK_CHARGE) return new SculkChargeParticleOptions(scale);
         if (type == ParticleTypes.GEYSER || type == ParticleTypes.GEYSER_PLUME)
             return new GeyserParticleOptions(geyser(type), o.get("water_blocks").getAsInt());
