@@ -322,7 +322,7 @@ public final class VanillaBlockEntityAnimOracle {
                 // EnchantTableRenderer.submit's book state.
                 float ff1 = Mth.frac(r.flip + 0.25F) * 1.6F - 0.3F;
                 float ff2 = Mth.frac(r.flip + 0.75F) * 1.6F - 0.3F;
-                var book = BookModel.State.forAnimation(r.time, Mth.clamp(ff1, 0.0F, 1.0F), Mth.clamp(ff2, 0.0F, 1.0F), r.open);
+                var book = BookModel.State.forAnimation(r.time, Math.clamp(ff1, 0.0F, 1.0F), Math.clamp(ff2, 0.0F, 1.0F), r.open);
                 fields = t.time + " " + f(t.flip) + " " + f(t.oFlip) + " " + f(t.flipT) + " " + f(t.flipA)
                     + " " + f(t.open) + " " + f(t.oOpen) + " " + f(t.rot) + " " + f(t.oRot) + " " + f(t.tRot)
                     + " render " + f(r.flip) + " " + f(r.open) + " " + f(r.time) + " " + f(r.yRot)

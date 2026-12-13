@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import net.minecraft.client.core.registries.BuiltInClientRegistries;
 import net.minecraft.client.gui.font.providers.GlyphProviderDefinition;
 import net.minecraft.client.renderer.texture.atlas.SpriteSourceList;
 import net.minecraft.client.renderer.texture.atlas.SpriteSources;
@@ -49,7 +50,7 @@ public final class VanillaPackResourcesOracle {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-        SpriteSources.bootstrap();
+        BuiltInClientRegistries.bootStrap();
         List<String> lines = Files.readAllLines(Path.of(args[0]));
         JsonArray root = JsonParser.parseString(lines.get(0)).getAsJsonArray();
         if (root.size() < 3 || !root.get(0).getAsString().equals("root")) {
