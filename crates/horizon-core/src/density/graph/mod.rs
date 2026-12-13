@@ -762,11 +762,29 @@ impl DensityGraph {
                 .range(alpha)?
                 .lerp_ranges(self.range(first)?, self.range(second)?),
             GraphNode::Upscale { input, axes } => super::upscale_range(self.range(input)?, axes)?,
+            // Vanilla compiles interpolation to an UpscaleFunction with
+            // linear axes, whose range applies the coefficient hulls.
+            GraphNode::Interpolated { input, xz, y } => super::upscale_range(
+                self.range(input)?,
+                [
+                    UpscaleAxis {
+                        mode: UpscaleMode::InterpolateLinear,
+                        cell_size: xz,
+                    },
+                    UpscaleAxis {
+                        mode: UpscaleMode::InterpolateLinear,
+                        cell_size: y,
+                    },
+                    UpscaleAxis {
+                        mode: UpscaleMode::InterpolateLinear,
+                        cell_size: xz,
+                    },
+                ],
+            )?,
             GraphNode::Slice { input, .. }
             | GraphNode::Cache(input)
             | GraphNode::BlendDensity(input)
-            | GraphNode::Reference { input, .. }
-            | GraphNode::Interpolated { input, .. } => self.range(input)?,
+            | GraphNode::Reference { input, .. } => self.range(input)?,
             GraphNode::Surface { upper, lower, .. } => Interval::new(
                 lower as f32,
                 super::arithmetic::java_max(lower as f32, self.range(upper)?.max()),

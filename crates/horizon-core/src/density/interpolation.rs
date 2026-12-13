@@ -466,22 +466,19 @@ impl InterpolatedSampler {
                         lerp(alpha_x, corners[6], corners[7]),
                     )
                 };
-                // Bulk Z evaluation is affine from the near layer when Y
-                // has a single layer per cell or the volume a single Y
-                // sample (the generated delegate's single-Y-layer loop),
-                // except when the coarse grid has a single Z sample: there
-                // the far corner is the clamped duplicate of the near one
-                // and the coefficient blend (which keeps a -0.0 near value)
-                // applies. Along an aligned Z axis the near layer is taken
-                // exactly at lattice points.
-                let y_step = if volume.sizes()[1] == 1 {
-                    self.cell_size[1]
-                } else {
-                    volume.steps()[1]
-                };
-                let y_aligned = (y_step % self.cell_size[1] == 0
-                    && volume.minimum()[1].rem_euclid(self.cell_size[1]) == 0)
-                    && (self.cell_size[1] == 1 || volume.sizes()[1] == 1);
+                // Bulk Z evaluation is affine from the near layer when the
+                // Y plan in effect is exactly aligned (the delegate's
+                // modeY is then NEAREST_NEIGHBOR, selecting its affine
+                // single-Y-layer loop), except when the coarse grid has a
+                // single Z sample: there the far corner is the clamped
+                // duplicate of the near one and the coefficient blend
+                // (which keeps a -0.0 near value) applies. Along an
+                // aligned Z axis the near layer is taken exactly at
+                // lattice points. `aligned` holds the plans in effect
+                // for this evaluation (the output volume's plans in the
+                // direct dense evaluation, the dense volume's in the
+                // fallback), matching the delegate's modeY either way.
+                let y_aligned = aligned[1];
                 let (low, high) = if aligned[2] && z == 0 {
                     (near_low, near_high)
                 } else if !y_aligned || (z == 0 && coarse.sizes()[2] == 1) {
@@ -701,17 +698,24 @@ impl DensitySampler for InterpolatedSampler {
             volume.minimum(),
             [1; 3],
         )?;
-        // Vanilla's fallback (some axis plan null: not aligned and the cell
-        // size is not a multiple of the effective step) re-plans over the
-        // dense corner volume, so alignment there follows the dense volume;
-        // the direct path keeps the output volume's plans.
+        // Vanilla's fallback (some axis plan null) re-plans over the dense
+        // corner volume, so alignment there follows the dense volume; the
+        // direct path keeps the output volume's plans. `planUpsample`
+        // nulls an unaligned axis when the cell size is not a multiple of
+        // the effective step, and also when the minimum's offset within
+        // its cell is not a multiple of the step (unless the step is 1
+        // or the axis has a single sample).
         let fallback = (0..3).any(|i| {
             let step = if volume.sizes()[i] == 1 {
                 self.cell_size[i]
             } else {
                 volume.steps()[i]
             };
-            !aligned[i] && self.cell_size[i] % step != 0
+            !aligned[i]
+                && (self.cell_size[i] % step != 0
+                    || (volume.sizes()[i] != 1
+                        && step != 1
+                        && volume.minimum()[i].rem_euclid(self.cell_size[i]) % step != 0))
         });
         let aligned = if fallback {
             std::array::from_fn(|i| {

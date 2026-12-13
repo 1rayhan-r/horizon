@@ -868,8 +868,11 @@ fn spline_lazy_branch_failure_preserves_completed_output_and_returns_scratch() {
         sampler.sample_volume(&mut context, &mut output, volume),
         Err(SampleError::ZeroGradientPeriod)
     );
-    assert_eq!(output, [7.0, 19.0]);
-    assert_eq!(context.scratch.len(), 2);
+    // Vanilla samples the first coordinate into the output buffer, so the
+    // unwritten cell retains that coordinate's value (0.0 at x=1), and only
+    // the failed coordinate's buffer returns to scratch.
+    assert_eq!(output, [7.0, 0.0]);
+    assert_eq!(context.scratch.len(), 1);
     assert_eq!(sampler.sample_value(&mut context, [0; 3]), Ok(7.0));
 }
 

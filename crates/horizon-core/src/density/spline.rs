@@ -10,12 +10,10 @@ pub enum SplineError {
     EmptyPoints,
     NestingTooDeep,
     MissingCoordinate,
-    NanConstant,
 }
 impl std::fmt::Display for SplineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NanConstant => "a compiled constant spline cannot be NaN",
             Self::EmptyPoints => "a multipoint spline requires at least one point",
             Self::NestingTooDeep => "spline nesting exceeds 256 levels",
             Self::MissingCoordinate => "spline coordinate has no density sampler",
@@ -683,9 +681,6 @@ impl SplineSampler {
         spline: &CubicSpline,
         inputs: &[Arc<dyn DensitySampler>],
     ) -> Result<Self, SplineError> {
-        if matches!(spline, CubicSpline::Constant(value) if value.is_nan()) {
-            return Err(SplineError::NanConstant);
-        }
         let mut builder = CompiledSplineBuilder::default();
         let root = builder.compile(spline, inputs, 0)?;
         let (compiled, coordinates) = builder.finish(root);
@@ -744,23 +739,40 @@ impl SplineSampler {
         let coord_count = self.coordinates.len();
         let can_inline = coord_count <= INLINE_COORDINATES && !self.compiled.invalid_singleton;
         let mut loaded = 0_usize;
+        // Vanilla's BufferSplineInput samples the first requested
+        // coordinate into the output buffer itself and reads its values
+        // back from there, so a failure mid-volume leaves the first
+        // coordinate's values in the unwritten tail.
+        let mut output_coord: Option<usize> = None;
         let mut index = 0_usize;
         while index < output.len() {
-            let value = self.compiled.eval_node(root, &mut |id| {
-                if let Some(buf) = slots[id].as_deref() {
-                    return Ok(buf[index]);
-                }
-                let value = fill_coordinate(
-                    &mut slots[id],
-                    &*self.coordinates[id],
-                    context,
-                    volume,
-                    None,
-                    index,
-                )?;
-                loaded += 1;
-                Ok(value)
-            })?;
+            let value = {
+                let mut get_coord = |id: usize| -> Result<f32, SampleError> {
+                    if Some(id) == output_coord {
+                        return Ok(output[index]);
+                    }
+                    if let Some(buf) = slots[id].as_deref() {
+                        return Ok(buf[index]);
+                    }
+                    if output_coord.is_none() {
+                        sample_with(&*self.coordinates[id], context, output, volume, None)?;
+                        output_coord = Some(id);
+                        loaded += 1;
+                        return Ok(output[index]);
+                    }
+                    let value = fill_coordinate(
+                        &mut slots[id],
+                        &*self.coordinates[id],
+                        context,
+                        volume,
+                        None,
+                        index,
+                    )?;
+                    loaded += 1;
+                    Ok(value)
+                };
+                self.compiled.eval_node(root, &mut get_coord)?
+            };
             output[index] = value;
             index += 1;
             if can_inline && loaded == coord_count {
@@ -768,6 +780,14 @@ impl SplineSampler {
             }
         }
         if index < output.len() {
+            if let Some(id) = output_coord {
+                // Move the aliased coordinate into a slot for the
+                // infallible tail; only indices from `index` on are read.
+                let mut buffer = context.scratch.pop().unwrap_or_default();
+                buffer.resize(volume.size(), 0.0);
+                buffer.copy_from_slice(&output[..volume.size()]);
+                slots[id] = Some(buffer);
+            }
             let mut slices: [&[f32]; INLINE_COORDINATES] = [&[]; INLINE_COORDINATES];
             for (dst, src) in slices[..coord_count].iter_mut().zip(&slots[..coord_count]) {
                 *dst = src.as_deref().unwrap();
@@ -1044,7 +1064,7 @@ mod tests {
         .unwrap();
         assert!(scalar_context.scratch.is_empty());
 
-        // Constant root spline: oversized buffer tail fill + zero coordinates + NaN rejection.
+        // Constant root spline: oversized buffer tail fill + zero coordinates.
         let constant = SplineSampler::new(&CubicSpline::Constant(-0.0), &inputs).unwrap();
         assert_eq!(constant.coordinate_count(), 0);
         assert_eq!(
@@ -1073,9 +1093,16 @@ mod tests {
                 .iter()
                 .all(|v| v.to_bits() == (-0.0_f32).to_bits())
         );
+        // Vanilla 26.4 accepts a NaN constant spline: it compiles to a plain
+        // constant sampler returning NaN.
+        let nan_constant = SplineSampler::new(&CubicSpline::Constant(f32::NAN), &inputs).unwrap();
+        assert_eq!(nan_constant.coordinate_count(), 0);
         assert_eq!(
-            SplineSampler::new(&CubicSpline::Constant(f32::NAN), &inputs).unwrap_err(),
-            SplineError::NanConstant
+            nan_constant
+                .sample_value(&mut scalar_context, [1, 2, 3])
+                .unwrap()
+                .to_bits(),
+            f32::NAN.to_bits()
         );
     }
 
