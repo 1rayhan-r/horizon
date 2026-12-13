@@ -332,10 +332,10 @@ fn visit(
 ) -> Result<(), SampleError> {
     let [sx, sy, sz] = volume.sizes();
     let mut index = 0;
-    for z in 0..sz {
-        let bz = volume.block(Axis::Z, z).unwrap();
-        for x in 0..sx {
-            let bx = volume.block(Axis::X, x).unwrap();
+    for x in 0..sx {
+        let bx = volume.block(Axis::X, x).unwrap();
+        for z in 0..sz {
+            let bz = volume.block(Axis::Z, z).unwrap();
             for y in 0..sy {
                 cell(index, [bx, volume.block(Axis::Y, y).unwrap(), bz])?;
                 index += 1;
@@ -506,14 +506,16 @@ impl DensitySampler for GradientSampler {
             match self.axis {
                 Axis::X => {
                     for z in 0..sz {
-                        let start = (coordinate + z * sx) * sy;
+                        let start = (z + coordinate * sz) * sy;
                         buffer[start..start + sy].fill(value);
                     }
                 }
                 Axis::Y => unreachable!("filled above"),
                 Axis::Z => {
-                    let start = coordinate * sx * sy;
-                    buffer[start..start + sx * sy].fill(value);
+                    for x in 0..sx {
+                        let start = (coordinate + x * sz) * sy;
+                        buffer[start..start + sy].fill(value);
+                    }
                 }
             }
         }

@@ -480,7 +480,7 @@ fn slices_preserve_reduced_volume_steps_in_cached_children() {
     for z in 0..2 {
         for x in 0..3 {
             assert_eq!(
-                &output[(x + z * 3) * 2..(x + z * 3) * 2 + 2],
+                &output[(z + x * 2) * 2..(z + x * 2) * 2 + 2],
                 &[103.0 + z as f32 * 16.0, 95.0 + z as f32 * 16.0]
             );
         }

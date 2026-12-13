@@ -890,7 +890,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
         let world_z = bz.wrapping_add(z as i32);
         for x in 0..sx {
             let world_x = bx.wrapping_add(x as i32);
-            let col_base = (x + z * sx) * sy;
+            let col_base = (z + x * sz) * sy;
             let col_density = &density[col_base..col_base + sy];
             // Heightmap updates at or below first-available - 2 are no-ops. In a
             // top-down vertical sweep, once an opaque block updates first-available

@@ -166,7 +166,7 @@ impl DensitySampler for UpscaleSampler {
                         &self.coefficients[0][remainder[0] as usize],
                         corners,
                         start,
-                        sy,
+                        sy * sz,
                     );
                 }
             }

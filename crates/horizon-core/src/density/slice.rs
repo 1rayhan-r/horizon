@@ -77,11 +77,11 @@ impl DensitySampler for SliceSampler {
         // it back on failure. Y and Z slices sample into scratch instead and
         // leave the output untouched on failure.
         if matches!(self.axes, SliceAxes::X(_) | SliceAxes::Xz { .. }) {
-            let [sx, sy, _] = volume.sizes();
+            let [_, sy, _] = volume.sizes();
             let [_, ry, rz] = reduced.sizes();
             return context.with_buffer(reduced.size(), |context, samples| {
                 for z in 0..rz {
-                    let source = z * sx * sy;
+                    let source = z * sy;
                     let target = z * ry;
                     samples[target..target + ry].copy_from_slice(&buffer[source..source + sy]);
                 }
@@ -93,7 +93,7 @@ impl DensitySampler for SliceSampler {
                     Err(error) => {
                         for z in 0..rz {
                             let source = z * ry;
-                            let target = z * sx * sy;
+                            let target = z * sy;
                             buffer[target..target + sy]
                                 .copy_from_slice(&samples[source..source + ry]);
                         }
@@ -140,13 +140,13 @@ fn spread(
     buffer: &mut [f32],
 ) {
     let [sx, sy, sz] = volume.sizes();
-    let [rx, ry, _] = reduced.sizes();
+    let [_, ry, rz] = reduced.sizes();
     for z in 0..sz {
         let source_z = if fixed[2].is_some() { 0 } else { z };
         for x in 0..sx {
             let source_x = if fixed[0].is_some() { 0 } else { x };
-            let source = (source_x + source_z * rx) * ry;
-            let target = (x + z * sx) * sy;
+            let source = (source_z + source_x * rz) * ry;
+            let target = (z + x * sz) * sy;
             let column = &mut buffer[target..target + sy];
             if fixed[1].is_some() {
                 column.fill(samples[source]);

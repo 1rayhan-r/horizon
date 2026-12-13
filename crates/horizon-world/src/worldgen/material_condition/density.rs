@@ -345,7 +345,7 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
             if x < sx
                 && y < sy
                 && z < sz
-                && let Some(value) = rows.values.get(y + (x + z * sx) * sy)
+                && let Some(value) = rows.values.get(y + (z + x * sz) * sy)
             {
                 return Ok(*value);
             }
@@ -425,7 +425,7 @@ fn block_index(volume: DensityVolume, position: [i32; 3]) -> Option<usize> {
     let x = position[0].wrapping_sub(mx) as u32 as usize;
     let y = position[1].wrapping_sub(my) as u32 as usize;
     let z = position[2].wrapping_sub(mz) as u32 as usize;
-    (x < sx && y < sy && z < sz).then(|| y + (x + z * sx) * sy)
+    (x < sx && y < sy && z < sz).then(|| y + (z + x * sz) * sy)
 }
 
 #[cfg(test)]
