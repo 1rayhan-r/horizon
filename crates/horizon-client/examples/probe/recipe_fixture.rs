@@ -46,7 +46,7 @@ pub fn main() -> horizon_client::Result<()> {
                 for i in 0..n * n {
                     grid.push(stack(2 + i)?);
                 }
-                match recipes.find(crate::test_resources::server_loop_context(), &grid, n) {
+                match recipes.find_outcome(crate::test_resources::server_loop_context(), &grid, n) {
                     None => "none".to_owned(),
                     Some((id, result)) => {
                         let rest = recipes.remainders(id, &grid, n, &|s| {
@@ -61,7 +61,7 @@ pub fn main() -> horizon_client::Result<()> {
                                 Some(format!("{i}={}", canon_stack(Some(s.as_ref()?))))
                             })
                             .collect();
-                        format!("{id}\t{}\t{}", canon_stack(Some(&result)), rest.join(";"))
+                        format!("{id}\t{}\t{}", canon_stack(result.as_ref()), rest.join(";"))
                     }
                 }
             }
