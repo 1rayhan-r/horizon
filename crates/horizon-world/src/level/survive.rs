@@ -39,7 +39,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let n = &b.named;
         let block = b.block(state);
         Some(match class {
-            Class::AmethystCluster | Class::ShelfMushroom | Class::BaseCoralWallFan => {
+            Class::AbstractCrystalCluster
+            | Class::AmethystCluster
+            | Class::ShelfMushroom
+            | Class::BaseCoralWallFan => {
                 let facing = b.facing(state);
                 self.sturdy(rel(pos, facing.opposite()), facing)
             }
