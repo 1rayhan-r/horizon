@@ -1203,12 +1203,10 @@ impl Game<'_> {
                             &self.mobs,
                             hook_owner,
                         ))
-                        .chain(
-                            self.dropped
-                                .iter()
-                                .filter(|i| !shares_root((i.id, None)))
-                                .map(|i| (i.id, i.bounds())),
-                        )
+                        // `FishingHook.canHitEntity` exempts a live ItemEntity
+                        // from the root-vehicle rule: a dropped item is hooked
+                        // even where it shares the owner's root vehicle.
+                        .chain(self.dropped.iter().map(|i| (i.id, i.bounds())))
                         .chain(
                             self.tnts
                                 .iter()
