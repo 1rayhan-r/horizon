@@ -2550,9 +2550,14 @@ impl Game<'_> {
             }
             let (at, height) = (m.position, f64::from(m.height()));
             // The swallowed block comes out on top (the passenger attachment).
-            if let Some(old) = self.mobs[i].take_body_equipment() {
+            // Equipment changes (and so the UNEQUIP below) only collect when
+            // a body was already swallowed: a first swallow unequips nothing.
+            let had_body = if let Some(old) = self.mobs[i].take_body_equipment() {
                 self.spawn_at_location(at, height, old);
-            }
+                true
+            } else {
+                false
+            };
             let m = &mut self.mobs[i];
             m.extra.set_body_stack(Some(ItemStack {
                 count: 1,
@@ -2560,9 +2565,12 @@ impl Game<'_> {
             }));
             m.persistent = true;
             let (at, id) = (m.position, m.id);
-            // setItemSlot: a body item without `equippable` posts UNEQUIP.
-            let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
-            self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
+            // setItemSlot: a body item without `equippable` posts UNEQUIP,
+            // but only for the body it replaces.
+            if had_body {
+                let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
+                self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
+            }
             self.audio.play(
                 "minecraft:entity.sulfur_cube.absorb",
                 Some([at.x, at.y, at.z]),
@@ -3256,6 +3264,40 @@ mod tests {
             assert_eq!(
                 game.mobs[0].equipment_stacks()[6],
                 Some(ItemStack::new("minecraft:dirt", 1))
+            );
+        });
+    }
+
+    /// `SulfurCube.equipItem` collects equipment changes only for the body
+    /// being replaced: a first swallow (no prior body) posts no unequip
+    /// vibration, the swallow that replaces it posts exactly one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sulfur_cubes_first_swallow_posts_no_unequip() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(12, kind, Vec3::new(0.5, 0.0, 0.5), 0.0));
+            crate::game::dispense_fixture::start_recording();
+            assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:dirt", 1)));
+            assert_eq!(
+                game.mobs[0].equipment_stacks()[6],
+                Some(ItemStack::new("minecraft:dirt", 1))
+            );
+            assert!(game.sulfur_cube_swallow((0, 0, 0), &ItemStack::new("minecraft:stone", 1)));
+            let events = crate::game::dispense_fixture::stop_recording();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.ends_with("minecraft:unequip"))
+                    .count(),
+                1,
+                "only the replacing swallow unequipped the old body: {events:?}"
             );
         });
     }
