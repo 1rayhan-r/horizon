@@ -338,6 +338,9 @@ impl<R: RandomSource> TickHooks<Key> for World<'_, R> {
             if blending_in { "blend_in" } else { "blend_out" },
         ))
     }
+    fn invalid_blend_clamp(&mut self) -> Self::Error {
+        "clamp"
+    }
     fn particles(&self) -> Vec<i32> {
         self.config()["particles"]
             .as_array()
