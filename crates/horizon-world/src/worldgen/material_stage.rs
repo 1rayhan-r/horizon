@@ -873,7 +873,8 @@ where
         density_context
             .sample_terrain(final_density, &mut density[..size], volume, limit)
             .map_err(|e| SurfaceError::from(TerrainError::from(e)))?;
-        let index = |x: usize, y: usize, z: usize| (x + z * sx) * sy + y;
+        // 26.4 `DensityVolume` is X-outermost: `y + (z + x * sizeZ) * sizeY`.
+        let index = |x: usize, y: usize, z: usize| (z + x * sz) * sy + y;
         // NoiseChunk's constructor: every column's top index, Z-major,
         // scanning down to the first cell whose substance is not air.
         let mut column_tops = [-1i32; 256];
