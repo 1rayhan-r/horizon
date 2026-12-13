@@ -197,6 +197,11 @@ def chat_lines(lines):
     out = []
     for line in lines:
         if m := CHAT_LINE.match(line):
+            # Horizon's startup notice that no chat_guard mod is installed matches CHAT_LINE
+            # only through its "[chat_filter] " wording; it is Horizon's own notice, not a
+            # chat log line vanilla has, so it is left out like the kicked-reason wording.
+            if "Horizon's own filter moved to the chat_guard" in m.group(2):
+                continue
             text = re.sub(r'/127\.0\.0\.1:\d+', '/127.0.0.1:_', m.group(2))
             out.append(f'[{m.group(1).rsplit("/", 1)[-1]}] {text}')
     return out
