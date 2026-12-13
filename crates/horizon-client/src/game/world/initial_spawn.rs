@@ -622,4 +622,58 @@ mod server_spawn_tests {
             assert_eq!(guest.position[2], 1000.5);
         });
     }
+
+    /// `spawn_wait` is tagged by level: a pending Overworld spawn's wait
+    /// is kept (not drained by another level's streaming) while another
+    /// dimension is in place, and the search completes after the swap back.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pending_spawn_survives_a_dimension_swap() {
+        with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.placed = false)
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            assert_eq!(game.pending_spawns.len(), 1);
+            assert!(
+                game
+                    .spawn_wait
+                    .iter()
+                    .all(|(d, _)| *d == crate::game::Dim::Overworld)
+                    && !game.spawn_wait.is_empty(),
+                "the candidate chunk is kept loading for its level"
+            );
+            game.enter_level(crate::game::Dim::Nether).unwrap();
+            assert!(
+                game
+                    .spawn_wait
+                    .iter()
+                    .all(|(d, _)| *d == crate::game::Dim::Overworld),
+                "the Overworld wait is kept for its own level, not drained here"
+            );
+            assert_eq!(game.pending_spawns.len(), 1, "the search itself survives");
+            game.enter_level(crate::game::Dim::Overworld).unwrap();
+            assert!(
+                !game.spawn_wait.is_empty(),
+                "the wait is still queued for the Overworld"
+            );
+            for x in 61..=63 {
+                for z in 61..=63 {
+                    game.streaming.insert_remote(
+                        &mut game.world,
+                        horizon_client::chunk::Chunk::empty(x, z),
+                    );
+                }
+            }
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the finished search places the guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
+    }
 }

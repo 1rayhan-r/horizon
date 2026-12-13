@@ -1386,6 +1386,7 @@ struct Game<'a> {
         Option<horizon_client::world_spawn::PlayerSpawnFinder>,
         Vec<horizon_client::lan::entity::EntityState>,
         [f64; 3],
+        Option<String>,
     )>,
     /// Chunks a spawn search waits for, by the level that must load them,
     /// kept loading beside that level's own (taken by its `update_world`;

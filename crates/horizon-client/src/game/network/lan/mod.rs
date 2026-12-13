@@ -2466,73 +2466,13 @@ impl Game<'_> {
                         host.hub.former_names.insert(uuid, old.name);
                     }
                     self.lan_guest_joined(conn, entities, spawn);
-                    let host = self.lan.as_ref()?;
-                    if self.is_dedicated_server()
-                        && let Some(g) = host.hub.guest(conn)
-                    {
-                        // PlayerList.placeNewPlayer, then the broadcast join message.
-                        super::dedicated::player_joined(g.uuid, &g.name);
-                        super::dedicated::events::record(
-                            "join",
-                            &g.name,
-                            g.uuid,
-                            serde_json::json!({ "address": g.address.ip().to_string() }),
-                        );
-                        let [x, y, z] = g.position;
-                        super::dedicated::log(
-                            "INFO",
-                            &format!(
-                                "{}[/{}] logged in with entity id {} at ({}, {}, {})",
-                                g.name,
-                                g.address,
-                                g.entity_id,
-                                horizon_core::java_number::double_to_string(x),
-                                horizon_core::java_number::double_to_string(y),
-                                horizon_core::java_number::double_to_string(z)
-                            ),
-                        );
-                        // A held player is not announced: it is not in the world yet.
-                        if g.held {
-                            super::dedicated::log(
-                                "INFO",
-                                &horizon_client::lan::arrivals::held_line(&g.name),
-                            );
-                        } else if let Some(old) = renamed {
-                            let line = Text::translate(
-                                "multiplayer.player.joined.renamed",
-                                &[Text::literal(g.name.clone()), Text::literal(old)],
-                            );
-                            super::dedicated::log(
-                                "INFO",
-                                &format!("System chat: {}", line.plain()),
-                            );
-                        } else {
-                            super::dedicated::log(
-                                "INFO",
-                                &format!("System chat: {} joined the game", g.name),
-                            );
-                        }
-                    } else if self.player.is_some()
-                        && let Some(g) = host.hub.guest(conn)
-                        && g.placed
-                    {
-                        // The host's chat hears of the newcomer as the guests do.
-                        let (uuid, name) = (g.uuid, g.name.clone());
-                        let who = self.player_text(&name, uuid);
-                        self.system_message(
-                            Text::translate("multiplayer.player.joined", &[who])
-                                .with_color(horizon_client::text::YELLOW),
-                        );
+                    self.lan.as_ref()?;
+                    // A spawn search the join is waiting on replays the
+                    // announcements from `resume_pending_spawns` instead.
+                    if let Some(p) = self.pending_spawns.iter_mut().find(|p| p.0 == conn) {
+                        p.4 = renamed.clone();
                     }
-                    if let Some((uuid, name)) = self
-                        .lan
-                        .as_ref()
-                        .and_then(|host| host.hub.guest(conn))
-                        .filter(|g| g.placed)
-                        .map(|g| (g.uuid, g.name.clone()))
-                    {
-                        self.announce_login(uuid, &name);
-                    }
+                    self.announce_guest_joined(conn, renamed);
                 }
                 HostEvent::Left(mut guest) => {
                     if !guest.participates_online() {
@@ -3329,7 +3269,7 @@ impl Game<'_> {
                     Err(chunk) => {
                         self.spawn_wait.push((super::Dim::Overworld, chunk));
                         self.pending_spawns
-                            .push((conn, state, entities.to_vec(), spawn));
+                            .push((conn, state, entities.to_vec(), spawn, None));
                         return;
                     }
                 }
@@ -3363,6 +3303,85 @@ impl Game<'_> {
             .is_some()
     }
 
+    /// The join's announcements once its player is in the world: the
+    /// dedicated server's lines, the host's chat, and the mods' login
+    /// (`announce_login`). A player still waiting on their spawn search
+    /// (not placed, not held) hears none of it yet;
+    /// `resume_pending_spawns` calls this when their placement lands, so
+    /// each announcement fires exactly once either way.
+    fn announce_guest_joined(&mut self, conn: u32, renamed: Option<String>) {
+        let Some((uuid, name, held, placed)) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| (g.uuid, g.name.clone(), g.held, g.placed))
+        else {
+            return;
+        };
+        if !placed && !held {
+            return;
+        }
+        if self.is_dedicated_server()
+            && let Some(g) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+        {
+            // PlayerList.placeNewPlayer, then the broadcast join message.
+            super::dedicated::player_joined(g.uuid, &g.name);
+            super::dedicated::events::record(
+                "join",
+                &g.name,
+                g.uuid,
+                serde_json::json!({ "address": g.address.ip().to_string() }),
+            );
+            let [x, y, z] = g.position;
+            super::dedicated::log(
+                "INFO",
+                &format!(
+                    "{}[/{}] logged in with entity id {} at ({}, {}, {})",
+                    g.name,
+                    g.address,
+                    g.entity_id,
+                    horizon_core::java_number::double_to_string(x),
+                    horizon_core::java_number::double_to_string(y),
+                    horizon_core::java_number::double_to_string(z)
+                ),
+            );
+            // A held player is not announced: it is not in the world yet.
+            if g.held {
+                super::dedicated::log(
+                    "INFO",
+                    &horizon_client::lan::arrivals::held_line(&g.name),
+                );
+            } else if let Some(old) = renamed {
+                let line = Text::translate(
+                    "multiplayer.player.joined.renamed",
+                    &[Text::literal(g.name.clone()), Text::literal(old)],
+                );
+                super::dedicated::log(
+                    "INFO",
+                    &format!("System chat: {}", line.plain()),
+                );
+            } else {
+                super::dedicated::log(
+                    "INFO",
+                    &format!("System chat: {} joined the game", g.name),
+                );
+            }
+        } else if placed && self.player.is_some() {
+            // The host's chat hears of the newcomer as the guests do.
+            let who = self.player_text(&name, uuid);
+            self.system_message(
+                Text::translate("multiplayer.player.joined", &[who])
+                    .with_color(horizon_client::text::YELLOW),
+            );
+        }
+        if placed {
+            self.announce_login(uuid, &name);
+        }
+    }
+
     /// Joins whose spawn search is waiting on a chunk
     /// (`ServerPlayer.adjustSpawnLocation`'s `managedBlock`): each tick the
     /// search runs again, and a finished one places its player. A guest who
@@ -3372,7 +3391,7 @@ impl Game<'_> {
             return;
         }
         let pending = std::mem::take(&mut self.pending_spawns);
-        for (conn, mut state, entities, spawn) in pending {
+        for (conn, mut state, entities, spawn, renamed) in pending {
             let waiting = self.lan.as_ref().and_then(|host| host.hub.guest(conn)).is_some_and(|g| {
                 !g.disconnect_pending && !g.placed
             });
@@ -3380,32 +3399,23 @@ impl Game<'_> {
                 continue;
             }
             if self.dim != super::Dim::Overworld {
-                self.pending_spawns.push((conn, state, entities, spawn));
+                self.pending_spawns
+                    .push((conn, state, entities, spawn, renamed));
                 continue;
             }
             match self.server_player_spawn(spawn, &mut state) {
                 Ok(feet) => {
                     if self.place_new_guest_at(conn, feet) {
                         self.finish_guest_joined(conn, &entities, spawn);
-                        // The join's login tail runs in `HostEvent::Joined`, while
-                        // this guest was still unplaced: announce the placement
-                        // now, once, as that tail does for a guest placed at
-                        // once. A held guest (unplaced by the finish) is not
-                        // announced, as there either.
-                        if let Some((uuid, name)) = self
-                            .lan
-                            .as_ref()
-                            .and_then(|host| host.hub.guest(conn))
-                            .filter(|g| g.placed && !g.held)
-                            .map(|g| (g.uuid, g.name.clone()))
-                        {
-                            self.announce_login(uuid, &name);
-                        }
+                        // The join announcements the Joined arm held back
+                        // while this spawn waited, now the player is in.
+                        self.announce_guest_joined(conn, renamed);
                     }
                 }
                 Err(chunk) => {
                     self.spawn_wait.push((super::Dim::Overworld, chunk));
-                    self.pending_spawns.push((conn, state, entities, spawn));
+                    self.pending_spawns
+                        .push((conn, state, entities, spawn, renamed));
                 }
             }
         }
@@ -5230,6 +5240,87 @@ mod tests {
                 say(game, "hello");
                 assert_eq!(received(&sender), ["system heard hello", "player"]);
                 assert_eq!(received(&other), ["player"]);
+            });
+        });
+    }
+
+    /// What a login announcement heard, in order: false for the joined
+    /// client information, true for the login itself.
+    struct LoginHeard(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for LoginHeard {
+        fn client_information_updated(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            _: &mut mod_api::ClientInformationUpdatedEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push(false);
+        }
+        fn player_logged_in(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            _: &mut mod_api::PlayerLoggedInEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push(true);
+        }
+    }
+
+    /// A deferred join's login announcements are held while its spawn
+    /// search waits and fire exactly once when the placement lands
+    /// (`announce_login`'s client-information hook, then the login).
+    #[test]
+    #[ignore = "daily"]
+    fn a_deferred_join_announces_its_login_once_when_placed() {
+        use horizon_client::lan::hub::HostEvent;
+        use std::sync::{Arc, Mutex};
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "login_count",
+            Box::new(LoginHeard(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(13, |g| g.placed = false)
+                    .unwrap();
+                let host = game.lan.take().unwrap();
+                game.lan = game.lan_process_events(
+                    host,
+                    [HostEvent::Joined(13)],
+                    &[],
+                    [1000.5, 64.0, 1000.5],
+                );
+                assert_eq!(game.pending_spawns.len(), 1, "the spawn search waits");
+                assert!(!game.lan.as_ref().unwrap().hub.guest(13).unwrap().placed);
+                assert!(
+                    heard.lock().unwrap().is_empty(),
+                    "no login announcements while the spawn waits"
+                );
+                for x in 61..=63 {
+                    for z in 61..=63 {
+                        game.streaming.insert_remote(
+                            &mut game.world,
+                            horizon_client::chunk::Chunk::empty(x, z),
+                        );
+                    }
+                }
+                let host = game.lan.take().unwrap();
+                game.lan =
+                    game.lan_process_events(host, [], &[], [1000.5, 64.0, 1000.5]);
+                assert!(game.lan.as_ref().unwrap().hub.guest(13).unwrap().placed);
+                assert_eq!(*heard.lock().unwrap(), [false, true]);
+                let host = game.lan.take().unwrap();
+                game.lan =
+                    game.lan_process_events(host, [], &[], [1000.5, 64.0, 1000.5]);
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [false, true],
+                    "the resumed join is not announced twice"
+                );
             });
         });
     }
