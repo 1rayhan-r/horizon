@@ -329,6 +329,7 @@ impl Game<'_> {
                     // The command's cause/by entities are its causing and
                     // direct entities.
                     direct: cause.is_some() || by.is_some(),
+                    direct_on_fire: false,
                 };
                 // `Shulker.hurtServer`: damage tagged `is_projectile` whose direct entity is a shulker
                 // bullet is a hit by one, whatever sent it.
@@ -1856,6 +1857,8 @@ impl Game<'_> {
         let at = at.unwrap_or(m.position);
         m.extra.passenger = false;
         m.extra.boarding_cooldown = super::super::boat_passengers::BOARDING_COOLDOWN;
+        // `setPos` after `removePassenger`: a shulker lands centred on its block.
+        let at = horizon_client::mobs::shulker::server_dismount_pos(m, at);
         m.position = at;
         m.previous = at;
         // `setPose`: the dismount pose the vehicle's search fit.

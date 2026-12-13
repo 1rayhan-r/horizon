@@ -649,7 +649,11 @@ struct DragonHitOrigin<'a> {
 fn shrugs(direct: Option<&ProjectileKind>) -> bool {
     matches!(
         direct,
-        Some(ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::WindCharge)
+        Some(
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::Trident { .. }
+            | ProjectileKind::WindCharge,
+        )
     )
 }
 /// `#minecraft:no_knockback` by the damage type's id: `dealDefaultKnockback` skips these.
@@ -713,6 +717,7 @@ fn is_fire(kind: DamageKind) -> bool {
         from: None,
         attacker_species: None,
         direct: false,
+        direct_on_fire: false,
     };
     source.is_fire()
 }
@@ -1884,7 +1889,7 @@ impl Game<'_> {
                 .iter()
                 .find(|q| q.id == p)
                 .map(|q| q.kind.clone()),
-            Some(Target::Trident(_)) => Some(ProjectileKind::Trident),
+            Some(Target::Trident(_)) => Some(ProjectileKind::Trident { critical: false }),
             _ => None,
         };
         // `Entity.isInvulnerableToBase` over the saved flag and window
@@ -2222,6 +2227,7 @@ impl Game<'_> {
                 from: None,
                 attacker_species: None,
                 direct: false,
+                direct_on_fire: false,
             });
             // `damageSources().explosion(crystal, player)`: the crystal is the direct entity.
             if kind == DamageKind::Explosion {
