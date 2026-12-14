@@ -56,7 +56,7 @@ impl Game<'_> {
 
     /// Resident passengers below an object that never joined cannot be reached
     /// by ServerLevel's recursive passenger tick. Empty on the normal path.
-    pub(super) fn mobs_below_off_level(&self) -> std::collections::HashSet<u32> {
+    pub(super) fn mobs_below_off_level(&self) -> horizon_client::fast_hash::FxHashSet<u32> {
         if self.persist.off_level.is_empty() {
             return Default::default();
         }
@@ -322,7 +322,7 @@ impl Game<'_> {
     pub(super) fn lazy_vehicle_passengers(
         &self,
         just_ticked: &horizon_client::fast_hash::FxHashSet<u32>,
-    ) -> std::collections::HashSet<u32> {
+    ) -> horizon_client::fast_hash::FxHashSet<u32> {
         if self.remote.is_some() {
             return Default::default();
         }
@@ -340,7 +340,7 @@ impl Game<'_> {
             return Default::default();
         }
         let ticking = self.entity_ticking_area();
-        let mut lazy = std::collections::HashSet::new();
+        let mut lazy = horizon_client::fast_hash::FxHashSet::default();
         // Resolving each chain on demand scans the resident vecs, once per
         // distinct vehicle on it, instead of hashing every entity. That
         // wins while mounts are few; crowded vehicles keep the maps.
@@ -3214,12 +3214,12 @@ mod lazy_passenger_tests {
             just_ticked.insert(232);
             assert_eq!(
                 game.lazy_vehicle_passengers(&just_ticked),
-                std::collections::HashSet::from([202, 203, 243])
+                [202u32, 203, 243].into_iter().collect()
             );
             let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
             assert_eq!(
                 game.lazy_vehicle_passengers(&none_ticked),
-                std::collections::HashSet::from([202, 203, 233, 243])
+                [202u32, 203, 233, 243].into_iter().collect()
             );
         });
     }

@@ -68,8 +68,8 @@ pub(super) struct BorrowedMobTick<'a> {
     pub(super) doses: &'a mut super::super::potions::CloudDoses,
     pub(super) snapshot: &'a mut Vec<Seen>,
     pub(super) passenger_objects: &'a [Seen],
-    pub(super) blocked: &'a std::collections::HashSet<u32>,
-    pub(super) lazy_passengers: &'a std::collections::HashSet<u32>,
+    pub(super) blocked: &'a horizon_client::fast_hash::FxHashSet<u32>,
+    pub(super) lazy_passengers: &'a horizon_client::fast_hash::FxHashSet<u32>,
     pub(super) events: &'a mut Vec<MobEvent>,
     pub(super) pushes: &'a mut horizon_client::mobs::PendingPushes,
     pub(super) dead: &'a mut Vec<Mob>,
@@ -164,6 +164,7 @@ impl Game<'_> {
         let mut index = std::mem::take(&mut self.creatures.tick_index);
         index.clear();
         index.reserve(original_len);
+        let mut difficulty_by_chunk = std::mem::take(&mut self.creatures.tick_difficulty);
         let mut villager_slots = std::mem::take(&mut self.creatures.tick_villager_slots);
         villager_slots.clear();
         let mut village = horizon_client::mobs::village_index::VillageIndex::default();
@@ -234,7 +235,16 @@ impl Game<'_> {
                 );
                 let path_changes = horizon_client::mobs::collision_changes(&base, &path_writes);
                 laps.lap("creature_prepare");
-                let mut cached_difficulty: Option<((i32, i32), spawning::LocalDifficulty)> = None;
+                // Read once per pass, not once per mob: the subscription sets
+                // cannot change during a pass (mods install at startup), and a
+                // pause callback runs between passes, where these are read again.
+                let despawn_listened = mod_api::__private::listened(mod_api::HookId::MobDespawn);
+                let target_change_listened =
+                    mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
+                // One difficulty per chunk per pass: the clock, the inhabited
+                // time and the moon do not change while the mobs tick (the
+                // single-entry cache this replaces already keyed by chunk).
+                difficulty_by_chunk.clear();
                 while cursor < original_len {
                     let slot = cursor;
                     let i = match &positions {
@@ -283,7 +293,7 @@ impl Game<'_> {
                     }
                     let m = &mut mobs[i];
                     let retried = retried_rider.take() == Some(m.id);
-                    if blocked.contains(&m.id) {
+                    if !blocked.is_empty() && blocked.contains(&m.id) {
                         cursor += 1;
                         resuming = false;
                         continue;
@@ -299,15 +309,20 @@ impl Game<'_> {
                         continue;
                     }
                     let (bx, bz) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
+                    // Asked once per mob: no tick or callback runs between here
+                    // and the checks below, and the ticket levels are a snapshot
+                    // taken at the pass start, so neither answer can change.
+                    let chunk_loaded = base.world.loaded(bx, bz);
+                    let in_ticking_range = ticking(bx, bz);
                     let each_mob = round.each(&m.kind.id);
                     if each_mob
                         && !resuming
                         && !retried
                         && pre_done_for != Some(m.id)
                         && !round.canceled(m.id)
-                        && !lazy_passengers.contains(&m.id)
-                        && base.world.loaded(bx, bz)
-                        && ticking(bx, bz)
+                        && (lazy_passengers.is_empty() || !lazy_passengers.contains(&m.id))
+                        && chunk_loaded
+                        && in_ticking_range
                     {
                         tick_pre_each = Some((m.id, m.kind.clone()));
                         break;
@@ -315,7 +330,7 @@ impl Game<'_> {
                     let post_each = each_mob.then(|| (m.id, m.kind.clone()));
                     if !resuming
                         && !retried
-                        && !lazy_passengers.contains(&m.id)
+                        && (lazy_passengers.is_empty() || !lazy_passengers.contains(&m.id))
                         && m.species() == horizon_client::mobs::Species::Mannequin
                         && m.extra.static_env_stamp
                             == Some((
@@ -327,9 +342,9 @@ impl Game<'_> {
                                 ],
                                 [m.width().to_bits(), m.height().to_bits()],
                             ))
-                        && !mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                        && !target_change_listened
                     {
-                        if !base.world.loaded(bx, bz) || !ticking(bx, bz) {
+                        if !chunk_loaded || !in_ticking_range {
                             keep[slot] = true;
                             cursor += 1;
                             continue;
@@ -406,7 +421,7 @@ impl Game<'_> {
                         }
                         conn
                     };
-                    if !resuming && !base.world.loaded(bx, bz) {
+                    if !resuming && !chunk_loaded {
                         keep[slot] = !m.hostile() || m.persistent;
                         cursor += 1;
                         continue;
@@ -426,7 +441,10 @@ impl Game<'_> {
                     // `ServerLevel.tickPassenger`: a mounted mob whose vehicle
                     // chain does not tick this tick is not ticked on its own,
                     // even in a ticking chunk of its own.
-                    if !resuming && lazy_passengers.contains(&m.id) {
+                    if !resuming
+                        && !lazy_passengers.is_empty()
+                        && lazy_passengers.contains(&m.id)
+                    {
                         keep[slot] = true;
                         cursor += 1;
                         continue;
@@ -438,7 +456,7 @@ impl Game<'_> {
                     // a mannequin is no `Mob` and never checks despawning.
                     if !resuming
                         && !retried
-                        && mod_api::__private::listened(mod_api::HookId::MobDespawn)
+                        && despawn_listened
                         && !matches!(
                             m.species(),
                             horizon_client::mobs::Species::Wither
@@ -516,18 +534,18 @@ impl Game<'_> {
                     // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
                     // not the local player's (a server thread has no player).
                     let chunk_key = (bx >> 4, bz >> 4);
-                    let difficulty = match cached_difficulty {
-                        Some((key, difficulty)) if key == chunk_key => difficulty,
-                        _ => {
+                    let difficulty = match difficulty_by_chunk.get(&chunk_key) {
+                        Some(&difficulty) => difficulty,
+                        None => {
                             let difficulty =
                                 self.local_difficulty([m.position.x, m.position.y, m.position.z]);
-                            cached_difficulty = Some((chunk_key, difficulty));
+                            difficulty_by_chunk.insert(chunk_key, difficulty);
                             difficulty
                         }
                     };
                     // In the tick list but past the simulation distance: `ServerLevel.tick`
                     // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
-                    if !resuming && !ticking(bx, bz) {
+                    if !resuming && !in_ticking_range {
                         let w = MobWorld {
                             others: snapshot.as_slice(),
                             difficulty,
@@ -603,7 +621,7 @@ impl Game<'_> {
                         count > 1
                     };
                     let selection =
-                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                        if target_change_listened
                             || (tame_pet && several_players())
                         {
                             use horizon_client::mobs::player_selection::{
@@ -673,9 +691,11 @@ impl Game<'_> {
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
                     let sampled = if resuming {
-                        horizon_threads::work::set_entity(horizon_threads::work::entity_id(
-                            &mobs[i].kind.id,
-                        ));
+                        if horizon_threads::work::sampling() {
+                            horizon_threads::work::set_entity(horizon_threads::work::entity_id(
+                                &mobs[i].kind.id,
+                            ));
+                        }
                         resume_sampled.take()
                     } else {
                         super::super::tick_profile::start_mob(&mobs[i].kind)
@@ -1081,6 +1101,7 @@ impl Game<'_> {
         self.creatures.tick_keep = keep;
         self.creatures.tick_grid = grid;
         self.creatures.tick_index = index;
+        self.creatures.tick_difficulty = difficulty_by_chunk;
         self.creatures.tick_villager_slots = villager_slots;
         self.creatures.tick_solid_slots = solid_slots;
         self.creatures.tick_species_slots = species_slots;

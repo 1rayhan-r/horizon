@@ -30,7 +30,7 @@ impl Game<'_> {
     pub(in crate::game) fn mob_location_effects(
         &mut self,
         round: &crate::game::native_ticks::TickRound,
-        lazy_passengers: &std::collections::HashSet<u32>,
+        lazy_passengers: &horizon_client::fast_hash::FxHashSet<u32>,
     ) {
         if self.remote.is_some() || self.options.execution_role.is_client() {
             return;

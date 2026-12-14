@@ -281,6 +281,11 @@ pub(super) struct Creatures {
     pub(super) tick_keep: Vec<bool>,
     pub(super) tick_grid: horizon_client::mobs::seen_grid::SeenGrid,
     pub(super) tick_index: horizon_client::fast_hash::FxHashMap<u32, u32>,
+    /// Per-chunk local difficulties of the last creature pass (see `borrowed_tick.rs`).
+    pub(super) tick_difficulty:
+        horizon_client::fast_hash::FxHashMap<(i32, i32), spawning::LocalDifficulty>,
+    /// The `on_climbable` answers of the last creature tick, reused (see `seen_buf`).
+    pub(super) tick_climbing: Vec<bool>,
     pub(super) tick_villager_slots: Vec<u32>,
     pub(super) tick_solid_slots: Vec<u32>,
     pub(super) tick_species_slots: horizon_client::mobs::species_slots::SpeciesSlots,
@@ -1483,13 +1488,16 @@ impl Game<'_> {
         // yet (the first tick after a load, a fresh spawn) or has moved since
         // would be pushed out of a ladder or scaffolding. Refreshed here, from
         // where each mob stands now, before the snapshot others push it by.
-        let climbing: Vec<bool> = {
+        let mut climbing = std::mem::take(&mut self.creatures.tick_climbing);
+        climbing.clear();
+        {
             let w = self.mob_world_base(&[]);
-            self.mobs.iter().map(|m| m.on_climbable(&w)).collect()
-        };
-        for (m, climbing) in self.mobs.iter_mut().zip(climbing) {
-            m.on_climbable = climbing;
+            climbing.extend(self.mobs.iter().map(|m| m.on_climbable(&w)));
         }
+        for (m, on_climbable) in self.mobs.iter_mut().zip(climbing.iter().copied()) {
+            m.on_climbable = on_climbable;
+        }
+        self.creatures.tick_climbing = climbing;
         let mut snapshot = std::mem::take(&mut self.creatures.seen_buf);
         snapshot.extend(self.mobs.iter().map(|m| seen(m, uuid, self.items())));
         let mut events = std::mem::take(&mut self.creatures.event_buf);
