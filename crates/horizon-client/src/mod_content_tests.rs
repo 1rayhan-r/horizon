@@ -759,6 +759,35 @@ fn item_components_accept_decoded_types_no_vanilla_item_has() {
     );
 }
 
+/// `known_components` admits every registered vanilla type, including one
+/// (`minecraft:custom_data`) neither a vanilla item has by default nor the
+/// engine decodes; a bare root without `registries.json` keeps working.
+#[test]
+fn known_components_include_registered_types_no_item_has() {
+    let scratch =
+        std::env::temp_dir().join(format!("horizon-known-components-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(
+        scratch.join("items.json"),
+        r#"{"minecraft:stone":{"minecraft:repairable":{}}}"#,
+    )
+    .unwrap();
+    let known = known_components(&scratch).unwrap();
+    assert!(known.contains("minecraft:repairable"));
+    assert!(!known.contains("minecraft:custom_data"));
+    fs::write(
+        scratch.join("registries.json"),
+        r#"{"minecraft:data_component_type":{"entries":{"minecraft:custom_data":{"protocol_id":1},"minecraft:trim":{"protocol_id":2}}}}"#,
+    )
+    .unwrap();
+    let known = known_components(&scratch).unwrap();
+    assert!(known.contains("minecraft:custom_data"));
+    assert!(known.contains("minecraft:trim"));
+    assert!(known.contains("minecraft:repairable"));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
 #[test]
 fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let tab = horizon_mod_package::content::CreativeTab {

@@ -1031,13 +1031,28 @@ struct Plan<'a> {
     names: BTreeMap<String, String>,
 }
 
-/// Component types present in the vanilla item table.
+/// Component types a mod's patch may name: every type a vanilla item has by
+/// default, plus every type in vanilla's `data_component_type` registry
+/// (some are on no item by default: `minecraft:custom_data`,
+/// `minecraft:trim`...). Either table may be absent in a bare root; a
+/// present one must parse.
 pub fn known_components(base: &Path) -> Result<BTreeSet<String>> {
+    let mut known = BTreeSet::new();
     let path = base.join("items.json");
-    if !path.exists() {
-        return Ok(BTreeSet::new());
+    if path.exists() {
+        known.extend(component_types(&read_json(&path)?));
     }
-    Ok(component_types(&read_json(&path)?))
+    let path = base.join("registries.json");
+    if path.exists() {
+        let registry = read_json(&path)?;
+        if let Some(J::Obj(entries)) = registry
+            .get("minecraft:data_component_type")
+            .and_then(|r| r.get("entries"))
+        {
+            known.extend(entries.iter().map(|(id, _)| id.clone()));
+        }
+    }
+    Ok(known)
 }
 
 fn component_types(map: &J) -> BTreeSet<String> {
@@ -1211,9 +1226,9 @@ fn validate_components(
     Ok(())
 }
 
-/// An item's component patch on its entry; `known` holds every type a vanilla item has, so typos fail.
-/// A type no vanilla item has by default but the engine decodes (`minecraft:unbreakable`,
-/// `minecraft:dyed_color`, `minecraft:base_color`...) is a real vanilla type and counts too.
+/// An item's component patch on its entry. `known` holds every registered
+/// vanilla component type ([`known_components`]), so typos fail; a type the
+/// engine decodes also counts, for callers that pass a partial set.
 fn patch_components(
     entry: &mut J,
     patch: &[(String, J)],

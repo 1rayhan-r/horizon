@@ -7,19 +7,22 @@ use crate::items::{ItemStack, Items};
 /// MAX_DAMAGE present, no UNBREAKABLE and DAMAGE present. A durable
 /// prototype supplies the last; a normally non-durable item type carries
 /// it on the stack, and `explicit_zero_damage` keeps an explicit
-/// zero apart from no component at all.
+/// zero apart from no component at all. UNBREAKABLE is the effective
+/// component: the item's default counts, and a stack patch removing it
+/// (`!minecraft:unbreakable`) takes it away.
 pub fn stack_max_damage(items: &Items, stack: &ItemStack) -> u32 {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
         return 0;
     }
     let component = |id| stack.data().and_then(|d| d.other(id));
+    let info = items.get(&stack.item);
     if component("!minecraft:max_damage").is_some()
         || component("!minecraft:damage").is_some()
-        || component("minecraft:unbreakable").is_some()
+        || stack.carries_component(info, "minecraft:unbreakable")
     {
         return 0;
     }
-    let prototype_max = items.get(&stack.item).map_or(0, |info| info.max_damage);
+    let prototype_max = info.map_or(0, |info| info.max_damage);
     let has_damage = prototype_max > 0
         || stack.damage > 0
         || stack.data().is_some_and(|d| d.explicit_zero_damage);
@@ -103,6 +106,40 @@ mod tests {
         let only = command_components("[max_damage=20]").unwrap();
         (stick.damage, stick.extra) = decode_components(Some(&only));
         assert_eq!(stack_max_damage(&items, &stick), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// UNBREAKABLE is read from the effective components: an item whose
+    /// defaults carry it (a mod's unbreakable tool) is not damageable, and
+    /// a stack patch removing it restores the prototype's capacity.
+    #[test]
+    fn a_default_unbreakable_item_is_not_damageable_until_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-durability-unbreakable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        fs::write(
+            root.join("items.json"),
+            r#"{"test:unbreakable_pickaxe":{"minecraft:max_damage":20,"minecraft:damage":0,"minecraft:unbreakable":{}}}"#,
+        )
+        .unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let mut pickaxe = ItemStack::new("test:unbreakable_pickaxe", 1);
+        assert_eq!(
+            stack_max_damage(&items, &pickaxe),
+            0,
+            "the prototype's UNBREAKABLE counts"
+        );
+        let removed = command_components("[!minecraft:unbreakable]").unwrap();
+        (pickaxe.damage, pickaxe.extra) = decode_components(Some(&removed));
+        assert_eq!(
+            stack_max_damage(&items, &pickaxe),
+            20,
+            "removing UNBREAKABLE restores the prototype's capacity"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

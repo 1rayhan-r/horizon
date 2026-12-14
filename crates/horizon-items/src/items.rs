@@ -2728,8 +2728,14 @@ impl<R: RandomSource> LootContext<'_, R> {
                 // float provider, so ineligible stacks do not draw randomness.
                 "minecraft:set_damage" => {
                     let component = |id| stack.data().and_then(|data| data.other(id));
+                    // UNBREAKABLE is the effective component: the item's
+                    // default counts, and a stack patch removing it
+                    // (`!minecraft:unbreakable`) takes it away.
                     if stack.count == 0
-                        || component("minecraft:unbreakable").is_some()
+                        || stack.carries_component(
+                            self.items.get(&stack.item),
+                            "minecraft:unbreakable",
+                        )
                         || component("!minecraft:max_damage").is_some()
                         || component("!minecraft:damage").is_some()
                     {
