@@ -51,6 +51,12 @@ pub trait Rules {
     fn slot_rules(&self) -> Option<&dyn crate::menu::SlotRules> {
         None
     }
+    /// The level's maps, for `MapItem.onCraftedPostProcess` when a mod hands a map to the cursor.
+    fn maps(&self) -> Option<&dyn crate::menu::Maps> {
+        None
+    }
+    /// Records crafted items when a mod hands a post-processed map to the cursor.
+    fn record_crafted(&self, _item: &str, _count: i32) {}
 }
 
 /// An open block container.
@@ -811,10 +817,23 @@ struct HostedSlotView<'a, 'v> {
     view: &'a mut View<'v>,
     slot: usize,
     rules: &'a dyn Rules,
+    maps: Option<&'a dyn crate::menu::Maps>,
     staged: Option<Option<ItemStack>>,
+    staged_crafted: Option<Vec<(String, i32)>>,
 }
 
-impl HostedSlotView<'_, '_> {
+impl<'a, 'v> HostedSlotView<'a, 'v> {
+    fn new(view: &'a mut View<'v>, slot: usize, rules: &'a dyn Rules) -> Self {
+        Self {
+            view,
+            slot,
+            rules,
+            maps: rules.maps(),
+            staged: None,
+            staged_crafted: None,
+        }
+    }
+
     fn set(&mut self, value: Option<ItemStack>) {
         if let Some(staged) = &mut self.staged {
             *staged = value;
@@ -830,14 +849,36 @@ impl crate::menu::SlotView for HostedSlotView<'_, '_> {
         edit: &mut dyn FnMut(&mut dyn crate::menu::SlotView) -> bool,
     ) -> bool {
         let initial = self.item();
-        let previous = self.staged.replace(initial);
-        let accepted = edit(self);
-        let value = self.staged.take().expect("a staged slot");
-        self.staged = previous;
-        if accepted {
-            self.set(value);
+        let outer_maps = self.maps;
+        let mut run = |maps: Option<&dyn crate::menu::Maps>| {
+            let mut nested = HostedSlotView {
+                view: self.view,
+                slot: self.slot,
+                rules: self.rules,
+                maps,
+                staged: Some(initial.clone()),
+                staged_crafted: Some(Vec::new()),
+            };
+            let accepted = edit(&mut nested);
+            let value = nested.staged.take().expect("a staged slot");
+            let crafted = nested.staged_crafted.take().expect("staged crafted");
+            if accepted {
+                self.set(value);
+                for (item, count) in crafted {
+                    if let Some(outer) = &mut self.staged_crafted {
+                        outer.push((item, count));
+                    } else {
+                        self.rules.record_crafted(&item, count);
+                    }
+                }
+            }
+            accepted
+        };
+        if let Some(maps) = outer_maps {
+            maps.with_staged(&mut |staged_maps| run(Some(staged_maps)))
+        } else {
+            run(None)
         }
-        accepted
     }
     fn items(&self) -> &crate::items::Items {
         self.rules.items()
@@ -911,6 +952,16 @@ impl crate::menu::SlotView for HostedSlotView<'_, '_> {
         current.count -= moved;
         self.set((current.count > 0).then_some(current));
         Some(taken)
+    }
+    fn finish_carried(&mut self, stack: &mut ItemStack) {
+        if crate::menu::finish_carried_map(self.maps, stack) {
+            let count = stack.count;
+            if let Some(staged) = &mut self.staged_crafted {
+                staged.push((stack.item.to_string(), count as i32));
+            } else {
+                self.rules.record_crafted(&stack.item, count as i32);
+            }
+        }
     }
 }
 
@@ -1209,12 +1260,7 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
         let player = view.guest.uuid;
         let player_entity_id = view.guest.entity_id;
         let mut carried = view.guest.carried.take();
-        let mut slot_view = HostedSlotView {
-            view,
-            slot: i,
-            rules,
-            staged: None,
-        };
+        let mut slot_view = HostedSlotView::new(view, i, rules);
         let mut event = crate::menu::StackedOnOther {
             player: Some(player),
             player_entity_id: Some(player_entity_id),
@@ -1289,12 +1335,7 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
                 // as far as the hand holds (`tryRemove`).
                 if s.same_item_same_components(&c) {
                     let max = rules.max_stack_of(&c).saturating_sub(c.count);
-                    let mut slot = HostedSlotView {
-                        view,
-                        slot: i,
-                        rules,
-                        staged: None,
-                    };
+                    let mut slot = HostedSlotView::new(view, i, rules);
                     if let Some(taken) = crate::menu::SlotView::safe_take(&mut slot, s.count, max) {
                         c.count += taken.count;
                         slot.view.guest.carried = Some(c);
@@ -1335,12 +1376,7 @@ fn bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rules) -> bo
                 let mut moved = 0;
                 if can_be_in_bundle(context, &other) {
                     let amount = other.count.min(contents.room_for(items, &other));
-                    let mut slot = HostedSlotView {
-                        view,
-                        slot: i,
-                        rules,
-                        staged: None,
-                    };
+                    let mut slot = HostedSlotView::new(view, i, rules);
                     if let Some(mut taken) =
                         crate::menu::SlotView::safe_take(&mut slot, other.count, amount)
                     {
@@ -1562,12 +1598,7 @@ fn pickup_all(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
             if !s.same_item_same_components(&carried) || (s.count == max) != full {
                 continue;
             }
-            let mut slot = HostedSlotView {
-                view,
-                slot: i,
-                rules,
-                staged: None,
-            };
+            let mut slot = HostedSlotView::new(view, i, rules);
             if let Some(taken) =
                 crate::menu::SlotView::safe_take(&mut slot, s.count, max - carried.count)
             {
@@ -1749,6 +1780,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hosted_carried_map_commits_a_locked_copy_only_on_acceptance() {
+        use crate::menu::{Maps, SlotView, tests::TestMaps};
+        struct MapRules(Items, TestMaps, std::cell::Cell<i32>);
+        impl Rules for MapRules {
+            fn items(&self) -> &Items {
+                &self.0
+            }
+            fn enchantments(&self) -> &Enchantments {
+                enchantments()
+            }
+            fn max_stack(&self, _: &str) -> u32 {
+                64
+            }
+            fn maps(&self) -> Option<&dyn Maps> {
+                Some(&self.1)
+            }
+            fn record_crafted(&self, item: &str, count: i32) {
+                assert_eq!(item, "minecraft:filled_map");
+                self.2.set(self.2.get() + count);
+            }
+        }
+        let rules = MapRules(
+            Items::for_tests(Default::default()),
+            TestMaps {
+                states: std::cell::RefCell::new(std::collections::HashMap::from([(4, (false, 2))])),
+                next_id: std::cell::Cell::new(5),
+            },
+            Default::default(),
+        );
+        let mut source = ItemStack::new("minecraft:filled_map", 1);
+        source.data_mut().map_id = Some(4);
+        source.data_mut().map_post_processing = Some(0);
+        let mut guest = guest();
+        let mut chest = vec![Some(source)];
+        let mut view = View {
+            guest: &mut guest,
+            container: Some(&mut chest),
+            shulker: false,
+            container_limits: Vec::new(),
+            hidden: &[],
+            sounds: Vec::new(),
+            slot_snapshot: Default::default(),
+            loop_context: &crate::test_resources::loop_context(
+                horizon_world::native_load_context::LoopSide::Server,
+            ),
+        };
+        let mut slot = HostedSlotView::new(&mut view, 0, &rules);
+        for accept in [false, true] {
+            slot.with_staged(&mut |slot| {
+                let mut candidate = slot.item().unwrap();
+                slot.finish_carried(&mut candidate);
+                assert_eq!(candidate.data().unwrap().map_id, Some(5));
+                assert_eq!(candidate.data().unwrap().map_post_processing, None);
+                accept
+            });
+            assert_eq!(rules.1.state(5), accept.then_some((true, 2)));
+            assert_eq!(rules.2.get(), i32::from(accept));
+        }
+    }
+
+    #[test]
     fn hosted_slot_view_respects_limits_and_transfers() {
         use crate::menu::SlotView;
         let Some(rules) = rules() else { return };
@@ -1766,12 +1858,7 @@ pub(crate) mod tests {
                 horizon_world::native_load_context::LoopSide::Server,
             ),
         };
-        let mut slot = HostedSlotView {
-            view: &mut view,
-            slot: 0,
-            rules: &rules,
-            staged: None,
-        };
+        let mut slot = HostedSlotView::new(&mut view, 0, &rules);
         let rest = slot
             .safe_insert(Some(ItemStack::new("minecraft:stone", 10)), 10)
             .unwrap();

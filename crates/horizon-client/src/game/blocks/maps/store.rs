@@ -87,6 +87,20 @@ impl MapStore {
         self.local.insert(id, kept);
     }
 
+    pub(super) fn stage(&mut self, id: i32, data: MapData) {
+        self.local.insert(id, Arc::new(Mutex::new(data)));
+    }
+
+    pub(super) fn publish(&self, id: i32) {
+        if let Some(table) = &self.shared {
+            lock(table).insert(id, Arc::clone(&self.local[&id]));
+        }
+    }
+
+    pub(super) fn discard(&mut self, id: i32) {
+        self.local.remove(&id);
+    }
+
     /// Whether this game holds no map.
     #[cfg(test)]
     pub(in crate::game) fn is_empty(&self) -> bool {

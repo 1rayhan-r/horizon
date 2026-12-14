@@ -168,6 +168,8 @@ pub(super) struct Level {
     /// The entities taken for a transfer whose arrival is not adopted yet, by source id, each
     /// with the slot its arrival reads an abort's way back from.
     in_flight: HashMap<u32, entities::ArrivalRollback>,
+    /// Private until root commit; unwind in reverse allocation order.
+    added_maps: Vec<super::maps::ReservedMap>,
 }
 
 /// A slot's stack before a transaction first wrote it, and the generation of the block entity
@@ -583,6 +585,7 @@ impl Game<'_> {
                 for (chunk, mark) in level.chunk_marks {
                     outer.chunk_marks.entry(chunk).or_insert(mark);
                 }
+                outer.added_maps.extend(level.added_maps);
                 outer.after.extend(level.after);
                 // The nearest enclosing transaction of this level takes its entities back; a
                 // parent in another level can't, and with none in this level they are told now.
@@ -1023,6 +1026,52 @@ impl Game<'_> {
     pub(super) fn defer_effect(&mut self, effect: DeferredEffect) {
         self.after_commit(After::Effect(effect));
     }
+    /// `MapItem.onCraftedPostProcess`: reserve a copy for a tentative hand-out.
+    pub(super) fn process_crafted_map_in_transaction(
+        &mut self,
+        stack: &mut ItemStack,
+    ) -> Option<super::maps::ReservedMap> {
+        if &*stack.item != "minecraft:filled_map" {
+            return None;
+        }
+        let components = stack.data()?;
+        let post = components.map_post_processing?;
+        let data = self.map(components.map_id?).map(|m| {
+            if post == 1 {
+                m.scaled()
+            } else {
+                m.locked_copy()
+            }
+        })?;
+        let (id, reservation) = self.reserve_map(data);
+        stack.data_mut().map_post_processing = None;
+        stack.data_mut().map_id = Some(id);
+        Some(reservation)
+    }
+
+    pub(super) fn finish_map_handout(
+        &mut self,
+        reservation: super::maps::ReservedMap,
+        player: u128,
+        stack: &ItemStack,
+        count: u32,
+    ) {
+        if count == 0 {
+            reservation.abort(&mut self.maps);
+            return;
+        }
+        self.transactions
+            .last_mut()
+            .unwrap()
+            .added_maps
+            .push(reservation);
+        self.defer_effect(DeferredEffect::ItemStat {
+            player,
+            stat: "crafted",
+            item: stack.item.clone(),
+            amount: count as i32,
+        });
+    }
     /// `after_commit` for a caller holding only `&self`: inside a transaction it is staged
     /// with the innermost one, so an abort drops it; with none open it comes back for the
     /// caller to queue.
@@ -1153,6 +1202,9 @@ impl Game<'_> {
         }
     }
     fn root_commit(&mut self, level: Level) {
+        for map in level.added_maps {
+            map.commit(&mut self.maps);
+        }
         let mut told = std::collections::HashSet::new();
         let mut biome_columns = std::collections::HashSet::new();
         let mut cauldron_data = std::collections::HashSet::new();
@@ -1228,6 +1280,9 @@ impl Game<'_> {
         self.scratch_roll_back(std::mem::take(&mut level.scratch_kept));
         // Discard deferred effects before undoing tentative action storage.
         level.after.clear();
+        for map in level.added_maps.drain(..).rev() {
+            map.abort(&mut self.maps);
+        }
         // Each mob's equipment goes back as it was, and the attribute map is
         // made over it again (arismoko/horizon#932).
         let equipment = std::mem::take(&mut level.equipment);
@@ -1788,6 +1843,59 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["minecraft:item.bucket.empty"]
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn carried_map_reservations_follow_the_root_and_refusals_keep_the_stack() {
+        use super::super::maps::MapData;
+        use mod_api::ItemPlace;
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let player = game.player(12).unwrap();
+            let menu = game.player_container_menu(player).unwrap();
+            let cursor = ItemPlace::PlayerCursor { menu };
+            let source = game.new_map_id(MapData::fresh(0.0, 0.0, 1, "minecraft:overworld"));
+            let mut map = ItemStack::new("minecraft:filled_map", 1);
+            map.data_mut().map_id = Some(source);
+            map.data_mut().map_post_processing = Some(1);
+
+            for commit in [false, true] {
+                let result = game.transaction(|game, _| {
+                    game.transaction(|game, tx| {
+                        assert_eq!(game.game_insert(&cursor, &map, 1, tx), 1);
+                        Ok::<_, ()>(())
+                    })?;
+                    let carried = game.game_stack(&cursor).unwrap();
+                    assert_eq!(carried.data().unwrap().map_id, Some(source + 1));
+                    assert_eq!(carried.data().unwrap().map_post_processing, None);
+                    assert_eq!(game.map(source + 1).unwrap().scale, 2);
+                    commit.then_some(()).ok_or(())
+                });
+                assert_eq!(result.is_ok(), commit);
+                assert_eq!(game.game_stack(&cursor).is_some(), commit);
+                assert_eq!(game.known_last_map_id(), source + i32::from(commit));
+                assert_eq!(game.maps.data.contains_key(source + 1), commit);
+            }
+
+            // The processed map cannot merge with its unprocessed source.
+            let slot = ItemPlace::MenuSlot { menu, slot: 1 };
+            *game.native_menu_storage(menu, 1).unwrap() = Some(map.clone());
+            game.transaction(|game, tx| {
+                assert_eq!(game.game_insert(&slot, &map, 1, tx), 0);
+                assert_eq!(game.game_insert(&cursor, &map, 1, tx), 1);
+                let diamonds = ItemStack::new("minecraft:diamond", 4);
+                assert_eq!(game.game_insert(&cursor, &diamonds, 4, tx), 4);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(game.known_last_map_id(), source + 1);
+            assert!(!game.maps.data.contains_key(source + 2));
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let mut inventory = guest.inventory.iter().flatten();
+            assert!(inventory.clone().any(|stack| stack == &map));
+            assert!(inventory.any(|stack| stack == &ItemStack::new("minecraft:diamond", 4)));
         });
     }
 

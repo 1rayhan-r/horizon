@@ -11,6 +11,9 @@ pub trait SlotView {
     fn allow_modification(&self) -> bool;
     fn safe_insert(&mut self, stack: Option<ItemStack>, count: u32) -> Option<ItemStack>;
     fn safe_take(&mut self, count: u32, max: u32) -> Option<ItemStack>;
+    /// Run vanilla's crafted-by processing (`MapItem.onCraftedPostProcess` and crafted stat) on a
+    /// stack handed out to the cursor inside the current staged scope.
+    fn finish_carried(&mut self, _stack: &mut ItemStack) {}
 }
 /// Access to the carried stack, as `createCarriedSlotAccess`.
 // exhaustive: the game builds it with a literal; mods only read it

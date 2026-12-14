@@ -430,6 +430,32 @@ impl SlotView for MenuSlotView<'_, '_> {
     fn safe_take(&mut self, count: u32, max: u32) -> Option<ItemStack> {
         self.menu.safe_take(self.env, self.slot, count, max)
     }
+    fn finish_carried(&mut self, stack: &mut ItemStack) {
+        if finish_carried_map(self.env.maps, stack) {
+            self.menu.crafted_by(stack, stack.count as i32);
+        }
+    }
+}
+
+/// Without a map service (e.g. a merchant click) leave the directive for a later hand-out.
+pub(crate) fn finish_carried_map(maps: Option<&dyn Maps>, stack: &mut ItemStack) -> bool {
+    if stack.count == 0 || &*stack.item != "minecraft:filled_map" {
+        return false;
+    }
+    let Some(maps) = maps else { return false };
+    let Some(data) = stack.data() else {
+        return false;
+    };
+    let (Some(id), Some(post)) = (data.map_id, data.map_post_processing) else {
+        return false;
+    };
+    let Some(new) = maps.derive(id, post == 1) else {
+        return false;
+    };
+    let data = stack.data_mut();
+    data.map_id = Some(new);
+    data.map_post_processing = None;
+    true
 }
 
 /// NeoForge's `ItemStackedOnOtherEvent`, before either item override.
@@ -4364,6 +4390,99 @@ pub(crate) mod tests {
                     grid
                 )]
             );
+        });
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TestMaps {
+        pub(crate) states: std::cell::RefCell<std::collections::HashMap<i32, (bool, u8)>>,
+        pub(crate) next_id: std::cell::Cell<i32>,
+    }
+    impl Maps for TestMaps {
+        fn with_staged(&self, edit: &mut dyn FnMut(&dyn Maps) -> bool) -> bool {
+            let staged = self.clone();
+            if !edit(&staged) {
+                return false;
+            }
+            self.states.replace(staged.states.into_inner());
+            self.next_id.set(staged.next_id.get());
+            true
+        }
+        fn state(&self, id: i32) -> Option<(bool, u8)> {
+            self.states.borrow().get(&id).copied()
+        }
+        fn derive(&self, id: i32, scale: bool) -> Option<i32> {
+            let (_, s) = self.state(id)?;
+            let new = self.next_id.get();
+            self.next_id.set(new + 1);
+            let made = if scale {
+                (false, (s + 1).min(4))
+            } else {
+                (true, s)
+            };
+            self.states.borrow_mut().insert(new, made);
+            Some(new)
+        }
+    }
+
+    #[test]
+    fn carried_map_post_processing_runs_and_rolls_back_with_staged_maps() {
+        bare_env(|env| {
+            let mut menu = Menu::new(Kind::Crafting);
+            let maps = TestMaps {
+                states: std::cell::RefCell::new(std::collections::HashMap::from([(0, (false, 0))])),
+                next_id: std::cell::Cell::new(1),
+            };
+            let env = Env {
+                maps: Some(&maps),
+                ..*env
+            };
+            let mut map = ItemStack::new("minecraft:filled_map", 1);
+            map.data_mut().map_id = Some(0);
+            map.data_mut().map_post_processing = Some(1);
+
+            let mut pending = map.clone();
+            assert!(!finish_carried_map(None, &mut pending));
+            assert_eq!(pending, map);
+
+            // A refused staged hand-out keeps the original stack's post-processing and burns no map ID.
+            let refused = MenuSlotView {
+                menu: &mut menu,
+                env: &env,
+                slot: 0,
+            }
+            .with_staged(&mut |slot| {
+                let mut candidate = map.clone();
+                slot.finish_carried(&mut candidate);
+                assert_eq!(candidate.data().and_then(|d| d.map_id), Some(1));
+                assert_eq!(candidate.data().and_then(|d| d.map_post_processing), None);
+                false
+            });
+            assert!(!refused);
+            assert_eq!(maps.next_id.get(), 1);
+            assert!(menu.crafted_counts.is_empty());
+            assert_eq!(map.data().and_then(|d| d.map_post_processing), Some(1));
+
+            // An accepted staged hand-out commits the derived map ID and records the crafted count.
+            let mut delivered = None;
+            let accepted = MenuSlotView {
+                menu: &mut menu,
+                env: &env,
+                slot: 0,
+            }
+            .with_staged(&mut |slot| {
+                let mut candidate = map.clone();
+                slot.finish_carried(&mut candidate);
+                delivered = Some(candidate);
+                true
+            });
+            assert!(accepted);
+            let delivered = delivered.unwrap();
+            assert_eq!(delivered.data().and_then(|d| d.map_id), Some(1));
+            assert_eq!(delivered.data().and_then(|d| d.map_post_processing), None);
+            assert_eq!(maps.next_id.get(), 2);
+            assert_eq!(maps.state(1), Some((false, 1)));
+            assert_eq!(menu.crafted_counts, [("minecraft:filled_map".into(), 1)]);
         });
     }
 

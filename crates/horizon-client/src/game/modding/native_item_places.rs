@@ -234,11 +234,16 @@ impl Game<'_> {
             if self.native_menu_storage(*menu, *slot).is_none() {
                 return 0;
             }
+            let reservation = self.process_crafted_map_in_transaction(&mut rest);
             self.journal_menus(menu.fields().player);
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 fill(held, &mut rest);
             }
-            return stack.count - rest.count;
+            let put = stack.count - rest.count;
+            if let Some(map) = reservation {
+                self.finish_map_handout(map, menu.fields().player.uuid(), &stack, put);
+            }
+            return put;
         }
         if let ItemPlace::ItemEntity { id } = place {
             let Some(e) = self.dropped.iter().find(|e| e.id == *id) else {
@@ -312,7 +317,20 @@ impl Game<'_> {
                 return;
             }
             let mut written = g.player_place(place).cloned().flatten();
+            let reservation = if matches!(place, ItemPlace::PlayerCursor { .. }) {
+                g.process_crafted_map_in_transaction(&mut rest)
+            } else {
+                None
+            };
             fill(&mut written, &mut rest);
+            if let Some(map) = reservation {
+                g.finish_map_handout(map, player, &stack, stack.count - rest.count);
+                if rest.count == stack.count {
+                    // Nothing reached the cursor. The inventory fallback must receive
+                    // the original directive, not an id that was just released.
+                    rest = stack;
+                }
+            }
             g.write_player_place(place, written);
             if let Some(rest) = (rest.count > 0)
                 .then(|| g.add_stack_to_inventory(rest))

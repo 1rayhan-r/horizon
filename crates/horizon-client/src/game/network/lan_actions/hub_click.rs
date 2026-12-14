@@ -496,6 +496,22 @@ impl Game<'_> {
                     _ => None,
                 })
                 .map(|id| (id, game.provenance_entity_uuid(id)));
+            let Some(mut prepared) = host.hub.prepare_click(conn, p, &game.world) else {
+                return (Vec::new(), None, None, Vec::new());
+            };
+            let listens = mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther);
+            let maps = listens.then(|| {
+                let guest = host.hub.guest(conn).expect("prepared guest click");
+                game.level_maps(
+                    guest
+                        .inventory
+                        .iter()
+                        .chain(std::iter::once(&guest.carried))
+                        .chain(prepared.container().unwrap_or_default())
+                        .flatten(),
+                )
+            });
+            let crafted = std::cell::RefCell::new(Vec::new());
             // The game is lent to the click as the mods' `menu_slot_rules` (their read-only `Host`).
             // `self.lan` is `None` meanwhile: what a hook reads of the LAN host answers as if none
             // were open.
@@ -503,10 +519,9 @@ impl Game<'_> {
                 world_items!(game),
                 &world_stations!(game).enchantments,
                 Some(&*game),
+                maps.as_ref().map(|m| m as &dyn horizon_client::menu::Maps),
+                &crafted,
             );
-            let Some(mut prepared) = host.hub.prepare_click(conn, p, &game.world) else {
-                return (Vec::new(), None, None);
-            };
             let before = prepared.container().map(<[_]>::to_vec);
             // The game is whole here: `game` can be read or written while the hub clicks.
             let (outcome, observed) =
@@ -529,9 +544,26 @@ impl Game<'_> {
             if let Some(observed) = &observed {
                 observed.mark_reidentified_chunks(&mut game.world);
             }
-            (thrown, heard.map(|heard| (heard, takes)), observed)
+            // This packet click is not a storage transaction. finish_click has committed
+            // the cursor and slots; the subsequent take notifications cannot veto it.
+            if let Some(maps) = maps {
+                game.register_made_maps(maps);
+            }
+            (
+                thrown,
+                heard.map(|heard| (heard, takes)),
+                observed,
+                crafted.into_inner(),
+            )
         })
-        .map(|(thrown, heard, observed)| {
+        .map(|(thrown, heard, observed, crafted)| {
+            if !crafted.is_empty() {
+                self.as_guest(conn, |g| {
+                    for (item, count) in crafted {
+                        g.award_stat("crafted", &item, count);
+                    }
+                });
+            }
             if let Some(((player, (menu, pos)), takes)) = heard {
                 for (slot, taken, left) in takes {
                     self.native_menu_slot_take(player, &menu, pos, slot, &taken, left.as_ref());

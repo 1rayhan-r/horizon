@@ -314,6 +314,8 @@ struct ItemRules<'a>(
     &'a horizon_client::items::Items,
     &'a horizon_client::enchant::Enchantments,
     Option<&'a dyn horizon_client::menu::SlotRules>,
+    Option<&'a dyn horizon_client::menu::Maps>,
+    &'a std::cell::RefCell<Vec<(String, i32)>>,
 );
 impl Rules for ItemRules<'_> {
     fn items(&self) -> &horizon_client::items::Items {
@@ -327,6 +329,12 @@ impl Rules for ItemRules<'_> {
     }
     fn slot_rules(&self) -> Option<&dyn horizon_client::menu::SlotRules> {
         self.2
+    }
+    fn maps(&self) -> Option<&dyn horizon_client::menu::Maps> {
+        self.3
+    }
+    fn record_crafted(&self, item: &str, count: i32) {
+        self.4.borrow_mut().push((item.to_owned(), count));
     }
 }
 
@@ -1176,7 +1184,9 @@ mod tests {
             let display = index.first_display("minecraft:stick").unwrap();
             game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
                 guest.inventory[0] = Some(planks.clone());
-                guest.recipe_book.add_recipes(index, &["minecraft:stick".to_owned()]);
+                guest
+                    .recipe_book
+                    .add_recipes(index, &["minecraft:stick".to_owned()]);
             });
             game.lan_open_crafting(12, [1, 64, 1]);
             let place = |game: &mut crate::game::Game<'_>| {
@@ -1200,7 +1210,12 @@ mod tests {
             place(game);
             let guest = &game.lan.as_ref().unwrap().hub.guests[0];
             assert_eq!(
-                guest.craft_grid.iter().flatten().map(|s| s.count).sum::<u32>(),
+                guest
+                    .craft_grid
+                    .iter()
+                    .flatten()
+                    .map(|s| s.count)
+                    .sum::<u32>(),
                 2,
                 "both planks are in the grid once no window is open"
             );
@@ -1277,9 +1292,9 @@ mod tests {
                     Clientbound::decode(id, r.rest()).unwrap()
                 })
                 .collect();
-            let close = sent.iter().position(
-                |p| matches!(p, Clientbound::ContainerClose(c) if c.container == window),
-            );
+            let close = sent
+                .iter()
+                .position(|p| matches!(p, Clientbound::ContainerClose(c) if c.container == window));
             let reply = sent.iter().position(
                 |p| matches!(p, Clientbound::CustomPayload(c) if c.channel == recipes::TRANSFER_CHANNEL),
             );
