@@ -59,6 +59,21 @@ mod tests {
         mob_from_nbt(&tag, &types(), 7, None).unwrap()
     }
 
+    fn load_as(snbt: &str, id: &str, species: Species) -> Mob {
+        let tag = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+        mob_from_nbt(&tag, &types_as(id, species), 7, None).unwrap()
+    }
+
+    fn types_as(
+        id: &str,
+        species: Species,
+    ) -> HashMap<String, std::sync::Arc<crate::mobs::MobType>> {
+        let mut def = (*kind()).clone();
+        def.id = id.into();
+        def.species = species;
+        HashMap::from([(id.to_owned(), std::sync::Arc::new(def))])
+    }
+
     /// `LivingEntity.readAdditionalSaveData`: `lastHurtByMob` is the UUID,
     /// `lastHurtByMobTimestamp = tickCount - ticks_since_last_hurt_by_mob`, and a
     /// freshly loaded entity has `tickCount` 0, so 30 saved ticks make -30.
@@ -140,6 +155,85 @@ mod tests {
             tag.get("current_impulse_context_reset_grace_time"),
             Some(&Tag::Int(0))
         );
+    }
+
+    /// `LivingEntity.addAdditionalSaveData`/`readAdditionalSaveData`:
+    /// `sleeping_pos` round-trips for the mobs that lie in a bed outside
+    /// the villager writer too - a wandering trader loads asleep in its
+    /// bed and saves it back, and a mannequin keeps its bed beside its
+    /// sleeping pose.
+    #[test]
+    fn a_sleeping_trader_and_mannequin_keep_their_bed() {
+        let trader = load_as(
+            r#"{id:"minecraft:wandering_trader",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f,sleeping_pos:[I;3,64,-7]}"#,
+            "minecraft:wandering_trader",
+            Species::WanderingTrader,
+        );
+        assert!(crate::mobs::villager::sleeping(&trader));
+        assert_eq!(
+            crate::mobs::villager::sleeping_pos(&trader),
+            Some([3, 64, -7])
+        );
+        let tag = mob_to_nbt(&trader, [5, 0, 0, 1], None, None, |_| None);
+        assert_eq!(
+            tag.get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![3, 64, -7]))
+        );
+        let back = mob_from_nbt(
+            &tag,
+            &types_as("minecraft:wandering_trader", Species::WanderingTrader),
+            7,
+            None,
+        )
+        .unwrap();
+        assert!(crate::mobs::villager::sleeping(&back));
+        assert_eq!(
+            crate::mobs::villager::sleeping_pos(&back),
+            Some([3, 64, -7])
+        );
+
+        let mannequin = load_as(
+            r#"{id:"minecraft:mannequin",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f,pose:"sleeping",sleeping_pos:[I;3,64,-7]}"#,
+            "minecraft:mannequin",
+            Species::Mannequin,
+        );
+        assert_eq!(mannequin.extra.sleeping_pos, Some([3, 64, -7]));
+        assert_eq!(mannequin.extra.avatar_pose, crate::pose::Pose::Sleeping);
+        let tag = mob_to_nbt(&mannequin, [5, 0, 0, 1], None, None, |_| None);
+        assert_eq!(
+            tag.get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![3, 64, -7]))
+        );
+        assert_eq!(tag.get("pose"), Some(&Tag::String("sleeping".into())));
+    }
+
+    /// Missing or malformed `sleeping_pos` loads awake, and a mob with no
+    /// sleeping position writes no key - a raw-seeded stale copy in the
+    /// compound being written over does not come back.
+    #[test]
+    fn a_mob_without_a_sleeping_position_writes_no_sleeping_pos() {
+        let stale = Tag::compound([("sleeping_pos", Tag::IntArray(vec![9, 90, 9]))]);
+        // A malformed position is no position, as for a player.
+        let malformed = load(
+            r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[I;3,64]}"#,
+        );
+        assert_eq!(malformed.extra.sleeping_pos, None);
+        let tag = mob_to_nbt(&malformed, [5, 0, 0, 1], Some(&stale), None, |_| None);
+        assert_eq!(tag.get("sleeping_pos"), None);
+        // Awake: nothing saved, and the seeded stale key goes.
+        let awake =
+            load(r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f}"#);
+        assert_eq!(awake.extra.sleeping_pos, None);
+        let tag = mob_to_nbt(&awake, [5, 0, 0, 1], Some(&stale), None, |_| None);
+        assert_eq!(tag.get("sleeping_pos"), None);
+        let trader = load_as(
+            r#"{id:"minecraft:wandering_trader",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f}"#,
+            "minecraft:wandering_trader",
+            Species::WanderingTrader,
+        );
+        assert!(!crate::mobs::villager::sleeping(&trader));
+        let tag = mob_to_nbt(&trader, [5, 0, 0, 1], Some(&stale), None, |_| None);
+        assert_eq!(tag.get("sleeping_pos"), None);
     }
 
     /// Missing keys: no reference, and `getIntOr("ticks_since...", 0)` stamps the

@@ -907,6 +907,23 @@ pub fn mob_to_nbt(
             map.remove(&"last_hurt_by_player_memory_time".into());
         }
     }
+    // `LivingEntity.addAdditionalSaveData`: `sleeping_pos` only while the
+    // mob lies in a bed. A villager's or wandering trader's live sleep
+    // state is its `villager::Ext` (the villager writer below rewrites
+    // the same key); other mobs keep the position they loaded with. No
+    // sleeping position writes no key, so a stale loaded copy goes too.
+    let sleeping_pos = match m.species() {
+        S::Villager | S::WanderingTrader => crate::mobs::villager::sleeping_pos(m),
+        _ => m.extra.sleeping_pos,
+    };
+    match sleeping_pos {
+        Some(pos) => {
+            map.insert("sleeping_pos".into(), Tag::IntArray(pos.to_vec()));
+        }
+        None => {
+            map.remove(&"sleeping_pos".into());
+        }
+    }
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
@@ -2036,6 +2053,15 @@ fn mob_from_nbt_at(
         .and_then(|t| horizon_client_core::identifier::normalize_id(&t));
     m.extra.death_table_seed = number(tag.get("DeathLootTableSeed")).unwrap_or(0);
     refs::read_last_hurt_by(&mut m, tag);
+    // `LivingEntity.readAdditionalSaveData`: `sleeping_pos` (`BlockPos`
+    // codec, a 3-int array) sets the sleeping position; absent or
+    // malformed leaves the mob awake (`clearSleepingPos`). Villagers and
+    // wandering traders take their live sleep state from it below
+    // (`read_villager`); other mobs keep it beside their pose.
+    m.extra.sleeping_pos = match tag.get("sleeping_pos") {
+        Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+        _ => None,
+    };
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
     // target come back with the mob.
     if persistent_anger(m.species()) {
@@ -4204,6 +4230,14 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
         // WanderingTrader.readAdditionalSaveData: both default to idle,
         // and a trader's age is clamped to an adult on load.
         m.extra.age = m.extra.age.max(0);
+        // `LivingEntity.readAdditionalSaveData`'s `sleeping_pos` (read
+        // with the other fields above): a trader saved asleep in a bed
+        // loads asleep in it, as a villager does; the first tick turns
+        // it the way the bed faces or wakes it when the bed is gone.
+        if let Some(pos) = m.extra.sleeping_pos {
+            crate::mobs::villager::ext_mut(m).sleeping_pos = Some(pos);
+            m.extra.ints[1] = crate::mobs::villager::bed_facing_code(None);
+        }
         m.extra.ints[5] = number(tag.get("DespawnDelay")).unwrap_or(0) as i32;
         m.extra.point = match tag.get("wander_target") {
             Some(Tag::IntArray(a)) if a.len() == 3 => {

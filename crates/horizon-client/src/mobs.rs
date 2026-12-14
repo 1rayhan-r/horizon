@@ -1155,6 +1155,11 @@ pub struct Extra {
     /// A player's or mannequin's synced pose (`Entity.DATA_POSE`), which
     /// sets its box (`Avatar.POSES`).
     pub avatar_pose: crate::pose::Pose,
+    /// `LivingEntity.sleepingPos`: the bed head a mob that is not a
+    /// villager or wandering trader (whose live sleep state their
+    /// `villager::Ext` carries) lies in, saved as `sleeping_pos` beside
+    /// a mannequin's pose. `None` when the save had no valid position.
+    pub sleeping_pos: Option<[i32; 3]>,
     /// `Entity.isSprinting` (`Entity.DATA_SHARED_FLAGS_ID`'s flag 3): the dust a
     /// player raises; a cat or ocelot dashing (`Cat/Ocelot.customServerAiStep`),
     /// which `LivingEntity.setSprinting`'s speed modifier makes faster.
