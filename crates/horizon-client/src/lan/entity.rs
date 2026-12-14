@@ -16,6 +16,7 @@ use horizon_protocol::{
         SetEntityMotion, SetEquipment, SetPassengers, UpdateAttributes, VecDelta,
     },
 };
+use crate::lan::body::RunMark;
 use std::sync::Arc;
 
 /// The attribute instances of `now` that differ from what `sent` held (an
@@ -869,8 +870,8 @@ pub struct TrackEvent {
 pub struct Tracker {
     seen: crate::fast_hash::FxHashMap<i32, Arc<Tracked>>,
     events: Vec<TrackEvent>,
-    /// The cells this client tracks whole (`cells`).
-    verified: crate::fast_hash::FxHashMap<(i32, i32), cells::Verified>,
+    /// The cells this client tracks whole (`cells`), by [`chunk_key`].
+    verified: crate::fast_hash::FxHashMap<i64, cells::Verified>,
     /// Entities (by UUID) a native mod hid from this client alone
     /// (`entity_set_visible_to`): never paired with it, whatever the other rules say.
     hidden: crate::fast_hash::FxHashSet<u128>,
@@ -1097,7 +1098,7 @@ pub struct Entities {
     /// [`TRACKS`]), kept between ticks.
     probes: Vec<Probe>,
     chunks: Vec<(i32, i32)>,
-    chunk_index: crate::fast_hash::FxHashMap<(i32, i32), u32>,
+    chunk_index: crate::fast_hash::FxHashMap<i64, u32>,
     /// The entities in each of `chunks` (indices into `probes`): a client
     /// that moved checks only the chunks within its view distance.
     chunk_members: Vec<Vec<u32>>,
@@ -1121,6 +1122,11 @@ pub struct Entities {
     /// One entity's packets and their bodies, kept between entities.
     packets: Vec<play::Clientbound>,
     bodies: Bodies,
+    /// The send pass's indexes and per-entity parts for one tick (`runs`), kept between
+    /// ticks so their buffers are reused.
+    active_scratch: Vec<usize>,
+    needs_scratch: Vec<(bool, bool)>,
+    made_scratch: Vec<Made>,
     /// Tests: force the send strategy.
     #[cfg(test)]
     send_apart_always: Option<bool>,
@@ -1239,6 +1245,12 @@ fn apply_watches(v: &mut Viewer, from: usize) {
     flush(v, &mut pending);
 }
 
+/// A chunk as one hash key: both coordinates in one word, so a table of chunks hashes a
+/// key in one multiply instead of two.
+fn chunk_key(at: (i32, i32)) -> i64 {
+    (i64::from(at.0 as u32) << 32) | i64::from(at.1 as u32)
+}
+
 /// One entity's packets, encoded once for all the clients they go to.
 #[derive(Default)]
 struct Bodies {
@@ -1272,6 +1284,30 @@ impl Bodies {
             _ => &self.all,
         }
     }
+}
+
+/// One entity's part of a tick's send pass (`runs::Entities::send_two_phase`): its changes
+/// and pairing, encoded. Kept in [`Entities::made_scratch`] between ticks, so the buffers
+/// their encoding filled are reused instead of made and freed for every entity every tick.
+#[derive(Default)]
+struct Made {
+    /// This tick's index of the entity.
+    index: usize,
+    changes: Bodies,
+    pairing: Option<Bodies>,
+    /// Whether `pairing` was built this tick (its bodies are kept for reuse when it was not).
+    has_pairing: bool,
+    /// Paired as it joined and in `Entities::synced`: its first changes go out with the pairing.
+    synced: bool,
+    /// Any client tracks it / sees it this tick (from the flags), as in `runs`.
+    tracked: bool,
+    sees: bool,
+    /// Its changes' packets in the run chunks (marks in the Horizon and vanilla
+    /// builders), set when the chunks are built.
+    span: [(RunMark, RunMark); 2],
+    /// The tracked identity a pairing inserts (its `ServerEntity::tracked`), taken while
+    /// the state is at hand; set only with `has_pairing`.
+    pair_tracked: Option<Arc<Tracked>>,
 }
 
 impl Entities {
@@ -1470,16 +1506,20 @@ impl Entities {
         kind: impl FnMut(&str) -> Option<i32>,
     ) {
         // Where each client's output stood, for the ones with data a mod keeps (almost none).
-        let marks: Vec<usize> = viewers
-            .iter()
-            .map(|v| {
-                if v.tracker.watches.is_empty() {
-                    usize::MAX
-                } else {
-                    v.out.len()
-                }
-            })
-            .collect();
+        let marks: Vec<usize> = if viewers.iter().any(|v| !v.tracker.watches.is_empty()) {
+            viewers
+                .iter()
+                .map(|v| {
+                    if v.tracker.watches.is_empty() {
+                        usize::MAX
+                    } else {
+                        v.out.len()
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.track(entities, riding, viewers, kind);
         for (v, mark) in viewers.iter_mut().zip(marks) {
             if mark != usize::MAX {
@@ -1511,6 +1551,10 @@ impl Entities {
         // The states stamped this tick: when that is all of them, none left.
         let mut stamped = 0;
         self.states.begin();
+        // The chunk the entity before this one was in: entities often share it, and its
+        // index then needs no table lookup.
+        let mut last_chunk_at: Option<(i32, i32)> = None;
+        let mut last_chunk = 0u32;
         for (index, e) in entities.iter().enumerate() {
             let mut added = false;
             let s = match self.states.meet(e.id) {
@@ -1543,14 +1587,15 @@ impl Entities {
             // catches at the player's next move, a second later at most):
             // updatePlayers.
             let section = section_of(e.position);
+            let range_override = override_blocks(e.tracking_range);
             if added
                 || section != s.section
                 || e.spectator != s.spectator
                 || e.watching != s.watching
                 || e.hidden != s.hidden
-                || override_blocks(e.tracking_range) != s.range_override
+                || range_override != s.range_override
             {
-                s.range_override = override_blocks(e.tracking_range);
+                s.range_override = range_override;
                 s.section = section;
                 s.spectator = e.spectator;
                 s.watching = e.watching;
@@ -1564,15 +1609,23 @@ impl Entities {
                 (e.position[0].floor() as i32) >> 4,
                 (e.position[2].floor() as i32) >> 4,
             );
-            let next = self.chunks.len() as u32;
-            let chunk = *self.chunk_index.entry(at).or_insert(next);
-            if chunk == next {
-                self.chunks.push(at);
-                if self.chunk_members.len() == chunk as usize {
-                    self.chunk_members.push(Vec::new());
+            let chunk = if last_chunk_at == Some(at) {
+                last_chunk
+            } else {
+                let next = self.chunks.len() as u32;
+                let chunk = *self.chunk_index.entry(chunk_key(at)).or_insert(next);
+                if chunk == next {
+                    self.chunks.push(at);
+                    if self.chunk_members.len() == chunk as usize {
+                        self.chunk_members.push(Vec::new());
+                    }
                 }
-            }
+                last_chunk_at = Some(at);
+                last_chunk = chunk;
+                chunk
+            };
             self.chunk_members[chunk as usize].push(index as u32);
+            let range_blocks = s.range_blocks();
             self.probes.push(Probe {
                 x: e.position[0],
                 z: e.position[2],
@@ -1580,7 +1633,7 @@ impl Entities {
                 uuid: e.uuid,
                 range: self
                     .range_percent
-                    .map_or(s.range_blocks(), |p| p * s.range_blocks() / 100),
+                    .map_or(range_blocks, |p| p * range_blocks / 100),
                 never: s.range == 0 && s.range_override.is_none(),
                 chunk,
                 spectator: e.spectator,
@@ -1687,12 +1740,15 @@ impl Entities {
                                 continue;
                             }
                             let (kept_before, starts_before) = (kept, starts.len());
+                            let mut own = 0;
                             for &index in members {
                                 let index = index as usize;
                                 let p = &probes[index];
-                                if p.id == v.entity_id
-                                    || !sees(v, p, chunks, held, Some(&mut touched))
-                                {
+                                if p.id == v.entity_id {
+                                    own += 1;
+                                    continue;
+                                }
+                                if !sees(v, p, chunks, held, Some(&mut touched)) {
                                     continue;
                                 }
                                 if v.tracker.seen.contains_key(&p.id) {
@@ -1707,7 +1763,7 @@ impl Entities {
                             }
                             if cells_on {
                                 let met = (kept - kept_before, starts.len() != starts_before);
-                                cells::record(v, (cx, cz), stat, members, probes, met);
+                                cells::record(v, (cx, cz), stat, met, own, members.len());
                             }
                         }
                     } else if v.tracker.seen.len() * 4 > probes.len() {
@@ -1812,9 +1868,11 @@ impl Entities {
         self.starts_scratch = starts;
         // The entities with something to send or someone to pair with: an unchanged leash
         // is all the pass below would do with the rest, which is nothing.
-        let active: Vec<usize> = (0..entities.len())
-            .filter(|&index| !self.quiet[index] || self.pairs[index])
-            .collect();
+        let mut active = std::mem::take(&mut self.active_scratch);
+        active.clear();
+        active.extend(
+            (0..entities.len()).filter(|&index| !self.quiet[index] || self.pairs[index]),
+        );
         let apart = self.send_apart(viewers.len(), active.len());
         if self.send_runs() {
             self.send_two_phase(entities, riding, viewers, &active, apart, true);
@@ -1823,6 +1881,7 @@ impl Entities {
         } else {
             self.send_in_order(entities, riding, viewers, &active);
         }
+        self.active_scratch = active;
         // ChunkMap.removeEntity for the ones no longer in the level.
         if self.states.len() > stamped {
             self.states.retain(|s| s.seen == now);
