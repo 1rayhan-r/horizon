@@ -225,7 +225,7 @@ path = ""                    # the game program; empty: the one beside horizon-s
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true
 low_memory = false           # true: less memory, slightly slower ticks (see below)
-parallel_tick = false        # true: the tick shares its work among helper threads (see below)
+parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (see below)
 
 [backups]
 every = "6h"                 # 30m, 6h, 1d...; "0" turns automatic backups off
@@ -323,6 +323,12 @@ Already have a vanilla server? Run `horizon-server init` in its folder, or `hori
 server.properties` to write `server.toml` from it. The world, `ops.json`, `whitelist.json` and the ban lists
 keep vanilla's names and formats, so going back to vanilla works too.
 
+### Item dupes: `[antidupe]`
+
+Off by default. `enabled = true` under `[antidupe]` gives the items the server tracks an identity, follows them,
+and tells operators when one is copied, with `/antidupe` to look them up. Its settings, commands and files, and what
+to know before going back to an older engine: [antidupe.md](antidupe.md).
+
 ## Native server export
 
 A native-mods build exports a standalone engine
@@ -337,6 +343,46 @@ Use the absolute engine path printed by the build. Build on the same OS and arch
 export folder, set `engine.path` to it, restart, and keep the old folder for manual rollback. The supervisor does
 not auto-update or rebuild a pinned engine path, and there is no compatibility handshake yet (follow-up #6304).
 Native mods run unsandboxed: only build code you have read and trust.
+
+On Linux, the host's C library (glibc) must be at least as new as the one the engine was built against: an engine
+built on a newer distribution than the host's stops at once with `GLIBC_2.xx not found`. Build on the host's
+distribution release or an older one.
+
+### Server mods
+
+[horizon-mods](https://github.com/horizon-rust/horizon-mods) has these server mods under `native/`. Each README
+lists its commands, permission nodes and files; settings go in `config/` beside `server.properties`, data in
+`horizon-mod-data/<mod>/` (smp's in the world, `world/horizon-smp/`).
+
+| Mod | Does |
+|---|---|
+| `smp` | economy, market, auction house, trades, casino, spawn, homes, warps, teleport requests, claims ([smp.md](smp.md)) |
+| `staff_tools` | vanish, invsee, reports, freeze, staff chat, social spy, staff mode and a staff log |
+| `chat_guard` | filters chat, messages, signs, books and names: slurs, spam, advertising ([mutes.md](mutes.md)) |
+| `punishments` | bans, temporary bans, mutes, warnings and kicks with IDs, history and templates ([mutes.md](mutes.md)) |
+| `permissions` | roles, tracks, wildcards, temporary grants and prefixes (`/perm`) |
+| `anti_xray` | hides enclosed ores in the terrain the server sends |
+| `anti_bot` | turns bot floods away: throttles, join checks, chat limits |
+| `alts` | IP history and alt detection (`/alts`, `/iphistory`) |
+| `blocklog` | who placed, broke and took what, with lookups and rollbacks (`/co`) |
+
+Two need a step after installing:
+
+- **`permissions`** answers permission checks only once `server.toml` selects it:
+
+  ```toml
+  [properties]
+  permission-handler = "permissions"
+  ```
+
+  Until then the server's own handler answers from operator levels. With it, operator levels still grant what they
+  did; roles add to them. The first start writes the default roles (admin, mod, helper) to
+  `horizon-mod-data/permissions/permissions.toml`; nobody has one until you give it with `/perm`.
+- **`anti_bot`** does nothing until `config/anti_bot.toml` says `enabled = true`; copy the mod's
+  `examples/anti_bot.toml.example` there.
+
+`alts` and `anti_bot` go by players' addresses. Behind a proxy that doesn't forward them, every player has the
+proxy's: see each README.
 
 ### Behind a Velocity proxy
 
@@ -942,12 +988,23 @@ effect from the environment variable `MIMALLOC_ALLOW_THP=0`. On macOS and Window
 
 ### Parallel tick: `parallel_tick`
 
-Off by default. Under `[engine]`, `parallel_tick = true` starts the game with its parallel tick on: the
+Off by default, and the server ticks on one thread as vanilla does until you turn it on. Under `[engine]`,
+`parallel_tick = true` starts the game with its parallel tick on: the
 phases of the server tick that give the same result in any order share their work among helper threads (at
 most 8, as many as the machine has cores). It applies at the next start. It is the same switch as the
 environment variable `HORIZON_PARALLEL_TICK=1`, for a host that gives you no way to set one (a game panel
 with a fixed startup command). With the setting off, a `HORIZON_PARALLEL_TICK` already in the server's
 environment still applies.
+
+`parallel_tick = "auto"` lets the server decide between ticks: the tick stays on one thread until it is heavy,
+then shares only the ticks that need it, and goes back to one thread when they are light again. `true` keeps
+sharing every tick and `false` never shares, as before; with `false` a `HORIZON_PARALLEL_TICK` already in the
+server's environment still applies, as above, while `true` and `"auto"` set that variable for the game
+themselves. `HORIZON_PARALLEL_TICK=auto` is the same as the setting, for a host without a `server.toml` to
+edit. The log says which way it went, which is the proof it works: `Horizon: the tick takes 31.4 ms, sharing
+it among threads` when it starts sharing, `Horizon: the tick takes 8.2 ms, back on one thread` when it stops.
+A server whose ticks stay light never shares them, and the status says `watching`. The thresholds Auto watches
+and when it tries again: [graphics.md](graphics.md).
 
 Natural mob spawning is one of those phases: the spawn attempts of the chunks around your players run on the helper
 threads, and the server thread then takes what they found, in order, if the mob caps still allow it. It has vanilla's odds

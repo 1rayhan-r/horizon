@@ -1925,8 +1925,9 @@ struct Game<'a> {
     attachment_indexes: attachment_index::Indexes,
     /// Connected to a server: the world comes from the network (game/network/remote/mod.rs).
     remote: Option<remote::Remote>,
-    /// The current connection came from Realms (retained for reconnect).
-    realm_session: bool,
+    /// The multiplayer server connected to last, and whether it is a Realm; the connection's
+    /// lifecycle reaches the hooks through it (`last_server.rs`).
+    last_server: horizon_client::last_server::LastServer,
     /// Replay playback (game/replay.rs), and Horizon Studio's editor on it (game/studio.rs).
     pub(super) replay: replay::Replay,
     pub(super) studio: studio::Studio,
@@ -5414,6 +5415,7 @@ impl Game<'_> {
                     .then_some(
                         &mut decorate as &mut horizon_client::multiplayer::DecorateServerRow<'_>,
                     );
+                title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
                 title.draw_with_items(
                     &self.gui.atlas,
                     Some(&self.pack.item_renderer),
@@ -6098,31 +6100,7 @@ impl Game<'_> {
         // Mobs and their projectiles (a span each).
         self.mob_geometry(camera, alpha, &mut out);
         self.mark_motion(out.len(), 0);
-        for m in self.drawn_mobs() {
-            // Blaze.isOnFire: a charged blaze burns.
-            let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
-            if (m.is_on_fire() || blazing) && !m.removed {
-                let at = m.previous.lerp(m.position, alpha);
-                if !fire_visible([at.x, at.y, at.z], m.width(), m.height()) {
-                    continue;
-                }
-                self.mark_entity(out.len(), &m.kind.id);
-                horizon_client::fire_render::flames(
-                    [at.x, at.y, at.z],
-                    m.width(),
-                    m.height(),
-                    camera,
-                    fire_yaw,
-                    &self.gui.atlas.sprites,
-                    self.world.light(
-                        at.x.floor() as i32,
-                        at.y.floor() as i32,
-                        at.z.floor() as i32,
-                    ),
-                    &mut out,
-                );
-            }
-        }
+        self.mob_flame_geometry(camera, alpha, fire_yaw, fire_view, &mut out);
         laps.lap("eg_mobs");
         let player_alpha = self.own_player_alpha();
         let first_person = self.first_person_body(player_alpha as f32);
@@ -6132,35 +6110,7 @@ impl Game<'_> {
         let player_start = out.len();
         self.mark_motion(player_start, Self::MOTION_OWN_PLAYER);
         self.player_model_geometry(camera, player_alpha, first_person.as_ref(), &mut out);
-        if self.own_body_in_view()
-            && let Some(p) = &self.player
-            && p.fire_ticks > 0
-            && !(p.spectator || self.own_render_canceled())
-        {
-            let feet = self
-                .previous_position
-                .lerp(p.position, self.clock.camera_fraction());
-            if fire_visible(
-                [feet.x, feet.y, feet.z],
-                p.dimensions.width,
-                p.dimensions.height,
-            ) {
-                horizon_client::fire_render::flames(
-                    [feet.x, feet.y, feet.z],
-                    p.dimensions.width,
-                    p.dimensions.height,
-                    camera,
-                    fire_yaw,
-                    &self.gui.atlas.sprites,
-                    self.world.light(
-                        feet.x.floor() as i32,
-                        feet.y.floor() as i32,
-                        feet.z.floor() as i32,
-                    ),
-                    &mut out,
-                );
-            }
-        }
+        self.own_player_flame_geometry(camera, fire_yaw, fire_view, &mut out);
         // A native pack's shadow pass alone gets the first-person model (no per-entity draws).
         if self.pack_ids.is_none() && shadow_only {
             self.shadow_only_vertices
@@ -6822,40 +6772,13 @@ impl Game<'_> {
     /// (`ProjectileUtil.getHitResultOnViewVector` with another range).
     pub(super) fn mob_hit_within(&self, reach: f64) -> Option<(usize, f64, [f64; 3])> {
         let (eye, dir) = self.aim()?;
-        let mut best: Option<(usize, f64, [f64; 3])> = None;
-        let skipped = [self.riding, self.remote_camera_id()];
-        // Conservative rejection before computing pose/dims/bounds and ray-AABB intersection:
-        // every vanilla unscaled mob fits well within 16 blocks of `m.position`.
-        let cheap_limit = reach + 16.0;
-        for (i, m) in self.mobs.iter().enumerate() {
-            // ProjectileUtil.getEntityHitResult skips the mob the player rides (it shares
-            // the root vehicle) and the camera entity the pick starts from. CAN_BE_PICKED
-            // is isPickable, `!isRemoved` rather than alive (a health-0 fake player still
-            // answers a click), and NO_SPECTATORS skips a player in spectator mode.
-            if m.removed || m.extra.spectator || skipped.contains(&Some(m.id)) {
-                continue;
-            }
-            if m.extra.model_scale <= 1.0
-                && m.extra.size == 0
-                && m.size_answer.is_none()
-                && ((m.position.x - eye[0]).abs() > cheap_limit
-                    || (m.position.z - eye[2]).abs() > cheap_limit
-                    || (m.position.y - eye[1]).abs() > cheap_limit)
-            {
-                continue;
-            }
-            if let Some(t) = ray_box(eye, dir, reach, m.bounds())
-                && best.is_none_or(|b| t < b.1)
-            {
-                let point = Vec3::new(
-                    eye[0] + dir[0] * t,
-                    eye[1] + dir[1] * t,
-                    eye[2] + dir[2] * t,
-                );
-                best = Some((i, t, interact_location(point, m.position)));
-            }
-        }
-        best
+        pick_entity::pick_mob_within(
+            &self.mobs,
+            eye,
+            dir,
+            reach,
+            [self.riding, self.remote_camera_id()],
+        )
     }
     /// `Player.isSweepAttack` with the player's speed as it is, then
     /// `native_sweep_attack`, on either side: whether the hit on `target` sweeps.
@@ -11427,7 +11350,7 @@ impl Game<'_> {
                     }
                     let completed_live_frame = self.take_live_frame_update();
                     if advance_frame || completed_live_frame {
-                        self.extras_retry()?;
+                        self.reconnect_when_due()?;
                         self.apply_mouse_look();
                         self.input_look(elapsed.as_secs_f32());
                         self.advance_flight();
@@ -12284,7 +12207,7 @@ impl<'a> Game<'a> {
             entity_initialization: Default::default(),
             attachment_indexes: Default::default(),
             remote: None,
-            realm_session: false,
+            last_server: Default::default(),
             replay: Default::default(),
             studio: Default::default(),
             lan: None,
@@ -12963,7 +12886,7 @@ impl Game<'_> {
             }
         } else if self.remote.is_some() {
             // `getCurrentServer().isRealm()`: the connection came from Realms.
-            if self.realm_session {
+            if self.last_server.realm {
                 PresenceStatus::PlayingRealms
             } else {
                 PresenceStatus::PlayingServer
