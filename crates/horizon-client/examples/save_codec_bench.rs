@@ -92,6 +92,8 @@ fn hash(x: i32, y: i32, z: i32, salt: u32) -> u32 {
     h ^ h >> 12
 }
 
+// Raw trig is fine here: benchmark terrain generation, not simulation (#18123).
+#[allow(clippy::disallowed_methods)]
 fn surface(x: i32, z: i32) -> i32 {
     let (fx, fz) = (x as f32, z as f32);
     64 + ((fx / 37.0).sin() * 9.0 + (fz / 29.0).cos() * 7.0 + ((fx + fz) / 11.0).sin() * 2.0) as i32

@@ -114,6 +114,8 @@ fn a_hit_that_deals_no_damage_has_no_knockback_anger_or_exhaustion() {
 }
 
 /// Look at the center of `area`.
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 fn aim_at_box(game: &mut Game<'_>, area: horizon_core::geometry::Aabb) {
     let (lo, hi) = (area.min_position(), area.max_position());
     let center = [

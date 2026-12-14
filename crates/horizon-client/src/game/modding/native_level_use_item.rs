@@ -22,6 +22,8 @@ impl Game<'_> {
     /// the player path refuses (reach, protection, the border) or an effect an actor cannot take
     /// part in (a menu, sleep, a ride) is `Fail`; `Success` when the click was consumed, `Pass`
     /// when nothing in it took the item.
+    // parity: unaudited raw trig (#18123)
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn level_use_item_on_block(
         &mut self,
         level: LevelRef,

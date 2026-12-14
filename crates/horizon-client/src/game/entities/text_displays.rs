@@ -683,6 +683,8 @@ mod tests {
     /// displays, and camera-pose / freecam overrides must orient them too.
     #[test]
     #[ignore = "daily"]
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn billboard_displays_follow_active_camera_not_player_look() {
         use crate::game::{
             native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,

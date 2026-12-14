@@ -902,6 +902,8 @@ impl Bench {
 
     /// TridentItem.releaseUsing on the client: the push along the look, the lift off the ground,
     /// the spin.
+    // parity: unaudited raw trig (#18123)
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn launch(&mut self, game: &mut Game<'_>, level: u8) {
         let strength = (1.5 + 0.75 * (f64::from(level) - 1.0)) * self.rule.2;
         let (yaw, pitch) = (

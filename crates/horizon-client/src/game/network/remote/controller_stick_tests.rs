@@ -401,6 +401,8 @@ const LEFT: u8 = 0b0100;
 /// the keyboard's sprint and the stick go together, and a context change forgets the sector.
 #[test]
 #[ignore = "daily"]
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 fn a_stock_stick_on_a_server_sends_steady_keys_and_sprints_only_on_a_double_tap() {
     with_client_game(|game| {
         let mut server = Connection::local(connect(game));
