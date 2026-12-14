@@ -434,15 +434,9 @@ impl crate::entity_rules::EntityRules for ArmorStand {
         self.live
             .built()
             .and_then(|map| {
-                map.catalog()
-                    .gravity_id()
-                    .and_then(|id| {
-                        map.value_of_id(
-                            id,
-                            horizon_world::attribute_map::ValueKind::Computed,
-                        )
-                        .ok()
-                    })
+                let id = map.catalog().gravity_id()?;
+                map.value_of_id(id, horizon_world::attribute_map::ValueKind::Computed)
+                    .ok()
             })
             .unwrap_or(0.08)
     }
