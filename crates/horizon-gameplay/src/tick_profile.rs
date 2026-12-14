@@ -157,13 +157,19 @@ pub fn add(dim: &'static str, kind: &MobType, started: Instant) {
 
 /// A mob of type `kind` starts its tick: the CPU sampler's work, and `horizon-report`'s cost by mob type when sampled.
 pub fn start_mob(kind: &Arc<MobType>) -> Option<(Instant, Arc<MobType>)> {
-    horizon_threads::work::set_entity(horizon_threads::work::entity_id(&kind.id));
+    // The sampler reads the entity context only while a session runs; interning
+    // and setting it per mob tick otherwise is work for nobody.
+    if horizon_threads::work::sampling() {
+        horizon_threads::work::set_entity(horizon_threads::work::entity_id(&kind.id));
+    }
     start().map(|t| (t, Arc::clone(kind)))
 }
 
 /// The mob [`start_mob`] started ended its tick in level `dim`.
 pub fn end_mob(dim: &'static str, sampled: Option<(Instant, Arc<MobType>)>) {
-    horizon_threads::work::clear_work();
+    if horizon_threads::work::sampling() {
+        horizon_threads::work::clear_work();
+    }
     if let Some((started, kind)) = sampled {
         add(dim, &kind, started);
     }

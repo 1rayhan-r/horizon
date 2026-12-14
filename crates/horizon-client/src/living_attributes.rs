@@ -24,7 +24,7 @@ use {
         attribute_map::ValueKind,
         attributes::{
             AttributeError, Definition, Instance, Modifier, Operation, Packed,
-            entity::Catalog,
+            entity::{AttributeId, Catalog},
             live::{Dirty, Identities, LiveAttributes},
         },
     },
@@ -549,6 +549,20 @@ impl LivingAttributes {
     ) -> Option<f64> {
         let map = self.built_or_build(catalog, entity, seed)?;
         map.value_of(name, kind).ok()
+    }
+
+    /// [`Self::read`] by id, for a caller that resolved the attribute against
+    /// `catalog` without the name.
+    pub fn read_by_id(
+        &self,
+        catalog: &Arc<Catalog>,
+        entity: &str,
+        id: AttributeId,
+        kind: ValueKind,
+        seed: impl FnOnce() -> Vec<Tag>,
+    ) -> Option<f64> {
+        let map = self.built_or_build(catalog, entity, seed)?;
+        map.value_of_id(id, kind).ok()
     }
 
     /// `AttributeInstance.getModifiers` of `name`, in the order they were

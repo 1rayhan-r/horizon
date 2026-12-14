@@ -1861,19 +1861,32 @@ impl Mob {
         }
         let live = &self.extra.live;
         let value = if live.built().is_some() || live.holds(STEP_HEIGHT) {
-            live.read(
-                catalog,
-                &self.kind.id,
-                STEP_HEIGHT,
-                horizon_world::attribute_map::ValueKind::Computed,
-                || {
-                    crate::entity_nbt::attribute_entries(self)
-                        .into_iter()
-                        .map(|(_, entry)| entry)
-                        .collect()
-                },
-            )
-            .unwrap_or(self.kind.step_height)
+            let seed = || {
+                crate::entity_nbt::attribute_entries(self)
+                    .into_iter()
+                    .map(|(_, entry)| entry)
+                    .collect()
+            };
+            match catalog.step_height_id() {
+                Some(id) => live
+                    .read_by_id(
+                        catalog,
+                        &self.kind.id,
+                        id,
+                        horizon_world::attribute_map::ValueKind::Computed,
+                        seed,
+                    )
+                    .unwrap_or(self.kind.step_height),
+                None => live
+                    .read(
+                        catalog,
+                        &self.kind.id,
+                        STEP_HEIGHT,
+                        horizon_world::attribute_map::ValueKind::Computed,
+                        seed,
+                    )
+                    .unwrap_or(self.kind.step_height),
+            }
         } else {
             self.kind.step_height
         };

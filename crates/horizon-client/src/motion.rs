@@ -810,14 +810,13 @@ impl PlayerMotion {
     /// The computed value of the movement attribute `name`. A read: `&self`, so a caller that
     /// looks at a body it only has shared access to (the guest list's rows) need not edit it.
     pub fn attribute(&self, name: &str) -> Result<f64> {
-        let key = self
-            .attributes
-            .key(name)
-            .ok_or_else(|| format!("missing movement attribute {name}"))?;
-        Ok(self
-            .attributes
-            .value(Some(key), ValueKind::Computed)
-            .map_err(attribute_error)?)
+        match self.attributes.value_of(name, ValueKind::Computed) {
+            Ok(value) => Ok(value),
+            Err(_error) if self.attributes.key(name).is_none() => {
+                Err(format!("missing movement attribute {name}").into())
+            }
+            Err(error) => Err(attribute_error(error).into()),
+        }
     }
     /// Add (or remove) a transient attribute modifier, e.g. from equipment
     /// (`LivingEntity.collectEquipmentChanges` applying item modifiers).

@@ -422,13 +422,21 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
     /// O(1) value lookup by registered attribute name without cloning `Key` or `Handle`.
     pub fn value_of(&self, name: &str, kind: ValueKind) -> Result<f64, Error> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
+        self.value_of_id(id, kind)
+    }
+    /// [`Self::value_of`] by id: no name resolution, for a caller that already
+    /// resolved the attribute against this map's catalog.
+    pub fn value_of_id(&self, id: AttributeId, kind: ValueKind) -> Result<f64, Error> {
         self.data.read_by_id(id, kind)
     }
     /// `value_of(name, Computed)` when the read changes nothing: an instance that is not dirty (its cache is
     /// current) or none at all (the registered base). None: the name is unknown, or reading would recompute
     /// a dirty instance, which the caller leaves to `value_of`.
     pub fn clean_value_of(&self, name: &str) -> Option<f64> {
-        let id = self.data.catalog.id(name)?;
+        self.clean_value_of_id(self.data.catalog.id(name)?)
+    }
+    /// [`Self::clean_value_of`] by id.
+    pub fn clean_value_of_id(&self, id: AttributeId) -> Option<f64> {
         match self.data.by_id[id.index()] {
             Some(node_idx) => {
                 let value = &self.data.nodes[node_idx].value;
@@ -469,6 +477,10 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
     /// `cached_value` of the attribute with this registered name.
     pub fn cached_value_of(&self, name: &str) -> Result<f64, Error> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
+        self.cached_value_of_id(id)
+    }
+    /// [`Self::cached_value_of`] by id.
+    pub fn cached_value_of_id(&self, id: AttributeId) -> Result<f64, Error> {
         self.cached_value_by_id(id)
     }
     /// The computed value of the attribute, calculating current dirty modifiers if needed.
@@ -493,6 +505,10 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
     /// `computed_value` of the attribute with this registered name.
     pub fn computed_value_of(&self, name: &str) -> Result<f64, Error> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
+        self.computed_value_of_id(id)
+    }
+    /// [`Self::computed_value_of`] by id.
+    pub fn computed_value_of_id(&self, id: AttributeId) -> Result<f64, Error> {
         self.computed_value_by_id(id)
     }
     pub fn modifier_value(&mut self, key: Option<Key>, id: &str) -> Result<f64, Error> {
@@ -659,6 +675,18 @@ mod tests {
                 .value_of("minecraft:missing", ValueKind::Computed)
                 .is_err()
         );
+        // The by-id reads answer what the by-name reads do.
+        let hp_id = extended.id("minecraft:max_health").unwrap();
+        let armor_id = extended.id("minecraft:armor").unwrap();
+        assert_eq!(
+            attrs.value_of_id(hp_id, ValueKind::Computed).unwrap(),
+            6.0
+        );
+        assert_eq!(attrs.value_of_id(hp_id, ValueKind::Base).unwrap(), 2.0);
+        assert_eq!(attrs.value_of_id(armor_id, ValueKind::Computed).unwrap(), 2.0);
+        assert_eq!(attrs.cached_value_of_id(hp_id).unwrap(), 6.0);
+        assert_eq!(attrs.computed_value_of_id(hp_id).unwrap(), 6.0);
+        assert_eq!(attrs.clean_value_of_id(armor_id), Some(2.0));
     }
     /// `clean_value_of` answers what `value_of` would, only when the read recomputes nothing; a dirty
     /// instance is left alone.

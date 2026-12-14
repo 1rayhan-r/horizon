@@ -504,6 +504,14 @@ impl Catalog {
     pub fn attribute(&self, id: AttributeId) -> &RegisteredAttribute {
         &self.attributes[id.0]
     }
+    /// The well-known `minecraft:gravity` id, without resolving the name.
+    pub fn gravity_id(&self) -> Option<AttributeId> {
+        self.well_known.gravity
+    }
+    /// The well-known `minecraft:step_height` id, without resolving the name.
+    pub fn step_height_id(&self) -> Option<AttributeId> {
+        self.well_known.step_height
+    }
     /// The definition (default and bounds) of the attribute named `name`, if
     /// the catalog has it: what every clamp and check of its value reads.
     pub fn definition(&self, name: &str) -> Option<Definition> {

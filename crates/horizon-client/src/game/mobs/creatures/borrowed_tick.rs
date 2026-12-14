@@ -673,9 +673,11 @@ impl Game<'_> {
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
                     let sampled = if resuming {
-                        horizon_threads::work::set_entity(horizon_threads::work::entity_id(
-                            &mobs[i].kind.id,
-                        ));
+                        if horizon_threads::work::sampling() {
+                            horizon_threads::work::set_entity(horizon_threads::work::entity_id(
+                                &mobs[i].kind.id,
+                            ));
+                        }
                         resume_sampled.take()
                     } else {
                         super::super::tick_profile::start_mob(&mobs[i].kind)

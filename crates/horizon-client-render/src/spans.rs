@@ -85,17 +85,27 @@ pub struct Guard {
     _heap: Option<horizon_threads::heap_census::Tag>,
     /// The sampler's span before this one.
     outer: u16,
+    /// Whether the sampler's span was entered (it runs, so a sample can read it).
+    entered: bool,
 }
 /// Start a span named `name` that ends when the returned [`Guard`] is dropped.
 #[inline]
 pub fn guard(name: &'static str) -> Guard {
     let _heap = horizon_threads::heap_tag(name);
-    let outer = horizon_threads::work::enter_span(name);
+    // The sampler reads the span context only while a session runs; entering
+    // it otherwise is thread-local work on every span for nobody.
+    let entered = horizon_threads::work::sampling();
+    let outer = if entered {
+        horizon_threads::work::enter_span(name)
+    } else {
+        0
+    };
     if !recording_here() {
         return Guard {
             open: None,
             _heap,
             outer,
+            entered,
         };
     }
     let depth = DEPTH.with(|d| d.replace(d.get().saturating_add(1)));
@@ -103,11 +113,14 @@ pub fn guard(name: &'static str) -> Guard {
         open: Some((name, Instant::now(), cpu_if_enabled(), depth)),
         _heap,
         outer,
+        entered,
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        horizon_threads::work::leave_span(self.outer);
+        if self.entered {
+            horizon_threads::work::leave_span(self.outer);
+        }
         let Some((name, started, cpu, depth)) = self.open.take() else {
             return;
         };
