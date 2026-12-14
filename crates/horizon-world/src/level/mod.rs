@@ -1349,7 +1349,8 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// Whether a block entity a mod made lives at `pos` (`native_block_entity`),
     /// whatever its block's template: it is removed with its block, as for a
     /// template that has one, and a piston moves it only when the block's
-    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]).
+    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]),
+    /// except a push-only block pushed in line, which moves with it unasked.
     fn has_mod_block_entity(&self, _pos: BlockPos) -> bool {
         false
     }
