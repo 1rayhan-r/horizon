@@ -3028,31 +3028,7 @@ impl Game<'_> {
                     // `Mob.doHurtTarget`: the held weapon's damage effects
                     // and attack bonus run over the base amount first.
                     let (amount, source) = if weapon {
-                        let attacker = match source.attacker {
-                            Some(Who::Mob(id)) => Some(id),
-                            _ => None,
-                        };
-                        let victim = self
-                            .mobs
-                            .iter()
-                            .find(|m| m.id == target)
-                            .map(|m| m.kind.id.clone());
-                        match (attacker, victim) {
-                            (Some(id), Some(victim)) => {
-                                let (amount, kind) =
-                                    self.mob_weapon_damage(id, &victim, Some(target), amount);
-                                let source = if kind == "minecraft:mace_smash" {
-                                    Damage {
-                                        kind: horizon_client::mobs::DamageKind::MaceSmash,
-                                        ..source
-                                    }
-                                } else {
-                                    source
-                                };
-                                (amount, source)
-                            }
-                            _ => (amount, source),
-                        }
+                        self.mob_weapon_damage_for_mob(source, target, amount)
                     } else {
                         (amount, source)
                     };
@@ -3078,31 +3054,7 @@ impl Game<'_> {
                     // effect sits inside the branch where the hit landed, and
                     // `LivingEntity.addEffect` takes a mob as well as a player.
                     let (amount, source) = if weapon {
-                        let attacker = match source.attacker {
-                            Some(Who::Mob(id)) => Some(id),
-                            _ => None,
-                        };
-                        let victim = self
-                            .mobs
-                            .iter()
-                            .find(|m| m.id == target)
-                            .map(|m| m.kind.id.clone());
-                        match (attacker, victim) {
-                            (Some(id), Some(victim)) => {
-                                let (amount, kind) =
-                                    self.mob_weapon_damage(id, &victim, Some(target), amount);
-                                let source = if kind == "minecraft:mace_smash" {
-                                    Damage {
-                                        kind: horizon_client::mobs::DamageKind::MaceSmash,
-                                        ..source
-                                    }
-                                } else {
-                                    source
-                                };
-                                (amount, source)
-                            }
-                            _ => (amount, source),
-                        }
+                        self.mob_weapon_damage_for_mob(source, target, amount)
                     } else {
                         (amount, source)
                     };

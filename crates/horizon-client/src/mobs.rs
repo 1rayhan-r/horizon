@@ -1700,7 +1700,8 @@ pub struct Mob {
     /// fall damage (`setIgnoreFallDamageFromCurrentImpulse`, a mace smash's
     /// `MaceItem.hurtEnemy`) was struck. A fall is credited only the part
     /// below this point while `impulse_grace_time` runs; a landing at or
-    /// below it resets the context. Not saved (the grace time beside it is).
+    /// below it resets the context. Saved beside the grace time
+    /// (`current_explosion_impact_pos`), as vanilla's `LivingEntity` does.
     pub impulse_impact: Option<Vec3>,
     /// `Entity.stuckSpeedMultiplier`: the next move is scaled by it.
     pub stuck_multiplier: Vec3,

@@ -11,8 +11,8 @@ use crate::{
     nbt_path::int_value,
     projectiles::{Projectile, ProjectileKind},
     save::{
-        doubles, float, floats, item_from_nbt, item_to_nbt, number, put, read_doubles, text,
-        uuid_from_tag, uuid_tag,
+        IMPACT_POS_KEY, doubles, float, floats, item_from_nbt, item_to_nbt, number, put,
+        read_doubles, text, uuid_from_tag, uuid_tag,
     },
 };
 use horizon_core::{geometry::Vec3, random::LegacyRandom};
@@ -965,6 +965,20 @@ pub fn mob_to_nbt(
         "current_impulse_context_reset_grace_time".into(),
         Tag::Int(m.impulse_grace_time),
     );
+    // `LivingEntity.addAdditionalSaveData`: `storeNullable` of the impulse
+    // impact beside the grace, as the player save does. A mob with no
+    // impact leaves the key out, dropping any stale raw-compound copy.
+    match m.impulse_impact {
+        Some(at) => {
+            map.insert(
+                IMPACT_POS_KEY.into(),
+                doubles(&[at.x, at.y, at.z]),
+            );
+        }
+        None => {
+            map.remove(&horizon_core::nbt::JavaString::from(IMPACT_POS_KEY));
+        }
+    }
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
@@ -2084,8 +2098,11 @@ fn mob_from_nbt_at(
     }
     mob_death::read(&mut m, tag);
     m.ai.ai_paused = ai_pause::read(tag);
-    m.impulse_grace_time =
-        number(tag.get("current_impulse_context_reset_grace_time")).unwrap_or(0) as i32;
+    // `LivingEntity.readAdditionalSaveData`: the grace and the impact
+    // point together, as the player load reads them.
+    let saved_impulse = crate::save::saved_impulse(Some(tag));
+    m.impulse_grace_time = saved_impulse.reset_grace_time;
+    m.impulse_impact = saved_impulse.impact_position;
     // Mob.readAdditionalSaveData overrides what the constructor set (copper
     // golems and elder guardians start persistent).
     m.persistent = flag(tag, "PersistenceRequired");
@@ -4888,6 +4905,38 @@ mod mob_hidden_speed_tests {
     }
     fn saved(m: &Mob) -> Tag {
         mob_to_nbt(m, [202, 0, 0, 1], None, None, |_| None)
+    }
+    /// `LivingEntity`'s impulse context saves whole: a mob loaded with a
+    /// grace and an impact point keeps both, saving writes both back, and
+    /// a context that has since ended leaves no stale impact key behind
+    /// even when the save starts from the compound it was loaded with.
+    #[test]
+    fn a_saved_impulse_context_comes_back_and_an_ended_one_leaves_no_impact_point() {
+        let input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",Pos:[2.5d,200d,4.5d],Health:10f,current_impulse_context_reset_grace_time:17,current_explosion_impact_pos:[1.5d,60.0d,-2.5d]}"#).unwrap().0;
+        let mut m = mob_from_nbt(&input, &types(), 7, None).unwrap();
+        assert_eq!(m.impulse_grace_time, 17);
+        assert_eq!(
+            m.impulse_impact,
+            Some(Vec3::new(1.5, 60.0, -2.5)),
+            "the impact point loads with the grace"
+        );
+        let tag = saved(&m);
+        assert_eq!(
+            tag.get("current_impulse_context_reset_grace_time"),
+            Some(&Tag::Int(17))
+        );
+        assert_eq!(
+            read_doubles::<3>(tag.get("current_explosion_impact_pos")),
+            Some([1.5, 60.0, -2.5]),
+            "and saves back beside it"
+        );
+        m.impulse_impact = None;
+        let tag = mob_to_nbt(&m, [202, 0, 0, 1], Some(&input), None, |_| None);
+        assert_eq!(
+            tag.get("current_explosion_impact_pos"),
+            None,
+            "an ended context drops the raw compound's stale impact point"
+        );
     }
     #[test]
     fn loaded_speed_fallback_survives_a_no_raw_save() {

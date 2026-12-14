@@ -263,6 +263,51 @@ fn a_mobs_lunge_spear_dashes_after_its_blow() {
     assert!(attacker.velocity.x.abs() < 1e-9);
 }
 
+/// `postPiercingAttack` is unconditional on the blow landing: a Lunge
+/// spear still dashes the mob after a blow the player's hurt cooldown
+/// refused (0.458 a level along +z facing south, `lunge.json`).
+#[test]
+#[ignore = "daily"]
+fn a_mobs_lunge_spear_dashes_even_after_a_refused_blow() {
+    let mut resources = None;
+    let mut g = crate::game::game_tests::tests::server_game(&mut resources);
+    g.options.dedicated = Some(Vec::new());
+    g.world = World::new(g.res.facts().air, 1);
+    g.player = Some(PlayerMotion::new(g.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+    let p = g.player.as_mut().unwrap();
+    p.entity_id = 77;
+    p.health.hurt.cooldown = 20;
+    p.health.hurt.last_hurt = 100.0;
+    let type_ = g.res.mob_types().get("minecraft:zombie").unwrap().clone();
+    let mut m = Mob::new(41, type_, Vec3::new(2.5, 64.0, 0.5), 0.0);
+    m.extra
+        .set_main_hand(Some(Arc::from("minecraft:iron_spear")));
+    gear::set(&mut m, gear::MAIN, vec![(Arc::from("minecraft:lunge"), 1)]);
+    g.mobs.push(m);
+    let mut mobs = std::mem::take(&mut g.mobs);
+    let mut test_level = horizon_client::health::TestLevel::new(0);
+    let mut level = test_level.level();
+    let mut events = Vec::new();
+    {
+        let w = g.mob_world_base(&[]);
+        let mut cx = Cx {
+            w: &w,
+            level: &mut level,
+            events: &mut events,
+        };
+        do_hurt_target(&mut mobs[0], Who::Player, &mut cx);
+    }
+    g.mobs = mobs;
+    g.handle_mob_events(events).unwrap();
+    let attacker = &g.mobs[0];
+    assert!(
+        (attacker.velocity.z - 0.458).abs() < 1e-6,
+        "Lunge I dashes after a refused blow too, got {}",
+        attacker.velocity.z
+    );
+    assert!(attacker.velocity.x.abs() < 1e-9);
+}
+
 /// `MaceItem.knockback`'s predicate spares a tamable owned by the target
 /// (`isOwnedBy(target)`), not one owned by the attacker: the victim's own
 /// wolf stands, the attacker's wolf is pushed with the rest.

@@ -424,6 +424,37 @@ impl Game<'_> {
         }
         (amount, damage_type)
     }
+    /// `Mob.doHurtTarget` against a mob victim: `mob_weapon_damage` over
+    /// the base amount, with the source's kind replaced by the weapon's
+    /// resolved damage type, as `ItemStack.getDamageSource` resolves it
+    /// for any victim (a smash is `minecraft:mace_smash`, an item
+    /// `damage_type` component's type keeps its kind, an ordinary blow
+    /// stays `minecraft:mob_attack`). A source with no mob attacker, or a
+    /// victim no longer here, keeps its amount and kind.
+    pub(in crate::game) fn mob_weapon_damage_for_mob(
+        &mut self,
+        source: Damage,
+        target: u32,
+        amount: f32,
+    ) -> (f32, Damage) {
+        let attacker = match source.attacker {
+            Some(Who::Mob(id)) => Some(id),
+            _ => None,
+        };
+        let victim = self
+            .mobs
+            .iter()
+            .find(|m| m.id == target)
+            .map(|m| m.kind.id.clone());
+        match (attacker, victim) {
+            (Some(id), Some(victim)) => {
+                let (amount, kind) = self.mob_weapon_damage(id, &victim, Some(target), amount);
+                let kind = Self::damage_kind(&self.health_resources.damage, &kind);
+                (amount, Damage { kind, ..source })
+            }
+            _ => (amount, source),
+        }
+    }
     /// `LivingEntity.postPiercingAttack` for a mob (`Mob.doHurtTarget`'s
     /// last step, unconditional): the `post_piercing_attack` effects of the
     /// weapon in its main hand on itself. Lunge's requirements are read as
