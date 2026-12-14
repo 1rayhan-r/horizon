@@ -427,7 +427,7 @@ impl Game<'_> {
     ) {
         let c = self.cushions.remove(index);
         let p = c.position;
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(p.y);
         }
@@ -442,8 +442,7 @@ impl Game<'_> {
             1.0,
         );
         self.cushion_break_particles(&c);
-        // `Cushion.dropItem`: the item unless drops are off or the cause is a
-        // player with infinite materials (the TNT's owner for a blast).
+        // `Cushion.dropItem` suppresses drops for a player with infinite materials.
         if !self
             .ui
             .rules
@@ -455,6 +454,7 @@ impl Game<'_> {
         let stack = c.item_stack_with_data();
         self.spawn_item(stack, [p.x, p.y, p.z], [0.0; 3], 10);
     }
+
     /// `Player.hasInfiniteMaterials` of a hurt's cause: the mode of the body in
     /// place, or of the guest the blast names.
     fn infinite_materials(&self, source: Option<&super::commands::Target>) -> bool {
@@ -475,7 +475,7 @@ impl Game<'_> {
             return;
         };
         let c = self.cushions.remove(i);
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(c.position.y);
         }

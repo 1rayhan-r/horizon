@@ -543,7 +543,7 @@ impl Game<'_> {
                             }
                         }
                         if view.changed_ids() {
-                            self.world.modified.insert((x >> 4, z >> 4));
+                            self.world.mark_dirty((x >> 4, z >> 4));
                         }
                     }
                 },
@@ -589,8 +589,66 @@ impl Game<'_> {
                 f64::from(dimensions.height),
             );
             if !death_canceled {
-                self.guest_drop_carried(gi);
+                self.guest_body_removed(gi);
             }
+        }
+    }
+
+    /// `Player.remove` of a dead guest's body (`LivingEntity.tickDeath` on its twentieth
+    /// death tick, or `PlayerList.respawn` before then; both remove it as `KILLED`):
+    /// `InventoryMenu.removed` drops the cursor stack and the 2x2 grid where the body is
+    /// (`AbstractContainerMenu.dropOrPlaceInInventory` drops for a removed player), whether
+    /// keepInventory kept the inventory or not. Held stacks stay in custody exactly as
+    /// `drop_inventory` leaves them in their slots through the death: a held cursor
+    /// through `guest_return_held_cursor`, a held grid stack in its grid slot.
+    pub(super) fn guest_body_removed(&mut self, gi: usize) {
+        let cursor_held = self.guest_return_held_cursor(gi);
+        let Some((conn, grid_held)) = self.lan.as_ref().map(|host| {
+            let standing = host.hub.provenance_host();
+            (
+                host.hub.guests[gi].conn,
+                host.hub.guests[gi]
+                    .craft_grid
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().is_some_and(|stack| {
+                            standing.is_some_and(|standing| standing.holds(stack))
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        let mut grid: Vec<ItemStack> = Vec::new();
+        if let Some(host) = self.lan.as_mut() {
+            grid = host.hub.guests.update(gi, |g| {
+                g.craft_result = None;
+                g.craft_grid
+                    .iter_mut()
+                    .zip(&grid_held)
+                    .filter_map(|(slot, held)| if *held { None } else { slot.take() })
+                    .collect()
+            });
+        }
+        let mut stacks: Vec<ItemStack> = Vec::new();
+        if !cursor_held {
+            let carried = self.lan.as_mut().and_then(|host| {
+                host.hub.guests.update(gi, |g| {
+                    g.retained_cursor = false;
+                    g.carried.take()
+                })
+            });
+            stacks.extend(carried);
+        }
+        stacks.extend(grid);
+        if let Some(host) = self.lan.as_mut()
+            && let Some(menus) = host.menus.get_mut(&conn)
+        {
+            *menus.crafting.inventory = None;
+        }
+        if !stacks.is_empty() {
+            self.drop_guest_items(gi, stacks);
         }
     }
 
@@ -750,11 +808,15 @@ impl Game<'_> {
             let on = (0..3).all(|k| (point[k] - inside[k]).abs() < 0.1);
             Some(if on { inside } else { middle })
         };
-        let mob_box = self.mobs.iter().find(|m| m.id as i32 == id).map(|m| {
-            let b = m.bounds();
-            let (mn, mx) = (b.min_position(), b.max_position());
-            ([mn.x, mn.y, mn.z], [mx.x, mx.y, mx.z])
-        });
+        let mob_box = self
+            .mobs
+            .iter()
+            .find(|m| m.id as i32 == id && !m.removed)
+            .map(|m| {
+                let b = m.bounds();
+                let (mn, mx) = (b.min_position(), b.max_position());
+                ([mn.x, mn.y, mn.z], [mx.x, mx.y, mx.z])
+            });
         let centre = match mob_box {
             Some((lo, hi)) => visible_aim_point(eye, lo, hi, |p| self.block_between(eye, p)),
             None if self.object_target(id).is_some() => object()?,
@@ -833,7 +895,9 @@ impl Game<'_> {
         {
             return Some(g.bounds());
         }
-        if let Some(m) = self.mobs.iter().find(|m| m.id as i32 == id) {
+        // A mob discarded earlier this tick waits in the list for the creature pass, but
+        // `ServerLevel.getEntityOrPart` no longer finds it.
+        if let Some(m) = self.mobs.iter().find(|m| m.id as i32 == id && !m.removed) {
             return Some(m.bounds());
         }
         if let Some((lo, hi, _)) = self.object_target(id) {
@@ -1064,7 +1128,7 @@ impl Game<'_> {
                 // A horn's sound, inline instruments included.
                 let horn = g.with_hand(hand, |g| {
                     let held = g.held()?;
-                    g.res.items().instrument(held).map(|i| i.sound)
+                    g.items().instrument(held).map(|i| i.sound)
                 });
                 let saved = g.guest_use;
                 g.guest_use = Some(GuestUse::Item(hand));
@@ -1282,7 +1346,7 @@ impl Game<'_> {
             .creatures
             .projectiles
             .iter()
-            .position(|p| p.id != 0 && p.id as i32 == id && crate::game::deflect::attackable(p))
+            .position(|p| p.id != 0 && p.id as i32 == id && self.attackable_projectile(p))
         {
             return Ok(self.as_guest_at(gi, conn, |g| {
                 if !g.within_interaction_range(i) {
@@ -1302,7 +1366,7 @@ impl Game<'_> {
         if let Some(index) = self
             .mobs
             .iter()
-            .position(|m| m.id as i32 == id && m.alive())
+            .position(|m| m.id as i32 == id && !m.removed && m.alive())
             .filter(|_| self.dragon.as_ref().is_none_or(|d| d.id as i32 != id))
         {
             let Some(host) = self.lan.as_ref() else {

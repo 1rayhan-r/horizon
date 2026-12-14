@@ -404,7 +404,7 @@ pub enum Action {
     Options,
     Accessibility,
     Language,
-    /// The Mods icon of the main menu: the NeoForge-style mod list.
+    /// The Mods screen.
     Mods,
     /// AccessibilityOnboardingScreen's Music & Sounds button.
     Sounds,
@@ -428,6 +428,9 @@ pub enum Action {
         address: String,
         lan: bool,
         realm: bool,
+        /// The joined saved row's name (`None` for a direct, friend or Realm
+        /// join): the row the server's resource-pack answer is saved to.
+        server_name: Option<String>,
     },
     /// Create World's Data Packs screen on the new world's pack folder.
     DataPacks {
@@ -529,7 +532,13 @@ pub struct Title {
     preparing: bool,
     /// The confirm screen's Back: the Data Packs screen reopens.
     reopen_data_packs: bool,
+    /// Installed mod packages, refreshed while the title draws for registered title buttons.
+    pub mods: usize,
+    #[cfg(test)]
+    added_buttons_override: Option<&'static [&'static dyn horizon_hooks::title::Button]>,
 }
+/// First button id reserved for buttons registered through `horizon_hooks::title`.
+const ADDED_BUTTON_BASE: u8 = 128;
 pub(crate) struct Button {
     x: f32,
     y: f32,
@@ -829,6 +838,56 @@ impl Mode {
     }
 }
 
+/// The account-status fetch `poll_account` starts once per launch, at module
+/// level so the game can still apply its result after the title has closed
+/// (a player who joins before the fetch lands never polls the title again).
+/// `poll_account`'s started flag keeps the production fetch single; the lock
+/// lets a test land (and clear) a status without a real account session.
+static ACCOUNT_STATUS: std::sync::RwLock<Option<crate::ban_notice::AccountStatus>> =
+    std::sync::RwLock::new(None);
+static ACCOUNT_FETCH_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACCOUNT_NOTICES_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn account_status() -> Option<crate::ban_notice::AccountStatus> {
+    ACCOUNT_STATUS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn store_account_status(status: crate::ban_notice::AccountStatus) {
+    *ACCOUNT_STATUS.write().unwrap_or_else(|e| e.into_inner()) = Some(status);
+}
+
+/// Land a fetched status in tests, as the fetch thread would.
+#[cfg(any(test, feature = "test-account-status"))]
+pub fn set_account_status_for_test(status: crate::ban_notice::AccountStatus) {
+    store_account_status(status);
+}
+
+/// Forget the landed status in tests, so no later poll in the process applies it.
+#[cfg(any(test, feature = "test-account-status"))]
+pub fn clear_account_status_for_test() {
+    *ACCOUNT_STATUS.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Apply the fetched account's social properties (`Minecraft`'s constructor:
+/// the friends service and the `CHAT_FRIENDS_ONLY` user flag) whenever the
+/// fetch has landed, from owner code that runs during play too. Idempotent:
+/// `social::init` starts once and the flag is a plain store.
+pub fn apply_fetched_account_properties() {
+    let Some(status) = account_status() else {
+        return;
+    };
+    crate::social::init(
+        status.properties.friends_enabled,
+        status.properties.accept_friend_invites,
+    );
+    crate::social::set_chat_friends_only(status.properties.chat_friends_only);
+}
+
 impl Title {
     /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
     /// different id waits in `requested` for the game; the same screen again
@@ -967,7 +1026,34 @@ impl Title {
             confirm_experiments: RefCell::new(None),
             preparing: false,
             reopen_data_packs: false,
+            mods: 0,
+            #[cfg(test)]
+            added_buttons_override: None,
         }
+    }
+
+    pub(super) fn registered_title_buttons(
+        &self,
+    ) -> &'static [&'static dyn horizon_hooks::title::Button] {
+        #[cfg(test)]
+        if let Some(buttons) = self.added_buttons_override {
+            return buttons;
+        }
+        horizon_hooks::title::engine::all()
+    }
+
+    pub(super) fn added_buttons(&self) -> Vec<(u8, &'static dyn horizon_hooks::title::Button)> {
+        let state = horizon_hooks::title::Title::new(self.mods);
+        self.registered_title_buttons()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, button)| button.shown(&state))
+            .filter_map(|(i, button)| {
+                let id = ADDED_BUTTON_BASE.checked_add(u8::try_from(i).ok()?)?;
+                Some((id, button))
+            })
+            .collect()
     }
     /// Retain additional repository sources across world-creation screens.
     pub fn set_additional_data_packs(
@@ -1024,6 +1110,7 @@ impl Title {
             address,
             lan: false,
             realm: false,
+            server_name: None,
         })
     }
     pub(crate) fn new_world(&self) -> Mode {
@@ -1360,16 +1447,18 @@ impl Title {
             self.scroll.set(scroll);
         }
     }
-    /// The button was released (`onRelease`).
-    pub fn release(&mut self) {
+    /// The button was released (`onRelease`). True when a Realms slider was let
+    /// go, so the caller plays its down sound.
+    pub fn release(&mut self) -> bool {
         if let Some(rules) = self.rules.get_mut() {
             rules.release();
         }
         if let Some(screen) = self.experiments.get_mut().as_mut() {
             screen.release_scroll();
         }
+        let mut slider_released = false;
         if let Mode::Realms(screen) = &mut self.mode {
-            screen.release();
+            slider_released = screen.release();
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
             screen.release(&self.saves);
@@ -1381,6 +1470,7 @@ impl Title {
             buffet::release(buffet);
         }
         self.scroll.get_mut().release();
+        slider_released
     }
     /// Mouse wheel over the classic world and server lists, or cycle buttons. Returns true if a button was cycled.
     pub fn scroll_worlds(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
@@ -1507,6 +1597,7 @@ impl Title {
             address,
             lan: false,
             realm: true,
+            server_name: None,
         })
     }
     pub fn take_open_request(&mut self) -> Option<String> {
@@ -1981,11 +2072,27 @@ impl Title {
         let (name, seed, creative, options) =
             (name.clone(), seed.clone(), *creative, options.clone());
         let enabled_features = options.enabled_features(&self.resources);
-        let disabled: Vec<String> = crate::datapack::feature_packs(&self.resources)
-            .iter()
-            .map(|pack| pack.id.clone())
+        // The DataPackConfig the screen chose, as `prepare_world` builds it for a
+        // local world: the built-in and feature packs left out, and the world
+        // packs of the Create World folder left unselected (`install` moves them
+        // into the uploaded world, so their ids are read here while the folder
+        // is still there).
+        let mut disabled: Vec<String> = std::iter::once("vanilla".to_owned())
+            .chain(
+                crate::datapack::feature_packs(&self.resources)
+                    .iter()
+                    .map(|pack| pack.id.clone()),
+            )
             .filter(|id| !options.data_packs.contains(id))
             .collect();
+        if let Some(dir) = options.pack_dir.as_deref() {
+            disabled.extend(
+                horizon_client::packs::folder(dir, horizon_core::version::DATA_PACK_FORMAT)
+                    .into_iter()
+                    .map(|p| p.id)
+                    .filter(|id| !options.data_packs.contains(id)),
+            );
+        }
         // `WorldOptions.randomSeed` when no seed was entered.
         let seed = parse_seed(&seed).unwrap_or_else(|| {
             let t = std::time::SystemTime::now()
@@ -2272,7 +2379,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
         };
         let narratable = match b.id {
-            9 => icon("horizon.mods.screen.narration"),
             5 => icon("gui.friends.open.narration"),
             6 => icon("options.language.narration"),
             7 => icon("accessibility.onboarding.accessibility.button.narration"),
@@ -2286,7 +2392,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         // TitleScreen.init adds the icon row after Minecraft Realms and before
         // Options... and Quit Game, which Horizon draws first.
         narratable.order(match b.id {
-            5..=7 | 9 => 1,
+            5..=7 => 1,
             2 | 3 => 2,
             _ => 0,
         })
@@ -2301,7 +2407,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     fn button_tooltip(&self, id: u8) -> Option<&'static str> {
         match (&self.mode, id) {
             (Mode::Main, 4 | 8) if !self.allows_multiplayer => Some(self.multiplayer_disabled),
-            (Mode::Main, 9) => Some("horizon.pages.mods.tooltip"),
             (Mode::Main, 5) => Some("gui.friends.open.tooltip"),
             (Mode::Main, 6) | (Mode::Onboarding(_), onboarding::LANGUAGE) => {
                 Some("options.language.tooltip")
@@ -2588,6 +2693,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         address,
                         lan: false,
                         realm: true,
+                        server_name: None,
                     },
                     crate::realms::Outcome::OpenUri(uri) => Action::OpenUri(uri),
                     crate::realms::Outcome::Copy(text) => Action::CopyText(text),
@@ -2611,10 +2717,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     self.set_mode(Mode::Main);
                     Action::None
                 }
-                crate::multiplayer::Outcome::Connect { address, lan } => Action::Connect {
+                crate::multiplayer::Outcome::Connect {
+                    address,
+                    lan,
+                    server_name,
+                } => Action::Connect {
                     address,
                     lan,
                     realm: false,
+                    server_name,
                 },
                 // ConfirmLinkScreen's callback: the parent screen returns, then the link opens
                 // or is copied.
@@ -2655,8 +2766,17 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Main, Some(3)) => Action::Options,
             (Mode::Main, Some(7)) => Action::Accessibility,
-            (Mode::Main, Some(9)) => Action::Mods,
             (Mode::Main, Some(6)) => Action::Language,
+            (Mode::Main, Some(id)) if id >= ADDED_BUTTON_BASE => {
+                let state = horizon_hooks::title::Title::new(self.mods);
+                self.registered_title_buttons()
+                    .get(usize::from(id - ADDED_BUTTON_BASE))
+                    .filter(|button| button.shown(&state))
+                    .map_or(Action::None, |button| match button.opens() {
+                        horizon_hooks::title::Opens::Mods => Action::Mods,
+                        _ => Action::None,
+                    })
+            }
             (Mode::Select { worlds, selected }, Some(10)) => {
                 match selected.and_then(|i| worlds.get(i)).cloned() {
                     Some(world) => self.play(world),
@@ -3188,6 +3308,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         address,
                         lan: false,
                         realm: true,
+                        server_name: None,
                     },
                     true,
                 ),
@@ -3214,7 +3335,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &self.mode {
             Mode::Multiplayer(screen) => match screen.confirm() {
-                crate::multiplayer::Outcome::Connect { address, lan } => {
+                crate::multiplayer::Outcome::Connect {
+                    address,
+                    lan,
+                    server_name,
+                } => {
                     if matches!(screen, crate::multiplayer::Screen::Direct { .. }) {
                         crate::multiplayer::remember_direct_join(&self.saves, &address);
                     }
@@ -3223,6 +3348,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                             address,
                             lan,
                             realm: false,
+                            server_name,
                         },
                         true,
                     )
@@ -3795,29 +3921,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// `allowsMultiplayer` and queues `Gui.addInitialScreens`' ban notices, which open
     /// as soon as the title is showing.
     fn poll_account(&mut self) {
-        use crate::ban_notice::{AccountStatus, initial_notices};
-        use std::sync::{
-            OnceLock,
-            atomic::{AtomicBool, Ordering},
-        };
-        static STATUS: OnceLock<AccountStatus> = OnceLock::new();
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        static QUEUED: AtomicBool = AtomicBool::new(false);
+        use crate::ban_notice::initial_notices;
+        use std::sync::atomic::Ordering;
         let Some(session) = crate::auth::current() else {
             return;
         };
-        if !STARTED.swap(true, Ordering::Relaxed) {
+        if !ACCOUNT_FETCH_STARTED.swap(true, Ordering::Relaxed) {
             let session = session.clone();
             let spawned = std::thread::Builder::new()
                 .name("Account status".into())
                 .spawn(move || {
-                    let _ = STATUS.set(crate::auth::fetch_account_status(&session));
+                    store_account_status(crate::auth::fetch_account_status(&session));
                 });
             if spawned.is_err() {
                 log::warn!("Horizon: could not start the account status fetch");
             }
         }
-        let Some(status) = STATUS.get() else {
+        let Some(status) = account_status() else {
             return;
         };
         self.allows_multiplayer = status.allows_multiplayer();
@@ -3825,15 +3945,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             self.multiplayer_disabled = reason;
         }
         self.disconnected_without_multiplayer();
-        // `Minecraft`'s constructor: the account's `friendsPreferences` decide whether
-        // the friends service starts (`Minecraft.friendsEnabled`).
-        crate::social::init(
-            status.properties.friends_enabled,
-            status.properties.accept_friend_invites,
-        );
-        if !QUEUED.swap(true, Ordering::Relaxed) {
+        apply_fetched_account_properties();
+        if !ACCOUNT_NOTICES_QUEUED.swap(true, Ordering::Relaxed) {
             self.ban_queue
-                .extend(initial_notices(status, &session.name));
+                .extend(initial_notices(&status, &session.name));
         }
         if matches!(self.mode, Mode::Main) {
             self.next_ban_notice();
@@ -4308,7 +4423,7 @@ mod classic_tests {
     }
 
     #[test]
-    fn classic_main_menu_icons_route_mods_language_and_accessibility() {
+    fn classic_main_menu_icons_route_friends_language_and_accessibility() {
         crate::net::JOINS_FRIENDS_IN_TEST.set(true);
         let mut title = Title::new(
             PathBuf::new(),
@@ -4320,10 +4435,9 @@ mod classic_tests {
             let cx = (w / 2.0).floor();
             let y = (h / 4.0).floor() + 48.0;
             for (id, x, enabled, icon) in [
-                (9, cx - 46.0, true, "icon/mods"),
-                (5, cx - 22.0, true, "friends/friends"),
-                (6, cx + 2.0, true, "icon/language"),
-                (7, cx + 26.0, true, "icon/accessibility"),
+                (5, cx - 34.0, true, "friends/friends"),
+                (6, cx - 10.0, true, "icon/language"),
+                (7, cx + 14.0, true, "icon/accessibility"),
             ] {
                 let b = buttons.iter().find(|b| b.id == id).unwrap();
                 assert_eq!(
@@ -4333,7 +4447,6 @@ mod classic_tests {
                 assert_eq!(
                     title.click(x + 10.0, y + 82.0, (w, h)),
                     match id {
-                        9 => (Action::Mods, true),
                         6 => (Action::Language, true),
                         7 => (Action::Accessibility, true),
                         _ => (Action::None, true),
@@ -4352,14 +4465,77 @@ mod classic_tests {
             }
             // The four-pixel gaps around icons must not activate a button.
             assert_eq!(
-                title.click(cx + 24.0, y + 82.0, (w, h)),
+                title.click(cx + 12.0, y + 82.0, (w, h)),
                 (Action::None, false)
             );
             assert_eq!(
-                title.click(cx + 36.0, y + 92.0, (w, h)),
+                title.click(cx + 24.0, y + 92.0, (w, h)),
                 (Action::None, false)
             );
         }
+    }
+
+    #[test]
+    fn an_added_button_takes_a_full_row_below_realms_only_while_it_shows() {
+        struct WhenMods;
+        impl horizon_hooks::title::Button for WhenMods {
+            fn label(&self) -> &'static str {
+                "horizon.mods.screen.title"
+            }
+            fn shown(&self, title: &horizon_hooks::title::Title) -> bool {
+                title.mods > 0
+            }
+            fn opens(&self) -> horizon_hooks::title::Opens {
+                horizon_hooks::title::Opens::Mods
+            }
+        }
+        static BUTTON: WhenMods = WhenMods;
+        static REGISTERED: [&dyn horizon_hooks::title::Button; 1] = [&BUTTON];
+
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        title.added_buttons_override = Some(&REGISTERED);
+
+        // With 0 mods, the button is hidden and vanilla's exact layout is preserved.
+        let (w, h): (f32, f32) = (427.0, 240.0);
+        let cx = (w / 2.0).floor();
+        let vanilla_y = (h / 4.0).floor() + 48.0;
+        let buttons = title.buttons(w, h);
+        assert!(buttons.iter().all(|b| b.id < ADDED_BUTTON_BASE));
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 8).unwrap().y,
+            vanilla_y + 48.0
+        );
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 6).unwrap().y,
+            vanilla_y + 72.0
+        );
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 3).unwrap().y,
+            vanilla_y + 96.0
+        );
+
+        // With 1 mod installed, the added button takes a full-width row below Realms,
+        // lifting on the short 427x240 screen so Options/Quit stay clear of the copyright line.
+        title.mods = 1;
+        let buttons = title.buttons(w, h);
+        let realms = buttons.iter().find(|b| b.id == 8).unwrap();
+        let added = buttons.iter().find(|b| b.id == ADDED_BUTTON_BASE).unwrap();
+        let icon = buttons.iter().find(|b| b.id == 6).unwrap();
+        let options = buttons.iter().find(|b| b.id == 3).unwrap();
+        assert_eq!((added.x, added.w, added.enabled), (cx - 100.0, 200.0, true));
+        assert_eq!(added.y, realms.y + 24.0);
+        assert_eq!(added.y, 160.0);
+        assert_eq!(icon.y, added.y + 24.0);
+        assert_eq!(options.y, added.y + 48.0);
+        assert!(options.y + 20.0 <= h - 10.0);
+        assert_eq!(
+            title.click(added.x + 100.0, added.y + 10.0, (w, h)),
+            (Action::Mods, true)
+        );
     }
 
     #[test]
@@ -4415,14 +4591,9 @@ mod classic_tests {
             "gui/title/edition".into(),
             crate::hud::Rect { w: 128, h: 16, ..r },
         );
-        for (i, icon) in [
-            "icon/mods",
-            "friends/friends",
-            "icon/language",
-            "icon/accessibility",
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, icon) in ["friends/friends", "icon/language", "icon/accessibility"]
+            .into_iter()
+            .enumerate()
         {
             atlas.sprites.insert(
                 format!("gui/sprites/{icon}"),
@@ -4445,7 +4616,7 @@ mod classic_tests {
         assert_eq!(batch.vertices[6].pos, [cx - 64.0, 67.0]);
         assert_eq!(batch.vertices[8].pos, [cx + 64.0, 81.0]);
         assert_eq!(batch.vertices[8].uv, [1.0, 14.0 / 16.0]);
-        for i in 0..4 {
+        for i in 0..3 {
             let quad = batch
                 .vertices
                 .as_chunks::<6>()
@@ -4453,7 +4624,7 @@ mod classic_tests {
                 .iter()
                 .find(|quad| quad[0].uv == [0.25 + i as f32 * 0.125, 0.0])
                 .unwrap();
-            let x = cx - 46.0 + i as f32 * 24.0 + 3.0;
+            let x = cx - 34.0 + i as f32 * 24.0 + 3.0;
             let y = (batch.height / 4.0).floor() + 48.0 + 72.0 + 3.0;
             assert_eq!(quad[0].pos, [x, y]);
             assert_eq!(quad[2].pos, [x + 15.0, y + 15.0]);

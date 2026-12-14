@@ -114,6 +114,10 @@ pub struct World {
     /// The level's build range and skylight (its dimension type); its
     /// chunks hold `shape.column()`.
     pub shape: LevelShape,
+    /// The chunk generator that built this server level (`BuiltInRegistries.CHUNK_GENERATOR`:
+    /// `minecraft:noise`, `minecraft:flat`, `minecraft:debug`, or a mod's registered generator
+    /// id). `None` before a server level is built or on a client.
+    pub generator_type: Option<horizon_core::identifier::Identifier>,
     pub fast_lava: bool,
     pub chunks: crate::chunk_map::ChunkMap,
     pub random: LevelRandom,
@@ -370,6 +374,7 @@ impl World {
             path_type_cache: OnceLock::new(),
             infiniburn: None,
             shape: LevelShape::OVERWORLD,
+            generator_type: None,
             chunks: Default::default(),
             random: LevelRandom::for_level(LegacyRandom::new(seed)),
             revision: 0,
@@ -628,7 +633,7 @@ impl World {
             {
                 writes.push(((x, y, z), previous, state.0, recorder_order()));
             }
-            self.modified.insert((x >> 4, z >> 4));
+            self.mark_dirty((x >> 4, z >> 4));
             // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
             // the sections it can reach: this section, the one above/below
             // only on a section face, and a neighbour column only on a chunk
@@ -834,6 +839,16 @@ impl World {
     #[inline(always)]
     pub fn loaded(&self, x: i32, z: i32) -> bool {
         self.chunks.contains_key(&(x >> 4, z >> 4))
+    }
+    /// `SectionStorage.setDirty`: mark the chunk column dirty for the next
+    /// save when its data is loaded; with no data loaded for the position
+    /// the mark is dropped with vanilla's warning instead of queued.
+    pub fn mark_dirty(&mut self, key: (i32, i32)) {
+        if self.chunks.contains_key(&key) {
+            self.modified.insert(key);
+        } else {
+            log::warn!("No data for position: chunk ({}, {})", key.0, key.1);
+        }
     }
     /// Takes chunk `key` out of the level as it unloads, with the capability generations its
     /// positions held.
@@ -1098,7 +1113,7 @@ impl World {
             })
             .is_some()
         {
-            self.modified.insert(chunk_key);
+            self.mark_dirty(chunk_key);
         }
     }
 }
@@ -1135,6 +1150,18 @@ mod tests {
     use crate::chunk::{Chunk, MIN_Y, SECTIONS};
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    /// `SectionStorage.setDirty`: a loaded column is marked, a column with
+    /// no data loaded is dropped (and warned) instead of queued.
+    #[test]
+    fn mark_dirty_drops_a_column_with_no_data_loaded() {
+        let mut world = World::new(BlockStateId(0), 0);
+        world.mark_dirty((4, -2));
+        assert!(!world.modified.contains(&(4, -2)));
+        world.chunks.insert((4, -2), Arc::new(Chunk::empty(4, -2)));
+        world.mark_dirty((4, -2));
+        assert!(world.modified.contains(&(4, -2)));
+    }
 
     #[test]
     fn block_entity_neighbor_far_read_keeps_chunk_unloaded() {
