@@ -316,8 +316,8 @@ fn points_of_interest_save_as_poi_sections() {
     chunk.set(5, 71, 5, state("minecraft:bell", &[]));
     chunk.set(6, 71, 5, state("minecraft:stone", &[]));
     chunk.set(9, 70, 9, state("minecraft:straw_bed", &[("part", "head")]));
-    assert!(encode_poi(&Chunk::empty(0, 0), &tables, None).is_none());
-    let saved = encode_poi(&chunk, &tables, None).expect("records");
+    assert!(encode_poi(&Chunk::empty(0, 0), &tables, None, None).is_none());
+    let saved = encode_poi(&chunk, &tables, None, None).expect("records");
     let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
         panic!("no sections");
     };
@@ -386,7 +386,7 @@ fn states_a_mod_added_to_a_poi_type_save_as_its_records() {
     let mut chunk = Chunk::empty(0, 0);
     chunk.set(3, 70, 3, hay.0);
     chunk.set(4, 70, 3, stone.0);
-    let saved = encode_poi(&chunk, &tables, None).expect("records");
+    let saved = encode_poi(&chunk, &tables, None, None).expect("records");
     let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
         panic!("no sections");
     };
@@ -475,6 +475,50 @@ fn saved_poi_records_keep_their_claims() {
         record([9, 71, 9], "minecraft:home", Some(1)),
     ]);
     assert_eq!(saved.tag, expected.tag);
+}
+
+/// `PoiSection.pack` writes each record's own free tickets: its type's max
+/// minus the tickets taken on it. A claimed bed (max 1, one taken) omits
+/// `free_tickets`; a meeting point (max 32, two taken) writes 30; a record
+/// nobody holds stays at its max.
+#[test]
+fn poi_records_encode_their_taken_tickets() {
+    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+        return;
+    };
+    let assets = crate::assets::Assets::load(&PathBuf::from(root)).expect("assets");
+    let tables = SaveTables::new(&assets);
+    let state = |name: &str, props: &[(&str, &str)]| {
+        let mut s = assets
+            .registry
+            .state(assets.registry.default_state(name).unwrap())
+            .unwrap()
+            .clone();
+        for (k, v) in props {
+            s.properties.insert((*k).into(), (*v).into());
+        }
+        assets.registry.id(&s).unwrap().0
+    };
+    let mut chunk = Chunk::empty(2, -1);
+    chunk.set(1, 70, 1, state("minecraft:red_bed", &[("part", "head")]));
+    chunk.set(5, 71, 5, state("minecraft:bell", &[]));
+    let taken: HashMap<[i32; 3], i32> = HashMap::from([([33, 70, -15], 1), ([37, 71, -11], 2)]);
+    let saved = encode_poi(&chunk, &tables, None, Some(&taken)).expect("records");
+    let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
+        panic!("no sections");
+    };
+    let Some(Tag::List(records)) = sections[&"4".into()].get("Records") else {
+        panic!("no records");
+    };
+    let free = |pos: &[i32; 3]| {
+        let record = records
+            .iter()
+            .find(|r| r.get("pos") == Some(&Tag::IntArray(pos.to_vec())))
+            .unwrap();
+        number(record.get("free_tickets"))
+    };
+    assert_eq!(free(&[33, 70, -15]), None);
+    assert_eq!(free(&[37, 71, -11]), Some(30));
 }
 
 #[test]
@@ -1597,6 +1641,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         approximate: false,
         generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
         bake: None,
+        seen: 0,
     };
     use crate::streaming::LodSampler;
     sampler.request_detail(&[(-2, 3)], [-32, 48]);
@@ -5034,6 +5079,82 @@ fn write_old_record(save: &SaveDir, folder: &str, tag: Tag) {
     super::write_region_records(&save.root, cache, folder, None, &[((0, 0), &record)]).unwrap();
 }
 
+/// A batch of the synchronous save holding a record the NBT writer refuses: the chunks that
+/// were written get their points of interest saved too, the one that was not does not, and the
+/// original encoding error is returned.
+#[test]
+fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
+    let dir = std::env::temp_dir().join(format!("horizon-poi-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+    let chunk_tag = |(x, z): (i32, i32), extra: Option<Tag>| {
+        let mut fields = vec![
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("xPos", Tag::Int(x)),
+            ("zPos", Tag::Int(z)),
+            ("yPos", Tag::Int(0)),
+            ("Status", string("minecraft:full")),
+            ("sections", Tag::List(Vec::new())),
+        ];
+        fields.extend(extra.map(|deep| ("block_entities", Tag::List(vec![deep]))));
+        NamedTag {
+            name: "".into(),
+            tag: Tag::compound(fields),
+        }
+    };
+    let mut deep = Tag::compound([("bottom", Tag::Int(1))]);
+    for _ in 0..Limits::saved().max_depth {
+        deep = Tag::compound([("nested", deep)]);
+    }
+    let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
+    let records = vec![
+        (good, Some(chunk_tag(good, None))),
+        (bad, Some(chunk_tag(bad, Some(deep)))),
+        (other, Some(chunk_tag(other, None))),
+    ];
+    let mut poi_for = Vec::new();
+    let error = save
+        .write_chunks_and_poi(records, |keys| {
+            poi_for = keys.to_vec();
+            let poi = keys
+                .iter()
+                .map(|&(x, z)| {
+                    let tag = Tag::compound([
+                        ("DataVersion", Tag::Int(DATA_VERSION)),
+                        ("Sections", Tag::Compound(Default::default())),
+                    ]);
+                    (
+                        (x, z),
+                        Some(NamedTag {
+                            name: "".into(),
+                            tag,
+                        }),
+                    )
+                })
+                .collect();
+            save.write_records("poi", poi, true)
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("4,5"), "{error}");
+    assert_eq!(poi_for, [good, other]);
+    // The writer keeps only the snapshot of the chunk it could not write.
+    let pending: Vec<_> = save.pending.lock().unwrap().keys().copied().collect();
+    assert_eq!(pending, [(Folder::Region, bad.0, bad.1)]);
+    // A fresh folder reads the disk only: the failed chunk's snapshot stays
+    // readable in `save`.
+    let on_disk = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+    for (key, written) in [(good, true), (bad, false), (other, true)] {
+        assert_eq!(
+            on_disk.read_record("region", key.0, key.1).is_some(),
+            written
+        );
+        assert_eq!(on_disk.read_record("poi", key.0, key.1).is_some(), written);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn older_records_of_a_current_world_upgrade_as_they_are_read() {
     let world = std::env::temp_dir().join(format!("horizon-lazy-dv-{}", std::process::id()));
@@ -5506,4 +5627,99 @@ fn far_terrain_reads_a_real_bobby_cache() {
         );
         let _ = fs::remove_dir_all(&own);
     }
+}
+
+/// A 1.20.2 player file (DataVersion 3578): 5 diamonds and a diamond sword with 5 damage, as
+/// `Count` and `tag.Damage`, the format before item components.
+const PLAYER_1_20_2: &str = "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+     {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+     {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}";
+
+/// #20903 `PlayerDataStorage.load`: the owner's player file, older than a current level.dat,
+/// is upgraded as the world opens, so its stacks keep their counts and damage.
+#[test]
+fn the_owners_older_player_file_is_upgraded_as_it_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let uuid = [0, 0, 0, 5];
+    super::write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(super::DATA_VERSION)),
+                ("version", Tag::Int(19133)),
+                ("singleplayer_uuid", Tag::IntArray(uuid.to_vec())),
+            ]),
+        )]),
+    )
+    .unwrap();
+    let player = horizon_core::nbt::parse_snbt(PLAYER_1_20_2).unwrap().0;
+    let file = dir
+        .join("players/data")
+        .join(format!("{}.dat", super::uuid_text(uuid)));
+    super::write_dat(&file, player).unwrap();
+    let level = super::Level::read_summary(&dir).unwrap();
+    assert!(level.singleplayer_file);
+    assert_eq!(
+        level.inventory,
+        vec![
+            (0, "minecraft:diamond".to_owned(), 5, 0),
+            (1, "minecraft:diamond_sword".to_owned(), 1, 5),
+        ]
+    );
+}
+
+/// #20903 `SavedDataStorage.readTagFromDisk`: a map saved by 1.20.2 (DataVersion 3578) in a world
+/// whose level.dat is current is upgraded as it is read: its banner's `Pos` compound is 26.3's
+/// `pos` int array, `Color` is `color`. A file of Horizon's own is read as it is, a file already
+/// at the current DataVersion is left as it is even for a known type, and command storage in a
+/// namespace named `data` still resolves to its type.
+#[test]
+fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let map = dir.join("data/minecraft/maps/0.dat");
+    let old = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, data: {banners: [{Pos: {X: 1, Y: 64, Z: -3}, Color: \"red\"}]}}",
+    )
+    .unwrap()
+    .0;
+    super::write_dat(&map, old.clone()).unwrap();
+    let read = super::read_saved_dat(&map).unwrap();
+    let banners = read.get("data").and_then(|d| d.get("banners"));
+    let Some(Tag::List(banners)) = banners else {
+        panic!("no banners: {read:?}");
+    };
+    assert_eq!(banners[0].get("pos"), Some(&Tag::IntArray(vec![1, 64, -3])));
+    assert_eq!(banners[0].get("Pos"), None);
+    assert!(banners[0].get("color").is_some());
+    let own = dir.join("data/horizon/attachments.dat");
+    super::write_dat(&own, old.clone()).unwrap();
+    assert_eq!(super::read_saved_dat(&own), Some(old.clone()));
+    // Already current: the version gate leaves a known type's file as it is,
+    // old field names and all.
+    let mut current = old.clone();
+    super::put(&mut current, "DataVersion", Tag::Int(super::DATA_VERSION));
+    let current_file = dir.join("data/minecraft/maps/1.dat");
+    super::write_dat(&current_file, current.clone()).unwrap();
+    assert_eq!(super::read_saved_dat(&current_file), Some(current));
+    // A namespace named `data`: the type resolves below the first `data`
+    // folder, so the file is stamped current on the upgrade path.
+    let storage = dir.join("data/data/command_storage.dat");
+    super::write_dat(&storage, old.clone()).unwrap();
+    assert_eq!(
+        super::read_saved_dat(&storage).and_then(|t| t.get("DataVersion").cloned()),
+        Some(Tag::Int(super::DATA_VERSION))
+    );
+}
+
+/// An upgrade whose fix fails leaves the tag as it was read (and logs it):
+/// the fallback `read_player_dat`/`read_saved_dat` read the file as saved.
+#[test]
+fn a_failed_upgrade_leaves_the_tag_as_read() {
+    let mut tag = Tag::compound([("DataVersion", Tag::Int(1))]);
+    let before = tag.clone();
+    super::upgrade_tag(&mut tag, -1, "player file", |_| panic!("fix failed"));
+    assert_eq!(tag, before);
 }
