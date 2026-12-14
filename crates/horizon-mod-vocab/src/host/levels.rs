@@ -1205,6 +1205,37 @@ pub trait LevelsBackendMut {
         flags: BlockUpdateFlags,
     ) -> Result<bool, LevelWriteError>;
     /// Side: server.
+    /// Writes `state` at `pos` on the level in place with a placement's flags
+    /// (`NEIGHBORS | CLIENTS`, plus `KNOWN_SHAPE` when `update_neighbour_shapes` is false;
+    /// without it the neighbours' shapes update, so fences, walls and stairs connect) and then
+    /// runs `Block.setPlacedBy` with no player (a bed places its head, a door its upper half,
+    /// a tall plant its top). Nothing else of vanilla's `BlockItem.place` runs: no survival,
+    /// obstruction, permission or protection checks, no sound, no game event and no item used.
+    /// Shares its flags and `setPlacedBy` step with `PlayerRef::place_block`.
+    /// Stale/unavailable levels and invalid states return typed errors without mutation;
+    /// `Ok(false)` means the write was refused (unchanged, unloaded, out of height or locked)
+    /// and `setPlacedBy` did not run.
+    #[access(WorldOnly)]
+    fn level_place_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+        update_neighbour_shapes: bool,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
+    /// Play the particles and sound of a block of `state` breaking at `pos` on the level in
+    /// place (`Level.levelEvent(null, 2001, pos, Block.getId(state))`), with the state id
+    /// resolved inside the game. Nothing is written; `level_event` keeps taking raw event data
+    /// for other events. Stale/unavailable levels and invalid states return typed errors.
+    #[access(WorldOnly)]
+    fn level_block_break_effect(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<(), LevelWriteError>;
+    /// Side: server.
     /// Remove a block in place (`Level.removeBlock`), preserving its fluid.
     #[access(WorldOnly)]
     fn level_remove_block(&mut self, level: LevelRef, pos: [i32; 3], moved: bool) -> bool;
@@ -1238,6 +1269,26 @@ pub trait LevelsBackendMut {
     /// place, for a stale handle, on a client and for a position that isn't loaded.
     #[access(WorldOnly)]
     fn level_invalidate_capabilities(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Apply one brush stroke to the brushable block entity at `pos` on `face`
+    /// (`BrushableBlockEntity.brush`), crediting `player` when given (advancement trigger and
+    /// `loot_drops`) and passing `tool` (`None` is an empty hand) without wearing or requiring a
+    /// brush item. The first stroke latches `face`, unpacks any loot table, enforces the 10-tick
+    /// cooldown, advances `dusted` across thresholds (`0->0`, `1..=2->1`, `3..=5->2`, `6..=9->3`),
+    /// and on stroke 10 drops the item on the latched face, emits level event `3008`, and turns
+    /// the block into its sand or gravel. Returns `true` only on the completing stroke.
+    /// Returns `false` with nothing changed for a non-brushable block, a stale/dead/foreign-level
+    /// player, a stale or parked level, a client, an unloaded or out-of-height position, or an
+    /// open transaction.
+    #[access(WorldOnly)]
+    fn level_brush_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        face: Direction,
+        player: Option<PlayerRef>,
+        tool: Option<&ItemStack>,
+    ) -> bool;
     /// Side: server.
     /// Destroy a block in the level in place (`Level.destroyBlock`), optionally dropping
     /// resources with `tool` (None is an empty hand). With `collect`, return the dropped
@@ -1430,6 +1481,20 @@ pub trait LevelsBackendMut {
         level: LevelRef,
         pos: [i32; 3],
     ) -> Option<BlockState>;
+    /// Side: server.
+    /// The state `state` takes at `pos` when it looks at all six neighbours as they are
+    /// (`Block.updateFromNeighbourShapes`, which a placement runs before it writes: fence
+    /// connections, stair corners). Nothing is written; ticks neighbour shapes ask for are
+    /// queued as vanilla queues them. Stale/unavailable levels and invalid states return
+    /// typed errors; an unloaded, out-of-height or locked position returns `state` unchanged
+    /// without queuing ticks.
+    #[access(WorldOnly)]
+    fn level_update_from_neighbour_shapes_typed(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<BlockState, LevelWriteError>;
     /// Side: server.
     /// Ask for the level to be saved: its level data, chunks and entities, as the autosave and
     /// `/save-all` save a level, with its chunks on disk when it ends. The save runs at the start
