@@ -6,8 +6,9 @@
 //! Content is data, not code: nothing here executes. What a mod
 //! may add is fenced instead. Its own namespaces (its id and the ones its
 //! manifest lists), plus additions to vanilla tags, to the convention
-//! tags (`c`, which NeoForge and Fabric mods share) and to the villagers'
-//! work-block tags (`horizon:villager_secondary_poi/<job>`). Paths are plain, files
+//! tags (`c`, which NeoForge and Fabric mods share), to the villagers'
+//! work-block tags (`horizon:villager_secondary_poi/<job>`) and to the
+//! golem-head tag (`horizon:golem_heads`). Paths are plain, files
 //! and totals are capped, vanilla ids cannot be redefined, and no two mods
 //! share a namespace ([`clash`]).
 use crate::manifest::Manifest;
@@ -91,11 +92,16 @@ pub(crate) fn check_namespace(name: &str, manifest: &Manifest) -> Result<(), Str
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             });
-    let allowed =
-        owned || (top == "data" && shared && rest.starts_with("tags/")) || atlas || villager_poi;
+    let golem_heads =
+        top == "data" && namespace == "horizon" && rest == "tags/block/golem_heads.json";
+    let allowed = owned
+        || (top == "data" && shared && rest.starts_with("tags/"))
+        || atlas
+        || villager_poi
+        || golem_heads;
     if !allowed {
         return Err(format!(
-            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, to the villagers' work-block tags (data/horizon/tags/block/villager_secondary_poi/<job>.json, <job> of [a-z0-9_]), or to vanilla's atlases"
+            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, to the villagers' work-block tags (data/horizon/tags/block/villager_secondary_poi/<job>.json, <job> of [a-z0-9_]), to the golem-head tag (data/horizon/tags/block/golem_heads.json), or to vanilla's atlases"
         ));
     }
 
@@ -508,6 +514,8 @@ struct BlockFile {
     scaffolding_collision: bool,
     #[serde(default = "yes")]
     item: bool,
+    #[serde(default = "yes")]
+    use_block_description_prefix: bool,
     #[serde(default)]
     open_sound: Option<String>,
     #[serde(default)]
@@ -554,6 +562,10 @@ pub struct Block {
     pub default_state: BTreeMap<String, String>,
     /// Also add a block item with the same id.
     pub item: bool,
+    /// Name the block's item by its own key (`item.<namespace>.<path>`) instead of
+    /// the block's (`block.<namespace>.<path>`): the inverse of `use_block_description_prefix`,
+    /// so `Default` leaves it false. Needs `item` true.
+    pub own_item_name: bool,
     /// The sound event a fence gate plays opening, instead of its wood's
     /// (`WoodType.fenceGateOpen`); needs a `*_fence_gate` template.
     pub open_sound: Option<String>,
@@ -1408,6 +1420,7 @@ impl Content {
                 state_properties: file.state_properties,
                 default_state: file.default_state,
                 item: file.item,
+                own_item_name: !file.use_block_description_prefix,
                 open_sound: file.open_sound,
                 close_sound: file.close_sound,
                 block_item: file.block_item,
@@ -1840,6 +1853,9 @@ fn check_block(file: &Block) -> Result<(), String> {
     }
     if !file.item && !file.components.is_empty() {
         return Err("item is false, so the block has no item to take components".into());
+    }
+    if !file.item && file.own_item_name {
+        return Err("item is false, so the block has no item to name".into());
     }
     check_components(&file.components, &[])?;
     // A block file has no `max_stack_size` / `rarity` keys, so those two take the same checks here.
@@ -2565,6 +2581,7 @@ capabilities = ["registries"]
                     ..BlockProperties::default()
                 },
                 item: true,
+                own_item_name: false,
                 open_sound: None,
                 close_sound: None,
                 block_item: None,
@@ -4086,11 +4103,14 @@ capabilities = ["registries"]
                 "data/horizon/tags/block/villager_secondary_poi/farmer.json",
                 farmer,
             ),
+            ("data/horizon/tags/block/golem_heads.json", farmer),
         ];
         let content = hmod("villager-poi", MANIFEST_TEXT, files).unwrap();
-        assert_eq!(content.files.len(), 2);
+        assert_eq!(content.files.len(), 3);
         for name in [
             "data/horizon/tags/block/other.json",
+            "data/horizon/tags/item/golem_heads.json",
+            "assets/horizon/tags/block/golem_heads.json",
             "data/horizon/tags/item/villager_secondary_poi/farmer.json",
             "data/horizon/recipe/stone.json",
             "assets/horizon/tags/block/villager_secondary_poi/farmer.json",
@@ -4440,6 +4460,30 @@ mod context_shape_tests {
         )
         .unwrap();
         assert!(scaffold.scaffolding_collision);
+    }
+
+    #[test]
+    fn block_file_use_block_description_prefix_defaults_true_and_requires_item() {
+        let plain: BlockFile =
+            serde_json::from_str(r#"{"template":"minecraft:iron_block"}"#).unwrap();
+        assert!(plain.use_block_description_prefix);
+        let own: BlockFile = serde_json::from_str(
+            r#"{"template":"minecraft:iron_block","use_block_description_prefix":false}"#,
+        )
+        .unwrap();
+        assert!(!own.use_block_description_prefix);
+        let invalid = Block {
+            id: "bridges:oak/log_bridge".into(),
+            template: "minecraft:iron_block".into(),
+            item: false,
+            own_item_name: true,
+            ..Default::default()
+        };
+        assert!(
+            check_block(&invalid)
+                .unwrap_err()
+                .contains("no item to name")
+        );
     }
 }
 
