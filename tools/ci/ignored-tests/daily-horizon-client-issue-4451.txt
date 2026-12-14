@@ -357,6 +357,7 @@ horizon-client game::core_tests::client_input_options_follow_settings lib daily 
 horizon-client game::core_tests::client_modifier_snapshot_tracks_focus_loss lib daily resources
 horizon-client game::core_tests::client_option_snapshots_follow_settings lib daily resources
 horizon-client game::core_tests::eager_saves_wait_for_an_open_world_and_for_light lib daily resources
+horizon-client game::remote_save_tests::eager_saves_write_a_claimed_pois_live_free_tickets lib daily resources
 horizon-client game::core_tests::fence_ties_without_a_lead_only_on_main_hand lib daily resources
 horizon-client game::core_tests::knot_command_view_tests::commands_see_the_knot_a_restored_fence_leash_ties lib daily resources
 horizon-client game::core_tests::pet_order_tests::the_collars_own_dye_leaves_a_wolf_as_it_was lib daily resources
@@ -1357,9 +1358,8 @@ horizon-client game::native_entity_state::fuse_tests::entity_set_fuse_writes_pri
 horizon-client game::native_entity_state::tests::fire_ticks_reads_supported_entities_and_refuses_others lib daily resources
 horizon-client game::native_entity_state::tests::mob_setters_update_stored_state lib daily resources
 horizon-client game::native_entity_state::tests::player_frozen_write_updates_server_state lib daily resources
-horizon-client game::native_entity_state::tests::player_glowing_write_is_refused lib daily resources
+horizon-client game::native_entity_state::tests::player_glowing_and_no_gravity_writes_update_server_state lib daily resources
 horizon-client game::native_entity_state::tests::player_invisibility_write_is_refused lib daily resources
-horizon-client game::native_entity_state::tests::player_no_gravity_write_is_refused lib daily resources
 horizon-client game::native_entity_state::tests::portal_cooldown_reads_simulated_kinds_and_refuses_others lib daily resources
 horizon-client game::native_entity_state::tests::portal_cooldown_write_blocks_entry_and_counts_down lib daily resources
 horizon-client game::native_entity_state::tests::portal_cooldown_write_is_refused_for_a_falling_block lib daily resources

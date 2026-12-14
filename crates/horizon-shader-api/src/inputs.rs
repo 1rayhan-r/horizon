@@ -307,7 +307,27 @@ uniform! {
         end_flash_direction: [f32; 3],
         /// The End flash's strength, from 0 to 1. Zero while there is no flash.
         end_flash: f32,
+        /// The nearest active lightning bolt's foot relative to the camera, in world axes.
+        /// `w` is 1 while a bolt is present. All four components are zero without a bolt.
+        lightning: [f32; 4],
+        /// Which boss bar shows: 0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another.
+        /// Mapped from Horizon's boss bar classification (`BossOverlay::boss_battle`: dragon over
+        /// wither over raid over other). Only a pack whose files name `boss_battle` has this field.
+        boss_battle: u32,
+        @pad boss_battle_padding: [u32; 3],
     }
+}
+
+/// Which of the `Frame`'s optional trailing fields a pack's files name, in declaration order:
+/// the End flash's, the nearest lightning bolt, and `boss_battle`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptionalFrameFields {
+    /// The End flash fields (`END_FLASH_FIELDS`), when a file names either one.
+    pub end_flash: bool,
+    /// The lightning vector (`LIGHTNING_FIELDS`), when a file names `lightning`.
+    pub lightning: bool,
+    /// The boss bar field (`BOSS_BATTLE_FIELDS`), when a file names `boss_battle`.
+    pub boss_battle: bool,
 }
 
 impl Frame {
@@ -338,10 +358,17 @@ impl Frame {
     /// End flash direction and strength share one 16-byte slot after the world fields.
     pub const END_FLASH_FIELDS: std::ops::Range<usize> = 74..76;
 
+    /// The lightning vector occupies the next 16-byte slot.
+    pub const LIGHTNING_FIELDS: std::ops::Range<usize> = 76..77;
+
+    /// `boss_battle` sits in its own 16-byte slot after the lightning vector.
+    pub const BOSS_BATTLE_FIELDS: std::ops::Range<usize> = 77..78;
+
     /// The fields the prelude declares, by index, for a pack that asks for the scene
     /// (`[ray_tracing]`) or not, keeps resources (`[[resource]]`) or not, and whose files name
     /// `moon_phase` or not, `full_lightmap`/`darkness_factor` or not, the jitter's
-    /// (`JITTER_FIELDS`) or not, the world's (`WORLD_FIELDS`) or not, and the End flash's (`END_FLASH_FIELDS`) or not.
+    /// (`JITTER_FIELDS`) or not, the world's (`WORLD_FIELDS`) or not, and the optional trailing
+    /// fields (`OptionalFrameFields`) or not.
     fn declared_at(
         ray_tracing: bool,
         kept: bool,
@@ -349,8 +376,13 @@ impl Frame {
         full_lightmap: bool,
         jitter: bool,
         world: bool,
-        end_flash: bool,
+        optional: OptionalFrameFields,
     ) -> Vec<usize> {
+        let OptionalFrameFields {
+            end_flash,
+            lightning,
+            boss_battle,
+        } = optional;
         let skipped = |i: usize| {
             (!ray_tracing && Self::RAY_FIELDS.contains(&i))
                 || (!kept && Self::KEPT_FIELDS.contains(&i))
@@ -359,6 +391,8 @@ impl Frame {
                 || (!jitter && Self::JITTER_FIELDS.contains(&i))
                 || (!world && Self::WORLD_FIELDS.contains(&i))
                 || (!end_flash && Self::END_FLASH_FIELDS.contains(&i))
+                || (!lightning && Self::LIGHTNING_FIELDS.contains(&i))
+                || (!boss_battle && Self::BOSS_BATTLE_FIELDS.contains(&i))
         };
         (0..Self::WGSL.fields.len())
             .filter(|&i| !skipped(i))
@@ -381,7 +415,7 @@ impl Frame {
             full_lightmap,
             jitter,
             world,
-            false,
+            OptionalFrameFields::default(),
         );
         let at = at.into_iter();
         at.map(|i| Self::WGSL.fields[i]).collect()
@@ -406,11 +440,11 @@ impl Frame {
             full_lightmap,
             jitter,
             world,
-            false,
+            OptionalFrameFields::default(),
         )
     }
 
-    /// The frame layout with the optional End flash fields for packs that name them.
+    /// The frame layout with the optional trailing fields for packs that name them.
     pub fn declared_pack_wgsl(
         ray_tracing: bool,
         kept: bool,
@@ -418,7 +452,7 @@ impl Frame {
         full_lightmap: bool,
         jitter: bool,
         world: bool,
-        end_flash: bool,
+        optional: OptionalFrameFields,
     ) -> String {
         let mut out = format!("struct {} {{\n", Self::WGSL.name);
         let at = Self::declared_at(
@@ -428,7 +462,7 @@ impl Frame {
             full_lightmap,
             jitter,
             world,
-            end_flash,
+            optional,
         );
         for (n, &i) in at.iter().enumerate() {
             let f = Self::WGSL.fields[i];
@@ -766,19 +800,21 @@ mod tests {
     #[test]
     fn frame_fields_carry_their_docs() {
         let wgsl = Frame::WGSL;
-        assert_eq!(wgsl.fields.len(), 76);
+        assert_eq!(wgsl.fields.len(), 78);
         assert!(wgsl.fields.iter().all(|f| !f.doc.trim().is_empty()));
         // `luminance` is a `vec3`, on the next 16 bytes, the epochs after it, then the fog's
         // two pairs and the moon's phase and day count, to the end of the next 16; the full
         // light's colour and `darkness_factor` on the 16 after them, the two jitters on the 16
-        // after that, and the world/camera fields on the 48 after that.
+        // after that, the world/camera fields on the 48 after that, the End flash on the 16
+        // after those, the lightning vector on the 16 after that, and `boss_battle` on the
+        // 16 after that.
         let size = std::mem::size_of::<Frame>();
-        assert_eq!(size, 928);
+        assert_eq!(size, 960);
         assert_eq!(
             Frame::OFFSETS[55..],
             [
                 784, 796, 800, 804, 808, 816, 824, 828, 832, 844, 848, 856, 864, 876, 880, 892,
-                896, 900, 904, 912, 924
+                896, 900, 904, 912, 924, 928, 944
             ]
         );
         // The scene's two fields are only a `[ray_tracing]` pack's, the epochs only a

@@ -546,9 +546,25 @@ impl Game<'_> {
         let extinguished = {
             let rain = self.arrow_rain();
             // Block-contact hooks are already delivered by the game's inside pass.
+            let scene = self.arrow_scene(&rain);
+            let (fall_distance, fire_ticks, facts) = (t.fall_distance, t.fire_ticks, scene.facts);
+            // HoneyBlock.entityInside, at the end of the move; `doSlideMovement`
+            // resets the fall.
             let (ticks, extinguished) =
-                self.arrow_scene(&rain)
-                    .apply_block_effects(from, to, t.fall_distance, t.fire_ticks, |_, _, _| {});
+                scene.apply_block_effects(from, to, fall_distance, fire_ticks, |state, p, _| {
+                    if &*facts.get(state).name == "minecraft:honey_block"
+                        && let Some(v) = horizon_client::projectiles::honey_slide(
+                            t.velocity,
+                            to,
+                            t.on_ground,
+                            0.5,
+                            [p.x, p.y, p.z],
+                        )
+                    {
+                        t.velocity = v;
+                        t.fall_distance = 0.0;
+                    }
+                });
             t.fire_ticks = ticks;
             extinguished
         };
@@ -752,26 +768,26 @@ impl Game<'_> {
                 }
                 // ProjectileImpactEvent for the mob hit: a canceled one does
                 // nothing, and the trident stays where it would have hit.
-                let canceled_mob = hit_mob.is_some_and(|(id, d)| {
-                    // `at` is where the movement enters the mob's box.
+                // Where the movement enters the mob's box, fixed before the
+                // block effects (`AbstractArrow.stepMoveAndHit` keeps the hit
+                // result while honey changes the motion).
+                let hit_at = hit_mob.map(|(id, d)| {
                     let at = Vec3::new(
                         t.position.x + t.velocity.x * d,
                         t.position.y + t.velocity.y * d,
                         t.position.z + t.velocity.z * d,
                     );
+                    (id, at)
+                });
+                let canceled_mob = hit_at.is_some_and(|(id, at)| {
                     let from = t.position;
                     self.trident_block_effects(&mut t, from, at);
                     self.native_trident_impact(t.id, t.guest, Some(id), [0; 3], [0; 3], at)
                 });
                 if canceled_mob {
                     // No damage, sound or deflection: it flies on.
-                } else if let Some((id, d)) = hit_mob {
+                } else if let Some((id, at)) = hit_at {
                     // The trident stops where it met the box.
-                    let at = Vec3::new(
-                        t.position.x + t.velocity.x * d,
-                        t.position.y + t.velocity.y * d,
-                        t.position.z + t.velocity.z * d,
-                    );
                     t.position = at;
                     // `Breeze.deflection`: a trident is not a wind charge, so
                     // `PROJECTILE_DEFLECTION` turns it around. `onHit` does not
@@ -865,6 +881,7 @@ impl Game<'_> {
                                 },
                                 aim,
                                 [t.velocity.x, t.velocity.z],
+                                false,
                             );
                             if hurt {
                                 hurt_at = Some([m.position.x, m.position.y, m.position.z]);
@@ -887,6 +904,9 @@ impl Game<'_> {
                             |conn| self.command_guest(conn),
                             self.creative,
                         );
+                        // `ThrownTrident.onHitEntity`: the source's entity is
+                        // the thrower (or the guest whose trident it is).
+                        let cause = Some(t.guest.map_or(Target::Player, Target::Guest));
                         let causing = match t.guest {
                             Some(conn) => self.command_guest(conn).map_or(0, |g| g.entity_id),
                             None => self.own_entity_id(),
@@ -909,8 +929,7 @@ impl Game<'_> {
                                 )
                             {
                                 // `damageSources().trident(this, owner)` names its thrower.
-                                let by = t.guest.map_or(Target::Player, Target::Guest);
-                                self.hurt_boat_by(i, damage, creative, Some(by));
+                                self.hurt_boat_by(i, damage, creative, cause);
                             }
                         } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
                             let kind = self.carts[i].kind.id();
@@ -934,7 +953,7 @@ impl Game<'_> {
                             self.command_damage_stand(id, "minecraft:trident", Some(by));
                         } else {
                             // ItemFrame.hurtServer: the item comes out, or the frame breaks.
-                            self.projectile_hurts_frame(id, true, creative);
+                            self.projectile_hurts_frame_from(id, cause, creative);
                         }
                         // ThrownTrident.onHitEntity on another player.
                         if let Some(conn) = self.trident_guest_conn(id) {
@@ -959,9 +978,10 @@ impl Game<'_> {
                             self.thrower_hit(t.guest, &victim, direct, damage);
                         }
                         // Projectile.onHit: the landing is heard, at the hit.
-                        self.projectile_landed_event(
+                        self.projectile_landed_by(
                             t.id,
                             Some(Who::Player),
+                            t.guest,
                             [t.position.x, t.position.y, t.position.z],
                         );
                         // `ThrownTrident.onHitEntity`: `playSound(TRIDENT_HIT, 1, 1)`
@@ -1026,9 +1046,10 @@ impl Game<'_> {
                     } else if let Some((stop, block, _)) = clip {
                         // Projectile.onHit on a block: PROJECTILE_LAND at the
                         // block's centre.
-                        self.projectile_landed_event(
+                        self.projectile_landed_by(
                             t.id,
                             Some(Who::Player),
+                            t.guest,
                             [
                                 f64::from(block.x) + 0.5,
                                 f64::from(block.y) + 0.5,

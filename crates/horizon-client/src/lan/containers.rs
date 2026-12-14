@@ -102,7 +102,7 @@ pub struct ObservedClick {
 impl ObservedClick {
     pub fn mark_reidentified_chunks(&self, world: &mut World) {
         for &chunk in &self.reidentified_chunks {
-            world.modified.insert(chunk);
+            world.mark_dirty(chunk);
         }
     }
 
@@ -823,11 +823,16 @@ impl Hub {
     ) -> Option<PreparedClick> {
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         let in_menu = p.container != 0;
-        let window_ok = !in_menu
-            || self.guests[i]
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.window == p.container);
+        // handleContainerClick acts only on the player's current menu: the open
+        // container's window, or the inventory (window 0) while none is open. A
+        // click on the inventory behind an open chest changes nothing. The hub sees
+        // only `Guest::menu`; the windows the game runs (a table, a station, a
+        // lectern, a trade, a mount) are refused before a click gets here, by the
+        // game's `open_windows` list.
+        let window_ok = match self.guests[i].menu.as_ref() {
+            Some(m) => m.window == p.container,
+            None => !in_menu,
+        };
         if !window_ok {
             return None;
         }
@@ -950,9 +955,12 @@ impl Hub {
         world: &World,
         vehicle_uuid: impl Fn(u32) -> Option<u128>,
     ) -> ((Vec<ItemStack>, Vec<usize>), Option<ObservedClick>) {
-        let Some(observer) = self.provenance.as_ref() else {
+        let Some(shared) = self.provenance.clone() else {
             return (self.run_click(prepared, p, rules), None);
         };
+        let observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
             return (self.run_click(prepared, p, rules), None);
         }
@@ -1012,17 +1020,19 @@ impl Hub {
 
         let mut outcome = self.run_click(prepared, p, rules);
         if outcome.0.is_empty() && outcome.1.is_empty() {
-            let mut unchanged = self.provenance.as_ref().unwrap().snapshot(&max);
+            let mut unchanged = observer.snapshot(&max);
             self.guests
                 .update(prepared.i, |g| visit(&mut unchanged, g, prepared));
             if provenance::same_view(&before, &unchanged.finish()) {
                 return (outcome, None);
             }
         }
-        let observer = self
-            .provenance
-            .as_mut()
-            .expect("click observer cannot change during run_click");
+        drop(observer);
+        // The same shared host as `observer` above (the server's, also a region's): hygiene mints
+        // and rekeys here, under its lock, and the view borrows it until `finish` below.
+        let mut observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut after = observer.hygiene_and_collect(&max);
         self.guests
             .update(prepared.i, |g| visit(&mut after, g, prepared));
