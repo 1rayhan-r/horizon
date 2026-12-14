@@ -3371,16 +3371,18 @@ mod tests {
 
     /// `AreaEffectCloud.serverTick` branches on `MobEffect.isInstantaneous`
     /// for mobs too: saturation beside speed in a loaded cloud applies once
-    /// (a no-op on the cow) instead of landing as a timed effect, while the
-    /// speed lands timed as usual.
+    /// (a no-op on the cows) instead of landing as a timed effect, while the
+    /// speed lands timed as usual. The cow that joined after the cloud is
+    /// dosed in the cloud tick, the one that joined before it in the mob
+    /// loop at its join place, and neither path lands saturation timed.
     #[test]
     #[ignore = "daily"]
     fn a_cloud_applies_instantaneous_effects_once_not_timed_on_mobs() {
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.breath_clouds.clear();
             let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-            game.mobs
-                .push(Mob::new(500, kind, Vec3::new(0.5, 64.0, 0.5), 0.0));
+            let cow = |id: u32| Mob::new(id, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            game.mobs.push(cow(500));
             let (tag, _) = horizon_core::nbt::parse_snbt(
                 "{Pos:[0.5d,64d,0.5d],Age:4,Duration:600,WaitTime:0,Radius:3f,\
                  potion_contents:{custom_effects:[\
@@ -3389,16 +3391,24 @@ mod tests {
             )
             .unwrap();
             game.load_potion_cloud(&tag).unwrap();
+            game.mobs.push(cow(501));
+            game.load_ticking_neighbourhood(0, 0);
+            // One tick, as the level runs it: the cloud doses the late cow
+            // in its own tick and defers the early cow to the mob loop,
+            // which doses it at its place there, before the late cow's turn.
             game.tick_potion_clouds();
-            let cow = &game.mobs[0];
-            assert!(
-                cow.has_effect("minecraft:speed"),
-                "the timed effect reached the mob"
-            );
-            assert!(
-                !cow.has_effect("minecraft:saturation"),
-                "an instantaneous effect must not land on a mob as a timed effect"
-            );
+            game.tick_creature_entities().unwrap();
+            for id in [500, 501] {
+                let cow = game.mobs.iter().find(|m| m.id == id).unwrap();
+                assert!(
+                    cow.has_effect("minecraft:speed"),
+                    "cow {id}: the timed effect reached the mob"
+                );
+                assert!(
+                    !cow.has_effect("minecraft:saturation"),
+                    "cow {id}: an instantaneous effect must not land on a mob as a timed effect"
+                );
+            }
         });
     }
 
