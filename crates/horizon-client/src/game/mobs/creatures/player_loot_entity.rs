@@ -11,6 +11,19 @@ impl Game<'_> {
     ) -> horizon_world::loot::LootEntity {
         let own = |g: &Self| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
+            // `FillPlayerHeadFunction`'s source: the player's profile in
+            // its saved form (name and uuid; no authlib properties are
+            // carried for the acting player).
+            {
+                let mut fields = vec![(
+                    "name",
+                    horizon_core::nbt::Tag::String(g.options.player_name().as_str().into()),
+                )];
+                if let Some(uuid) = g.player_uuid_of(guest) {
+                    fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
+                }
+                e.profile = Some(horizon_core::nbt::Tag::compound(fields));
+            }
             e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
             e.position = g
                 .player

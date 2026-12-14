@@ -579,6 +579,9 @@ pub struct Items {
     pub block_tag_order: HashMap<String, Vec<String>>,
     /// Fluid tags in the same order.
     pub fluid_tag_order: HashMap<String, Vec<String>>,
+    /// Potion tags in the same order: what `set_random_potion`'s
+    /// `options` names.
+    pub potion_tag_order: HashMap<String, Vec<String>>,
     /// Biome tags in the same order: what a `location_check`'s `biomes`
     /// `#tag` reads (`LocationPredicate.biomes`).
     pub biome_tag_order: HashMap<String, Vec<String>>,
@@ -1377,6 +1380,7 @@ impl Items {
             fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
             biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_tags),
             loot,
             predicates: Arc::new(predicates),
@@ -1446,6 +1450,7 @@ impl Items {
             fluid_tag_order: HashMap::new(),
             biome_tag_order: HashMap::new(),
             structure_tag_order: HashMap::new(),
+            potion_tag_order: HashMap::new(),
             entity_type_tags: Default::default(),
             loot: Default::default(),
             predicates: Default::default(),
@@ -2663,6 +2668,11 @@ impl<R: RandomSource> LootContext<'_, R> {
                     });
                 items_ok && enchants_ok && custom_ok
             }
+            // `EnchantmentActiveCheck.test`: the ENCHANTMENT_ACTIVE
+            // parameter, absent from every loot context vanilla builds
+            // (only `Enchantment.locationContext` sets it), and absent
+            // is false whatever `active` asks.
+            "minecraft:enchantment_active_check" => false,
             "minecraft:killed_by_player" => self.killed_by_player,
             "minecraft:random_chance_with_enchanted_bonus" => {
                 let level = self.attacker_level(c["enchantment"].as_str().unwrap_or(""), random);
@@ -2746,6 +2756,64 @@ impl<R: RandomSource> LootContext<'_, R> {
             }
             _ => false,
         }
+    }
+    /// The entity a copy or fill source names, in this engine's slots:
+    /// `this`, and the `ENTITY_INTERACT` pair. Damage-source roles and
+    /// the block entity are not carried here (the block entity answers
+    /// from the captured place instead).
+    fn source_entity(&self, name: &str) -> Option<&horizon_world::loot::LootEntity> {
+        match name {
+            "this" => self.target.map(|(e, _)| e),
+            "target_entity" => self.interact_target.map(|(e, _)| e),
+            "interacting_entity" => self.interact_actor.map(|(e, _)| e),
+            _ => None,
+        }
+    }
+    /// One `set_contents` entry expanded the way
+    /// `LootPoolEntryContainer.expand` expands it for that function: each
+    /// entry produces its stacks (weighted pools are not picked from),
+    /// `alternatives` stops at the first producing child, an expanded tag
+    /// picks one item at random, and produced stacks split at their max
+    /// size (`LootTable.createStackSplitter`). Returns whether the entry
+    /// produced. `dynamic` and `slots` entries produce nothing here.
+    fn contents_entry(&self, e: &Value, random: &mut R, out: &mut Vec<ItemStack>) -> bool {
+        if e["type"].as_str() == Some("minecraft:tag") && e["expand"].as_bool() == Some(true) {
+            if !self.conditions(e, random) {
+                return false;
+            }
+            let items = self.tag_items(&e["items"]);
+            if items.is_empty() {
+                return false;
+            }
+            let pick = random.next_int_bound(items.len() as i32).unwrap_or(0) as usize;
+            let mut stack = ItemStack::new(&items[pick], 1);
+            self.modifiers(&e["modifier"], &mut stack, random);
+            split_stack(self.items, stack, out);
+            return true;
+        }
+        let mut candidates = Vec::new();
+        if !self.expand(e, random, &mut candidates) {
+            return false;
+        }
+        for (_, mut stack, modifiers, emitted) in candidates {
+            if &*stack.item == NESTED {
+                let mut produced = Vec::new();
+                self.nested(&modifiers, random, &mut produced);
+                for (stack, _) in produced {
+                    split_stack(self.items, stack, out);
+                }
+            } else if &*stack.item == TAG {
+                for item in self.tag_items(&modifiers["items"]) {
+                    let mut stack = ItemStack::new(&item, 1);
+                    self.modifiers(&modifiers["modifier"], &mut stack, random);
+                    split_stack(self.items, stack, out);
+                }
+            } else if emitted {
+                self.modifiers(&modifiers, &mut stack, random);
+                split_stack(self.items, stack, out);
+            }
+        }
+        true
     }
     /// Expand entries; returns whether an entry succeeded (for alternatives).
     /// The last candidate field distinguishes emitted items from empty/deferred
@@ -3205,6 +3273,402 @@ impl<R: RandomSource> LootContext<'_, R> {
                     stack.data_mut().set_loot_name(&id, &f["name"]);
                     stack.tidy();
                 }
+                // SetAttributesFunction: each modifier's slot is picked
+                // from its groups, then its amount drawn, in order
+                // (`updateModifiers`); `replace` starts from no modifiers
+                // instead of the stack's own.
+                "minecraft:set_attributes" => {
+                    let mut additions: Vec<horizon_world::loot::AttributeAddition> = Vec::new();
+                    for m in f["modifiers"].as_array().into_iter().flatten() {
+                        let slots: Vec<String> = match &m["slot"] {
+                            Value::String(s) => vec![s.clone()],
+                            Value::Array(list) => list
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect(),
+                            _ => vec!["any".to_owned()],
+                        };
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        let slot = slots
+                            [random.next_int_bound(slots.len() as i32).unwrap_or(0) as usize]
+                            .clone();
+                        let amount = Self::number(&m["amount"], random);
+                        additions.push((
+                            loot_namespaced(m["id"].as_str().unwrap_or("")),
+                            loot_namespaced(m["attribute"].as_str().unwrap_or("")),
+                            m["operation"].as_str().unwrap_or("add_value").to_owned(),
+                            amount,
+                            slot,
+                        ));
+                    }
+                    let existing = stack
+                        .data()
+                        .and_then(|d| d.other("minecraft:attribute_modifiers"))
+                        .cloned();
+                    let tag = horizon_world::loot::attribute_modifiers_tag(
+                        existing.as_ref(),
+                        f["replace"].as_bool().unwrap_or(false),
+                        &additions,
+                    );
+                    stack
+                        .data_mut()
+                        .set_other("minecraft:attribute_modifiers", Some(tag));
+                }
+                // CopyNameFunction: the source Nameable's custom name
+                // becomes the stack's `custom_name` (an unnamed source
+                // clears it); a source the context does not carry leaves
+                // the stack alone.
+                "minecraft:copy_name" => {
+                    use horizon_core::nbt::Tag;
+                    let source = f["source"].as_str().unwrap_or("");
+                    let name: Option<Option<Tag>> = if source == "block_entity" {
+                        horizon_world::loot::current_native_loot_place().and_then(|place| {
+                            let named = place.block_entity.is_some()
+                                || place.block_entity_components.is_some();
+                            named.then(|| {
+                                place
+                                    .block_entity_components
+                                    .as_ref()
+                                    .and_then(|c| c.get("minecraft:custom_name").cloned())
+                                    .or_else(|| {
+                                        place
+                                            .block_entity
+                                            .as_ref()
+                                            .and_then(|be| be.get("CustomName").cloned())
+                                    })
+                            })
+                        })
+                    } else {
+                        self.source_entity(source).map(|e| e.custom_name.clone())
+                    };
+                    if let Some(name) = name {
+                        stack.data_mut().set_other("minecraft:custom_name", name);
+                    }
+                }
+                // CopyCustomDataFunction: the provider's tag (the block
+                // entity's saved tag, or the entity's carried save) copied
+                // into `custom_data` by the operations. Command storage
+                // is not carried into loot contexts, so that provider
+                // reads as absent here.
+                "minecraft:copy_custom_data" => {
+                    use horizon_core::nbt::Tag;
+                    let provider = &f["source"];
+                    let target = provider["target"].as_str().unwrap_or("");
+                    let source_tag: Option<Tag> = match provider["type"].as_str().unwrap_or("") {
+                        "minecraft:context" | "context" => {
+                            if target == "block_entity" {
+                                horizon_world::loot::current_native_loot_place()
+                                    .and_then(|p| p.block_entity.clone())
+                            } else {
+                                self.source_entity(target).and_then(|e| e.nbt.clone())
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(source_tag) = source_tag {
+                        let mut data =
+                            match stack.data().and_then(|d| d.other("minecraft:custom_data")) {
+                                Some(Tag::Compound(map)) => map.clone(),
+                                _ => horizon_core::nbt::Compound::new(),
+                            };
+                        if horizon_world::loot::apply_copy_ops(&mut data, &source_tag, &f["ops"]) {
+                            stack
+                                .data_mut()
+                                .set_other("minecraft:custom_data", Some(Tag::Compound(data)));
+                        }
+                    }
+                }
+                // SetContainerContents: the entries roll into the named
+                // container component of the output stack, replacing what
+                // it held (`ContainerComponentManipulator.setContents`).
+                "minecraft:set_contents" => {
+                    let component = loot_namespaced(f["component"].as_str().unwrap_or(""));
+                    if stack.count > 0
+                        && &*stack.item != "minecraft:air"
+                        && matches!(
+                            component.as_str(),
+                            "minecraft:container"
+                                | "minecraft:bundle_contents"
+                                | "minecraft:charged_projectiles"
+                        )
+                    {
+                        let mut contents: Vec<ItemStack> = Vec::new();
+                        for entry in f["entries"].as_array().into_iter().flatten() {
+                            self.contents_entry(entry, random, &mut contents);
+                        }
+                        contents.retain(|s| s.count > 0 && &*s.item != "minecraft:air");
+                        match component.as_str() {
+                            "minecraft:container" => {
+                                stack.data_mut().container = contents
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter_map(|(i, s)| u8::try_from(i).ok().map(|slot| (slot, s)))
+                                    .collect();
+                            }
+                            "minecraft:bundle_contents" => {
+                                let data = stack.data_mut();
+                                data.bundle_contents = contents;
+                                data.bundle_selected = Default::default();
+                            }
+                            _ => stack.data_mut().charged = contents,
+                        }
+                    }
+                }
+                // ModifyContainerContents: the modifier runs over each
+                // stack the named container component already holds.
+                "minecraft:modify_contents" => {
+                    let component = loot_namespaced(f["component"].as_str().unwrap_or(""));
+                    if stack.count > 0 && &*stack.item != "minecraft:air" {
+                        match component.as_str() {
+                            "minecraft:container" => {
+                                let mut held = stack
+                                    .data()
+                                    .map(|d| d.container.clone())
+                                    .unwrap_or_default();
+                                for (_, inner) in &mut held {
+                                    self.modifiers(&f["modifier"], inner, random);
+                                }
+                                stack.data_mut().container = held;
+                            }
+                            "minecraft:bundle_contents" => {
+                                let mut held = stack
+                                    .data()
+                                    .map(|d| d.bundle_contents.clone())
+                                    .unwrap_or_default();
+                                for inner in &mut held {
+                                    self.modifiers(&f["modifier"], inner, random);
+                                }
+                                stack.data_mut().bundle_contents = held;
+                            }
+                            "minecraft:charged_projectiles" => {
+                                let mut held =
+                                    stack.data().map(|d| d.charged.clone()).unwrap_or_default();
+                                for inner in &mut held {
+                                    self.modifiers(&f["modifier"], inner, random);
+                                }
+                                stack.data_mut().charged = held;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // SetContainerLootTable: the `container_loot` component.
+                "minecraft:set_loot_table" => {
+                    use horizon_core::nbt::Tag;
+                    if stack.count > 0 && &*stack.item != "minecraft:air" {
+                        let mut fields = vec![(
+                            "loot_table",
+                            Tag::String(
+                                loot_namespaced(f["loot_table_id"].as_str().unwrap_or(""))
+                                    .as_str()
+                                    .into(),
+                            ),
+                        )];
+                        if let Some(seed) = f["seed"].as_i64().filter(|s| *s != 0) {
+                            fields.push(("seed", Tag::Long(seed)));
+                        }
+                        stack
+                            .data_mut()
+                            .set_other("minecraft:container_loot", Some(Tag::compound(fields)));
+                    }
+                }
+                // FillPlayerHeadFunction: a player head takes the target
+                // player's profile.
+                "minecraft:fill_player_head" => {
+                    if &*stack.item == "minecraft:player_head" {
+                        let name = f["entity"].as_str().unwrap_or("this");
+                        if let Some(profile) =
+                            self.source_entity(name).and_then(|e| e.profile.clone())
+                        {
+                            stack
+                                .data_mut()
+                                .set_other("minecraft:profile", Some(profile));
+                        }
+                    }
+                }
+                // SetFireworksFunction: the flight duration and the
+                // explosions list operation over the `fireworks` component
+                // the stack already has.
+                "minecraft:set_fireworks" => {
+                    let (mut flight, mut explosions) = stack
+                        .data()
+                        .and_then(|d| d.fireworks.clone())
+                        .unwrap_or((0, Vec::new()));
+                    if let Some(duration) = f["flight_duration"].as_i64() {
+                        flight = duration.clamp(0, 255) as u8;
+                    }
+                    if !f["explosions"].is_null() {
+                        let spec = match &f["explosions"] {
+                            Value::Array(_) => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("values".to_owned(), f["explosions"].clone());
+                                Value::Object(map)
+                            }
+                            other => other.clone(),
+                        };
+                        explosions = horizon_world::loot::list_operation_capped(
+                            &spec,
+                            explosions,
+                            256,
+                            |v| {
+                                let p = horizon_world::loot::explosion_from_json(v);
+                                crate::firework::FireworkExplosion {
+                                    shape: crate::firework::FireworkShape::from_name(&p.shape),
+                                    colors: p.colors.iter().map(|c| *c as u32).collect(),
+                                    fade: p.fade_colors.iter().map(|c| *c as u32).collect(),
+                                    trail: p.trail,
+                                    twinkle: p.twinkle,
+                                }
+                            },
+                        );
+                    }
+                    stack.data_mut().fireworks = Some((flight, explosions));
+                }
+                // SetFireworkExplosionFunction: the fields it names over
+                // the `firework_explosion` component the stack already has.
+                "minecraft:set_firework_explosion" => {
+                    let ints = |key: &str| {
+                        f[key].as_array().map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_i64)
+                                .map(|n| n as u32)
+                                .collect::<Vec<u32>>()
+                        })
+                    };
+                    let data = stack.data_mut();
+                    let explosion = data.firework_explosion.get_or_insert_with(Default::default);
+                    if let Some(shape) = f["shape"].as_str() {
+                        explosion.shape = crate::firework::FireworkShape::from_name(shape);
+                    }
+                    if let Some(colors) = ints("colors") {
+                        explosion.colors = colors;
+                    }
+                    if let Some(fade) = ints("fade_colors") {
+                        explosion.fade = fade;
+                    }
+                    if let Some(trail) = f["trail"].as_bool() {
+                        explosion.trail = trail;
+                    }
+                    if let Some(twinkle) = f["twinkle"].as_bool() {
+                        explosion.twinkle = twinkle;
+                    }
+                }
+                // CopyComponentsFunction: the source getter's components,
+                // filtered by `include`/`exclude`, applied over the
+                // stack's own. The block entity's collected components
+                // are carried; an entity contributes its custom name and
+                // player profile.
+                "minecraft:copy_components" => {
+                    use horizon_core::nbt::Tag;
+                    let source = f["source"].as_str().unwrap_or("");
+                    let map: Vec<(String, Tag)> = if source == "block_entity" {
+                        horizon_world::loot::current_native_loot_place()
+                            .and_then(|p| p.block_entity_components.clone())
+                            .map(|c| match c {
+                                Tag::Compound(map) => map
+                                    .into_iter()
+                                    .map(|(k, v)| (k.to_string_lossy(), v))
+                                    .collect(),
+                                _ => Vec::new(),
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        match self.source_entity(source) {
+                            Some(e) => {
+                                let mut v = Vec::new();
+                                if let Some(name) = &e.custom_name {
+                                    v.push(("minecraft:custom_name".to_owned(), name.clone()));
+                                }
+                                if let Some(profile) = &e.profile {
+                                    v.push(("minecraft:profile".to_owned(), profile.clone()));
+                                }
+                                v
+                            }
+                            None => Vec::new(),
+                        }
+                    };
+                    let listed = |key: &str| -> Option<Vec<String>> {
+                        f[key].as_array().map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(loot_namespaced)
+                                .collect()
+                        })
+                    };
+                    let include = listed("include");
+                    let exclude = listed("exclude");
+                    for (id, tag) in map {
+                        let included = include.as_ref().is_none_or(|l| l.contains(&id));
+                        let excluded = exclude.as_ref().is_some_and(|l| l.contains(&id));
+                        if included && !excluded {
+                            stack.data_mut().set_loot_component(&id, &Some(tag));
+                        }
+                    }
+                }
+                // SetRandomDyesFunction: that many dye colours picked at
+                // random and mixed in (`DyedItemColor.applyDyes` also
+                // takes the stack down to one).
+                "minecraft:set_random_dyes" => {
+                    let rolls = Self::int_number(&f["number_of_dyes"], random);
+                    if rolls > 0 {
+                        let dyes: Vec<usize> = (0..rolls)
+                            .map(|_| random.next_int_bound(16).unwrap_or(0) as usize)
+                            .collect();
+                        let current = stack.data().and_then(|d| d.dyed_color);
+                        stack.count = 1;
+                        stack.data_mut().dyed_color =
+                            Some(horizon_world::loot::apply_dyes(current, &dyes));
+                    }
+                }
+                // SetRandomPotionFunction: one potion from `options`
+                // (or the whole registry when it names none) becomes the
+                // stack's `potion_contents` potion, its custom fields kept.
+                "minecraft:set_random_potion" => {
+                    let pick: Option<String> = if f["options"].is_null() {
+                        let pick = random
+                            .next_int_bound(horizon_world::loot::VANILLA_POTIONS.len() as i32)
+                            .unwrap_or(0) as usize;
+                        Some(horizon_world::loot::VANILLA_POTIONS[pick].to_owned())
+                    } else {
+                        let options: Vec<String> = match &f["options"] {
+                            Value::String(s) if s.starts_with('#') => {
+                                let tag = s.trim_start_matches('#');
+                                let normalized;
+                                let tag = if tag.contains(':') {
+                                    tag
+                                } else {
+                                    normalized = format!("minecraft:{tag}");
+                                    &normalized
+                                };
+                                self.items
+                                    .potion_tag_order
+                                    .get(tag)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            }
+                            Value::String(s) => vec![s.clone()],
+                            Value::Array(a) => a
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if options.is_empty() {
+                            None
+                        } else {
+                            let pick =
+                                random.next_int_bound(options.len() as i32).unwrap_or(0) as usize;
+                            Some(loot_namespaced(&options[pick]))
+                        }
+                    };
+                    if let Some(id) = pick {
+                        stack.data_mut().potion = Some(Arc::from(id.as_str()));
+                    }
+                }
                 "minecraft:set_components" => apply_components(stack, &f["components"], self.items),
                 // A mod's own kind: the function hook changes the stack, as it
                 // does in the main loot engine.
@@ -3219,6 +3683,16 @@ impl<R: RandomSource> LootContext<'_, R> {
                 _ => {}
             }
         }
+    }
+}
+
+/// An id as written in a table, with the `minecraft` namespace its codecs
+/// default a bare name to.
+fn loot_namespaced(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
     }
 }
 
@@ -5869,6 +6343,250 @@ mod tests {
         let drops = ctx(&items, None, &props, "").evaluate(&apple, &mut LegacyRandom::new(1));
         let saved = crate::item_data::encode_components(&drops[0]).expect("components");
         assert!(saved.get("!minecraft:food").is_some());
+    }
+
+    /// `SetAttributesFunction`: a modifier replaces the entry with its
+    /// attribute and id; `replace` starts from no modifiers.
+    #[test]
+    fn set_attributes_replaces_matching_entry() {
+        use horizon_core::nbt::Tag;
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let roll = |replace: bool| {
+            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
+            "modifier":[
+                {"type":"minecraft:set_components","components":{"minecraft:attribute_modifiers":[
+                    {"type":"minecraft:generic.attack_damage","slot":"mainhand","id":"minecraft:generic.attack_damage","amount":7.0,"operation":"add_value"},
+                    {"type":"minecraft:generic.movement_speed","slot":"mainhand","id":"minecraft:generic.movement_speed","amount":0.1,"operation":"add_value"}]}},
+                {"type":"minecraft:set_attributes","replace":replace,"modifiers":[
+                    {"id":"minecraft:generic.attack_damage","attribute":"minecraft:generic.attack_damage","operation":"add_value","amount":2.5,"slot":"mainhand"},
+                    {"id":"minecraft:generic.attack_speed","attribute":"minecraft:generic.attack_speed","operation":"add_value","amount":-2.4,"slot":"mainhand"}]}
+            ]}]}]});
+            ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
+        };
+        let rows = |stack: &ItemStack| {
+            let tag = stack
+                .data()
+                .and_then(|d| d.other("minecraft:attribute_modifiers"))
+                .cloned()
+                .expect("attribute_modifiers");
+            let Tag::List(list) = tag else {
+                panic!("a list")
+            };
+            list.iter()
+                .map(|e| {
+                    let amount = match e.get("amount") {
+                        Some(Tag::Double(bits)) => f64::from_bits(*bits),
+                        Some(Tag::Float(bits)) => f64::from(f32::from_bits(*bits)),
+                        Some(Tag::Int(v)) => f64::from(*v),
+                        Some(Tag::Long(v)) => *v as f64,
+                        Some(Tag::Short(v)) => f64::from(*v),
+                        Some(Tag::Byte(v)) => f64::from(*v),
+                        other => panic!("amount {other:?}"),
+                    };
+                    let ty = match e.get("type") {
+                        Some(Tag::String(t)) => t.to_string_lossy(),
+                        other => panic!("type {other:?}"),
+                    };
+                    (ty, amount)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Amounts ride f32 providers, so 0.1 and -2.4 land as their f32 values.
+        assert_eq!(
+            rows(&roll(false)[0]),
+            [
+                (
+                    "minecraft:generic.movement_speed".to_string(),
+                    f64::from(0.1f32)
+                ),
+                ("minecraft:generic.attack_damage".to_string(), 2.5),
+                (
+                    "minecraft:generic.attack_speed".to_string(),
+                    f64::from(-2.4f32)
+                ),
+            ]
+        );
+        assert_eq!(
+            rows(&roll(true)[0]),
+            [
+                ("minecraft:generic.attack_damage".to_string(), 2.5),
+                (
+                    "minecraft:generic.attack_speed".to_string(),
+                    f64::from(-2.4f32)
+                ),
+            ]
+        );
+    }
+
+    /// `CopyNameFunction` from the target entity, `FillPlayerHeadFunction`
+    /// from its profile, and `CopyCustomDataFunction` from its carried
+    /// save — with the conditions those sources need (`attacker` is not a
+    /// slot this engine carries, so its name copy leaves the stack).
+    #[test]
+    fn copy_sources_reach_the_rolled_item() {
+        use horizon_core::nbt::Tag;
+        let mut items = Items::for_tests(HashMap::new());
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:player_head",
+        "modifier":[
+            {"type":"minecraft:copy_name","source":"this"},
+            {"type":"minecraft:copy_custom_data",
+             "source":{"type":"minecraft:context","target":"this"},
+             "ops":[{"source":"extra","target":"list","op":"replace"}]},
+            {"type":"minecraft:fill_player_head","entity":"this"},
+            {"type":"minecraft:copy_name","source":"attacker"}
+        ]}]}]});
+        items.loot = Arc::new(
+            [("minecraft:entities/pig".to_string(), table)]
+                .into_iter()
+                .collect(),
+        );
+        let (nbt, _) = horizon_core::nbt::parse_snbt("{extra:[1,2]}").unwrap();
+        let mut target = horizon_world::loot::LootEntity::new("minecraft:player");
+        target.custom_name = Some(Tag::String("Bob".into()));
+        target.nbt = Some(nbt);
+        target.profile = Some(Tag::compound([("name", Tag::String("Bob".into()))]));
+        let drops = items.entity_drops_with_target(
+            "minecraft:pig",
+            false,
+            None,
+            &target,
+            &|_, _| true,
+            &mut LegacyRandom::new(1),
+            false,
+        );
+        assert_eq!(drops.len(), 1, "{drops:?}");
+        let data = drops[0].data().expect("components");
+        assert_eq!(data.custom_name_plain().as_deref(), Some("Bob"), "{data:?}");
+        assert_eq!(drops[0].profile_name().as_deref(), Some("Bob"));
+        let custom = data
+            .other("minecraft:custom_data")
+            .cloned()
+            .expect("custom_data");
+        assert_eq!(
+            horizon_client_core::scoreboard::tag_to_json(&custom),
+            json!({"list": [1, 2]})
+        );
+    }
+
+    /// `CopyNameFunction` and `CopyComponentsFunction` from the block
+    /// entity the place captured, the include filter applied.
+    #[test]
+    fn copy_from_the_block_entity_place() {
+        use horizon_core::nbt::Tag;
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:chest",
+        "modifier":[
+            {"type":"minecraft:copy_name","source":"block_entity"},
+            {"type":"minecraft:copy_components","source":"block_entity","include":["minecraft:custom_data"],"exclude":["minecraft:custom_name"]}
+        ]}]}]});
+        let place = horizon_world::loot::LootPlace {
+            block_entity_components: Some(Tag::compound([
+                ("minecraft:custom_name", Tag::String("Loot".into())),
+                ("minecraft:custom_data", Tag::compound([("a", Tag::Int(1))])),
+            ])),
+            ..horizon_world::loot::LootPlace::default()
+        };
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
+        });
+        let data = drops[0].data().expect("components");
+        assert_eq!(data.custom_name_plain().as_deref(), Some("Loot"));
+        assert!(data.other("minecraft:custom_data").is_some(), "{data:?}");
+    }
+
+    /// `SetContainerContentsFunction` fills the named container component
+    /// of the output stack; `ModifyContainerContentsFunction` runs its
+    /// modifier over what the stack already holds, slots kept.
+    #[test]
+    fn set_and_modify_contents_rewrite_the_container_components() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
+        "modifier":[
+            {"type":"minecraft:set_contents","component":"minecraft:container","entries":[
+                {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":3}},
+                {"type":"minecraft:item","name":"minecraft:apple"}
+            ]},
+            {"type":"minecraft:modify_contents","component":"minecraft:container",
+             "modifier":{"type":"minecraft:set_count","count":9}}
+        ]}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let container = &drops[0].data().expect("components").container;
+        assert_eq!(container.len(), 2, "{container:?}");
+        assert_eq!(container[0].0, 0);
+        assert_eq!(&*container[0].1.item, "minecraft:stick");
+        assert_eq!(container[0].1.count, 9);
+        assert_eq!(container[1].0, 1);
+        assert_eq!(&*container[1].1.item, "minecraft:apple");
+    }
+
+    /// `SetContainerLootTableFunction`, `SetFireworksFunction` and
+    /// `SetFireworkExplosionFunction` rewrite their components, and
+    /// `SetRandomDyesFunction`/`SetRandomPotionFunction` pick as vanilla's.
+    #[test]
+    fn container_loot_fireworks_dyes_and_potion() {
+        use horizon_core::nbt::Tag;
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:firework_rocket",
+        "modifier":[
+            {"type":"minecraft:set_loot_table","loot_table_id":"minecraft:chests/simple_dungeon","seed":42},
+            {"type":"minecraft:set_fireworks","flight_duration":2,
+             "explosions":{"mode":"append","values":[{"shape":"burst","colors":[255],"trail":true}]}},
+            {"type":"minecraft:set_firework_explosion","shape":"creeper","colors":[1,2],"twinkle":true}
+        ]}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let data = drops[0].data().expect("components");
+        let loot = data
+            .other("minecraft:container_loot")
+            .expect("container_loot");
+        assert_eq!(
+            loot.get("loot_table"),
+            Some(&Tag::String("minecraft:chests/simple_dungeon".into()))
+        );
+        assert_eq!(loot.get("seed"), Some(&Tag::Long(42)));
+        let (flight, explosions) = data.fireworks.clone().expect("fireworks");
+        assert_eq!(flight, 2);
+        assert_eq!(explosions.len(), 1);
+        assert_eq!(explosions[0].shape, crate::firework::FireworkShape::Burst);
+        assert_eq!(explosions[0].colors, [255]);
+        assert!(explosions[0].trail);
+        let explosion = data.firework_explosion.clone().expect("firework_explosion");
+        assert_eq!(explosion.shape, crate::firework::FireworkShape::Creeper);
+        assert_eq!(explosion.colors, [1, 2]);
+        assert!(explosion.twinkle);
+
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:leather_chestplate",
+        "modifier":[
+            {"type":"minecraft:set_count","count":5},
+            {"type":"minecraft:set_random_dyes","number_of_dyes":0},
+            {"type":"minecraft:set_random_dyes","number_of_dyes":1}
+        ]}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].count, 1);
+        assert!(drops[0].data().is_some_and(|d| d.dyed_color.is_some()));
+
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:potion",
+            "modifier":{"type":"minecraft:set_random_potion","options":["minecraft:fire_resistance"]}}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].potion(), Some("minecraft:fire_resistance"));
+    }
+
+    /// `EnchantmentActiveCheck`: with no ENCHANTMENT_ACTIVE parameter in
+    /// a loot context the check fails either way round.
+    #[test]
+    fn enchantment_active_check_never_holds_in_loot() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        for active in [true, false] {
+            let table = json!({"pools":[{"rolls":1,
+                "condition":{"type":"minecraft:enchantment_active_check","active":active},
+                "entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]});
+            let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+            assert!(drops.is_empty(), "active={active}");
+        }
     }
 
     /// `SetComponentsFunction`/`applyComponentsAndValidate`: a patch that

@@ -25,6 +25,7 @@ impl Items {
             fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
             biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_type_tags),
             loot: Default::default(),
             predicates: Default::default(),

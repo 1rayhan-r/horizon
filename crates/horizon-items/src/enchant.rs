@@ -1481,6 +1481,10 @@ impl Enchantments {
                     location_holder_set(items, registry, value)
                 })
             }
+            // `EnchantmentActiveCheck.test`: absent (every context but
+            // `Enchantment.locationContext`, whose per-effect flag this
+            // evaluator does not carry) is false whatever `active` asks.
+            "minecraft:enchantment_active_check" => false,
             _ => false,
         }
     }
