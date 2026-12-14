@@ -97,6 +97,29 @@ impl Game<'_> {
         Text::literal(if self.rcon_source { "Rcon" } else { "Server" })
     }
 
+    /// The `source` command block's own name (`BaseCommandBlock.getName`),
+    /// looked up in the level the block issued the command from
+    /// (`origin_dimension`): `execute in` puts another level in place
+    /// (`with_source`) while keeping the block and its origin, so the block
+    /// at those coordinates in the level now in place is not the issuer.
+    pub(in crate::game) fn source_block_name(
+        &self,
+        source: &super::execute::Source,
+    ) -> Option<Text> {
+        let pos = source.block?;
+        let world = if source.origin_dimension == self.dim {
+            Some(&self.world)
+        } else {
+            self.levels.parked_world(source.origin_dimension)
+        }?;
+        match world.block_entities.get(&pos) {
+            Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
+                Some(block.name())
+            }
+            _ => None,
+        }
+    }
+
     /// `CommandSourceStack.getDisplayName`: the executing entity's name, the
     /// command block's or minecart's own name when the source has no entity,
     /// or the server's.
@@ -104,14 +127,8 @@ impl Game<'_> {
         match self.command_source {
             Some(source) => match source.entity {
                 Some(target) => self.target_name(target),
-                None => source
-                    .block
-                    .and_then(|pos| match self.world.block_entities.get(&pos) {
-                        Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
-                            Some(block.name())
-                        }
-                        _ => None,
-                    })
+                None => self
+                    .source_block_name(&source)
                     .or_else(|| {
                         source.cart.and_then(|id| {
                             self.carts
