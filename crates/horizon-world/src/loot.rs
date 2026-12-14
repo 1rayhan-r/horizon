@@ -464,6 +464,16 @@ pub struct LootEntity {
     pub frog_variant: Option<String>,
     /// A chicken's variant id (`minecraft:warm`).
     pub chicken_variant: Option<String>,
+    /// `Entity.get(CUSTOM_NAME)`: the live Text component as JSON, when the
+    /// entity is named. `None` without a name, or unprojected.
+    pub custom_name: Option<Value>,
+    /// `Entity.get(CUSTOM_DATA)`: the entity's `data` compound. `None` is an
+    /// unprojected capture (the predicate fails closed there); an empty
+    /// compound is real absence.
+    pub custom_data: Option<Tag>,
+    /// `Entity.get(VILLAGER_VARIANT)` for a villager or zombie villager, as
+    /// the registry id a `minecraft:villager/variant` predicate tests.
+    pub villager_variant: Option<String>,
     /// A charged creeper (`Creeper.isPowered`).
     pub powered: bool,
     /// `Entity.position()` (`Entity.getX/getY/getZ`): the origin
@@ -4983,6 +4993,40 @@ impl LootData {
             "minecraft:type_specific/player" => {
                 e.kind == "minecraft:player" && v.as_object().is_some_and(|o| o.is_empty())
             }
+            // `EntityPartialComponentsPredicate.matches`: every listed
+            // component predicate must hold against what `Entity.get`
+            // supplies — `CUSTOM_NAME`, `CUSTOM_DATA`, and
+            // `VILLAGER_VARIANT` on villagers. The rest name item
+            // components, which `Entity.get` answers null for, so they
+            // fail; an unprojected capture fails closed the same way.
+            "minecraft:predicates" => v.as_object().into_iter().flatten().all(|(c, want)| {
+                match c.as_str() {
+                    // No registered predicate type: `AnyValue` on
+                    // `CUSTOM_NAME`, whose value is the unit (`{}`) —
+                    // presence only. A written component value is read
+                    // with the exact predicate's canonical equality.
+                    "minecraft:custom_name" => e.custom_name.as_ref().is_some_and(|have| {
+                        want.as_object().is_some_and(|o| o.is_empty())
+                            || horizon_assets::component_codec::canonical_component(have)
+                                == horizon_assets::component_codec::canonical_component(want)
+                    }),
+                    "minecraft:custom_data" => {
+                        let data = match &e.custom_data {
+                            Some(Tag::Compound(c)) => Some(c),
+                            _ => None,
+                        };
+                        e.custom_data.is_some() && custom_data_matches(want, data)
+                    }
+                    "minecraft:villager/variant" => {
+                        e.villager_variant.as_ref().is_some_and(|variant| {
+                            data.holder_set("villager_type", want)
+                                .iter()
+                                .any(|id| id == variant)
+                        })
+                    }
+                    _ => false,
+                }
+            }),
             "minecraft:vehicle" => self.entity_matches_at(v, e.vehicle.as_deref(), place),
             _ => false,
         })
@@ -5341,5 +5385,58 @@ mod entity_place_tests {
         far.fluid = Some("minecraft:empty".to_owned());
         assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&far)));
         assert!(!data.entity_matches_at(&wants_empty, Some(&player), None));
+    }
+
+    /// `EntityPartialComponentsPredicate.matches` in a loot entity
+    /// condition: `custom_name` reads presence for the `AnyValue` unit
+    /// and canonical equality for a written component, `custom_data`
+    /// the typed subset, and `villager/variant` the holder set; an
+    /// unnamed entity, a mismatch, and an item component all fail.
+    #[test]
+    fn predicates_read_custom_name_custom_data_and_villager_variant() {
+        let data = data("partials");
+        let ask = |p: &Value, e: &LootEntity| data.entity_matches_at(p, Some(e), None);
+        let named = |inner: Value| serde_json::json!({"minecraft:predicates": inner});
+        let mut zombie = placed_entity("minecraft:zombie");
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_name": {}})),
+            &zombie
+        ));
+        zombie.custom_name = Some(serde_json::json!("Bob"));
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_name": {}})),
+            &zombie
+        ));
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_name": "Bob"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_name": "Alice"})),
+            &zombie
+        ));
+        zombie.custom_data = Some(horizon_core::nbt::parse_snbt("{h:1b}").unwrap().0);
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_data": "{h:1b}"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_data": "{h:2b}"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:damage": {"damage": {"min": 0}}})),
+            &zombie
+        ));
+        let mut villager = placed_entity("minecraft:villager");
+        villager.villager_variant = Some("minecraft:taiga".to_owned());
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "minecraft:taiga"})),
+            &villager
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "minecraft:desert"})),
+            &villager
+        ));
     }
 }

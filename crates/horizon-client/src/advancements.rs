@@ -1532,14 +1532,24 @@ fn entity_tags(p: &Value, e: &EntityView) -> bool {
         && all_of.is_none_or(|list| list.iter().all(|tag| tags.contains(tag)))
 }
 /// `EntityPartialComponentsPredicate.matches`: the component predicates an
-/// entity can carry. Of the registered predicate types, only `custom_data` and
-/// `villager/variant` name components an entity has; the others name item
-/// components, which `Entity.get` answers null for, so they fail. A component
-/// type key (`DataComponentPredicate.AnyValue`) is not projected and fails
-/// rather than passing unconstrained.
+/// entity can carry. `Entity.get` supplies `CUSTOM_NAME` and `CUSTOM_DATA`
+/// (plus `VILLAGER_VARIANT` on villagers), so those are read; the remaining
+/// registered predicate types name item components, which `Entity.get`
+/// answers null for, so they fail, as does any other key.
 fn entity_components(v: &Value, e: &EntityView, w: &dyn World) -> bool {
     v.as_object().is_some_and(|map| {
         map.iter().all(|(key, want)| match &*full(key) {
+            // `custom_name` has no registered predicate type, so it resolves
+            // as `DataComponentPredicate.AnyValue` on the `CUSTOM_NAME`
+            // component type: its value is the unit (`{}`), and it matches
+            // when the entity is named. A written component value is read
+            // with the exact predicate's equality (`components` above).
+            "minecraft:custom_name" => e.custom_name.as_ref().is_some_and(|have| {
+                // The empty object is the `AnyValue` unit: presence only.
+                (want.as_object().is_some_and(|o| o.is_empty()))
+                    || crate::scoreboard::canonical_component(have)
+                        == crate::scoreboard::canonical_component(want)
+            }),
             "minecraft:custom_data" => want.as_str().is_some_and(|s| {
                 e.custom_data.as_ref().is_some_and(|actual| {
                     horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {

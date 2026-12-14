@@ -469,6 +469,18 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     if s == S::Chicken {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
+    // `Entity.get(CUSTOM_NAME)`: the styled component, as the advancement
+    // views project it.
+    e.custom_name = m.custom_name_text.as_ref().map(|t| t.component());
+    // `Villager.getVillagerData().type()` (also ZombieVillager's), the
+    // `minecraft:villager/variant` a predicate reads.
+    if matches!(s, S::Villager | S::ZombieVillager) {
+        let table = super::render::VILLAGER_TYPES;
+        e.villager_variant = Some(format!(
+            "minecraft:{}",
+            table[m.extra.variant as usize % table.len()]
+        ));
+    }
     e.powered = s == S::Creeper && m.extra.charged;
     e.equipment = SLOTS
         .iter()
