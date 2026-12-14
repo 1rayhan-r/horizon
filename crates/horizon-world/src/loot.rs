@@ -893,33 +893,31 @@ pub fn attribute_modifiers_tag(
     additions: &[AttributeAddition],
 ) -> Tag {
     let mut rows: Vec<(String, String, String, f32, String)> = Vec::new();
-    if !replace {
-        if let Some(Tag::List(entries)) = existing {
-            for e in entries {
-                let text = |k: &str| match e.get(k) {
-                    Some(Tag::String(s)) => Some(s.to_string_lossy()),
-                    _ => None,
-                };
-                let amount = match e.get("amount") {
-                    Some(Tag::Double(bits)) => f64::from_bits(*bits) as f32,
-                    Some(Tag::Float(bits)) => f32::from_bits(*bits),
-                    Some(Tag::Int(v)) => *v as f32,
-                    Some(Tag::Long(v)) => *v as f32,
-                    Some(Tag::Short(v)) => f32::from(*v),
-                    Some(Tag::Byte(v)) => f32::from(*v),
-                    _ => continue,
-                };
-                if let (Some(attribute), Some(id), Some(operation)) =
-                    (text("type"), text("id"), text("operation"))
-                {
-                    rows.push((
-                        id,
-                        attribute,
-                        operation,
-                        amount,
-                        text("slot").unwrap_or_else(|| "any".to_owned()),
-                    ));
-                }
+    if !replace && let Some(Tag::List(entries)) = existing {
+        for e in entries {
+            let text = |k: &str| match e.get(k) {
+                Some(Tag::String(s)) => Some(s.to_string_lossy()),
+                _ => None,
+            };
+            let amount = match e.get("amount") {
+                Some(Tag::Double(bits)) => f64::from_bits(*bits) as f32,
+                Some(Tag::Float(bits)) => f32::from_bits(*bits),
+                Some(Tag::Int(v)) => *v as f32,
+                Some(Tag::Long(v)) => *v as f32,
+                Some(Tag::Short(v)) => f32::from(*v),
+                Some(Tag::Byte(v)) => f32::from(*v),
+                _ => continue,
+            };
+            if let (Some(attribute), Some(id), Some(operation)) =
+                (text("type"), text("id"), text("operation"))
+            {
+                rows.push((
+                    id,
+                    attribute,
+                    operation,
+                    amount,
+                    text("slot").unwrap_or_else(|| "any".to_owned()),
+                ));
             }
         }
     }
@@ -1298,10 +1296,8 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
             _ => {}
         }
     }
-    if touched {
-        if let Tag::Compound(map) = root {
-            *target = map;
-        }
+    if touched && let Tag::Compound(map) = root {
+        *target = map;
     }
     touched
 }
@@ -1415,12 +1411,12 @@ fn loot_stack_from_template(tag: &Tag) -> Option<LootStack> {
     let levels_of = |tag: &Tag, stack: &mut LootStack| {
         if let Some(Tag::Compound(levels)) = tag.get("levels") {
             for (id, level) in levels {
-                if let Some(level) = int_of(Some(level)) {
-                    if level > 0 {
-                        stack
-                            .enchantments
-                            .push((id.to_string_lossy(), level.min(255)));
-                    }
+                if let Some(level) = int_of(Some(level))
+                    && level > 0
+                {
+                    stack
+                        .enchantments
+                        .push((id.to_string_lossy(), level.min(255)));
                 }
             }
         }
@@ -3360,8 +3356,7 @@ impl<R: RandomSource> Context<'_, R> {
                         self.contents_entry(entry, &mut contents);
                     }
                     contents.retain(|s| !s.is_empty());
-                    let tag =
-                        container_contents_tag(&component, &contents, |s| loot_stack_template(s));
+                    let tag = container_contents_tag(&component, &contents, loot_stack_template);
                     set_loot_component(&mut stack, &component, Some(tag));
                 }
             }
@@ -3417,7 +3412,7 @@ impl<R: RandomSource> Context<'_, R> {
                     let tag = if component == "minecraft:container" {
                         Tag::List(tagged)
                     } else {
-                        container_contents_tag(&component, &contents, |s| loot_stack_template(s))
+                        container_contents_tag(&component, &contents, loot_stack_template)
                     };
                     set_loot_component(&mut stack, &component, Some(tag));
                 }
