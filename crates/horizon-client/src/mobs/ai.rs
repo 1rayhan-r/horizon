@@ -1878,10 +1878,13 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             effects.absorb_step(staged);
             crate::block_contact::inside_written(state, at, writes);
         }
+        // One read serves both checks below: nothing between them writes the
+        // world (the powder arm queues its break as an event, applied later).
+        let name = self.w.block_name(x, y, z);
         // PowderSnowBlock.entityInside: sets `isInPowderSnow` (FREEZE), and a
         // burning mob destroys the block (`canEntityGrief` for the mob), then
         // EXTINGUISH puts it out.
-        if self.w.block_name(x, y, z) == "minecraft:powder_snow" {
+        if name == "minecraft:powder_snow" {
             self.m.in_powder_snow = true;
             if self.m.is_on_fire() && self.w.can_grief(self.m.id) {
                 self.events.push(MobEvent::BreakBlock {
@@ -1893,7 +1896,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             }
             self.m.extinguish_fire();
         }
-        match self.w.block_name(x, y, z) {
+        match name {
             "minecraft:cactus" => {
                 self.m
                     .damage(self.level, 1.0, Damage::of(DamageKind::Cactus));

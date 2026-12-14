@@ -111,6 +111,48 @@ pub struct Fluids {
     pub in_lava: bool,
     pub eye_in_water: bool,
     pub eye_in_lava: bool,
+    /// The inputs the last `update_fluids` measured with, when it measured the
+    /// mob's own box (no boat interaction): a repeat measure over the same
+    /// cells, bottom, eye height and world revision reads the same fluids, and
+    /// with no fluid found applies no current, splash or fall reset, so
+    /// `check_fall_damage` may keep this state instead of measuring again.
+    pub measured: Option<FluidStamp>,
+}
+/// The inputs one fluid measure reads its cells from (`MobWorld::fluids_from`):
+/// the deflated box's cell range and eye column, the bottom and eye height it
+/// measures from, and the world revision then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FluidStamp {
+    pub lo: [i32; 3],
+    pub hi: [i32; 3],
+    pub eye_col: [i32; 2],
+    pub bottom: u64,
+    pub eye: u64,
+    pub revision: u64,
+}
+/// The stamp a measure of `bounds` at `eye_y` in world `revision` carries.
+fn fluid_stamp(bounds: Aabb, eye_y: f64, revision: u64) -> FluidStamp {
+    let b = bounds.deflate(Vec3::new(0.001, 0.001, 0.001));
+    let (lo_pos, hi_pos) = (b.min_position(), b.max_position());
+    FluidStamp {
+        lo: [
+            lo_pos.x.floor_i32(),
+            lo_pos.y.floor_i32(),
+            lo_pos.z.floor_i32(),
+        ],
+        hi: [
+            hi_pos.x.ceil_i32() - 1,
+            hi_pos.y.ceil_i32() - 1,
+            hi_pos.z.ceil_i32() - 1,
+        ],
+        eye_col: [
+            ((lo_pos.x + hi_pos.x) / 2.0).floor_i32(),
+            ((lo_pos.z + hi_pos.z) / 2.0).floor_i32(),
+        ],
+        bottom: bounds.min_position().y.to_bits(),
+        eye: eye_y.to_bits(),
+        revision,
+    }
 }
 /// `FluidFlowWorld` over the mob's scene: the neighbours a flow vector reads.
 struct FlowScene<'a, 'w>(&'a MobWorld<'w>);
@@ -1046,7 +1088,7 @@ impl Mob {
         moved: Vec3,
         events: &mut Vec<MobEvent>,
     ) {
-        if !self.fluids.in_water {
+        if !self.fluids.in_water && !self.fluids_measured_here(w) {
             self.update_fluids(w, events);
         }
         // Strider.checkFallDamage: in lava the fall is reset and the base never
@@ -1121,6 +1163,23 @@ impl Mob {
         let lo = Vec3::new(lo.x, lo.y.max(boat.max_y - 0.001), lo.z);
         w.fluids_from(Aabb::new(lo, hi), b.min_position().y, self.eye_y())
     }
+    /// Whether the fluid state already held is the measure of this spot:
+    /// taken this tick over the same cells, bottom and eye height in the same
+    /// world revision, with no fluid found (a fluid would re-apply its
+    /// currents), no mount or boat box in play, and no mod effect tick between
+    /// the two measures that could have changed the world. Re-measuring would
+    /// read the same state and apply nothing, so the caller keeps it.
+    fn fluids_measured_here(&self, w: &MobWorld) -> bool {
+        if self.fluids.in_lava || self.extra.mount.is_some() || w.mod_effects.is_some() {
+            return false;
+        }
+        self.fluids.measured
+            == Some(fluid_stamp(
+                self.bounds(),
+                self.eye_y(),
+                w.world.revision,
+            ))
+    }
     /// Entity.updateFluidInteraction: the fluid state, then touching water
     /// resets the fall and entering it (after the first tick) splashes.
     pub(super) fn update_fluids(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -1129,7 +1188,13 @@ impl Mob {
             .fluids
             .boat
             .filter(|(id, _)| self.extra.mount == Some(*id));
+        // The stamp only describes a measure of the mob's own box, as
+        // `fluid_interaction` takes one with no boat seated.
+        let stamp = boat
+            .is_none()
+            .then(|| fluid_stamp(self.bounds(), self.eye_y(), w.world.revision));
         self.fluids = self.fluid_interaction(w, boat.map(|(_, b)| b));
+        self.fluids.measured = stamp;
         self.fluids.boat = boat;
         // EntityFluidInteraction.applyCurrentTo: the flow pushes the mob.
         if (self.fluids.in_water || self.fluids.in_lava) && self.pushed_by_fluid() {
