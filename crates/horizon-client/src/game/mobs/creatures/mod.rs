@@ -1627,6 +1627,7 @@ impl Game<'_> {
         // 🤖 Agent: the split follows the poof, as `LivingEntity.tickDeath`
         // broadcasts event 60 before it calls `remove`.
         for (id, at, width, height, split) in gone {
+            self.last_hurt_by_player.remove(&id);
             let at = [at.x, at.y, at.z];
             self.lan_entity_event(id as i32, 60, at);
             self.death_poof(at, width, height);
@@ -1644,6 +1645,9 @@ impl Game<'_> {
         laps.lap("creature_villagers");
         for m in dead {
             self.mob_died(&m);
+            if !self.mobs.iter().any(|live| live.id == m.id) {
+                self.last_hurt_by_player.remove(&m.id);
+            }
         }
         for mut m in corpses {
             let names: Vec<&'static str> = m
@@ -1761,7 +1765,7 @@ impl Game<'_> {
     }
     /// LivingEntity.die / dropAllDeathLoot.
     pub(super) fn mob_died(&mut self, m: &Mob) {
-        // The killing blow for the drop hooks, before the player's hit is forgotten.
+        // The killing blow for the drop hooks.
         let source = (!mod_api::__private::mods().is_empty()).then(|| self.mob_damage_source(m));
         let killer = self
             .last_hurt_by_player
@@ -1778,7 +1782,8 @@ impl Game<'_> {
             // The body may be gone already.
             self.set_bed_occupied(bed, false);
         }
-        self.last_hurt_by_player.remove(&m.id);
+        // LivingEntity.die leaves `lastHurtByPlayer` intact while the body
+        // stays in the world; it expires with the memory timer or body removal.
         // TamableAnimal.die, before the rest of LivingEntity.die.
         self.tell_owner_pet_died(m, killer);
         self.love_cause.remove(&m.id);
@@ -10168,6 +10173,95 @@ mod tests {
                 assert!(!game.last_hurt_by_player.contains_key(&101));
             });
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn dead_mob_keeps_player_kill_credit_until_memory_expires_or_body_leaves() {
+        use horizon_client::mobs::{Damage, Mob};
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player.as_mut().unwrap().entity_id = 20;
+            crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+
+            let pig_type = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+
+            // Case 1: hurt by a player, then killed by a non-player source.
+            // Credit remains after death until the hurt-by-player timer expires.
+            let mut expiring = Mob::new(100, pig_type.clone(), Vec3::ZERO, 0.0);
+            expiring.no_gravity = true;
+            expiring.on_ground = true;
+            expiring.ai.last_hurt_by_player = 5;
+            expiring.health = 0.0;
+            expiring.last_damage = Some((Damage::fall(), 0));
+            game.mobs.push(expiring);
+            game.remember_mob_player_credit(100);
+
+            let living_expiring = game.living(game.entity(100).unwrap()).unwrap();
+            game.tick_creature_entities().unwrap();
+            assert!(game.died.contains(&100));
+            assert_eq!(
+                living_expiring.kill_credit(game).map(|e| e.id()),
+                Some(20),
+                "dead mob keeps player kill credit after mob_died"
+            );
+
+            for _ in 0..4 {
+                game.tick_creature_entities().unwrap();
+            }
+            assert!(
+                game.mobs.iter().any(|m| m.id == 100),
+                "body is still present before 20 death ticks"
+            );
+            assert_eq!(
+                living_expiring.kill_credit(game),
+                None,
+                "credit clears once hurt-by-player memory expires"
+            );
+            assert!(!game.last_hurt_by_player.contains_key(&100));
+
+            // Case 2: dead body leaves the world before its 100-tick memory expires.
+            let mut departing = Mob::new(101, pig_type, Vec3::ZERO, 0.0);
+            departing.no_gravity = true;
+            departing.on_ground = true;
+            departing.ai.last_hurt_by_player = 100;
+            departing.health = 0.0;
+            departing.last_damage = Some((Damage::fall(), 0));
+            game.mobs.push(departing);
+            game.remember_mob_player_credit(101);
+
+            let living_departing = game.living(game.entity(101).unwrap()).unwrap();
+            game.tick_creature_entities().unwrap();
+            assert_eq!(living_departing.kill_credit(game).map(|e| e.id()), Some(20));
+
+            for _ in 0..20 {
+                game.tick_creature_entities().unwrap();
+            }
+            assert!(
+                !game.mobs.iter().any(|m| m.id == 101),
+                "dead body is removed after 20 ticks"
+            );
+            assert!(
+                !game.last_hurt_by_player.contains_key(&101),
+                "departed body drops its player kill credit"
+            );
+
+            // Case 3: forced removal / dimension travel drops the entry too.
+            game.remember_mob_player_credit(102);
+            game.forget_entity(102);
+            assert!(!game.last_hurt_by_player.contains_key(&102));
+
+            game.remember_mob_player_credit(103);
+            game.detach_entity(103);
+            assert!(!game.last_hurt_by_player.contains_key(&103));
+        });
     }
 
     /// The component-wise lowest and highest corner of the quad.

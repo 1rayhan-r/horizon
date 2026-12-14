@@ -985,7 +985,13 @@ impl Game<'_> {
                     self.level.set_difficulty(self.ui.difficulty);
                     self.sync_rules();
                     if self.ui.difficulty == 0 {
-                        self.mobs.retain(|m| !m.hostile());
+                        self.mobs.retain(|m| {
+                            let keep = !m.hostile();
+                            if !keep {
+                                self.last_hurt_by_player.remove(&m.id);
+                            }
+                            keep
+                        });
                     }
                     let Some(host) = self.lan.as_mut() else {
                         return;

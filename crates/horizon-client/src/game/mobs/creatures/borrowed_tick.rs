@@ -808,11 +808,15 @@ impl Game<'_> {
                         m.id,
                     );
                     // Killed during its own tick (drowning, burning, falling...).
-                    if !m.alive() && !m.removed && died.insert(m.id) {
+                    let died_now = !m.alive() && !m.removed && died.insert(m.id);
+                    if died_now {
                         dead.push(m.clone());
                     }
                     if !kept {
                         died.remove(&m.id);
+                        if !died_now {
+                            player_credit.remove(&m.id);
+                        }
                     }
                     keep[slot] = kept;
                     // `Entity.tick` overridden: the template's tick ran, the mod's
