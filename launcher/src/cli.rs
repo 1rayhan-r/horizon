@@ -3955,6 +3955,11 @@ mod tests {
         );
         set_setting(&mut settings, "minecraft-dir", "   ").unwrap();
         assert_eq!(settings.minecraft_dir, None);
+        set_setting(&mut settings, "server-dir", "/servers").unwrap();
+        assert_eq!(
+            settings.server_dir.as_deref(),
+            Some(std::path::Path::new("/servers"))
+        );
         set_setting(&mut settings, "server-dir", "  default  ").unwrap();
         assert_eq!(settings.server_dir, None);
         // Padded numbers and on/off parse like their trimmed forms.
