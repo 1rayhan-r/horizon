@@ -2,8 +2,30 @@
 //! game fills for its hooks (`built`) and what it reads of handles and the API's own types
 //! (`game`). None of it is part of the API a mod is written against.
 use crate::*;
+use horizon_core::provenance::StackId;
 #[path = "__private/registry_installation.rs"]
 mod registry_installation;
+
+/// Read the engine's in-memory item provenance.
+pub fn item_stack_origin(stack: &ItemStack) -> StackId {
+    stack.origin()
+}
+
+/// Carry engine provenance into a native item value.
+pub fn set_item_stack_origin(stack: &mut ItemStack, origin: StackId) {
+    stack.set_origin(origin);
+}
+
+/// Read contained provenance in the engine's item walk order.
+pub fn item_stack_nested(stack: &ItemStack) -> &[StackId] {
+    stack.nested()
+}
+
+/// Carry contained identities and the host's current quarantine flag.
+pub fn set_item_stack_provenance(stack: &mut ItemStack, nested: Vec<StackId>, flagged: bool) {
+    stack.set_nested(nested);
+    stack.set_flagged(flagged);
+}
 
 /// Native libraries' launcher-to-game registration contract, not a mod-facing API.
 /// The launcher generates manifest rows independently of hook factories. The game checks
@@ -68,6 +90,11 @@ pub fn mod_index_on(index: usize) -> bool {
     crate::mod_index_on(index)
 }
 
+/// How many times a mod has been switched on or off.
+pub fn mods_switched() -> u64 {
+    crate::runtime::mods_switched()
+}
+
 /// Marks the thread as inside mod `id`'s `call` until the guard drops, as a hook's dispatch does,
 /// so a panic in it names both.
 pub fn enter(id: &'static str, call: &'static str) -> crate::content::crash::ModGuard {
@@ -84,6 +111,12 @@ pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
 
+/// The ids of the installed mods that subscribe to `hook`, in dispatch order: what the game names
+/// when what they wrote together is refused.
+pub fn listening_mods(hook: HookId) -> Vec<&'static str> {
+    crate::runtime::listening_mods(hook)
+}
+
 /// Whether at least one enabled mod subscribes to `hook`, visiting only its subscribers.
 pub fn enabled_listened(hook: HookId) -> bool {
     crate::runtime::enabled_listened(hook)
@@ -96,6 +129,22 @@ pub fn entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool 
     crate::parts::parts(hook, name)
         .for_hook(hook)
         .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
+}
+
+/// Whether any enabled part subscribed to the scoped block-entity hook `hook`
+/// is attached to block entity type `kind`.
+pub fn block_entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
+    if !crate::parts::has_part_hook(hook) {
+        return false;
+    }
+    crate::parts::parts(hook, name)
+        .for_hook(hook)
+        .is_some_and(|table| {
+            table
+                .block_entity_kind(|| Some(kind))
+                .iter()
+                .any(|part| crate::mod_index_on(part.mod_index))
+        })
 }
 
 /// Whether a block entity type has opted into the scene-only ticker.
@@ -158,6 +207,18 @@ pub fn client_requirement(id: &str) -> Option<String> {
     }
     let channel = installed.keys.payloads.as_ref()?.client_bound(id)?;
     Some(format!("sends the required payload {channel} to clients"))
+}
+
+/// Which mod registered each entry of the last `register_commands` or `register_node_commands`
+/// dispatch, by index, and cleared. Not part of the mod surface.
+pub fn take_usage_owners() -> Vec<&'static str> {
+    crate::command::owners::take_usage_owners()
+}
+
+/// Runs `f` with `run_mod_command` dispatched only to `owner`: the mod that took over the vanilla
+/// root being run (`replace_vanilla_commands`). Not part of the mod surface.
+pub fn with_run_owner<T>(owner: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    crate::command::owners::with_run_owner(owner, f)
 }
 
 /// The command argument types mods registered at startup, by namespaced id, for the game's

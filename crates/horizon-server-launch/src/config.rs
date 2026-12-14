@@ -41,7 +41,7 @@ max_viewed_ticking_chunks = 441             # of them, ticking (one player's sim
 max_viewed_loaded_chunks_per_level = 16384  # the same for all players together, per level
 max_viewed_ticking_chunks_per_level = 3528  # ticking, all players together, per level
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...], vanilla); false: only the log
-accept_older_clients = false # true: 26.2 clients join too, their packets translated (docs/hosting.md)
+accept_older_clients = false # true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md)
 
 [world]
 name = "world"               # the world folder
@@ -55,14 +55,18 @@ generate_structures = true   # villages, temples, strongholds and the like in a 
 
 # Any other server.properties key, spelled as vanilla spells it, for example:
 # spawn-protection = 16
+# RCON (off unless enabled; a password under 16 characters leaves RCON off with a warning, the server still starts):
 [properties]
+# enable-rcon = true
+# "rcon.port" = 25575
+# "rcon.password" = "a long random string"
 
 [engine]
 path = ""                    # the game program; empty: the one installed beside horizon-server
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true      # start the game again when it crashes
 low_memory = false           # true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time
-parallel_tick = false        # true: the server tick shares its work among helper threads (docs/hosting.md)
+parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
 [backups]
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
@@ -73,12 +77,12 @@ keep = 1                     # other releases kept by updates, besides the one i
 
 [panel]
 bind = "127.0.0.1:8130"      # the web panel: this computer only, or a tailnet address (100.x); "" turns it off
-allow_public = false         # true lets bind be any address; never put the panel on the open internet
+allow_public = false         # legacy, ignored: the panel is plain HTTP, so bind stays loopback/tailnet
 
 [api]
 bind = ""                    # the control API: "" a free port on 127.0.0.1; or a fixed one, like 127.0.0.1:8131 or a tailnet address
 token = ""                   # its token (16 characters or more); "" a new random one at every start
-allow_public = false         # true lets bind be any address; the token is then all that guards the server
+allow_public = false         # legacy, ignored: the API is plain HTTP, so bind stays loopback/tailnet
 
 # A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
 [transfer]
@@ -111,13 +115,11 @@ enabled = true               # false pauses it and keeps the webhook
 # decay = 0.02               # violation level lost each second
 # ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
 
-# The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches
-# nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
-# [chat_filter]
-# enabled = true             # false: players' text goes out as they wrote it
-# mute_after = 2             # the hit (within window_minutes) that mutes for mute_minutes; 0: never
-# tempban_after = 3          # the hit that bans for tempban_hours; 0: never
-# words_file = ""            # your own list, in the format of the built-in one; "": the built-in list
+# [antidupe]
+# enabled = true             # record item provenance and report anomalies
+# mode = "alert"             # "quarantine" also blocks transfers of held identities
+# mod_copies = "allow"       # "alert" reports native inventory writes that make a copy
+# track = "unstackable"      # "all" also tracks stackable items
 
 # Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
 # [combat]
@@ -137,6 +139,11 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
 
+# Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
+# (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
+# [regions]
+# enabled = true
+#
 # A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
 # Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
 # [mod_http.some_mod]
@@ -234,9 +241,17 @@ pub struct Config {
     /// The game reads this section itself (docs/anticheat.md); written only when it isn't the default.
     #[serde(default, skip_serializing_if = "anticheat_default")]
     pub anticheat: horizon_anticheat::Config,
-    /// The game reads this section itself (docs/chat-filter.md); written only when it isn't the default.
-    #[serde(default, skip_serializing_if = "chat_filter_default")]
-    pub chat_filter: horizon_chat_filter::Config,
+    /// Opt-in item provenance.
+    #[serde(default, skip_serializing_if = "horizon_antidupe::Config::is_default")]
+    pub antidupe: horizon_antidupe::Config,
+    /// The removed built-in filter's section: the game still reads its word list for mods'
+    /// `text_allowed` (docs/mutes.md), so it is kept as written, also when the file is written anew.
+    #[serde(
+        default,
+        rename = "chat_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removed_filter: Option<toml::Table>,
     /// The game reads this section itself (docs/hosting.md); written only when it allows a start.
     #[serde(default, skip_serializing_if = "MissingMods::is_default")]
     pub missing_mods: MissingMods,
@@ -253,6 +268,9 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "Regions::is_default")]
+    pub regions: Regions,
     /// `[mod_http.<mod id>]` (docs/modding/src/how-to/world/http-requests.md): the hosts a mod may reach with
     /// `http_get`; the game enforces it. Written only when a mod has a table.
     #[serde(default, skip_serializing_if = "ModHttp::is_default")]
@@ -261,6 +279,29 @@ pub struct Config {
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+}
+
+/// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
+/// `game/runtime/regions.rs`): players in separate areas of a level are ticked in parallel. Off by default; with it off the
+/// tick is vanilla's serial one. A region stays on its own thread, ticks on its own schedule and splits and merges by
+/// itself: `resident_ticks`, the ticks before it came home, and `deadline_ms`, how long a tick waited for its
+/// regions, are gone, and a file that still has them loads and ignores them. `[engine] parallel_tick` alone never turns it on. The
+/// environment variables `HORIZON_REGIONS=0`, `HORIZON_PARALLEL_TICK=0` and `HORIZON_REGION_THREADS=0` still override it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Regions {
+    pub enabled: bool,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub deadline_ms: Option<u32>,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub resident_ticks: Option<u32>,
+}
+impl Regions {
+    fn is_default(&self) -> bool {
+        self.enabled == Self::default().enabled
+    }
 }
 
 /// `[proxy]`: the supervisor listens on `server.port` and signs players in itself (proxy/mod.rs), and the
@@ -365,11 +406,6 @@ impl MissingMods {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
-}
-
-/// The game reads this section itself too (docs/chat-filter.md).
-fn chat_filter_default(c: &horizon_chat_filter::Config) -> bool {
-    *c == horizon_chat_filter::Config::default()
 }
 
 fn anticheat_default(c: &horizon_anticheat::Config) -> bool {
@@ -481,14 +517,69 @@ pub struct Engine {
     pub restart_on_crash: bool,
     /// The game without transparent huge pages (docs/hosting.md): less memory, slightly slower ticks.
     pub low_memory: bool,
-    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`), for hosts that cannot set the variable.
-    pub parallel_tick: bool,
+    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`, or `auto` for the machine to decide),
+    /// for hosts that cannot set the variable.
+    pub parallel_tick: ParallelTick,
+}
+
+/// `[engine] parallel_tick`: whether the server tick shares its parallel phases' work among helper
+/// threads, and whether it always does or only while it is heavy (docs/hosting.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelTick {
+    /// Every tick stays on one thread: vanilla's, and the default.
+    #[default]
+    Off,
+    /// Every tick's parallel phases share their work.
+    On,
+    /// The game decides between ticks: Auto shares the heavy ones only.
+    Auto,
+}
+
+impl Serialize for ParallelTick {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_bool(false),
+            Self::On => s.serialize_bool(true),
+            Self::Auto => s.serialize_str("auto"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ParallelTick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Bool(bool),
+            Text(String),
+        }
+        // A value that is neither, a number or a table, is refused with what it takes too: serde's
+        // own "did not match any variant" alone would not name the setting or its values.
+        let value = Value::deserialize(d).map_err(|e| {
+            D::Error::custom(format!("parallel_tick: {e}; use true, false or \"auto\""))
+        })?;
+        match value {
+            Value::Bool(on) => Ok(if on { Self::On } else { Self::Off }),
+            // `"auto"`: the game decides. A quoted `true` or `false` reads as it does unquoted.
+            Value::Text(text) => match text.as_str() {
+                "auto" => Ok(Self::Auto),
+                "true" => Ok(Self::On),
+                "false" => Ok(Self::Off),
+                other => Err(D::Error::custom(format!(
+                    "parallel_tick is {other:?}: use true, false or \"auto\""
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Panel {
     pub bind: String,
+    /// Kept so older files still parse; ignored. The panel is plain HTTP, so no setting opens it beyond
+    /// loopback/tailnet (see [`listen_address`]).
     pub allow_public: bool,
 }
 
@@ -504,7 +595,7 @@ impl Default for Panel {
 impl Panel {
     /// Where the panel listens; `None` when it is off.
     pub fn address(&self) -> Result<Option<std::net::SocketAddr>, String> {
-        listen_address("panel", &self.bind, self.allow_public, 8130)
+        listen_address("panel", &self.bind, 8130)
     }
 }
 
@@ -515,13 +606,15 @@ impl Panel {
 pub struct Api {
     pub bind: String,
     pub token: String,
+    /// Kept so older files still parse; ignored. The API is plain HTTP, so no setting opens it beyond
+    /// loopback/tailnet (see [`listen_address`]).
     pub allow_public: bool,
 }
 
 impl Api {
     /// Where the API listens: `bind`, or a free port on 127.0.0.1.
     pub fn address(&self) -> Result<std::net::SocketAddr, String> {
-        Ok(listen_address("api", &self.bind, self.allow_public, 8131)?
+        Ok(listen_address("api", &self.bind, 8131)?
             .unwrap_or_else(|| (std::net::Ipv4Addr::LOCALHOST, 0).into()))
     }
 
@@ -538,11 +631,13 @@ impl Api {
     }
 }
 
-/// A `bind` setting: `None` when empty; anything but this computer or the tailnet needs `allow_public`.
+/// A `bind` setting: `None` when empty; anything but this computer or the tailnet is refused, with no
+/// override. Both listeners are plain HTTP, so a public bind would put the API token (or a panel session)
+/// on the wire in cleartext — full console to anyone who can sniff or guess the path. `allow_public` stays
+/// in the structs only so older files still parse; it no longer opens anything.
 fn listen_address(
     what: &str,
     bind: &str,
-    allow_public: bool,
     example_port: u16,
 ) -> Result<Option<std::net::SocketAddr>, String> {
     if bind.trim().is_empty() {
@@ -553,10 +648,12 @@ fn listen_address(
             "{what}.bind is \"{bind}\": use an address and a port, like 127.0.0.1:{example_port}"
         )
     })?;
-    if !allow_public && !private(address.ip()) {
+    if !private(address.ip()) {
         return Err(format!(
-            "{what}.bind is \"{bind}\": the {what} listens only on this computer (127.0.0.1) or a tailnet \
-             address (100.64.0.0/10, fd7a:115c:a1e0::/48); reach it from elsewhere over Tailscale or SSH"
+            "{what}.bind is \"{bind}\": the {what} is plain HTTP and listens only on this computer \
+             (127.0.0.1) or a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); allow_public cannot \
+             open it further. Reach it from elsewhere over Tailscale or SSH forwarding, or put a TLS \
+             reverse proxy in front of a loopback or tailnet bind"
         ));
     }
     Ok(Some(address))
@@ -746,7 +843,7 @@ impl Default for Engine {
             resources: String::new(),
             restart_on_crash: true,
             low_memory: false,
-            parallel_tick: false,
+            parallel_tick: ParallelTick::Off,
         }
     }
 }
@@ -861,7 +958,7 @@ impl Config {
         }
         self.discord.check()?;
         self.anticheat.check()?;
-        self.chat_filter.check()?;
+        self.antidupe.check()?;
         self.prune_chunks.check()?;
         self.entities.check()?;
         self.mod_http.check()?;
@@ -871,13 +968,19 @@ impl Config {
         if self.proxy.enabled && self.proxy.game_port == self.server.port {
             return Err("proxy.game_port is server.port: the game listens behind the proxy, on its own port".into());
         }
-        // The game opens these as given, appending player text or rewriting them, so they stay
-        // in the server folder: not absolute, not up a level, no drive (`C:x`) on Windows.
+        // The game opens these as given, reading them, appending player text or rewriting them,
+        // so they stay in the server folder: not absolute, not up a level, no drive (`C:x`) on
+        // Windows.
+        let words_file = self
+            .removed_filter
+            .as_ref()
+            .and_then(|section| section.get("words_file"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
         for (what, path) in [
-            ("chat_filter.log", &self.chat_filter.log),
-            ("chat_filter.words_file", &self.chat_filter.words_file),
-            ("anticheat.log", &self.anticheat.log),
-            ("anticheat.strikes", &self.anticheat.strikes),
+            ("chat_filter.words_file", words_file),
+            ("anticheat.log", self.anticheat.log.as_str()),
+            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -1118,12 +1221,14 @@ pub fn render(config: &Config) -> String {
     let mut text = doc.to_string();
     for section in [
         "anticheat",
+        "antidupe",
         "chat_filter",
         "missing_mods",
         "prune_chunks",
         "combat",
         "biome_regions",
         "entities",
+        "regions",
         "mod_http",
         "proxy",
     ] {
@@ -1741,6 +1846,50 @@ level-type = "minecraft:amplified"
         assert_eq!(render(&Config::default()), TEMPLATE);
     }
 
+    /// `[engine] parallel_tick` reads `true`, `false` and `"auto"`: the older two still load as they
+    /// always did, and Auto is the third. It is written back the way it was read, and anything else
+    /// is refused rather than silently read as off.
+    #[test]
+    fn parallel_tick_is_off_on_or_auto() {
+        let with = |value: &str| Config::parse(&format!("[engine]\nparallel_tick = {value}\n"));
+        assert_eq!(Config::default().engine.parallel_tick, ParallelTick::Off);
+        assert_eq!(with("true").unwrap().engine.parallel_tick, ParallelTick::On);
+        assert_eq!(
+            with("false").unwrap().engine.parallel_tick,
+            ParallelTick::Off
+        );
+        assert_eq!(
+            with("\"auto\"").unwrap().engine.parallel_tick,
+            ParallelTick::Auto
+        );
+        for (value, engine) in [
+            ("true", ParallelTick::On),
+            ("false", ParallelTick::Off),
+            ("\"auto\"", ParallelTick::Auto),
+        ] {
+            let config = with(value).unwrap();
+            assert_eq!(config.engine.parallel_tick, engine);
+            let written = render(&config);
+            assert!(
+                written.contains(&format!("parallel_tick = {value}")),
+                "{value} was written as:\n{written}"
+            );
+            assert_eq!(Config::parse(&written).unwrap(), config);
+        }
+        let err = with("\"sometimes\"").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "the error lists what it takes: {err:?}"
+        );
+        // A number is neither a boolean nor a word: refused with what it takes, not with serde's
+        // "did not match any variant" alone.
+        let err = with("1").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "a wrong type says what it takes too: {err:?}"
+        );
+    }
+
     /// docs/hosting.md shows `server.toml` with its defaults in the `toml` block that starts with `[server]`:
     /// that block loads, and loads as the defaults.
     #[test]
@@ -1788,23 +1937,35 @@ level-type = "minecraft:amplified"
     }
 
     #[test]
-    fn the_chat_filter_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().chat_filter.enabled);
-        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[chat_filter]"));
-        let text =
-            format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
+    fn an_old_filter_section_does_not_stop_the_start_and_is_written_back() {
+        let text = format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"a.txt\"\n");
         let c = Config::parse(&text).unwrap();
-        assert_eq!(c.chat_filter.mute_after, 3);
-        assert_eq!(Config::parse(&render(&c)).unwrap(), c);
-        // The game reads the same section from the same file.
-        assert_eq!(
-            horizon_chat_filter::Config::from_server_toml(&text).unwrap(),
-            c.chat_filter
+        // The game still reads its word list for `text_allowed`: a rewrite keeps the section.
+        let written = render(&c);
+        assert!(written.contains("words_file = \"a.txt\""), "{written}");
+        assert!(Config::parse(&written).is_ok());
+        // The game reads that list: it stays in the server folder.
+        let outside = format!(
+            "{TEMPLATE}
+[chat_filter]
+words_file = \"../a.txt\"
+"
         );
-        let off = Config::parse(&format!("{TEMPLATE}\n[chat_filter]\nenabled = false\n")).unwrap();
-        assert!(!off.chat_filter.enabled);
-        assert_eq!(Config::parse(&render(&off)).unwrap(), off);
-        assert!(Config::parse("[chat_filter]\nmute = 2\n").is_err());
+        assert!(Config::parse(&outside).is_err());
+    }
+
+    #[test]
+    fn antidupe_is_opt_in_and_preserved_when_rendering_settings() {
+        assert!(!Config::default().antidupe.enabled);
+        let config =
+            Config::parse("[antidupe]\nenabled = true\ninstance = 42\ntrack = \"all\"\n").unwrap();
+        let rendered = render(&config);
+        assert_eq!(Config::parse(&rendered).unwrap(), config);
+        assert_eq!(
+            horizon_antidupe::parse_section(&rendered).unwrap(),
+            config.antidupe
+        );
+        assert!(Config::parse("[antidupe]\nenabled = true\nmode = \"enforce\"\n").is_err());
     }
 
     #[test]
@@ -2041,8 +2202,24 @@ level-type = "minecraft:amplified"
         assert!(panel("0.0.0.0:8130", false).address().is_err());
         assert!(panel("100.128.0.1:8130", false).address().is_err());
         assert!(panel("192.168.1.2:8130", false).address().is_err());
-        assert!(panel("192.168.1.2:8130", true).address().unwrap().is_some());
+        // Plain HTTP has no public-bind override: allow_public no longer opens anything, for panel or API.
+        assert!(panel("192.168.1.2:8130", true).address().is_err());
+        assert!(panel("0.0.0.0:8130", true).address().is_err());
+        let error = panel("0.0.0.0:8130", true).address().unwrap_err();
+        assert!(error.contains("plain HTTP"), "{error}");
+        assert!(error.contains("Tailscale"), "{error}");
         assert!(panel("localhost", false).address().is_err());
+
+        let api = |bind: &str, allow_public| Api {
+            bind: bind.into(),
+            token: String::new(),
+            allow_public,
+        };
+        assert!(api("127.0.0.1:8131", false).address().is_ok());
+        assert!(api("100.101.102.103:8131", true).address().is_ok());
+        assert!(api("0.0.0.0:8131", true).address().is_err());
+        assert!(api("192.168.1.2:8131", true).address().is_err());
+        assert!(api("[::]:8131", true).address().is_err());
     }
 
     #[test]
@@ -2279,8 +2456,6 @@ level-type = "minecraft:amplified"
             "C:\\Users\\mc\\x.log",
         ] {
             for set in [
-                |c: &mut Config, p: &str| c.chat_filter.log = p.into(),
-                |c: &mut Config, p: &str| c.chat_filter.words_file = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.log = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
             ] {
@@ -2291,7 +2466,7 @@ level-type = "minecraft:amplified"
             }
         }
         let mut c = Config::default();
-        c.chat_filter.log = "logs/chat-filter.log".into();
+        c.anticheat.log = "logs/anticheat.log".into();
         c.anticheat.strikes = String::new();
         c.check().unwrap();
     }

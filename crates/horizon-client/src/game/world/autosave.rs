@@ -3,9 +3,20 @@
 use super::*;
 
 impl Game<'_> {
+    /// Whether no entity pass of this game's is outstanding, so a snapshot of its entities misses none: those
+    /// taken in the scope this thread is in ([`PassOwner`](horizon_client::join_seq::visibility::PassOwner): a
+    /// region's thread counts its game's own), or the server's own outside every region's, which with regions off
+    /// are all of them.
     pub(super) fn admit_entity_save() -> Result<()> {
-        if !horizon_client::join_seq::visibility::passes_settled() {
-            return Err("entity pass is lifted".into());
+        let (outstanding, sites) = horizon_client::join_seq::visibility::pass_report_here();
+        if outstanding != 0 {
+            // Which ones, when HORIZON_TRACE_PASSES is set (the place and thread that took each).
+            let sites = if sites.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", sites.join("; "))
+            };
+            return Err(format!("entity pass is lifted ({outstanding} outstanding{sites})").into());
         }
         Ok(())
     }
@@ -89,6 +100,7 @@ impl Game<'_> {
                 self.options.execution_role,
             )?;
         }
+        self.drop_legacy_pack_selection();
         // PlayerEvent.SaveToFile for the owner, once level.dat is written.
         if let Some((uuid, name)) = stored_owner {
             let directory = horizon_client::lan::playerdata::directory(&self.world_root);
@@ -105,7 +117,20 @@ impl Game<'_> {
         {
             // The vehicle tree goes into a player's file when they leave
             // (`take_parent_vehicle`); here it stays in the chunk saves.
-            host.hub.guests.update_all(|g| {
+            use horizon_core::provenance::{Pass, Place};
+            // The owner's live attachments, captured for this autosave alone as
+            // `store_owner` swaps them in for the pause save: the owner's guest
+            // record holds a stored map, and enqueuing it as-is would overwrite
+            // the file the level save just wrote with the live values.
+            let owner = host.owner.as_ref().map(|o| o.uuid);
+            let live = owner.map(|_| self.player_state.attachments.clone());
+            let tick = host.hub.ticks;
+            let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let (guests, mut provenance) = host.hub.provenance_parts();
+            // With provenance the files are written to the disk all at once below, and each seal
+            // observed once its file is there: the same view, in the same tick.
+            let mut sealed = Vec::new();
+            guests.update_all(|g| {
                 if g.placed {
                     // Read-only fixture input, correlated with the real save receipt.
                     // Keep this identical on the untouched/fixed selector builds.
@@ -118,9 +143,37 @@ impl Game<'_> {
                                 "progress":g.advancements.to_json(&self.adv.tree, horizon_world::DATA_VERSION)})
                         );
                     }
-                    self.player_autosaves.enqueue(g, &self.world_root);
+                    if let Some(provenance) = provenance.as_deref_mut() {
+                        let mut view = provenance.census_view(&max_stack);
+                        view.player(g, true, false);
+                        view.saved_vehicle(g);
+                        sealed.push((g.conn, view.finish()));
+                    } else if let (Some(owner), Some(live)) = (owner, live.as_ref()) {
+                        self.player_autosaves
+                            .enqueue_live(g, &self.world_root, Some((owner, live)));
+                    } else {
+                        self.player_autosaves.enqueue(g, &self.world_root);
+                    }
                 }
             });
+            if let Some(provenance) = provenance {
+                let players: Vec<_> = (sealed.into_iter())
+                    .filter_map(|(conn, held)| {
+                        guests.iter().find(|g| g.conn == conn).map(|g| {
+                            let live = match (owner, &live) {
+                                (Some(owner), Some(live)) if owner == g.uuid => Some(live),
+                                _ => None,
+                            };
+                            (g, held, live)
+                        })
+                    })
+                    .collect();
+                self.player_autosaves
+                    .save_disk_sealed_live(players, &self.world_root, |player, held| {
+                        provenance.census(tick, Pass::Save, Place::Player(player.uuid), &held)
+                    },
+                );
+            }
         }
         if self.options.execution_role == execution_role::ExecutionRole::DedicatedServer
             && let Some(host) = self.lan.as_ref()
@@ -162,6 +215,9 @@ impl Game<'_> {
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
+        if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
+            sink.flush(horizon_core::provenance::Flush::Save);
+        }
         if dedicated {
             dedicated::events::record_server("saved", serde_json::json!({}));
         }
@@ -184,5 +240,41 @@ impl Game<'_> {
         }
         Self::admit_entity_save()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod autosave_retry_tests {
+    use super::super::levels::AUTOSAVE_RETRY_TICKS;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_client::join_seq::visibility::{PassLease, PassOwner};
+
+    /// An autosave that finds an entity pass lifted fails without ending the server's tick (which would stop the
+    /// server), and is tried again until it writes the world.
+    #[test]
+    #[ignore = "daily"]
+    fn an_autosave_that_finds_a_pass_lifted_is_tried_again_and_ends_no_tick() {
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            with_guests(|game| {
+                // This thread's passes are counted apart from the other tests' of the process.
+                let owner = PassOwner::default();
+                let _scope = owner.scope();
+                let lease = PassLease::enter();
+                game.ticks_until_autosave = 1;
+                game.tick_server(false)
+                    .expect("an autosave that failed ended the server's tick");
+                assert_eq!(game.autosave_failures, 1);
+                assert_eq!(game.ticks_until_autosave, i64::from(AUTOSAVE_RETRY_TICKS));
+                drop(lease);
+                for _ in 0..=AUTOSAVE_RETRY_TICKS {
+                    game.tick_server(false).unwrap();
+                    if game.autosave_failures == 0 {
+                        break;
+                    }
+                }
+                assert_eq!(game.autosave_failures, 0, "the autosave never ran again");
+                assert!(game.ticks_until_autosave > i64::from(AUTOSAVE_RETRY_TICKS));
+            });
+        });
     }
 }

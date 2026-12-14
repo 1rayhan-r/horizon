@@ -233,6 +233,7 @@ fn goal_name(m: &Mob, name: &str) -> String {
         "FollowParent" => "FollowParentGoal",
         "MeleeAttack" => match m.species() {
             Species::Zombie | Species::Husk | Species::ZombieVillager => "ZombieAttackGoal",
+            Species::PolarBear => "PolarBearMeleeAttackGoal",
             _ => "MeleeAttackGoal",
         },
         "MoveThroughVillage" => "MoveThroughVillageGoal",
@@ -459,8 +460,15 @@ struct Host<'a> {
     types: &'a MobTypes,
     created: &'a mut i64,
     spawning: bool,
+    /// The scenario's player, its one player in the level.
+    players: Vec<(Vec3, bool)>,
+    /// Its eyes, unless it spectates.
+    player_eyes: Vec<[f64; 3]>,
 }
 impl HeartHost for Host<'_> {
+    fn players(&self) -> &[(Vec3, bool)] {
+        &self.players
+    }
     fn mob(&self, id: u32) -> Option<&Mob> {
         self.mobs
             .iter()
@@ -500,6 +508,9 @@ impl HeartHost for Host<'_> {
     }
     fn spawning_monsters(&self) -> bool {
         self.spawning
+    }
+    fn player_eyes(&self) -> &[[f64; 3]] {
+        &self.player_eyes
     }
 }
 /// A scenario's beehives as `BeehiveBlockEntity.serverTick` sees the level:
@@ -1179,6 +1190,7 @@ pub fn main() -> horizon_client::Result<()> {
                 gold_armor: false,
                 hurt_by: None,
                 last_hurt: None,
+                team: None,
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 sprinting: false,
@@ -1260,6 +1272,7 @@ pub fn main() -> horizon_client::Result<()> {
                     biomes: &biomes,
                     mob_griefing: true,
                     universal_anger: false,
+                    pvp: false,
                     mob_drops: true,
                     max_entity_cramming: 24,
                     difficulty: LocalDifficulty::new(s.difficulty, world.day_time, 0, 0.0),
@@ -1359,6 +1372,12 @@ pub fn main() -> horizon_client::Result<()> {
                             types: &types,
                             created: &mut created,
                             spawning: s.spawning,
+                            players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                            player_eyes: player
+                                .iter()
+                                .filter(|p| !p.spectator)
+                                .map(|p| p.eye)
+                                .collect(),
                         };
                         creaking_heart::creaking_hurt(
                             h,
@@ -1622,6 +1641,12 @@ pub fn main() -> horizon_client::Result<()> {
                     types: &types,
                     created: &mut created,
                     spawning: s.spawning,
+                    players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                    player_eyes: player
+                        .iter()
+                        .filter(|p| !p.spectator)
+                        .map(|p| p.eye)
+                        .collect(),
                 };
                 creaking_heart::server_tick(
                     h,
@@ -1713,6 +1738,13 @@ pub fn main() -> horizon_client::Result<()> {
                         world.set(at[0], y, at[2], registry.resolve(&st)?)?;
                     }
                 }
+            }
+            // `ServerEntity.sendChanges` (`ChunkMap.tick`) after the entity
+            // ticks, as production runs it after the creature phase: the
+            // shared invisibility flag follows the effects only now, so a
+            // goal next tick reads the flag as of this sync.
+            for m in &mut mobs {
+                horizon_client::mobs::ai::update_data_before_sync(m);
             }
             mobs.extend(born);
             mobs.extend(added);

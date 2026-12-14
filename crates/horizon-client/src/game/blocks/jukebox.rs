@@ -41,7 +41,10 @@ fn jukebox_playable(
 }
 
 /// `JukeboxSong.fromStack`: the song the disc names, by its id.
-fn song_of_record(record: &ItemStack, items: &horizon_client::items::Items) -> Option<String> {
+pub(in crate::game) fn song_of_record(
+    record: &ItemStack,
+    items: &horizon_client::items::Items,
+) -> Option<String> {
     jukebox_playable(record, items).flatten()
 }
 
@@ -116,7 +119,7 @@ impl Game<'_> {
             b.update_neighbors_at(level, ticks, p, block);
         });
         self.container_changed((pos[0], pos[1], pos[2]));
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `JukeboxBlockEntity.setTheItem` from a container (a hopper or a dropper
     /// feeding the slot): a disc that lands in a jukebox that is not playing
@@ -219,6 +222,10 @@ impl Game<'_> {
         };
         if matches!(branch, horizon_world::level::UseBranch::WithoutItem) {
             if has_record(state) {
+                // Quarantine keeps a held disc in the jukebox.
+                if self.quarantine_holds_in_block(pos) {
+                    return Some(Answer::Consume);
+                }
                 self.eject_record(pos);
                 return Some(Answer::Success);
             }
@@ -237,12 +244,9 @@ impl Game<'_> {
         let Some(song) = jukebox_playable(stack, self.res.items()) else {
             return Some(Answer::TryWithEmptyHand);
         };
-        let record = ItemStack {
-            count: 1,
-            ..stack.clone()
-        };
+        let record = self.one_from_hand(stack);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // `JukeboxBlockEntity.setTheItem`: the slot takes the disc, the block
         // tells its listeners, and the song plays (`play`); a disc already in

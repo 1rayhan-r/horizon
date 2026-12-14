@@ -1317,7 +1317,31 @@ impl PlayerMotion {
         hit.dealt = environment.dealt;
         Ok(result)
     }
+    /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
+    /// (above 0, not NaN) and the maximum is current (its attribute instance is not dirty, so reading it
+    /// recomputes nothing) and no lower than `value`, so the clamp keeps `value` and the synchronized float
+    /// is set to the value it has (no update, no observer). The attribute lookups by name that
+    /// `PlayerAttributeHealth::new` makes are skipped with it.
+    fn health_settled_at(&self, value: f32) -> bool {
+        let h = &self.health;
+        let Ok(current) = h.data.get(h.ids.health) else {
+            return false;
+        };
+        current.to_bits() == value.to_bits()
+            && value > 0.0
+            && self
+                .attributes
+                .clean_value_of("minecraft:max_health")
+                .is_some_and(|max| value <= max as f32)
+    }
     pub fn set_health(&mut self, value: f32, absorption: bool) -> Result<()> {
+        if !absorption && self.health_settled_at(value) {
+            return Ok(());
+        }
+        self.set_health_full(value, absorption)
+    }
+    /// `set_health` without the settled shortcut (the reference a test compares it with).
+    pub(crate) fn set_health_full(&mut self, value: f32, absorption: bool) -> Result<()> {
         let h = &mut self.health;
         let mut observer = Updates(&mut self.events);
         let mut binding = PlayerAttributeHealth::new(
@@ -1594,6 +1618,10 @@ impl<'a> ArmorWorld for Environment<'a> {
             attacker: Some(&weapon.attacker),
             direct_attacker: Some(&weapon.attacker),
             direct_motion: None,
+            // `Enchantment.damageContext`: ORIGIN is the victim's (the
+            // player's) position.
+            origin: Some(self.victim.position),
+            ..Default::default()
         };
         Ok(weapon.enchantments.modify_value(
             Some(&weapon.stack),
@@ -1973,15 +2001,10 @@ impl HurtWorld for Environment<'_> {
         Ok(())
     }
     fn damage_post(&mut self, _: &mut State, container: &DamageContainer) -> io::Result<()> {
-        let source = HurtSource {
-            damage_type: &self.source.definition().name,
-            causing: self.causing,
-            direct: self
-                .level
-                .attack()
-                .projectile_direct(&self.source.definition().name),
-            position: None,
-        };
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
         self.level
             .damage_post(Hurting::Player(self.entity, source), container);
         Ok(())
@@ -2502,6 +2525,8 @@ mod tests {
             attacker: None,
             from: Some([3.0, 0.0, 0.0]),
             attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
         };
         // Canceled: no damage, cooldown, sound or knockback.
         let mut kept = mob(9001);
@@ -2847,3 +2872,6 @@ mod tests {
         assert_eq!((record.armor, record.toughness), (7.0, 7.0));
     }
 }
+
+#[cfg(test)]
+mod damage_post_tests;

@@ -4,7 +4,7 @@ use horizon_client::{
     lan::guest::Guest,
     motion::{MotionResources, PlayerMotion},
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::{geometry::Vec3, random::RandomSource};
 
 pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool {
     let p = Vec3::new(guest.position[0], guest.position[1], guest.position[2]);
@@ -27,6 +27,11 @@ pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool
         let _ = m.set_walking_speed_base(g.abilities.walking_speed);
         // LivingEntity.readAdditionalSaveData: the saved attributes.
         let _ = m.apply_saved_attributes(g.saved.as_ref().and_then(|t| t.get("attributes")));
+        // Player.readAdditionalSaveData: a loaded player with a zero XpSeed
+        // draws one from its own Entity.random.
+        if g.xp_seed == 0 {
+            g.xp_seed = m.random.next_int();
+        }
     }
     // ServerPlayer.restoreFrom: a body that follows another takes its
     // attributes (a scale of 0.1 stays 0.1 after a respawn or a trip
@@ -88,7 +93,7 @@ impl Game<'_> {
         let fell = host
             .hub
             .guest(conn)
-            .and_then(|g| g.moves.last().map(|m| m.0[1]))
+            .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
             .unwrap_or(0.0);
         self.guest_glide_tick(conn, fell);
         let Some((moves, from_ground)) = self.lan.as_mut().and_then(|host| {
@@ -107,7 +112,7 @@ impl Game<'_> {
         let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
         // Each move the player sent put it somewhere (`handleMovePlayer`'s `setPos`).
         let (id, end) = (g.entity_id as u32, g.position);
-        self.entity_section_walked(id, end, moves.iter().map(|m| m.0));
+        self.entity_section_walked(id, end, moves.iter().map(|m| m.delta()));
         let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
         if g.spectator() {
             // ServerPlayer.doTick runs the player's whole tick for a spectator
@@ -210,7 +215,7 @@ impl Game<'_> {
             if w.player.flying && !riding {
                 w.player.fall_distance = 0.0;
             }
-            let travelled: Vec<[f64; 3]> = moves.iter().map(|m| m.0).collect();
+            let travelled: Vec<[f64; 3]> = moves.iter().map(|m| m.delta()).collect();
             // The tick's whole movement, for the delta movement a glide's wall
             // hit reads (`handleMovePlayer` gives the server copy the client's
             // own movement).
@@ -244,7 +249,8 @@ impl Game<'_> {
             let mut rose = None;
             let mut at = start;
             let had_moves = !moves.is_empty();
-            for (moved, on_ground) in moves {
+            for (queued, moved) in moves.into_iter().zip(travelled.iter().copied()) {
+                let on_ground = queued.on_ground;
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
                 at = at.add_vector(movement);
                 let landed = (|| -> horizon_client::Result<()> {
@@ -471,6 +477,7 @@ impl Game<'_> {
                 // reaches every player around but the hurt one, whose own
                 // client plays it from handleDamageEvent (arismoko/horizon#4149).
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 // LivingEntity.checkFallDamage: the crumbs reach every player.
                 MotionEvent::Fall(horizon_client::landing::FallEvent::Particles {
                     state,

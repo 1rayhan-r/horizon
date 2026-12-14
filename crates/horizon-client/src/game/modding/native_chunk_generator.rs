@@ -48,6 +48,9 @@ impl ModChunkGenerator for Adapter {
     fn owns_chunk(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
         self.generator.owns_chunk(level, seed, pos)
     }
+    fn mobs_at(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
+        self.generator.vanilla_mobs_at(level, seed, pos)
+    }
 }
 
 struct Converting<'a> {
@@ -86,12 +89,19 @@ impl ChunkAccess for Converting<'_> {
             .to_engine(state)
             .is_ok_and(|state| self.inner.set_block(pos, state))
     }
+    fn biome_at(&self, pos: [i32; 3]) -> Option<String> {
+        self.inner.biome_at(pos)
+    }
 }
 
 pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
     mod_api::__private::chunk_generator_declarations()
         .into_iter()
-        .map(|(id, stages, generator)| {
+        .filter_map(|(id, stages, generator)| {
+            let Ok(id) = horizon_core::identifier::Identifier::parse(&id) else {
+                log::warn!("Horizon: ignoring chunk generator with invalid id {id:?}");
+                return None;
+            };
             let mod_api::VanillaStages {
                 surface,
                 carvers,
@@ -104,14 +114,14 @@ pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
                 structures,
                 features,
             };
-            (
+            Some((
                 id,
                 Arc::new(Adapter {
                     stages,
                     declines: generator.declines_chunks(),
                     generator,
                 }) as Arc<dyn ModChunkGenerator>,
-            )
+            ))
         })
         .collect()
 }
@@ -125,6 +135,15 @@ pub(in crate::game) fn install() {
     let replacements: horizon_world::worldgen::mod_generators::LevelGeneratorReplacements =
         mod_api::__private::level_generator_replacements()
             .into_iter()
+            .filter_map(|(level, generator)| {
+                let Ok(generator) = horizon_core::identifier::Identifier::parse(&generator) else {
+                    log::warn!(
+                        "Horizon: ignoring level generator replacement with invalid id {generator:?}"
+                    );
+                    return None;
+                };
+                Some((level, generator))
+            })
             .collect();
     for (level, generator) in &replacements {
         log::info!("Horizon: the generator {generator} owns the level {level}");
@@ -177,9 +196,10 @@ mod tests {
         }
         install_parts(&[ModEntry::new("test", Box::new(Registers))]).unwrap();
         let generators = installed_chunk_generators();
+        let chaos = horizon_core::identifier::Identifier::parse("test:chaos").unwrap();
         for _ in 0..2 {
             assert_eq!(
-                generators["test:chaos"].vanilla_stages(),
+                generators[&chaos].vanilla_stages(),
                 VanillaStages {
                     surface: true,
                     carvers: false,

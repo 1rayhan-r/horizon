@@ -19,18 +19,22 @@ pub trait Cull {
     }
 }
 impl Cull for Frustum {
+    #[inline]
     fn intersects(&self, min: Vec3, max: Vec3) -> bool {
         Frustum::intersects(self, min, max)
     }
+    #[inline]
     fn contains(&self, min: Vec3, max: Vec3) -> bool {
         Frustum::contains(self, min, max)
     }
 }
 impl Cull for Frusta {
+    #[inline]
     fn intersects(&self, min: Vec3, max: Vec3) -> bool {
         self.0.intersects(min, max) || self.1.is_some_and(|f| f.intersects(min, max))
     }
     /// Entirely inside one of them is entirely inside the union.
+    #[inline]
     fn contains(&self, min: Vec3, max: Vec3) -> bool {
         self.0.contains(min, max) || self.1.is_some_and(|f| f.contains(min, max))
     }
@@ -253,6 +257,7 @@ pub(super) fn shadow_casters(view_proj: Mat4, light: Vec3) -> [Frustum; 2] {
     }
     let [a, b] = [0, 6].map(|i| Frustum {
         planes: planes[i..i + 6].try_into().expect("six planes"),
+        warp: None,
     });
     [a, b]
 }
@@ -263,6 +268,7 @@ pub(super) fn taa_frustum(view_proj: Mat4, rendered_size: [u32; 2]) -> Frustum {
     let [x, y] = rendered_size.map(|size| 1.0 / (1.0 + 2.0 / size.max(1) as f32));
     Frustum {
         planes: frustum(Mat4::from_scale(Vec3::new(x, y, 1.0)) * view_proj),
+        warp: None,
     }
 }
 

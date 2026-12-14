@@ -163,7 +163,7 @@ impl ItemEntity {
     /// `Entity.getEyeY` of an item (eye height 0.2125), where
     /// `updateFluidHeightAndDoFluidPushing` reads the fluid.
     pub fn fluid_eye_y(&self) -> f64 {
-        self.position.y + f64::from(0.2125f32)
+        self.position.y + Self::EYE_HEIGHT
     }
     /// The fluid push as the game runs it, for the unit tests.
     #[cfg(test)]
@@ -465,6 +465,7 @@ mod tests {
             health: 5,
             fire_ticks: 0,
             stack: crate::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:sugar_cane".into(),
                 count: 1,
                 damage: 0,

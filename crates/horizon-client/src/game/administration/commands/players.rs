@@ -104,6 +104,10 @@ impl Game<'_> {
         match self.command_source {
             Some(source) => match source.entity {
                 Some(target) => self.target_name(target),
+                // A command another region sent is from the player who typed it there.
+                None if self.regions.remote_source.is_some() => self
+                    .remote_source_name()
+                    .unwrap_or_else(|| self.server_name()),
                 None => source
                     .block
                     .and_then(|pos| match self.world.block_entities.get(&pos) {
@@ -138,8 +142,13 @@ impl Game<'_> {
         {
             return Some(Target::Player);
         }
-        self.command_players()
-            .find(|g| g.name.eq_ignore_ascii_case(name))
+        // `command_players().find(name)`: the players of that name come from the guests' name index, so a
+        // lookup no longer compares every player's name.
+        let acting = self.lan_acting;
+        self.lan
+            .iter()
+            .flat_map(|h| h.hub.online_players_named(name))
+            .find(|g| Some(g.conn) != acting && self.native_command_player_available(g))
             .map(|g| Target::Guest(g.conn))
             .or_else(|| self.player_nicknamed(name))
     }
@@ -187,7 +196,7 @@ impl Game<'_> {
         let limited = s.distance.is_some()
             || s.pos.iter().any(Option::is_some)
             || s.delta.iter().any(Option::is_some);
-        let alive = matches!(s.kind, 'e' | 'n');
+        let alive = matches!(s.kind, 'e' | 'n') && s.token.is_none();
         let here = self.dim.id();
         let in_place = self.lan_acting.filter(|_| self.player.is_some());
         self.lan
@@ -298,7 +307,7 @@ impl Game<'_> {
             .as_ref()?
             .hub
             .guest(conn)
-            .map(|g| super::super::Dim::from_id(&g.dimension));
+            .map(|g| super::super::Dim::from_name(g.dimension));
         if let Some(dim) = theirs.filter(|d| *d != back)
             && let Err(e) = self.enter_level(dim)
         {
@@ -586,6 +595,36 @@ mod game_tests {
             assert!(
                 !ok && said.contains("permissions.requires.player"),
                 "{said}"
+            );
+        });
+    }
+
+    /// #20506: `LivingEntity.kill` runs `die` inside the command, so the
+    /// death is applied (and its message sent) before `/kill` reports its
+    /// feedback, not on the guest's next tick.
+    #[test]
+    #[ignore = "daily"]
+    fn killing_a_guest_applies_its_death_inside_the_command() {
+        use crate::game::native_player_death::tests::add_guest;
+        with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            add_guest(game);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.loaded = true);
+            let (ok, said) = run(game, "kill guest");
+            assert!(ok, "{said}");
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0].dead,
+                "the death applied inside the command"
+            );
+            assert!(
+                said.contains("commands.kill.success.single"),
+                "the kill feedback: {said}"
             );
         });
     }

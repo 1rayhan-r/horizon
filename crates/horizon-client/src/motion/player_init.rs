@@ -108,6 +108,9 @@ impl PlayerMotion {
             swimming: false,
             is_passenger: false,
             fire_ticks: -20,
+            silent: false,
+            glowing: false,
+            no_gravity: false,
             air: 300,
             respiration: 0,
             speed: 0.0,
@@ -148,6 +151,8 @@ impl PlayerMotion {
             attack_log: Vec::new(),
             border: None,
             collision_exclusions: Default::default(),
+            collision_reads: None,
+            inside_quiet: None,
         })
     }
 }

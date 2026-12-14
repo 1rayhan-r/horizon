@@ -190,11 +190,23 @@ pub fn stack_configured_entity_by(
 
 /// `Spawner.getSpawnEntityDisplayName` (`SpawnData.entity.id` of the item's
 /// data, which `ItemStack.addDetailsToTooltip` reads for spawners and trial
-/// spawners alike): the entity type a spawner item spawns.
-pub fn spawner_entity(stack: &crate::items::ItemStack) -> Option<String> {
+/// spawners alike): the entity type a spawner item spawns. Vanilla reads the
+/// id with `CompoundTag.read(id, EntityType.CODEC)`: an `Identifier`
+/// (a bare path takes the `minecraft` namespace) that names a registered
+/// entity type, normalised to `namespace:path`; anything else — a
+/// non-string, an invalid identifier, an unknown type — reads as nothing
+/// and the tooltip shows the generic spawner lines instead.
+pub fn spawner_entity(
+    stack: &crate::items::ItemStack,
+    entity_type_exists: impl Fn(&str) -> bool,
+) -> Option<String> {
     let (_, data) = data(stack)?;
     match data.get("SpawnData")?.get("entity")?.get("id")? {
-        Tag::String(id) => Some(id.to_string_lossy()),
+        Tag::String(id) => {
+            let normalised =
+                horizon_client_core::identifier::parse_identifier(&id.to_string_lossy())?;
+            entity_type_exists(&normalised).then_some(normalised)
+        }
         _ => None,
     }
 }
@@ -567,6 +579,22 @@ fn container_slots(container: Option<&Tag>) -> impl Iterator<Item = (i32, Compou
     })
 }
 
+// Public component NBT carries slot values. The source stack still has the
+// typed children, including their identities and identities nested below them.
+pub fn preserve_placed_contents(
+    stack: &crate::items::ItemStack,
+    slots: &mut [Option<crate::items::ItemStack>],
+) {
+    let Some(data) = stack.data() else { return };
+    for (slot, source) in &data.container {
+        if let Some(Some(target)) = slots.get_mut(usize::from(*slot))
+            && *target == *source
+        {
+            *target = source.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,14 +946,35 @@ mod tests {
         };
         let spawner =
             item("{id:\"minecraft:mob_spawner\",SpawnData:{entity:{id:\"minecraft:zombie\"}}}");
+        let zombie = |id: &str| id == "minecraft:zombie";
         assert_eq!(
-            spawner_entity(&spawner).as_deref(),
+            spawner_entity(&spawner, zombie).as_deref(),
             Some("minecraft:zombie")
         );
         assert!(op_warning(&spawner));
         let chest = item("{id:\"minecraft:chest\",LootTable:\"x\"}");
-        assert_eq!(spawner_entity(&chest), None);
+        assert_eq!(spawner_entity(&chest, zombie), None);
         assert!(!op_warning(&chest));
+        // `EntityType.CODEC`: a bare path takes the `minecraft` namespace
+        // and reads as that type, while an unknown or ill-formed id reads
+        // as nothing (the generic spawner lines).
+        let bare = item("{id:\"minecraft:mob_spawner\",SpawnData:{entity:{id:\"zombie\"}}}");
+        assert_eq!(
+            spawner_entity(&bare, zombie).as_deref(),
+            Some("minecraft:zombie")
+        );
+        let unknown = item(
+            "{id:\"minecraft:mob_spawner\",SpawnData:{entity:{id:\"minecraft:no_such_mob\"}}}",
+        );
+        assert_eq!(spawner_entity(&unknown, zombie), None);
+        let ill_formed = item("{id:\"minecraft:mob_spawner\",SpawnData:{entity:{id:\"Zombie!\"}}}");
+        assert_eq!(spawner_entity(&ill_formed, zombie), None);
+        let custom =
+            item("{id:\"minecraft:mob_spawner\",SpawnData:{entity:{id:\"example:custom_mob\"}}}");
+        assert_eq!(
+            spawner_entity(&custom, |id| id == "example:custom_mob").as_deref(),
+            Some("example:custom_mob")
+        );
     }
 
     /// `JukeboxBlock.setPlacedBy` looks for a `RecordItem` in the placed

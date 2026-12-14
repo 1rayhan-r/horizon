@@ -28,6 +28,18 @@ mod impact;
 /// The table a catch rolls where no mod's fishing medium names one.
 const FISHING_TABLE: &str = "minecraft:gameplay/fishing";
 
+/// Resolve the loot table a catch rolls against the currently loaded loot data:
+/// the medium's table if it still exists, otherwise the vanilla fishing table.
+fn catch_loot_table<'a>(
+    loot: &horizon_world::loot::LootData,
+    medium: Option<&'a HookMedium>,
+) -> &'a str {
+    medium
+        .and_then(|m| m.loot_table.as_deref())
+        .filter(|table| loot.has_table(table))
+        .unwrap_or(FISHING_TABLE)
+}
+
 /// `FishingHook.retrieve`: the table's named random sequence, or the level
 /// random when a datapack table does not name one.
 #[allow(clippy::too_many_arguments)]
@@ -71,7 +83,7 @@ pub(super) struct Hook {
     pub(super) caster: Option<u32>,
     pub(super) caster_generation: horizon_client::join_seq::JoinSeq,
     /// Its entity id, which a server's players track it under.
-    id: u32,
+    pub(super) id: u32,
     pub(super) position: Vec3,
     pub(super) previous: Vec3,
     velocity: Vec3,
@@ -94,6 +106,7 @@ pub(super) struct Hook {
     medium: Option<HookMedium>,
     /// The position a server's update put it heading for.
     lerp: HookLerp,
+    pub(in crate::game) base: super::native_entity_base::EntityBaseState,
     pub(super) random: EntityRandom,
 }
 /// What a hook keeps of the mod's fishing medium it floats in.
@@ -243,15 +256,18 @@ impl Hook {
     fn cast(
         id: u32,
         eye: Vec3,
+        feet: Vec3,
         rotation: (f32, f32),
         enchantments: &horizon_items::enchant::Enchantments,
         rod: &ItemStack,
         level_random: &mut LevelRandom,
         entity_random: &mut EntityRandom,
     ) -> Self {
-        // FishingRodItem.use: the angler is THIS_ENTITY in both effects.
+        // FishingRodItem.use: the angler is THIS_ENTITY in both effects,
+        // with ORIGIN the angler's position (`entityContext`).
         let ctx = horizon_items::enchant::EffectContext {
             this: Some("minecraft:player"),
+            origin: Some([feet.x, feet.y, feet.z]),
             ..Default::default()
         };
         let lure = (enchantments
@@ -314,6 +330,7 @@ impl Hook {
             lure,
             medium: None,
             lerp: HookLerp::default(),
+            base: Default::default(),
             random,
         }
     }
@@ -419,6 +436,7 @@ impl Game<'_> {
     /// Exercise the actual rod-use path with a table without a named sequence.
     pub(super) fn fishing_fallback_reference(&mut self) -> Vec<serde_json::Value> {
         let rod = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: Arc::from("minecraft:fishing_rod"),
             count: 1,
             damage: 0,
@@ -483,6 +501,7 @@ impl Game<'_> {
         let z = f64::from(block[2]) + 0.5;
         self.player.as_mut().unwrap().position = Vec3::new(x, 300.0, z - 2.0);
         let old_offhand = self.offhand.replace(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: Arc::from("minecraft:fishing_rod"),
             count: 1,
             damage: 0,
@@ -617,6 +636,7 @@ impl Game<'_> {
             let hook = Hook::cast(
                 self.next_entity,
                 eye,
+                p.position,
                 (self.yaw, self.pitch),
                 &world_stations!(self).enchantments,
                 stack,
@@ -714,11 +734,7 @@ impl Game<'_> {
             // explicit random source. LootContext uses the table's sequence,
             // or the level random if the table has no sequence.
             let luck = hook.luck as f32 + owner_luck;
-            let table = hook
-                .medium
-                .as_ref()
-                .and_then(|m| m.loot_table.as_deref())
-                .unwrap_or(FISHING_TABLE);
+            let table = catch_loot_table(&loot, hook.medium.as_ref());
             let items = fishing_loot(
                 &loot,
                 table,
@@ -733,6 +749,7 @@ impl Game<'_> {
                 .into_iter()
                 .map(|stack| {
                     let mut item = ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from(stack.item.as_str()),
                         count: stack.count.max(1) as u32,
                         damage: stack.damage.max(0) as u32,
@@ -787,6 +804,16 @@ impl Game<'_> {
                 ..Default::default()
             };
             self.trigger_fishing_rod_hooked(rod, &bobber, None, &caught);
+            if self.provenance_on() {
+                let actor = self.provenance_player_actor(self.lan_acting_uuid);
+                let at = bobber.position.map(|v| v.floor() as i32);
+                self.provenance_minted(
+                    &mut caught,
+                    horizon_core::provenance::MintSource::Fishing,
+                    actor,
+                    at,
+                );
+            }
             for item in caught.iter().cloned() {
                 let fish = self
                     .res
@@ -1032,6 +1059,7 @@ impl Game<'_> {
             speed: [speed; 3],
             count: count as i32,
             randomization: 0,
+            force: false,
         });
     }
     /// `FishingHook.tick`.
@@ -1574,23 +1602,28 @@ impl Game<'_> {
                 model.previous_body_yaw,
                 model.body_yaw,
             );
-            let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
-            let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-            let right = f64::from(invert) * 0.35;
-            let crouch = if p.pose == Pose::Crouching {
-                -0.1875
-            } else {
-                0.0
-            };
-            Some(
-                eye + glam::DVec3::new(
-                    -cos * right - sin * 0.8,
-                    crouch - 0.45,
-                    -sin * right + cos * 0.8,
-                ),
-            )
+            // `LivingEntity.getScale` is a float in vanilla.
+            let scale = p.attribute_value("minecraft:scale").unwrap_or(1.0) as f32;
+            Some(eye + rod_hand_offset(invert, body, p.pose == Pose::Crouching, scale))
         }
     }
+}
+
+/// `FishingHookRenderer.getPlayerHandPos` outside first person: beside the
+/// body, turned by the body yaw. The hand offsets (`0.35`, `0.8`, `0.45`)
+/// scale with the player's `minecraft:scale` (`LivingEntity.getScale`);
+/// the crouch dip does not.
+fn rod_hand_offset(invert: f32, body_yaw: f32, crouching: bool, scale: f32) -> glam::DVec3 {
+    let scale = f64::from(scale);
+    let angle = f64::from(body_yaw * (std::f64::consts::PI / 180.0) as f32);
+    let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
+    let right = f64::from(invert) * 0.35 * scale;
+    let crouch = if crouching { -0.1875 } else { 0.0 };
+    glam::DVec3::new(
+        -cos * right - sin * (0.8 * scale),
+        crouch - 0.45 * scale,
+        -sin * right + cos * (0.8 * scale),
+    )
 }
 impl Game<'_> {
     /// FishingRodItem.use's inputs after the real cast, for command parity.
@@ -1681,6 +1714,32 @@ impl Game<'_> {
             EntityLookup::Taken | EntityLookup::Missing => None,
         }
     }
+    /// Mutable access to the cast hook with an entity id.
+    pub(in crate::game) fn fishing_hook_by_id_mut(&mut self, id: u32) -> Option<&mut Hook> {
+        use horizon_client::join_seq::residency::{Kind, Source, table::EntityLookup};
+        let found = self
+            .resident_entities
+            .table
+            .borrow_mut()
+            .server_entity_lookup(id, |at| self.locate_server_resident_owner(at));
+        let EntityLookup::Found { location, .. } = found else {
+            return None;
+        };
+        if location.owner.kind != Kind::Hook {
+            return None;
+        }
+        let Source::Hook { caster } = location.source else {
+            return None;
+        };
+        if caster == self.lan_acting {
+            self.hook.as_mut().filter(|h| h.id == id)
+        } else {
+            caster
+                .and_then(|conn| self.lan.as_mut()?.play.get_mut(&conn))
+                .and_then(|play| play.hook.as_mut())
+                .filter(|h| h.id == id)
+        }
+    }
     /// Takes a cast hook out of the level (`Entity.discard`).
     pub(in crate::game) fn remove_fishing_hook(&mut self, id: u32) {
         use horizon_client::join_seq::residency::{Kind, Source, table::EntityLookup};
@@ -1718,11 +1777,83 @@ impl Game<'_> {
     }
 }
 
+/// A bobber a mod cast for an entity that is not a player (`entity_launch_fishing_hook`): flown
+/// by the step a client takes for another player's hook, tracked with its owner so the clients
+/// draw the line, and catching nothing. It lives in no level list and is not saved.
+pub(in crate::game) struct NpcHook {
+    id: u32,
+    owner: u32,
+    dim: &'static str,
+    position: Vec3,
+    velocity: Vec3,
+    state: State,
+    on_ground: bool,
+    random: EntityRandom,
+}
+
+impl NpcHook {
+    /// A bobber of entity `owner` starting at `at` in level `dim`, flying with `velocity`.
+    pub(in crate::game) fn new(
+        id: u32,
+        owner: u32,
+        dim: &'static str,
+        at: Vec3,
+        velocity: Vec3,
+    ) -> Self {
+        Self {
+            id,
+            owner,
+            dim,
+            position: at,
+            velocity,
+            state: State::Flying,
+            on_ground: false,
+            random: EntityRandom::own(random_source::entity()),
+        }
+    }
+    pub(in crate::game) fn owner(&self) -> u32 {
+        self.owner
+    }
+    /// The level it flies in.
+    pub(in crate::game) fn dim(&self) -> &'static str {
+        self.dim
+    }
+    pub(in crate::game) fn position(&self) -> Vec3 {
+        self.position
+    }
+    /// `FishingHook`'s entity for the players tracking it, as `Hook::track` sends a player's.
+    pub(in crate::game) fn track(&self, out: &mut States) {
+        let p = self.position;
+        let uuid = [0x6e70_6368_u32 as i32, self.owner as i32, 0, self.id as i32];
+        let e = out.add(
+            self.id as i32,
+            horizon_client::lan::playerdata::ints_uuid(uuid),
+            "minecraft:fishing_bobber",
+        );
+        e.position = [p.x, p.y, p.z];
+        e.velocity = [self.velocity.x, self.velocity.y, self.velocity.z];
+        e.on_ground = self.on_ground;
+        e.data = self.owner as i32;
+    }
+}
+
+impl Game<'_> {
+    /// One tick of an NPC bobber: the movement of `FishingHook.tick` without the fishing.
+    pub(in crate::game) fn step_npc_hook(&mut self, hook: &mut NpcHook, owner: Vec3) {
+        (hook.position, hook.velocity, hook.state, hook.on_ground) = self.client_hook_step(
+            hook.id,
+            Some(owner),
+            (hook.position, hook.velocity, hook.state, hook.on_ground),
+            &mut hook.random,
+        );
+    }
+}
+
 /// A hook a server tracks to this client (`FishingHook.recreateFromPacket`)
 /// that another player cast: drawn where the server puts it, its line
 /// running to that player's hand.
 pub(super) struct RemoteHook {
-    id: u32,
+    pub(super) id: u32,
     uuid: [i32; 4],
     pub(super) owner: u32,
     pub(super) owner_fishing: bool,
@@ -1890,6 +2021,7 @@ impl Hook {
             lure: 0,
             medium: None,
             lerp: HookLerp::default(),
+            base: Default::default(),
             random: EntityRandom::own(random),
         }
     }
@@ -1927,6 +2059,10 @@ impl Game<'_> {
             if let Some(h) = host.play.get(&g.conn).and_then(|p| p.hook.as_ref()) {
                 h.track(g.entity_id, out);
             }
+        }
+        let level = self.dim.id();
+        for hook in self.npc_hooks.iter().filter(|h| h.dim() == level) {
+            hook.track(out);
         }
     }
 
@@ -2320,16 +2456,17 @@ impl Game<'_> {
                     owner.previous_body_yaw,
                     owner.body_yaw,
                 );
-                let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
-                let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-                // The right arm; a crouching owner's eyes are lower.
+                // `getPlayerHandPos` for any owner: the right arm, scaled
+                // by the owner's `minecraft:scale`, from its eye height
+                // (lower crouching, as `eye_y` already is).
+                let offset = rod_hand_offset(
+                    1.0,
+                    body,
+                    owner.pose() == mod_api::Pose::Crouching,
+                    owner.model_scale(),
+                );
                 let eye = owner.eye_y() - owner.position.y;
-                let hand = feet
-                    + glam::DVec3::new(
-                        -cos * 0.35 - sin * 0.8,
-                        eye - 0.45,
-                        -sin * 0.35 + cos * 0.8,
-                    );
+                let hand = feet + glam::DVec3::new(offset.x, eye + offset.y, offset.z);
                 Some((lerp(h.previous, h.position), hand))
             })
             .collect()
@@ -2348,7 +2485,40 @@ fn cast_direction(yaw: f32, pitch: f32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hook, cast_direction, entity_hit_margin, first_entity_hit, pull_item, rebound};
+    use super::{
+        Hook, cast_direction, entity_hit_margin, first_entity_hit, pull_item, rebound,
+        rod_hand_offset,
+    };
+
+    /// `FishingHookRenderer.getPlayerHandPos`: the 0.35/0.8/0.45 hand
+    /// offsets grow with the player's scale; at scale 1 they are vanilla's
+    /// bare constants, and the crouch dip stays unscaled.
+    #[test]
+    fn rod_hand_offsets_scale_with_the_player() {
+        // Body yaw 0: sin 0, cos 1, so the offset is (-invert*0.35,
+        // crouch - 0.45, 0.8), each hand offset times the scale.
+        let one = rod_hand_offset(1.0, 0.0, false, 1.0);
+        assert!((one.x + 0.35).abs() < 1e-12, "{one}");
+        assert!((one.y + 0.45).abs() < 1e-12, "{one}");
+        assert!((one.z - 0.8).abs() < 1e-12, "{one}");
+        let two = rod_hand_offset(1.0, 0.0, false, 2.0);
+        assert!((two.x + 0.7).abs() < 1e-12, "{two}");
+        assert!((two.y + 0.9).abs() < 1e-12, "{two}");
+        assert!((two.z - 1.6).abs() < 1e-12, "{two}");
+        // The left hand flips the side offset; the -0.1875 crouch dip is
+        // added unscaled on top of the scaled -0.45.
+        let crouched = rod_hand_offset(-1.0, 0.0, true, 2.0);
+        assert!((crouched.x - 0.7).abs() < 1e-12, "{crouched}");
+        assert!((crouched.y - (-0.1875 - 0.9)).abs() < 1e-12, "{crouched}");
+        assert!((crouched.z - 1.6).abs() < 1e-12, "{crouched}");
+        // The scale enters as vanilla's float `getScale`, not the f64
+        // attribute value: 0.1f32 widened, times the bare constants.
+        let tenth = rod_hand_offset(1.0, 0.0, false, 0.1f32);
+        let s = f64::from(0.1f32);
+        assert!((tenth.x + 0.35 * s).abs() < 1e-12, "{tenth}");
+        assert!((tenth.y + 0.45 * s).abs() < 1e-12, "{tenth}");
+        assert!((tenth.z - 0.8 * s).abs() < 1e-12, "{tenth}");
+    }
 
     #[test]
     fn fishing_cast_reads_bonuses_from_a_custom_rod_enchantment() {
@@ -2376,6 +2546,7 @@ mod tests {
 
         let hook = Hook::cast(
             1,
+            Vec3::ZERO,
             Vec3::ZERO,
             (0.0, 0.0),
             &enchantments,
@@ -2737,6 +2908,78 @@ mod tests {
         assert_eq!(hooks.len(), 2);
         assert!(!hooks.iter().any(|h| h.owner == 7 && h.owner_fishing));
         assert!(hooks.iter().any(|h| h.owner == 12 && h.owner_fishing));
+    }
+
+    #[test]
+    fn catch_rolls_present_medium_table_and_falls_back_after_reload_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let vanilla_table = root
+            .path()
+            .join("data/minecraft/loot_table/gameplay/fishing.json");
+        std::fs::create_dir_all(vanilla_table.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vanilla_table,
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:cod"}]}]}"#,
+        )
+        .unwrap();
+
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(root.path()).unwrap();
+        let custom_files = [(
+            "loot_table/test:custom_fishing".to_owned(),
+            vec![
+                br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#
+                    .to_vec(),
+            ],
+        )];
+        let medium = Some(super::HookMedium {
+            loot_table: Some("test:custom_fishing".into()),
+            lure_ticks: None,
+        });
+
+        let roll_with = |loot: &horizon_world::loot::LootData| {
+            let table = super::catch_loot_table(loot, medium.as_ref());
+            let mut sequences = horizon_client::random_sequences::RandomSequences::default();
+            let mut level_random = horizon_core::random::LevelRandom::for_level(
+                horizon_core::random::LegacyRandom::new(12345),
+            );
+            super::fishing_loot(
+                loot,
+                table,
+                &mut sequences,
+                &mut level_random,
+                12345,
+                0.0,
+                None,
+                true,
+            )
+            .into_iter()
+            .map(|stack| (stack.item, stack.count))
+            .collect::<Vec<_>>()
+        };
+
+        let with_custom = horizon_world::loot::LootData::load(
+            root.path(),
+            &horizon_world::loot::PackOverlay::new(&custom_files),
+            &defaults,
+        )
+        .unwrap();
+        assert!(with_custom.has_table("test:custom_fishing"));
+        assert_eq!(
+            roll_with(&with_custom),
+            vec![("minecraft:emerald".into(), 1)]
+        );
+
+        // Reloading without the pack removes the cached medium's table; catching
+        // falls back to the vanilla fishing table.
+        let reloaded = horizon_world::loot::LootData::load(
+            root.path(),
+            &horizon_world::loot::PackOverlay::NONE,
+            &defaults,
+        )
+        .unwrap();
+        assert!(!reloaded.has_table("test:custom_fishing"));
+        assert_eq!(roll_with(&reloaded), vec![("minecraft:cod".into(), 1)]);
     }
 }
 

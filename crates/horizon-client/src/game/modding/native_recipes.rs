@@ -170,7 +170,7 @@ impl Game<'_> {
                     }
                 }
                 let grid = &grid[..size * size];
-                let scale = |id: i32| self.maps.data.get(&id).map(|m| m.scale);
+                let scale = |id: i32| self.maps.data.get(id).map(|m| m.scale);
                 let recipes = self.recipes();
                 let matched = recipes.find_with_dimensions(
                     &self.loop_context,
@@ -324,6 +324,7 @@ impl Game<'_> {
                 horizon_client::item_data::decode_components(Some(&tag))
             });
         let _ = self.add_stack_to_inventory(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             // One stack at most, as the creative inventory hands out.
             count: count.min(max),

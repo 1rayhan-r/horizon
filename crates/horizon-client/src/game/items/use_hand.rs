@@ -687,7 +687,12 @@ impl Game<'_> {
             Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
             Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
             Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
-            Some(BlockEntity::Sign(sign)) if !sign.waxed && sign.front.has_editable_text() => {
+            Some(BlockEntity::Sign(sign))
+                if !sign.waxed
+                    && sign
+                        .front
+                        .has_editable_text(self.acting_player_text_filtering()) =>
+            {
                 self.open_text_edit(key, true)
             }
             _ => {}
@@ -714,7 +719,36 @@ impl Game<'_> {
         self.trigger_block("minecraft:placed_block", target, &stack);
         self.check_wither_spawn(target)?;
         self.check_golem_spawn(target)?;
-        self.consume_held();
+        use horizon_core::provenance::{Actor, Location};
+        if let Some(player) = self.lan_acting_uuid
+            && !self.creative
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|host| host.hub.provenance_on())
+            && super::storage::is_shulker_box(&stack.item)
+            && let Some(held) = self
+                .held()
+                .filter(|held| held.count == 1 && held.item == stack.item)
+                .cloned()
+        {
+            let slot = self.provenance_hand_slot();
+            self.consume_held_for_transfer();
+            self.provenance_place_shulker(
+                target,
+                Location::PlayerSlot { player, slot },
+                held,
+                Actor::Player {
+                    uuid: player,
+                    creative: false,
+                    op: self.ui.registries.permission,
+                },
+            );
+        } else if solid_bucket {
+            self.consume_held_for_transfer();
+        } else {
+            self.consume_held();
+        }
         // SolidBucketItem.useOn: BucketItem.getEmptySuccessItem in hand.
         if solid_bucket && !self.creative {
             *self.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
@@ -827,7 +861,17 @@ impl Game<'_> {
                     Some(living) => self.entity_sound_source(living.entity())?,
                     None => mod_api::SoundSource::Players,
                 };
-                self.native_queue_sound(level, sound, at, source, 1.0, 1.0, None)?;
+                if !self.native_queue_sound(
+                    level,
+                    sound,
+                    at,
+                    source,
+                    1.0,
+                    1.0,
+                    super::native_level_effects::SoundBinding::default(),
+                ) {
+                    return None;
+                }
                 true
             }
             ConsumeEffect::Native { kind, data } => {
@@ -966,6 +1010,11 @@ impl Game<'_> {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            origin: self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;

@@ -166,6 +166,7 @@ impl Game<'_> {
         for t in tabs.iter().filter(|t| self.creative_screen.on_page(t)) {
             let (tx, ty) = Creative::tab_position(t);
             let stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: Arc::from(t.icon.as_str()),
                 count: 1,
                 damage: 0,
@@ -237,23 +238,20 @@ impl Game<'_> {
             }
             self.draw_hovered_slot_highlight(batch, true, ox, oy);
         } else {
-            let items = self.creative_screen.items(&self.pack.names);
-            let first = self.creative_screen.first_row(&self.pack.names);
-            for r in 0..5 {
-                for c in 0..9 {
-                    let Some(stack) = items.get((first + r) * 9 + c).filter(|s| s.count > 0) else {
-                        continue;
-                    };
-                    let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 18.0 + r as f32 * 18.0);
-                    let over = hovered_slot == Some(Creative::DISPLAY + r * 9 + c);
-                    if over {
-                        self.draw_slot_highlight(batch, false, x, y);
-                    }
-                    self.draw_item(batch, stack, x, y);
-                    if over {
-                        self.draw_slot_highlight(batch, true, x, y);
-                        hovered = Some((stack.clone(), true));
-                    }
+            let window = self.creative_screen.display_window(&self.pack.names);
+            for (slot, (dx, dy)) in Creative::display_slots() {
+                let Some(stack) = window.stack(slot) else {
+                    continue;
+                };
+                let (x, y) = (ox + dx, oy + dy);
+                let over = hovered_slot == Some(slot);
+                if over {
+                    self.draw_slot_highlight(batch, false, x, y);
+                }
+                self.draw_item(batch, stack, x, y);
+                if over {
+                    self.draw_slot_highlight(batch, true, x, y);
+                    hovered = Some((stack.clone(), true));
                 }
             }
             let drag = self.drag_view();

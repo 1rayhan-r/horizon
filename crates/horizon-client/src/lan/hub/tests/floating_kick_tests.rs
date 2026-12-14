@@ -53,6 +53,11 @@ fn a_teleport_or_a_respawn_ends_the_floating_of_the_move_before() {
 
 /// `run` with a level of air, the chunks at (0, 0) and (2, 2) held by the server.
 fn in_air<T>(run: impl FnOnce(&mut TickCtx<'_>) -> T) -> T {
+    in_air_among(&[], run)
+}
+
+/// `in_air` with these entities in the level.
+fn in_air_among<T>(entities: &[EntityState], run: impl FnOnce(&mut TickCtx<'_>) -> T) -> T {
     let (registry, table) = air_only();
     let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
     let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
@@ -66,7 +71,7 @@ fn in_air<T>(run: impl FnOnce(&mut TickCtx<'_>) -> T) -> T {
     run(&mut TickCtx {
         sea_level: 63,
         world: &mut world,
-        entities: &[],
+        entities,
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -313,5 +318,102 @@ fn an_excused_hover_floats_once_its_deadline_passes_with_no_new_move() {
         assert_eq!(play(&mut hub, ctx, 1, confirm), None);
         let kicked = silent(&mut hub, ctx);
         assert!(kicked - at > 100, "while its chunks came: {kicked}");
+    });
+}
+
+#[test]
+fn standing_on_a_shulker_is_not_floating_with_or_without_lenient_floating() {
+    // A survival guest whose feet rest on the top of a living shulker (at y 64, one block tall)
+    // over air: `Shulker.canBeCollidedWith` is support in vanilla, so the guest does not
+    // float either way; `[anticheat] lenient_floating` only widens the reach.
+    let shulker = EntityState {
+        kind: "minecraft:shulker".into(),
+        position: [0.5, 64.0, 0.5],
+        ..Default::default()
+    };
+    for lenient in [false, true] {
+        in_air_among(std::slice::from_ref(&shulker), |ctx| {
+            let (mut hub, _rx) = hub_with_a_guest();
+            hub.set_anticheat(horizon_anticheat::Config {
+                lenient_floating: lenient,
+                ..Default::default()
+            });
+            let at = [0.5, 65.0, 0.5];
+            hub.respawn(0, at, None, ctx);
+            hub.guests.update(0, |g| {
+                g.position = at;
+                g.loading = false;
+                g.sent_chunks.insert((0, 0));
+            });
+            let mut events = Vec::new();
+            hub.position_change(
+                0,
+                at,
+                (0.0, 0.0),
+                0,
+                (true, true),
+                Hearing::Heard,
+                ctx,
+                &mut events,
+            );
+            assert!(
+                !hub.guests[0].client_is_floating,
+                "lenient_floating {lenient}"
+            );
+        });
+    }
+}
+
+/// Guest 0 loaded and sent its chunk, standing still at `at` over air.
+fn on_top_of(hub: &mut Hub, at: [f64; 3]) {
+    hub.guests.update(0, |g| {
+        g.loading = false;
+        g.loaded = true;
+        g.sent_chunks.insert((0, 0));
+        g.position = at;
+        g.first_good = at;
+        g.last_reported = (at, [0.0, 0.0]);
+    });
+}
+
+#[test]
+fn standing_on_a_happy_ghast_for_more_than_eighty_ticks_is_not_kicked() {
+    // An adult happy ghast at y 64 (four blocks tall) held still in mid-air, a survival guest
+    // standing on its top at y 68 sending a level move a tick: vanilla's server tick drops
+    // the player onto the ghast (`HappyGhast.canBeCollidedWith` while held still), so there
+    // is no floating kick however long the guest stands there.
+    let ghast = EntityState {
+        kind: "minecraft:happy_ghast".into(),
+        position: [0.5, 64.0, 0.5],
+        ..Default::default()
+    };
+    in_air_among(std::slice::from_ref(&ghast), |ctx| {
+        let mut hub = standing(false, vec![]);
+        on_top_of(&mut hub, [0.5, 68.0, 0.5]);
+        assert_eq!(play(&mut hub, ctx, 200, hover), None);
+        assert!(!hub.guests[0].client_is_floating);
+    });
+}
+
+#[test]
+fn standing_on_a_baby_happy_ghast_is_kicked_for_floating() {
+    // The same spot on a baby happy ghast: `HappyGhast.canBeCollidedWith` is false for a
+    // baby, so nothing holds the guest up and vanilla's floating kick still comes.
+    let baby = EntityState {
+        kind: "minecraft:happy_ghast".into(),
+        position: [0.5, 64.0, 0.5],
+        meta: vec![(
+            16,
+            horizon_protocol::entity_data::serializer::BOOLEAN,
+            horizon_protocol::entity_data::Value::Bool(true),
+        )],
+        ..Default::default()
+    };
+    in_air_among(std::slice::from_ref(&baby), |ctx| {
+        let mut hub = standing(false, vec![]);
+        on_top_of(&mut hub, [0.5, 68.0, 0.5]);
+        assert_eq!(play(&mut hub, ctx, 1, hover), None);
+        assert!(hub.guests[0].client_is_floating);
+        assert!(play(&mut hub, ctx, 200, hover).is_some());
     });
 }

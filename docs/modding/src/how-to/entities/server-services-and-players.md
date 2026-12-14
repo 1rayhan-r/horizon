@@ -8,9 +8,9 @@ players. Native and wasm mods use the same calls.
 | Accessor | Operations |
 |---|---|
 | `host.commands()` | `run_command(line)` runs through the console command path with permission level 4. `feedback(text)` answers the command source. |
-| `host.messages()` | `broadcast(text)` fires the broadcast hook and writes to the server log. `text_allowed(text)` checks the server chat filter. |
+| `host.messages()` | `broadcast(text)` fires the broadcast hook and writes to the server log. `text_allowed(text)` answers from the server's word list (`server.toml` `[chat_filter]`, the only thing it filters): `Some(true)` without one, `None` inside a player's hook. |
 | `host.messages().console_log(mod_id, level, line)` | Writes `line` to the server console and log at `ConsoleLevel::Info`, `Warn` or `Error`, prefixed `[mod_id] `, cut to 4096 bytes. Refuses an empty or over-64-byte mod id with `ConsoleLogRefusal` and logs nothing. This is also the way to answer a console command after it returned: its sender is the console. |
-| `host.players()` | `server_players()` returns `Vec<PlayerRef>` in connection order. `acting_player()` returns the optional player whose state is active in the hook. `player_by_name(name)` finds a connected real player by case-insensitive account name, not nickname. |
+| `host.players()` | `server_players()` returns `Vec<PlayerRef>` in connection order. `acting_player()` returns the optional player whose state is active in the hook. `player_by_name(name)` finds a connected real player by case-insensitive account name, not nickname. `singleplayer_profile()` returns the integrated server's launch `GameProfile` (before the owner joins and after they leave), or `None` on a dedicated server or client. |
 | `host.profiles()` | `resolve_name(name)` and `resolve_id(uuid)` ask the game's Minecraft profile resolver, the one behind dynamic player heads and `/fetchprofile`, for an account's profile. The first call answers `ProfileResolution::Pending`; poll it from `server_tick` for `Done(Some(profile))`, or `Done(None)` when there is no such account or the lookup failed (for example, a rate-limited lookup). `Done(None)` does not prove the account is missing. The resolver caches answers, paces a mod's new lookups at 60 a minute, and reaches Mojang's services whatever the server's online mode. |
 | `host.levels()` | `list_levels()` returns loaded server levels in vanilla dimension order, or an empty list before a server world opens. |
 
@@ -49,7 +49,11 @@ runs). To run a command in another level, do it from a moment in that level or f
 ## Identity and location
 
 Read identity through `player.uuid()`, `player.name(host)`,
-`player.permission_level(host)` and `player.address(host)`. The address is the
+`player.permission_level(host)`, `player.is_singleplayer_owner(host)` and
+`player.address(host)`. `is_singleplayer_owner(host)` compares the connected
+player's name case-insensitively with `host.players().singleplayer_profile()`,
+independent of permission level, and returns `false` on a dedicated server, on a
+client, or for a stale handle. The address is the
 connection IP without a port, including the forwarded address behind a Velocity
 proxy. An acting player without a known connection has an empty address.
 
@@ -193,6 +197,10 @@ quota); nothing is sent then. Each field is replaced on its own: the server keep
 override, so a later change it sends for a field (the flags, say) shows that field's real value
 again while the other replaced fields stay as sent.
 
+The statistics of a player who is not online are read with `host.offline_player_statistics(uuid)`: the same
+JSON text `player.statistics(host)` returns, taken from the player's `stats/<uuid>.json` file as of the
+last save (use `player.statistics(host)` for someone online, whose live counters are newer). It is `None` for a player with no file, a file that is not a `stats` object of whole numbers that fit an `i32`, a file over 4 MiB, and on a client or in a remote world. It only reads: the file is never written.
+
 To change only the name in the Tab list, use `player.set_list_name(host, Some(text))`.
 Everyone sees the new name at once, colours included; `None` shows the nickname or real
 name again. The name is kept by UUID until a mod sets it again or the server stops, also
@@ -217,6 +225,45 @@ see it. Move it with `player.move_viewer_entity(host, id, pos)` and remove it wi
 `player.remove_viewer_entity(host, id)`. It has the type's default metadata only, and it is gone
 when the viewer leaves, so a mod that wants it kept re-spawns it on the next join.
 
+To show one player something nobody else sees, `viewer.spawn_client_entity(host, spec)` spawns
+an entity on that client alone (a text display for a name tag, say) and returns its id;
+`viewer.move_client_entity(host, id, position, yaw, pitch)` moves it and `viewer.remove_client_entity(host, id)`
+takes it away. The spec names the entity type, the position and the data entries as the client reads
+them (`EntityDataItem`: index, serializer id, value in its wire form); an entry that does not decode
+is refused before anything is sent. The entity is not in the server's level, so it has no
+collision or AI and is not saved, and the client forgets it when the player changes level,
+respawns or leaves. Refusals are `ClientEntityRefusal`: `Client`, `Stale`, `NoConnection`,
+`UnknownKind`, `InvalidData`, `UnknownEntity` and `TooMany`.
+
+`player.send_entity_data` changes one viewer's view of a real entity once; the game's next data
+change for that entity replaces it. `host.player_watch_entity_data(viewer, entity, Some(data))`
+keeps the view: it is put over every data packet the game sends that viewer for the entity (and
+over its pairing), so a glow bit only teammates see survives the entity's own flag changes (a
+sneak). The whole flags byte is replaced, so the mod sends the bits it wants kept. `None` lets go
+(the real values return with the entity's next data change). The view is kept by the entity's UUID
+until released or the viewer leaves.
+
+A fake entity has no equipment of its own: `viewer.set_client_entity_equipment(host, id, slots, stacks)`
+shows that client the stacks (`None` empties a slot), and its pose, name and other looks are data
+entries of the spawn spec. With these a crowd of NPCs needs no server entity at all.
+
+`entity.set_rotation_for(host, viewer, yaw, pitch, head_yaw)` turns a real entity for one player only
+(a rotation and a head packet to that client; nothing is stored, so everyone else sees its real
+rotation). An NPC that looks at each player on its own sends one per player and tick.
+
+`entity.launch_fishing_hook(host, velocity)` casts a fishing bobber for a living entity that is not a
+player (a mannequin holding a rod): it starts at the entity's eye, flies, floats and rests on blocks,
+and the clients draw its line to the entity. It catches nothing, is not saved and is not an
+`EntityRef`: the call returns its id on the clients. A second cast replaces the first;
+`entity.reel_in_fishing_hook(host)` takes it away, and it goes with its owner (or past 32 blocks from
+it). `player.open_mount_inventory(host, entity)` opens a horse's, donkey's, mule's, llama's, camel's
+or nautilus' saddle, armor and chest screen for the player, tamed or not.
+
+`host.team_packet_body(spec)` encodes a scoreboard team packet (`TeamPacketSpec`: `Create`,
+`Remove`, `Update`, `Join`, `Leave`) to the bytes `player_send_packet` takes for
+`minecraft:set_player_team`. Sent to one player, a team's colour (and so the glow outline
+colour of its members) shows for that player only; nothing on the server changes.
+
 The reads `player.latency(host)`, `player.hidden(host)` and `player.nickname(host)`
 return what the calls above set. Latency is the Tab list ping in milliseconds
 (`Option<i32>`, `0` until the first keep-alive answer). `hidden` is the level
@@ -224,6 +271,8 @@ return what the calls above set. Latency is the Tab list ping in milliseconds
 in place of the player's name, `None` when there is none (`Option<Option<String>>`).
 An outer `None` means a stale or unavailable player for all three, a client or an
 unjoinable world for `hidden`, and no server list for `nickname`.
+
+`host.text_from_legacy` reads Bukkit's hex colour strings as well as the sixteen colour codes. `ChatColor.of("#ff00aa")` writes `§x§f§f§0§0§a§a`; the call turns that into the colour `#ff00aa` and, as any colour code does, clears the decorations before it. A `§x` that is not followed by six `§`-and-digit pairs is dropped like an unknown code, and the font's own reading of `§` codes (names, signs, item text) is unchanged: only this call reads the form. `&#ff00aa` is not read; convert it to the `§x` form first, as `&` codes are replaced with `§` first.
 
 ## The server list
 
@@ -237,6 +286,7 @@ the list shows) and `hide_players` start as vanilla's answer. `hide_players` lea
 is dropped. An answer longer than a client reads (32767 characters) is replaced by the plain one, and so is any answer
 the mods do not finish within half a second. With no listener the request is not put to the game thread at all.
 The legacy ping of pre-1.7 clients is not asked.
+`host.player_last_played(uuid)` answers when a player, on or off, last played (`Option<i64>`, milliseconds since the Unix epoch). A player who is on reads the current time. A player who is off reads when their player file was last saved, which is their leaving, or a periodic save of a player who has since gone. `None` means the server has no file for that UUID, so the player never joined, and also that no world is open. For a player who is not on, `player_last_played(uuid).is_some()` is Paper's `hasPlayedBefore`.
 
 ## Turning bots away
 
@@ -306,6 +356,7 @@ Reads accept `Host`; writes accept `ServerHost`.
 
 | Method | Behavior |
 |---|---|
+| `may_interact(host, pos)` | Checks spawn protection and the world border for the player. Returns `None` if the player is unavailable or in another level. Check applicable build and item rules before a write as well. |
 | `may_use_item_at(host, pos, face, stack)` | Applies `Player.mayUseItemAt`: builders may use the item; adventure and spectator players need matching `can_place_on`. |
 | `can_harm(host, other)` | Applies `ServerPlayer.canHarmPlayer`, including the `pvp` rule and teams. |
 | `respawn_config(host)` | Reads the respawn point; `Some(None)` means no point is set. |
@@ -342,6 +393,15 @@ escapes such as `\u0041` are decoded.
 the font draws them; `&` codes are not read, so replace `&` with `§` first.
 Both work on either side.
 
+`text.plain()` returns the characters of a `Text` and its children with no
+styling, as Adventure's plain-text serializer writes them, apart from translation
+placeholders. A translation uses its
+`fallback` template with each plain `%s` replaced by the next argument's plain text
+(`%1$s` and `%%` stay as written, unlike `render`; this is not Adventure's behaviour for those),
+and the key when there is no fallback; a selector gives its pattern unresolved,
+and a score, an NBT path or an inline object gives nothing. An advancement's
+title is `host.advancement(id)` then its `display.title`; call `plain()` on it.
+
 ## Server clock, rules and distances
 
 `level.set_clock_time(host, ticks)` does what `/time set` does in that level's
@@ -366,6 +426,22 @@ player's play packets by id and direction, for the whole server;
 `player.take_packet_counts(host)` returns one player's counts since the last call
 and clears them. Both switches return `false` on a client.
 
+A timed profiler session answers a `/spark profiler` style command. `host.profiler_start(ProfileScope::new(level, duration_ticks, filter))`
+starts it from the next tick for 1 to 72000 ticks and returns a `ProfileHandle`; the engine ends it itself and
+keeps the report until the next session. `host.profiler_report(handle)` returns a `ProfileReport`: each mod hook's
+calls and inclusive nanoseconds (`mods`; `mod_calls_dropped` counts calls the profiler had no room for on a very
+busy server), the tick's named steps (`systems`, e.g. `tick_mobs`, `tick_items`), mob types, block entity types and,
+at `ProfileLevel::Chunks`, chunks, each list costliest first and cut to 64 rows; `filter` keeps the rows whose name
+contains the text. `host.profiler_stop(handle)` ends it early. Entity types are mobs only; the other entity kinds
+show as their step. Nothing is timed while no session runs. `ProfileRefusal` names why a start did nothing
+(`ModProfilerBusy`: `/modprofile` or a trace holds the mod timings). `host.event_trace_start(player_uuid, limit)`
+records every mod listener that ran in that player's turns (all listeners for `None`) as an `EventTraceEntry`
+(`hook_name`, `mod_id`, `nanos`), up to `limit` (4096 at most); `event_trace_take` drains them and `event_trace_stop`
+ends the trace. A trace does not say whether a listener cancelled its event.
+`player.outbound_queue(host)` returns the packets and bytes waiting to leave a player's connection and whether the
+tick still holds some (`OutboundQueue`); `host.block_state_registry_size()` and `host.biome_registry_size()` return
+the lengths of the block state table and of the world's biome table.
+
 ## World mutation: chunks, blocks shown and placed as a player
 
 For mods that write blocks by other means (an editor's own section writes, a schematic) and then have to make the game and the client agree. Server only. Each method returns `Result` and names every refusal; a refusal changes nothing.
@@ -379,6 +455,14 @@ For mods that write blocks by other means (an editor's own section writes, a sch
 | `player.show_block(host, pos, state)` | One block update to that player alone; the world is unchanged and the real block returns when it or its chunk is next sent, so a mod sends it again while it wants it shown. The override is not remembered and does not itself acknowledge or clear pending client predictions. Refuses with `Client`, `Stale`, `NoConnection`, `UnknownState` and `PositionNotSendable { pos }` (y outside -2048..=2047, x or z outside -33554432..33554432: the packet's position wraps there). |
 | `player.place_block(host, level, pos, state, update_neighbour_shapes)` | `level.set_block` with a placement's flags (neighbours told and, unless `update_neighbour_shapes` is false, their shapes updated; the block entity follows that write), then `Block.setPlacedBy` of the block standing there, in the player's turn (a bed gets its head, a door its upper half). It is not vanilla's use-on and not "as player" in the full sense: no survival, obstruction, build-permission or spawn-protection check, no `placed_block` advancement or statistic, no sound, no game event, no item used, and `setPlacedBy` gets no placer. Refuses with `Client`, `Stale`, `Dead`, `StaleLevel`, `OtherLevel` (not the level in place, where the player is), `UnknownState`, `OutOfWorld { pos }`, `NotLoaded { pos }` and `Unchanged` (that state already stands there). |
 
+`edit_blocks` leaves out the runs in chunks that aren't loaded. A mod that writes far from the players (a block
+log's rollback) loads those chunks first and keeps them while it writes: `chunk.set_transient_forced(host,
+controller, operation, true, false)` on each chunk, under one `operation` id of its own; then, once `chunk.loaded(host)`
+is true for all of them (check each tick, or count the `chunk_load` hooks), the edit, with `block_entity_replace_data`
+for the chests and signs it restores; then the same call with `false` lets them go. The ticket is never saved, so a
+restart in the middle leaves nothing held. Load a large area in batches: each forced chunk stays in memory until its
+ticket goes.
+
 Where Horizon differs from vanilla: vanilla sends and relights per edit and has no call that lights a set of chunks at once, so `relight_chunks` only queues the work (256 chunks a call, 4096 columns waiting) and never stalls the server thread; `show_block` and `place_block` check the position and the state before anything runs, where vanilla's packet and `setBlock` would wrap or ignore them.
 
 A command usage may also name `<pos:vec3>` (`Vec3Argument.vec3()`): the point typed, delivered as `CommandArgumentValue::Vec3([f64; 3])`. A whole x or z is the block's centre (`1` is `1.5`) and y is as typed; relative and local coordinates resolve against the command's source. Fewer than three numbers, or text, is a parse error and the command does not run.
@@ -391,10 +475,17 @@ sets how many players may be on. Server only.
 |---|---|
 | `console_line` hook | Every line the server logs (what its console prints and `logs/latest.log` keeps): `level` (`INFO`, `WARN` or `ERROR`), the `thread` it names and the `message` without time or thread. Lines are collected from every thread while a mod listens and heard on the server thread at the start of the next server tick, in the order logged, so a listener may use the host. A line a `console_line` listener logs itself is not collected, so a listener that logs what it hears does not feed itself. At most 4096 lines wait between two ticks, each kept to its first 8192 bytes of `message` and 128 of `thread` (cut at a character boundary); the oldest lines are dropped with no notice, and the lines logged before the first tick a mod listens are not heard. Paper has no event for this (plugins add a Log4j appender), and neither has NeoForge. |
 | `host.commands().run_command_with_output(line)` | `run_command` with its feedback kept, on the same run path and source (the console's: one leading slash dropped, permission level 4, from the overworld's spawn): the same `CommandResult` as `entity.run_command_with_output` (see [server commands](server-commands.md)), with `success` (what `run_command` returns) and `feedback`, what the console would print as plain text, at most 256 lines of 4096 bytes each (further lines dropped, a longer one cut at a character boundary). Only the command's own feedback is kept, never lines logged meanwhile. A command that ran and failed is `success: false` with its message in `feedback`. A line run where no server is open to players, or empty once whitespace and the slash are dropped, runs nothing and is `success: false` with no feedback, as `run_command` answers `false` for it; there is no refusal type, as nothing here tells those apart from a failure that `run_command` cannot. The dedicated console's own commands (`stop`, `op`, `whitelist`, `ban`) are not reached and answer as a command that failed. A call made while another one runs captures its own feedback; the outer capture keeps what it had. |
+| `host.log_file()` | The path of the `latest.log` this run writes (`logs/` under the game's home, beside `server.properties` on a dedicated server). It is a plain path: relative when the game's home is, and whether the file exists or could be opened is not checked. Read-only for the mod, and no lines are copied: listen to `console_line` for those. Not on wasm (a wasm mod has no file system). |
 | `host.commands().command_info(label)` | Paper's `Server.getCommandMap().getCommand(label)`: the command the label names (a leading slash dropped), as a `CommandInfo` with `name`, `aliases` (vanilla's roots that redirect to it), `usages`, `level` (the lowest a mod's usages ask, or vanilla's permission) and `vanilla`. A native mod's registered usages are looked up first, then vanilla's root, with an alias resolved (`tp` gives `teleport`). `None` when neither has it. Reads only. Horizon has no permission nodes, so the level is the answer; the owning mod is not reported. |
 | `host.commands().command_names()` | The root names of every command the server answers, native mods' and vanilla's (aliases included), sorted, each once. Empty without a server world. |
 | `host.commands().detach_reply()` / `host.commands().reply_later(handle, line)` | A reply a command gives after it returned, as a plugin keeps the `CommandSender` and writes to it from a task. Inside a `run_mod_command` listener `detach_reply` keeps the command's source and returns a `CommandReplyHandle` (`None` anywhere else, and for a player's command with no acting player); the handle is `Copy`, one handle may answer many times, and the 64 newest of a session are kept. `reply_later` tells that source the `Text` as `feedback` would have: the console's line goes to the server log (one log line per text line, control characters turned into spaces, each cut at 4096 bytes), a player's goes to their chat (not while `send_command_feedback` is off), a command block's or minecart's to its last output. A silenced source and a command block that is gone take the line and drop it, as vanilla's do. Refuses with `CommandReplyRefusal::Unknown` (a handle the game did not give out, or let go), `SourceGone` (the player left) or `BadText` (deeper than 512 component nodes), delivering nothing. RCON's reply has been sent when the command returned, so a delayed answer to an RCON source goes to the log as the console's. |
 | `host.server_max_players()` / `host.server_set_max_players(n)` | Paper's `Server.getMaxPlayers` and `setMaxPlayers`: the limit logins are refused beyond and the server list shows, live. The read is `None` where no server is open to players, its one reason. The write takes effect from the next login and ping, changes players already on nothing, and does not write `server.properties` (a restart goes back to it, as Paper's does; the management protocol's `max_players` setting does write it). Zero is taken. Refuses, changing nothing, with `PlayerLimitRefusal::NotOpen` or `TooHigh { maximum }` for a limit above `i32::MAX`, vanilla's `int`. |
+| `host.server_ban_list(kind)` | Paper's `Bukkit.getBanList(BanList.Type)` and `getEntries`: the entries of the name bans (`BanListKind::Players`, `banned-players.json`) or the address bans (`BanListKind::Ips`, `banned-ips.json`), as the files hold them, each with its `created`, `source`, `expires` (none for a ban that does not end) and `reason`. Read only, live. An expired ban stays listed until the server checks it. Empty on a client, an integrated server and where no server list is loaded. |
+| `ban_changed` hook | An entry was added to or removed from the name or address ban list, whatever changed it (`/ban`, `/pardon`, `/ban-ip`, `/pardon-ip`, the management protocol, the chat filter, the anticheat): the list (`BanListKind`), `added` and the entry as `server_ban_list` reports it. A `clear` says one removal per entry. Heard at the start of the next server tick, in the order made; a change before the first tick a mod listens is not heard. At most 4096 wait between two ticks, the oldest dropped with no notice. A ban that merely runs out is not reported as a removal; track expiry with the `expires` field of `BanRecord`. Paper fires no event for it. |
+| `host.whitelist_add(uuid, name)` | Paper's `OfflinePlayer.setWhitelisted(true)`: adds the player to the dedicated server's whitelist (`whitelist.json`, saved at once) and returns `true`. It returns `false`, changing nothing, when the UUID is already listed, when the name is not 1 to 16 ASCII letters, digits or underscores, where no server list is loaded, and when the list could not be saved (the failure is logged; the list is put back as it was, but if that save fails too the file may differ from the list). An online player is not kicked, and the whitelist's on or off state is not changed. Server only. |
+| `host.server_whitelist()` | Paper's `Bukkit.getWhitelistedPlayers()`: the entries of the dedicated server's whitelist (`whitelist.json`) in the list's order, each a profile with its UUID and name and no properties (the file keeps none). Read only, live. Empty on a client, an integrated server and where no server list is loaded. Adding or removing an entry is a separate call. |
+| `host.server_is_whitelisted(uuid)` | Bukkit's `OfflinePlayer.isWhitelisted`: whether the UUID has an entry in the dedicated server's whitelist, read live. It answers the entry, not the gate, so an op who is not listed is false. False on a client, an integrated server, and where no list is loaded. Read only. |
+| `host.whitelist_remove(uuid)` | Paper's `OfflinePlayer.setWhitelisted(false)`: removes the player with this UUID from the dedicated server's whitelist (`whitelist.json`, saved at once) and returns `true`. It returns `false`, changing nothing, when the UUID is not listed, where no server list is loaded, and when the list could not be saved (the failure is logged; the list is put back as it was, but if that save fails too the file may differ from the list). An online player is not kicked, and the whitelist's on or off state is not changed. Server only. |
 ## Inventory, ender chest and saved data
 
 For mods that copy or edit a player whole (a player-data sync, `/invsee`, `/endersee`). Server only, online players only: a handle for an offline player, a stale one and a client answer `None` on a read and a named `PlayerDataRefusal` on a write.
@@ -475,6 +566,23 @@ goes back to 0, scoreboard criteria follow the changed values, and the client se
 `player_stat_award` is not heard.
 
 Measuring a client's transaction round trip (a lag-compensating anticheat): send the player a `ping` with `player_send_packet` and hear the answer in `player_pong(player, name, id)`, which carries the number the ping had; the time between the two is finer than the keep-alive average `player_latency` reads. The engine's own pings (a recording's end-of-tick ping, whose id is the server tick) are answered here too, so pick ids that tell apart from small tick numbers. The hook is heard only for a pong that answers a ping the server sent on that connection, once per ping (an unsolicited or repeated pong, or an answer to a ping older than 30 seconds, is dropped), in order with the guest's other packets, with their state swapped in, and cannot cancel; with no listener nothing is queued.
+## Online mode of the server
+
+`ConfigServerHost::server_online_mode()` (server side) returns the dedicated server's `online-mode` setting, as
+Paper's `Bukkit.getOnlineMode` does. It is `Option<bool>`: `None` off a dedicated server and before it listens,
+where a client or an integrated game has no such setting.
+## Loaded mods
+
+`ConfigHost::loaded_mod_ids()` (metadata, both sides) returns the ids of every mod loaded at startup, in dispatch
+order: the list Paper's `PluginManager#getPlugins` gives for plugins. A mod is loaded when its id is in the list;
+the list does not change while the process runs, and a mod the player switched off in Options > Mods still appears.
+
+## Item entities of a level
+
+`level_item_entities(level)` lists every dropped item entity of a level with its complete stack, as
+`(entity, stack)` pairs in the level's entity order. It returns `None` for a stale handle, a level not in
+place and on a client. An item held out while it ticks is left out. Use `level_entities_in` with a box when only
+the items near one place are needed.
 
 ## Entity broadcast range
 
@@ -485,7 +593,9 @@ hosting a world, which is vanilla's default. Read only.
 ## A player who is not online
 
 `host.offline_player_data(uuid)` returns the saved player file of a player who is not connected (`players/data/<uuid>.dat`)
-as the vanilla player compound, or None when there is no file, the file is not a compound, or the world is remote. It only
+as the vanilla player compound, or None when there is no file, the file is not a compound, or the world is remote. A file
+saved by an older version is upgraded to the current format as it is read (and stamped with the current `DataVersion`), so
+handing the compound back through `host.set_offline_player_data(uuid, data)` rewrites the file in the current format. It only
 reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the way a save writes it. It refuses with
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world

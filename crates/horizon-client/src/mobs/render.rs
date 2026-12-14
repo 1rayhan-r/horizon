@@ -694,10 +694,16 @@ pub fn body_color(m: &Mob, alpha: f32) -> u32 {
 /// that isn't `alwaysVisible` (the copper golem's eyes). Eyes, saddles, harnesses, armour, the
 /// breeze's wind and the llama's carpet keep drawing.
 pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
-    use Species as S;
     let mut v = Vec::new();
+    layers_into(m, age, worn, &mut v);
+    v
+}
+
+fn layers_into(m: &Mob, age: f32, worn: &WornArmor, v: &mut Vec<Layer>) {
+    use Species as S;
+    v.clear();
     if avatar(m) {
-        return v;
+        return;
     }
     let shown = !m.is_invisible();
     let white = 0xFFFF_FFFF;
@@ -740,7 +746,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             // The armor's `wolf_body` layers (the dyed scute overlay too),
             // then the cracks of its damage (`Crackiness.WOLF_ARMOR`).
             if !m.is_baby() {
-                body_equipment(m, worn, "wolf_armor#main", &mut v);
+                body_equipment(m, worn, "wolf_armor#main", v);
             }
             if !m.is_baby() && m.extra.body_id() == Some("minecraft:wolf_armor") {
                 let left = (super::WOLF_ARMOR_DURABILITY - m.extra.body_damage()) as f32
@@ -750,7 +756,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                     .find(|(t, _)| left < *t);
                 if let Some((_, level)) = crack {
                     push_body(
-                        &mut v,
+                        v,
                         "wolf_armor#main",
                         interned(format_args!("entity/wolf/wolf_armor_crackiness_{level}")),
                         white,
@@ -759,13 +765,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             }
             // `WolfCollarLayer`: `!state.isInvisible`; `WolfArmorLayer` has no such check.
             if shown {
-                push(
-                    &mut v,
-                    model,
-                    texture,
-                    abgr(dye(m.extra.color as usize)),
-                    false,
-                );
+                push(v, model, texture, abgr(dye(m.extra.color as usize)), false);
             }
         }
         // SimpleEquipmentLayer: the harness over the body.
@@ -777,7 +777,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             if !m.is_baby()
                 && let Some(texture) = &harness
             {
-                push_body(&mut v, "happy_ghast_harness#main", texture.clone(), white);
+                push_body(v, "happy_ghast_harness#main", texture.clone(), white);
             }
             // RopesLayer: the ropes over a harnessed body while the ghast
             // holds a quad lead (`isLeashHolder`), the baby's model for a baby.
@@ -787,13 +787,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 } else {
                     "happy_ghast_ropes#main"
                 };
-                push(
-                    &mut v,
-                    model,
-                    "entity/ghast/happy_ghast_ropes",
-                    white,
-                    false,
-                );
+                push(v, model, "entity/ghast/happy_ghast_ropes", white, false);
             }
         }
         // BreezeWindLayer and BreezeEyesLayer. The wind layer's texture
@@ -808,22 +802,16 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 scroll: scroll_offset(age, BREEZE_WIND_SCROLL),
                 worn: None,
             });
-            push(
-                &mut v,
-                "breeze#eyes",
-                "entity/breeze/breeze_eyes",
-                white,
-                true,
-            );
+            push(v, "breeze#eyes", "entity/breeze/breeze_eyes", white, true);
         }
         // LlamaDecorLayer: the carpet, or the trader's blanket.
         S::Llama | S::TraderLlama => {
             if let Some((model, texture)) = super::llama::decor(m) {
                 // The carpet is worn in the body slot; the trader's own blanket is not.
                 if super::llama::carpet(m).is_some() && !m.is_baby() {
-                    push_body(&mut v, model, texture, white);
+                    push_body(v, model, texture, white);
                 } else {
-                    push(&mut v, model, texture, white, false);
+                    push(v, model, texture, white, false);
                 }
             }
         }
@@ -836,11 +824,11 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 } else {
                     interned(format_args!("{name}#main"))
                 };
-                push(&mut v, body, tex, white, false);
+                push(v, body, tex, white, false);
             }
             if m.extra.saddled() && !m.is_baby() {
                 push(
-                    &mut v,
+                    v,
                     interned(format_args!("{name}#saddle")),
                     super::equine::saddle_texture(s),
                     white,
@@ -858,19 +846,19 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             if let Some(layer) = layer
                 && !m.is_baby()
             {
-                body_equipment(m, worn, layer, &mut v);
+                body_equipment(m, worn, layer, v);
             }
         }
         // SimpleEquipmentLayer: pig and strider saddles.
         S::Pig if m.extra.saddled() && !m.is_baby() => push(
-            &mut v,
+            v,
             "pig#saddle",
             "entity/equipment/pig_saddle/saddle",
             white,
             false,
         ),
         S::Strider if m.extra.saddled() && !m.is_baby() => push(
-            &mut v,
+            v,
             "strider#saddle",
             "entity/equipment/strider_saddle/saddle",
             white,
@@ -883,28 +871,22 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             } else {
                 ("cat#collar", "entity/cat/cat_collar")
             };
-            push(
-                &mut v,
-                model,
-                texture,
-                abgr(dye(m.extra.color as usize)),
-                false,
-            );
+            push(v, model, texture, abgr(dye(m.extra.color as usize)), false);
         }
         // IronGolemCrackinessLayer.
         S::IronGolem if shown => {
             if let Some(texture) = super::golem::crackiness(m) {
-                push(&mut v, "iron_golem#main", texture, white, false);
+                push(v, "iron_golem#main", texture, white, false);
             }
         }
         // NautilusRenderer: the armour and saddle SimpleEquipmentLayers.
         S::Nautilus | S::ZombieNautilus if !m.is_baby() => {
             if let Some(texture) = m.extra.body_id().and_then(super::nautilus::armor_texture) {
-                push_body(&mut v, "nautilus_armor#main", texture, white);
+                push_body(v, "nautilus_armor#main", texture, white);
             }
             if m.extra.saddled() {
                 push(
-                    &mut v,
+                    v,
                     "nautilus#saddle",
                     "entity/equipment/nautilus_saddle/saddle",
                     white,
@@ -915,11 +897,11 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
         // SulfurCubeInnerLayer.
         S::SulfurCube => {
             if let Some((model, texture)) = super::sulfur_cube::inner(m) {
-                push(&mut v, model, texture, white, false);
+                push(v, model, texture, white, false);
             }
         }
         // SlimeOuterLayer: the translucent outer cube.
-        S::Slime if shown => push(&mut v, "slime#outer", "entity/slime/slime", white, false),
+        S::Slime if shown => push(v, "slime#outer", "entity/slime/slime", white, false),
         // SheepWoolUndercoatLayer has no isSheared guard: a sheared dyed sheep
         // keeps it, while only SheepWoolLayer stops.
         S::Sheep if shown => {
@@ -932,7 +914,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             });
             if !m.is_baby() && (jeb || m.extra.color != 0) {
                 push(
-                    &mut v,
+                    v,
                     "sheep#wool_undercoat",
                     "entity/sheep/sheep_wool_undercoat",
                     color,
@@ -946,12 +928,12 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 } else {
                     ("sheep#wool", "entity/sheep/sheep_wool")
                 };
-                push(&mut v, model, texture, color, false);
+                push(v, model, texture, color, false);
             }
         }
         // CreakingRenderer's emissive eyes layer is `alwaysVisible`.
         S::Creaking if super::creaking::eyes_glowing(m) => push(
-            &mut v,
+            v,
             "creaking#eyes",
             "entity/creaking/creaking_eyes",
             white,
@@ -962,24 +944,24 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
         // from ModelLayers.COPPER_GOLEM, the body's, not COPPER_GOLEM_EYES.
         S::CopperGolem if shown => {
             let eyes = super::copper_golem::eye_texture(m);
-            push(&mut v, m.kind.model_name(), eyes, white, true);
+            push(v, m.kind.model_name(), eyes, white, true);
         }
         S::Spider | S::CaveSpider => push(
-            &mut v,
+            v,
             m.kind.model_name(),
             "entity/spider/spider_eyes",
             white,
             true,
         ),
         S::Enderman => push(
-            &mut v,
+            v,
             "enderman#main",
             "entity/enderman/enderman_eyes",
             white,
             true,
         ),
         S::Phantom => push(
-            &mut v,
+            v,
             "phantom#main",
             "entity/phantom/phantom_eyes",
             white,
@@ -988,7 +970,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
         S::Drowned if shown => {
             if m.is_baby() {
                 push(
-                    &mut v,
+                    v,
                     "drowned_baby#outer",
                     "entity/zombie/drowned_outer_layer_baby",
                     white,
@@ -996,7 +978,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 );
             } else {
                 push(
-                    &mut v,
+                    v,
                     "drowned#outer",
                     "entity/zombie/drowned_outer_layer",
                     white,
@@ -1005,14 +987,14 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
             }
         }
         S::Stray if shown => push(
-            &mut v,
+            v,
             "stray#outer",
             "entity/skeleton/stray_overlay",
             white,
             false,
         ),
         S::Bogged if !m.extra.sheared && shown => push(
-            &mut v,
+            v,
             "bogged#outer",
             "entity/skeleton/bogged_overlay",
             white,
@@ -1026,7 +1008,7 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 ("tropical_fish_large#pattern", "b", m.extra.variant - 5)
             };
             push(
-                &mut v,
+                v,
                 model,
                 interned(format_args!("entity/fish/tropical_{letter}_pattern_{n}")),
                 abgr(dye(m.extra.variant3 as usize)),
@@ -1100,10 +1082,10 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                 (true, false) => ZOMBIE_TYPE_ADULT[ti],
                 (true, true) => ZOMBIE_TYPE_BABY[ti],
             };
-            push(&mut v, model, type_tex, white, false);
+            push(v, model, type_tex, white, false);
             let nitwit = m.extra.profession.index() == Some(11);
             if !baby && let Some(texture) = villager_client::texture(&m.extra.profession, zombie) {
-                push(&mut v, model, texture, white, false);
+                push(v, model, texture, white, false);
                 if !nitwit {
                     // `LEVEL_LOCATIONS` clamps the level to 1..=5.
                     let li = (m.extra.villager_level.max(1) as usize - 1).min(4);
@@ -1112,14 +1094,13 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
                     } else {
                         VILLAGER_LEVELS[li]
                     };
-                    push(&mut v, model, level_tex, white, false);
+                    push(v, model, level_tex, white, false);
                 }
             }
         }
         _ => {}
     }
-    humanoid_armor(m, worn, &mut v);
-    v
+    humanoid_armor(m, worn, v);
 }
 /// The layers of an equipment asset for one layer type, in order: each
 /// (texture, the colour it has when undyed, see [`armor_tint`]).
@@ -1343,9 +1324,12 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
         base *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
             * glam::Mat4::from_rotation_y(((m.age as f32 + alpha) * -75.0).to_radians());
-    } else if anim::upside_down(m) {
-        // isEntityUpsideDown
-        base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, m.height() + 0.1, 0.0))
+    } else if anim::upside_down(m) && m.pose() != mod_api::Pose::Sleeping {
+        // `setupRotations`: translate `(boundingBoxHeight + 0.1F) / scale` (the stack is
+        // already scaled and `height()` is scaled, so the world lift stays `height() + 0.1`),
+        // then 180 around Z. Sleeping is checked first in vanilla, so sleepers never flip.
+        let lift = (m.height() + 0.1) / m.model_scale();
+        base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, lift, 0.0))
             * glam::Mat4::from_rotation_z(PI);
     }
     // IronGolemRenderer.setupRotations, after LivingEntityRenderer's: the body
@@ -1635,10 +1619,29 @@ pub(super) fn posed(base: glam::Mat4, p: [f32; 9]) -> glam::Mat4 {
 }
 
 /// Keeps the original multiplication order when the local rotation was reused.
-pub(super) fn posed_rotated(base: glam::Mat4, p: [f32; 9], rotation: glam::Mat4) -> glam::Mat4 {
-    base * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * rotation
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]))
+#[inline]
+pub(super) fn posed_rotated(
+    base: glam::Mat4,
+    p: [f32; 9],
+    rotation: glam::Mat4,
+    identity_rot: bool,
+) -> glam::Mat4 {
+    let mut m = base;
+    if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
+        let tx = p[0] / 16.0;
+        let ty = p[1] / 16.0;
+        let tz = p[2] / 16.0;
+        m.w_axis = (((base.x_axis * tx) + (base.y_axis * ty)) + (base.z_axis * tz)) + base.w_axis;
+    }
+    if !identity_rot {
+        m *= rotation;
+    }
+    if p[6] != 1.0 || p[7] != 1.0 || p[8] != 1.0 {
+        m.x_axis *= p[6];
+        m.y_axis *= p[7];
+        m.z_axis *= p[8];
+    }
+    m
 }
 /// `draw_scrolled` through the GPU path when the mob takes it (`skin`), on
 /// the CPU otherwise.
@@ -1786,6 +1789,81 @@ pub fn render_with_hidden(
         None,
     );
 }
+/// Read guards for the resource-pack tables checked per mob, hoisted once per
+/// frame across the mob render loop to avoid repeated `RwLock::read` atomics.
+pub struct RenderPacks<'a> {
+    cem: std::sync::RwLockReadGuard<'a, std::sync::Arc<super::cem::CemModels>>,
+    random: std::sync::RwLockReadGuard<'a, horizon_optifine::random_textures::RandomTextures>,
+    blinks: std::sync::RwLockReadGuard<'a, horizon_optifine::blink::Blinks>,
+    emissive: std::sync::RwLockReadGuard<'a, std::sync::Arc<horizon_optifine::emissive::Emissive>>,
+}
+impl RenderPacks<'_> {
+    #[inline]
+    pub fn has_cem(&self) -> bool {
+        !self.cem.is_empty()
+    }
+}
+/// Acquires [`RenderPacks`] once for a batch of mob renders.
+pub fn packs(data: &MobData) -> RenderPacks<'_> {
+    RenderPacks {
+        cem: data
+            .cem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        random: data
+            .random_textures
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        blinks: data
+            .blinks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        emissive: data
+            .emissive
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
+}
+
+thread_local! {
+    static LAYER_POOL: std::cell::RefCell<Vec<Vec<Layer>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+struct PooledLayers(Vec<Layer>);
+impl PooledLayers {
+    fn take() -> Self {
+        Self(
+            LAYER_POOL
+                .try_with(|pool| pool.borrow_mut().pop())
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        )
+    }
+}
+impl std::ops::Deref for PooledLayers {
+    type Target = Vec<Layer>;
+    fn deref(&self) -> &Vec<Layer> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for PooledLayers {
+    fn deref_mut(&mut self) -> &mut Vec<Layer> {
+        &mut self.0
+    }
+}
+impl Drop for PooledLayers {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.0);
+        v.clear();
+        let _ = LAYER_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(v);
+            }
+        });
+    }
+}
+
 /// `render` with the model's ordinary draws posed on the GPU when the mob
 /// allows it (`super::skin`): the same picture, no vertices on the CPU.
 /// `hidden` and `parts` as for [`render_with_hidden`].
@@ -1797,6 +1875,28 @@ pub fn render_skinned(
     atlas: Atlas,
     light: u32,
     data: &MobData,
+    worn: &WornArmor,
+    hidden: mod_api::HiddenParts,
+    parts: Option<&mut Option<mod_api::PosedParts>>,
+    out: &mut Vec<Vertex>,
+    skin: &mut super::skin::Skin,
+) {
+    let packs = packs(data);
+    render_skinned_with_packs(
+        m, alpha, camera, atlas, light, data, &packs, worn, hidden, parts, out, skin,
+    );
+}
+
+/// [`render_skinned`] reusing [`RenderPacks`] acquired once for the frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_skinned_with_packs(
+    m: &Mob,
+    alpha: f32,
+    camera: glam::DVec3,
+    atlas: Atlas,
+    light: u32,
+    data: &MobData,
+    packs: &RenderPacks<'_>,
     worn: &WornArmor,
     hidden: mod_api::HiddenParts,
     parts: Option<&mut Option<mod_api::PosedParts>>,
@@ -1819,13 +1919,14 @@ pub fn render_skinned(
         );
         return;
     }
-    render_visible(
+    render_visible_with_packs(
         m,
         alpha,
         base_transform(m, alpha, camera),
         atlas,
         light,
         data,
+        packs,
         worn,
         &[],
         Some(body_color(m, alpha)),
@@ -2281,6 +2382,12 @@ pub fn drawn_textures_picking(
             .filter(|_| paints_with_jem(&all_layers, i, body_keys));
         push(&mut names, custom, layer.texture.to_string());
     }
+    if let Some((model, texture, _)) = energy_swirl(m, 0.0) {
+        let custom = (!cem.is_empty())
+            .then(|| cem.layer_picked(model, pick(model)))
+            .flatten();
+        push(&mut names, custom, texture.to_owned());
+    }
     names
 }
 /// The texture a model drawn as `custom` takes: the `.jem`'s when the atlas has it, else
@@ -2294,6 +2401,41 @@ fn cem_texture<'a>(
         .and_then(|c| c.texture_for(vanilla))
         .filter(|t| atlas(t).is_some())
         .unwrap_or(vanilla)
+}
+/// Custom entity model layer `key` as `m` draws it, falling back to `m`'s vanilla layer.
+fn resolve_layer<'a>(
+    cem: &'a super::cem::CemModels,
+    m: &'a Mob,
+    key: &str,
+) -> Option<(Option<&'a super::cem::CemLayer>, &'a std::sync::Arc<Part>)> {
+    let custom = (!cem.is_empty()).then(|| cem.layer_of(key, m)).flatten();
+    let part = match custom {
+        Some(custom) => &custom.model,
+        None => m.kind.layer(key)?,
+    };
+    Some((custom, part))
+}
+/// Resets `poses` onto `part`, applies vanilla animations, then any custom CEM animation.
+fn pose_layer(
+    part: &std::sync::Arc<Part>,
+    custom: Option<&super::cem::CemLayer>,
+    m: &Mob,
+    s: &anim::State,
+    data: &MobData,
+    skin: Option<&super::skin::Skin>,
+    poses: &mut Poses,
+) {
+    if let Some(skin_ref) = skin
+        && let Some((table_id, keys, vals)) = skin_ref.models.cached_default_poses(part)
+    {
+        poses.reset_from_table(table_id, keys, vals);
+    } else {
+        poses.reset(part);
+    }
+    anim::setup(m, s, poses, &data.animations);
+    if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
+        animation.run(m, s, poses);
+    }
 }
 /// Whether `layers[i]` is the layer its model's `.jem` was made for, so the `.jem`'s texture
 /// paints it: the first drawn with that model (`sheep#wool`, a wolf's armour). Later layers
@@ -2335,13 +2477,7 @@ fn posed_body(
             .unwrap_or_else(|| m.kind.model.clone()),
     };
     let mut poses = Poses::pooled();
-    poses.reset(&model);
-    anim::setup(m, &s, &mut poses, &data.animations);
-    if let Some(c) = custom
-        && let Some(animation) = &c.animation
-    {
-        animation.run(m, &s, &mut poses);
-    }
+    pose_layer(&model, custom, m, &s, data, None, &mut poses);
     let anchors = custom.map_or(Vec::new(), |c| c.anchors.clone());
     (model, poses, anchors)
 }
@@ -2439,47 +2575,61 @@ fn render_visible(
     out: &mut Vec<Vertex>,
     skin: Option<&mut super::skin::Skin>,
 ) {
+    let packs = packs(data);
+    render_visible_with_packs(
+        m, alpha, base, atlas, light, data, &packs, worn, extra, paint, hidden, parts, out, skin,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_visible_with_packs(
+    m: &Mob,
+    alpha: f32,
+    base: glam::Mat4,
+    atlas: Atlas,
+    light: u32,
+    data: &MobData,
+    packs: &RenderPacks<'_>,
+    worn: &WornArmor,
+    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    // `submit`'s `tintedColor` to draw the body in, or `None` for its layers only.
+    paint: Option<u32>,
+    hidden: mod_api::HiddenParts,
+    parts: Option<&mut Option<mod_api::PosedParts>>,
+    out: &mut Vec<Vertex>,
+    skin: Option<&mut super::skin::Skin>,
+) {
     // The armour is a layer: none for a spectator.
     let extra = if layers_shown(m) { extra } else { &[] };
     let overlay = u32::from(red_overlay(m));
     let s = anim::state(m, alpha);
     let (model_key, texture) = body(m);
-    // The packs' custom entity models replace a layer's parts and maybe its texture. The read
-    // guard, not a clone of the Arc: one uncontended lock per mob, nothing else without a pack.
-    let cem = data
-        .cem
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cem = &*packs.cem;
     let cem_key = cem_key(&model_key);
     let custom_body = (!cem.is_empty())
         .then(|| cem.layer_of(cem_key, m))
         .flatten();
-    let body_animation = custom_body.and_then(|c| c.animation.as_ref());
-    let model = match custom_body {
-        Some(custom) => custom.model.clone(),
+    let (model, body_in_layers): (&std::sync::Arc<Part>, bool) = match custom_body {
+        Some(custom) => (&custom.model, false),
         // 3D skin layers: the player's own outer layer, one slab per painted
         // texel (`mobs::skin_layers`), in place of the flat inflated box.
-        None => m
-            .skin_3d
-            .clone()
-            .or_else(|| m.kind.layer(&model_key).cloned())
-            .unwrap_or_else(|| m.kind.model.clone()),
+        None => match &m.skin_3d {
+            Some(skin_3d) => (skin_3d, false),
+            None => match m.kind.layer(&model_key) {
+                Some(layer) => (layer, true),
+                None => (&m.kind.model, false),
+            },
+        },
     };
     let texture = cem_texture(custom_body, &texture, atlas);
     // OptiFine random textures and ETF blinking: the sprite a texture draws with instead, when
     // the atlas has it: the variant the mob wears, then its blink frame while it blinks (or
     // sleeps). The texture keeps its name for everything else.
-    let random = data
-        .random_textures
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let blinks = data
-        .blinks
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let random = &*packs.random;
+    let blinks = &*packs.blinks;
     let sprite = |texture: &str| {
         let variant = (!random.is_empty())
-            .then(|| super::random_textures::texture(m, &random, texture))
+            .then(|| super::random_textures::texture(m, random, texture))
             .flatten()
             .filter(|v| atlas(v).is_some());
         let frame = (!blinks.is_empty())
@@ -2498,10 +2648,7 @@ fn render_visible(
     };
     // OptiFine emissive overlays: the drawn sprite's `_e`, at full brightness with the model's
     // shading, as OptiFine draws them.
-    let emissive = data
-        .emissive
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let emissive = &*packs.emissive;
     let emissive_uv = |drawn: &str| {
         if emissive.is_empty() {
             return None;
@@ -2509,12 +2656,9 @@ fn render_visible(
         atlas(emissive.overlay(drawn)?)
     };
     let mut poses = Poses::pooled();
-    poses.reset(&model);
-    anim::setup(m, &s, &mut poses, &data.animations);
-    if let Some(animation) = body_animation {
-        animation.run(m, &s, &mut poses);
-    }
-    let mut all_layers = layers(m, s.age, worn);
+    pose_layer(model, custom_body, m, &s, data, skin.as_deref(), &mut poses);
+    let mut all_layers = PooledLayers::take();
+    layers_into(m, s.age, worn, &mut all_layers);
     // WardenRenderer: the translucent emissive layers fade with the animations. They are
     // `LivingEntityEmissiveLayer`s that aren't `alwaysVisible`: none on an invisible body.
     if m.species() == Species::Warden && !m.is_invisible() {
@@ -2544,16 +2688,17 @@ fn render_visible(
                 && (!translucent_body(m)
                     || (skin.models.tagged && paint.is_none_or(|t| t >> 24 == 0xFF)))
                 && energy_swirl(m, s.age).is_none()
-                && skin.supports(&model)
+                && skin.supports(model)
                 && all_layers.iter().all(|layer| {
                     // With improved transparency off, a translucent layer's tag
                     // is the only difference from a plain draw.
                     (skin.models.tagged && (eyes_layer(m, layer) || !layer.full_bright)
                         || !layer.full_bright && !translucent_layer(m, layer))
                         && (cem.is_empty() || cem.layer_of(&layer.model, m).is_none())
-                        && m.kind
-                            .layer(&layer.model)
-                            .is_none_or(|part| skin.supports(part))
+                        && ((body_in_layers && layer.model == model_key)
+                            || m.kind
+                                .layer(&layer.model)
+                                .is_none_or(|part| skin.supports(part)))
                 })
         }
         None => false,
@@ -2600,7 +2745,7 @@ fn render_visible(
             let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
             put(
                 skin,
-                &model,
+                model,
                 base,
                 body_poses,
                 uv,
@@ -2613,7 +2758,7 @@ fn render_visible(
             if let Some(glow) = drawn.and_then(|(name, _)| emissive_uv(name)) {
                 put(
                     skin,
-                    &model,
+                    model,
                     base,
                     body_poses,
                     glow,
@@ -2651,9 +2796,22 @@ fn render_visible(
     let body_keys = [&*model_key, cem_key];
     let shown = shown_equipment();
     for (i, layer) in all_layers.iter().enumerate() {
-        let custom = (!cem.is_empty())
-            .then(|| cem.layer_of(&layer.model, m))
-            .flatten();
+        let (custom, part): (Option<&super::cem::CemLayer>, &std::sync::Arc<Part>) =
+            if custom_body.is_none() && m.skin_3d.is_none() && layer.model == model_key {
+                let custom = (!cem.is_empty())
+                    .then(|| cem.layer_of(&layer.model, m))
+                    .flatten();
+                match custom {
+                    Some(c) => (Some(c), &c.model),
+                    None if body_in_layers => (None, model),
+                    None => continue,
+                }
+            } else {
+                match resolve_layer(cem, m, &layer.model) {
+                    Some(found) => found,
+                    None => continue,
+                }
+            };
         // `layer.texture` stays the vanilla name (the villager hats below look for its
         // `/type/` folder).
         let texture = cem_texture(
@@ -2661,13 +2819,6 @@ fn render_visible(
             &layer.texture,
             atlas,
         );
-        let part = match custom {
-            Some(custom) => custom.model.clone(),
-            None => match m.kind.layer(&layer.model) {
-                Some(part) => part.clone(),
-                None => continue,
-            },
-        };
         let Some((drawn, uv)) = sprite(texture).or_else(|| Some((texture, atlas(texture)?))) else {
             continue;
         };
@@ -2688,7 +2839,7 @@ fn render_visible(
             true
         };
         let reuse_body =
-            custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(&part, &model);
+            custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(part, model);
         let active_poses: &Poses = if reuse_body && type_hat_shown {
             // A layer over the body's own model with its hat visible (spider eyes,
             // villager profession/level, collars): reuse body_poses directly with zero copy.
@@ -2698,11 +2849,7 @@ fn render_visible(
             if reuse_body {
                 lp.copy_from(&poses);
             } else {
-                lp.reset(&part);
-                anim::setup(m, &s, lp, &data.animations);
-                if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
-                    animation.run(m, &s, lp);
-                }
+                pose_layer(part, custom, m, &s, data, skin.as_deref(), lp);
             }
             if !type_hat_shown {
                 lp.visible("head", false);
@@ -2741,7 +2888,7 @@ fn render_visible(
         let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
         put(
             &mut skin,
-            &part,
+            part,
             base,
             active_poses,
             uv,
@@ -2754,7 +2901,7 @@ fn render_visible(
         if let Some(glow) = emissive_uv(drawn) {
             put(
                 &mut skin,
-                &part,
+                part,
                 base,
                 active_poses,
                 glow,
@@ -2801,12 +2948,14 @@ fn render_visible(
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
     if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
-        && let Some(part) = m.kind.layer(model)
-        && let Some([u0, v0, u1, v1]) = atlas(texture)
+        && let Some((custom, part)) = resolve_layer(cem, m, model)
+        && let Some((_, [u0, v0, u1, v1])) = {
+            let texture = cem_texture(custom, texture, atlas);
+            sprite(texture).or_else(|| Some((texture, atlas(texture)?)))
+        }
     {
         let lp = layer_poses.get_or_insert_with(Poses::pooled);
-        lp.reset(part);
-        anim::setup(m, &s, lp, &data.animations);
+        pose_layer(part, custom, m, &s, data, skin.as_deref(), lp);
         // `RenderTypes.energySwirl`'s texture offset, as the sprite-local UV.
         let (du, dv) = (x_offset % 1.0, s.age * 0.01 % 1.0);
         let start = out.len();
@@ -3096,30 +3245,31 @@ fn fox_item_transform(m: &Mob, alpha: f32, camera: glam::DVec3, data: &MobData) 
     let head = *poses.get("head");
     let fox = super::fox::pose(m, alpha);
     let baby = m.is_baby();
-    let mut t = base_transform(m, alpha, camera)
-        * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
+    let base = base_transform(m, alpha, camera);
+    // A pack's `fox_item` anchor (Fresh Animations' fox declares one under its rebuilt
+    // head) stands in for the head: EMF's `Mixin_Fox_BlockOffset` runs the positioner, the
+    // walk from the model's root to the part that declares it and its offset, in place of
+    // the layer's head translate, and drops the head roll, yaw and pitch after it. The baby
+    // scale, the mouth offset and the item's upright turns apply either way.
+    let anchor = attachment_matrix(&model, base, &poses, &anchors, "fox_item");
+    let mut t = anchor.unwrap_or_else(|| {
+        base * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0)
+    });
     if baby {
         t *= Mat4::from_scale(Vec3::splat(0.75));
     }
-    t *= Mat4::from_rotation_z(fox.head_roll_angle)
-        * Mat4::from_rotation_y(s.y_rot.to_radians())
-        * Mat4::from_rotation_x(s.x_rot.to_radians());
-    // A pack's `fox_item` anchor (Fresh Animations' fox declares one under its rebuilt
-    // head) replaces the mouth offset: the walk to the part that declares it and its
-    // offset, as EMF's fox offset injects the positioner in place of the layer's first
-    // translate. The layer's own rotations (the item's upright) keep applying after
-    // either way.
-    if let Some(anchor) = attachment_matrix(&model, t, &poses, &anchors, "fox_item") {
-        t = anchor;
-    } else {
-        let (x, y, z) = match (baby, fox.sleeping) {
-            (true, true) => (0.4, 0.26, 0.15),
-            (true, false) => (0.06, 0.26, -0.5),
-            (false, true) => (0.46, 0.26, 0.22),
-            (false, false) => (0.06, 0.27, -0.5),
-        };
-        t *= Mat4::from_translation(Vec3::new(x, y, z));
+    if anchor.is_none() {
+        t *= Mat4::from_rotation_z(fox.head_roll_angle)
+            * Mat4::from_rotation_y(s.y_rot.to_radians())
+            * Mat4::from_rotation_x(s.x_rot.to_radians());
     }
+    let (x, y, z) = match (baby, fox.sleeping) {
+        (true, true) => (0.4, 0.26, 0.15),
+        (true, false) => (0.06, 0.26, -0.5),
+        (false, true) => (0.46, 0.26, 0.22),
+        (false, false) => (0.06, 0.27, -0.5),
+    };
+    t *= Mat4::from_translation(Vec3::new(x, y, z));
     t *= Mat4::from_rotation_x(90.0f32.to_radians());
     if fox.sleeping {
         t *= Mat4::from_rotation_z(90.0f32.to_radians());
@@ -4183,6 +4333,7 @@ mod tests {
         // EquipmentLayerRenderer.getColorForLayer: a dyeable layer takes
         // the stack's dye colour, the colour it has when undyed otherwise.
         let mut stack = crate::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:leather_helmet".into(),
             count: 1,
             damage: 0,
@@ -4890,6 +5041,186 @@ mod emissive_tests {
         assert_eq!(out.len(), 12, "body, armour, armour's glow");
         assert!(out[..8].iter().all(|v| v.light == 7));
         assert!(out[8..].iter().all(|v| v.light == FULL_BRIGHT));
+    }
+
+    /// A pack's `fox_item` anchor stands in for `FoxHeldItemLayer`'s head translate and head
+    /// turns (EMF's `Mixin_Fox_BlockOffset`): the item sits at the anchor, then the mouth
+    /// offset and the upright turn, wherever the head part is.
+    #[test]
+    fn a_fox_item_anchor_replaces_the_head_and_keeps_the_mouth_offset() {
+        use glam::{Mat4, Vec3};
+        let mut m = silverfish();
+        let k = Arc::make_mut(&mut m.kind);
+        k.species = Species::Fox;
+        k.id = "minecraft:fox".into();
+        let part = |name: &str| Part {
+            name: name.into(),
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            polygons: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut tree = part("root");
+        tree.children = vec![part("body"), part("head")];
+        k.layers.insert("fox#main".into(), Arc::new(tree));
+        let root = std::env::temp_dir().join(format!("horizon-fox-item-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cem_dir = root.join("assets/minecraft/optifine/cem");
+        std::fs::create_dir_all(&cem_dir).unwrap();
+        // The head far from the anchor, every part held still over whatever vanilla posed,
+        // and the anchor 2, 3 and 4 px from the body's origin (read back as the baked layer
+        // holds it: parsing the file's frame is not what this tests).
+        std::fs::write(
+            cem_dir.join("fox.jem"),
+            r#"{"models": [{"part": "body", "id": "mouth_bone", "attach": true,
+                "attachments": {"fox_item": [2, 3, 4]},
+                "animations": [{
+                    "body.tx": "0", "body.ty": "0", "body.tz": "0",
+                    "body.rx": "0", "body.ry": "0", "body.rz": "0",
+                    "root.tx": "0", "root.ty": "0", "root.tz": "0",
+                    "root.rx": "0", "root.ry": "0", "root.rz": "0",
+                    "head.tx": "5", "head.ty": "16.5", "head.tz": "-3",
+                    "mouth_bone.tx": "0", "mouth_bone.ty": "0", "mouth_bone.tz": "0"
+                }]}]}"#,
+        )
+        .unwrap();
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        let types = [("minecraft:fox".into(), m.kind.clone())].into();
+        let cem = crate::mobs::cem::CemModels::load(&source, &types);
+        std::fs::remove_dir_all(&root).unwrap();
+        let data = data(&[]);
+        *data.cem.write().unwrap() = Arc::new(cem);
+        let anchors = data
+            .cem
+            .read()
+            .unwrap()
+            .layer("fox#main")
+            .unwrap()
+            .anchors
+            .clone();
+        let [x, y, z] = anchors
+            .iter()
+            .find(|(_, kind, _)| kind == "fox_item")
+            .expect("the file's fox_item anchor")
+            .2;
+
+        let t = held_item_transform(&m, 1.0, glam::DVec3::ZERO, &data, false).unwrap();
+        let expected = base_transform(&m, 1.0, glam::DVec3::ZERO)
+            * Mat4::from_translation(Vec3::new(x, y, z) / 16.0)
+            * Mat4::from_translation(Vec3::new(0.06, 0.27, -0.5))
+            * Mat4::from_rotation_x(90.0f32.to_radians());
+        assert!(
+            t.abs_diff_eq(expected, 1.0e-5),
+            "the item at the anchor and the mouth offset, not the head: {t} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn charged_creeper_energy_swirl_uses_selected_cem_model_variant() {
+        let mut m = silverfish();
+        let k = Arc::make_mut(&mut m.kind);
+        k.species = Species::Creeper;
+        k.id = "minecraft:creeper".into();
+        k.texture = "entity/creeper/creeper".into();
+        k.layers.insert(
+            "creeper#armor".into(),
+            Arc::new(Part {
+                name: "root".into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: vec![Part {
+                    name: "head".into(),
+                    pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    polygons: Vec::new(),
+                    children: Vec::new(),
+                }],
+            }),
+        );
+        m.extra.charged = true;
+
+        let root = std::env::temp_dir().join(format!("horizon-swirl-cem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cem_dir = root.join("assets/minecraft/optifine/cem");
+        std::fs::create_dir_all(&cem_dir).unwrap();
+        std::fs::write(cem_dir.join("creeper_charge.jem"), r#"{"models": []}"#).unwrap();
+        std::fs::write(cem_dir.join("creeper_charge.properties"), "models.1=2\n").unwrap();
+        std::fs::write(
+            cem_dir.join("creeper_charge2.jem"),
+            r#"{
+                "texture": "creeper_charge2.png",
+                "models": [{
+                    "part": "head",
+                    "boxes": [
+                        {"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]},
+                        {"coordinates": [2, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}
+                    ],
+                    "animations": [{"this.tx": "16"}]
+                }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(cem_dir.join("creeper_charge2.png"), b"").unwrap();
+
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        let types = [("minecraft:creeper".into(), m.kind.clone())].into();
+        let cem = crate::mobs::cem::CemModels::load(&source, &types);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mob_data = data(&[]);
+        *mob_data.cem.write().unwrap() = Arc::new(cem);
+        let seen = crate::mobs::random_textures::Seen {
+            biome: None,
+            y: 64,
+            blocks: Vec::new(),
+            moon_phase: 0,
+            day_time: 0,
+            weather: horizon_optifine::random::Weather::Clear,
+        };
+        {
+            let textures = mob_data.random_textures.read().unwrap();
+            crate::mobs::random_textures::choose(
+                &mut m,
+                &textures,
+                &mob_data,
+                &Default::default(),
+                Some(seen),
+                0,
+                &|_| None,
+            );
+        }
+
+        assert!(
+            drawn_textures(&m, &mob_data, &Default::default())
+                .contains(&"minecraft:optifine/cem/creeper_charge2".to_owned())
+        );
+
+        let atlas = |name: &str| match name {
+            "entity/creeper/creeper" => Some([0.0, 0.0, 0.5, 0.5]),
+            "entity/creeper/creeper_armor" => Some([0.0, 0.5, 0.5, 1.0]),
+            "minecraft:optifine/cem/creeper_charge2" => Some([0.5, 0.5, 1.0, 1.0]),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        render_with(
+            &m,
+            0.0,
+            glam::DVec3::ZERO,
+            &atlas,
+            0,
+            &mob_data,
+            &Default::default(),
+            &[],
+            &mut out,
+        );
+        let swirl: Vec<&Vertex> = out
+            .iter()
+            .filter(|v| v.layer == crate::gfx::ENERGY_SWIRL_OVERLAY)
+            .collect();
+        assert_eq!(swirl.len(), 48);
+        assert!(swirl.iter().all(|v| {
+            v.light == crate::breaking::stage_light([0.5, 0.5])
+                && v.color == crate::breaking::stage_light([0.5, 0.5])
+                && v.pos[0].abs() > 0.5
+        }));
     }
 }
 

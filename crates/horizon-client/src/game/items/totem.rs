@@ -61,8 +61,9 @@ impl Game<'_> {
     /// turns.
     pub(super) fn update_totem_ready(&mut self) {
         // Each hand is looked at once: this runs for every guest turn.
+        let models = &self.pack.item_renderer.models;
         let (ready, off) = totem_flags(self.held(), self.offhand.as_ref(), |s| {
-            self.has_death_protection(s)
+            protects_memo(models, s)
         });
         if let Some(p) = self.player.as_mut() {
             p.health.totem_ready = ready;
@@ -102,11 +103,24 @@ impl Game<'_> {
             .as_ref()
             .cloned()
             .unwrap_or_else(|| ItemStack::new(TOTEM, 1));
-        if let Some(s) = cell.as_mut() {
+        let exhausted = if let Some(s) = cell.as_mut() {
             s.count -= 1;
             if s.count == 0 {
                 *cell = None;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if exhausted && protector.stack_id.is_tracked() && self.provenance_player_destruction_on() {
+            let slot = if main { self.selected as u16 } else { 150 };
+            self.provenance_record_gone(
+                slot,
+                protector.clone(),
+                horizon_core::provenance::Destroy::Used,
+            );
         }
         self.award_stat("used", &protector.item, 1);
         self.trigger_item("minecraft:used_totem", &protector);
@@ -253,6 +267,53 @@ fn totem_flags(
     (main || offhand.is_some_and(&protects), !main)
 }
 
+/// What a guest turn's start keeps of [`death_protection_of`]: for each item name, whether the item's default has
+/// the component, valid for the item models it was worked out for (`prototypes`: the memo holds a share of that
+/// table, so the table cannot be written in place while it is kept, and a different table starts the memo over).
+struct ProtectionMemo {
+    prototypes: Option<std::sync::Arc<horizon_world::item_defaults::Defaults>>,
+    items: Vec<(std::sync::Arc<str>, bool)>,
+}
+
+/// The most items the memo keeps (a kit's few: past it the lookup answers).
+const PROTECTION_MEMO_ITEMS: usize = 32;
+
+thread_local! {
+    static PROTECTION_MEMO: std::cell::RefCell<ProtectionMemo> =
+        const { std::cell::RefCell::new(ProtectionMemo { prototypes: None, items: Vec::new() }) };
+}
+
+/// `death_protection_of(models, &stack.item, Some(stack)).is_some()`. A stack with no patch for the component has
+/// the item's default, which is kept by item name for these models; a patched stack takes the lookup.
+fn protects_memo(models: &horizon_assets::item_model::ItemModels, stack: &ItemStack) -> bool {
+    let lookup = || death_protection_of(models, &stack.item, Some(stack)).is_some();
+    let patched = stack.data().is_some_and(|data| {
+        data.other("minecraft:death_protection").is_some()
+            || data.other("!minecraft:death_protection").is_some()
+    });
+    if patched {
+        return lookup();
+    }
+    PROTECTION_MEMO.with_borrow_mut(|memo| {
+        if !memo
+            .prototypes
+            .as_ref()
+            .is_some_and(|kept| std::sync::Arc::ptr_eq(kept, &models.prototypes))
+        {
+            memo.prototypes = Some(models.prototypes.clone());
+            memo.items.clear();
+        }
+        if let Some((_, yes)) = memo.items.iter().find(|(item, _)| **item == *stack.item) {
+            return *yes;
+        }
+        let yes = lookup();
+        if memo.items.len() < PROTECTION_MEMO_ITEMS {
+            memo.items.push((stack.item.clone(), yes));
+        }
+        yes
+    })
+}
+
 /// The `minecraft:death_protection` component of `item` (of `stack`, when
 /// there is one): the stack's own patch when it sets or removes it, else the
 /// item's default. It runs for both of the player's hands and for every
@@ -298,9 +359,9 @@ mod death_protection_tests {
         let prototypes = std::sync::Arc::make_mut(&mut models.prototypes);
         prototypes.insert(
             "minecraft:totem_of_undying".into(),
-            [("minecraft:death_protection".to_owned(), totem.clone())].into(),
+            serde_json::json!({"minecraft:death_protection": totem.clone()}),
         );
-        prototypes.insert("minecraft:diamond_sword".into(), Default::default());
+        prototypes.insert("minecraft:diamond_sword".into(), serde_json::json!({}));
         let mut patched_sword = ItemStack::new("minecraft:diamond_sword", 1);
         patched_sword.data_mut().set_other(
             "minecraft:death_protection",
@@ -332,6 +393,74 @@ mod death_protection_tests {
                 assert_eq!(by_id, expected, "{}", stack.item);
             }
         }
+    }
+
+    /// The kept answer is the lookup's, for stacks that keep, set or remove the component, asked again (kept), and
+    /// after the item models changed (the memo starts over).
+    #[test]
+    fn the_kept_answer_is_the_lookups() {
+        use super::protects_memo;
+        let totem = json!({"death_effects": []});
+        let mut models = ItemModels::default();
+        let prototypes = std::sync::Arc::make_mut(&mut models.prototypes);
+        prototypes.insert(
+            "minecraft:totem_of_undying".into(),
+            serde_json::json!({"minecraft:death_protection": totem.clone()}),
+        );
+        prototypes.insert("minecraft:diamond_sword".into(), serde_json::json!({}));
+        let mut patched_sword = ItemStack::new("minecraft:diamond_sword", 1);
+        patched_sword.data_mut().set_other(
+            "minecraft:death_protection",
+            Some(Tag::Compound(Default::default())),
+        );
+        let mut stripped_totem = ItemStack::new("minecraft:totem_of_undying", 1);
+        stripped_totem.data_mut().set_other(
+            "!minecraft:death_protection",
+            Some(Tag::Compound(Default::default())),
+        );
+        let stacks = [
+            ItemStack::new("minecraft:totem_of_undying", 1),
+            ItemStack::new("minecraft:diamond_sword", 1),
+            patched_sword,
+            stripped_totem,
+            ItemStack::new("minecraft:unknown_item", 1),
+        ];
+        let lookup = |models: &ItemModels, stack: &ItemStack| {
+            death_protection_of(models, &stack.item, Some(stack)).is_some()
+        };
+        for round in 0..3 {
+            for stack in &stacks {
+                assert_eq!(
+                    protects_memo(&models, stack),
+                    lookup(&models, stack),
+                    "round {round}: {}",
+                    stack.item
+                );
+            }
+        }
+        // The models change: the sword now carries the component, the totem no longer does.
+        let prototypes = std::sync::Arc::make_mut(&mut models.prototypes);
+        prototypes.insert("minecraft:totem_of_undying".into(), serde_json::json!({}));
+        prototypes.insert(
+            "minecraft:diamond_sword".into(),
+            serde_json::json!({"minecraft:death_protection": totem}),
+        );
+        for stack in &stacks {
+            assert_eq!(
+                protects_memo(&models, stack),
+                lookup(&models, stack),
+                "changed models: {}",
+                stack.item
+            );
+        }
+        assert!(protects_memo(
+            &models,
+            &ItemStack::new("minecraft:diamond_sword", 1)
+        ));
+        assert!(!protects_memo(
+            &models,
+            &ItemStack::new("minecraft:totem_of_undying", 1)
+        ));
     }
 
     /// A server sends the component as wire bytes, not as a saved tag: the
@@ -419,7 +548,7 @@ mod death_protection_tests {
         let mut models = ItemModels::default();
         std::sync::Arc::make_mut(&mut models.prototypes).insert(
             "minecraft:totem_of_undying".into(),
-            [("minecraft:death_protection".to_owned(), json!({}))].into(),
+            serde_json::json!({"minecraft:death_protection": json!({})}),
         );
         let stripped = from_wire(2, vec![], vec![component::DEATH_PROTECTION]);
         assert_eq!(

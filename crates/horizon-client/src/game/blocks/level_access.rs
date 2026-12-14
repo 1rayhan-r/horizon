@@ -17,6 +17,9 @@ impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
     }
+    fn golem_heads(&self) -> Option<&horizon_world::level::data::BlockSet> {
+        self.world.golem_heads.as_deref()
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         if self.cake_probe {
             self.cake_requested.set(true);
@@ -65,6 +68,9 @@ impl LevelAccess for GameLevel<'_> {
     fn observe_block_changed(&self, pos: BlockPos, old: BlockStateId, new: BlockStateId) {
         if self.native_authoritative {
             self.native_block_changed(self.dimension, pos, old, new);
+            if super::block_change_cause::heard() {
+                self.block_changed_by(pos, old, new);
+            }
         }
     }
     fn observes_block_state_change(&self, old: BlockStateId, new: BlockStateId) -> bool {
@@ -588,6 +594,36 @@ impl LevelAccess for GameLevel<'_> {
             }
         }
     }
+    fn before_on_place(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: &mut BlockStateId,
+        old: BlockStateId,
+        moved: bool,
+        handled: &mut bool,
+    ) {
+        if self.native_authoritative
+            && api_values::block_state::block_listens(mod_api::HookId::OnPlace, *state)
+        {
+            // Any block the hook writes moves the world's revision on.
+            let revision = self.world.revision;
+            self.native_on_place(
+                ticks,
+                native_hooks::OnPlaceCall {
+                    dimension: self.dimension,
+                    pos,
+                    state: *state,
+                    old,
+                    moved,
+                    handled,
+                },
+            );
+            if !*handled && self.world.revision != revision {
+                *state = self.block_state(pos);
+            }
+        }
+    }
     fn before_tick_block(
         &mut self,
         ticks: &mut Ticks,
@@ -885,6 +921,9 @@ impl LevelAccess for GameLevel<'_> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
     }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
+    }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         // `Level.setBlock`: a server level of the Debug preset never changes.
         if self.debug && !self.client_side {
@@ -903,13 +942,16 @@ impl LevelAccess for GameLevel<'_> {
         Some(previous)
     }
     fn send_block_updated(&mut self, pos: BlockPos) {
-        if (self.client_side || self.tickets.block_ticking(pos.x >> 4, pos.z >> 4))
+        // `ChunkHolder.blockChanged` reads `getTickingChunk`: the chunk's full status, not the
+        // simulation distance. A chunk a player sees past the simulation distance is told its
+        // changes too; it is never sent again while it stays in view, so a change kept from it
+        // stays missing there.
+        if (self.client_side || self.tickets.loaded_ticking(pos.x >> 4, pos.z >> 4))
             && let Some(log) = &mut self.world.block_log
         {
             log.push((pos.x, pos.y, pos.z));
         }
-        // Vanilla's full chunk status, not the stricter simulation-ticket gate
-        // used by the existing network log above. Independent of log presence.
+        // Vanilla's full chunk status, as the network log above. Independent of log presence.
         if !self.client_side && self.tickets.loaded_ticking(pos.x >> 4, pos.z >> 4) {
             self.world.path_type_block_updated(pos);
         }
@@ -1230,11 +1272,7 @@ mod command_harness_tick_range_tests {
         }));
         let tickets = manager.levels();
 
-        assert!(scheduled_tick_in_range(
-            &tickets,
-            true,
-            ChunkPos::new(2, 0)
-        ));
+        assert!(scheduled_tick_in_range(&tickets, true, ChunkPos::new(2, 0)));
         assert!(!scheduled_tick_in_range(
             &tickets,
             true,

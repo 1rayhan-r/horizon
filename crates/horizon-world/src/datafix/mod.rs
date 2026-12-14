@@ -61,6 +61,14 @@ pub fn identifier(id: &str) -> Option<(String, String)> {
     (ns_ok && path_ok).then(|| (ns.to_owned(), path.to_owned()))
 }
 
+/// `UUID.fromString` as `(getMostSignificantBits, getLeastSignificantBits)`: the
+/// conversion `AbstractUUIDFix.createUUIDFromString` and `EntityStringUuidFix`
+/// share, so both fixes split a UUID string identically.
+fn uuid_from_string(s: &str) -> Option<(i64, i64)> {
+    let uuid = horizon_core::text::parse_java_uuid(s)?;
+    Some(((uuid >> 64) as u64 as i64, uuid as u64 as i64))
+}
+
 /// What a fix works on: the root value, its type and the fix's key.
 pub struct Cx<'a> {
     root: Ty,
@@ -354,6 +362,22 @@ pub fn update_region_tag_to(root: Ty, tag: &mut Tag, to: i32) {
     dynamic::set(tag, "DataVersion", Tag::Int(to));
 }
 
+/// `DataFixTypes.LEVEL_SUMMARY.updateToCurrentVersion` over a level.dat root: the world
+/// list reads the summary from the tag its datafix made, so a world from before
+/// `difficulty_settings` gets it from its legacy `Difficulty`, `hardcore` and
+/// `DifficultyLocked` keys (`LevelDatDifficultyFix`).
+pub fn summary(mut root: Tag) -> Tag {
+    if let Some(data) = root.get_mut("Data") {
+        let version = dynamic::as_int(data.get("DataVersion"), -1);
+        // Data from before 1.13 needs the data fixers' tables of the prepared resources;
+        // without them it stays as it is, as everywhere else.
+        if version >= FLATTENING || tables_available() {
+            update(Ty::LightweightLevel, data, version, CURRENT);
+        }
+    }
+    root
+}
+
 /// `PlayerDataStorage.load`: the DataVersion field stays as loaded.
 pub fn update_player(tag: &mut Tag) {
     let version = dynamic::as_int(tag.get("DataVersion"), -1);
@@ -380,9 +404,11 @@ pub fn saved_data_type(relative: &str) -> Option<Ty> {
     if name.ends_with("/command_storage") {
         return Some(Ty::SavedCommandStorage);
     }
+    // `MapId.key()` is `"maps/" + id` for any int, negative ids included.
     if let Some(n) = name.strip_prefix("minecraft/maps/")
-        && !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
+        && let Some(digits) = n.strip_prefix('-').or(Some(n))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
     {
         return Some(Ty::SavedMapData);
     }

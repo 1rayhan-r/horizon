@@ -13,8 +13,6 @@
 //! The rest stays on the CPU path. Item models come too ([`SkinJob::item`]):
 //! their quads all face an axis, and their shading is baked into the colour.
 
-use horizon_shader_api::stages::RAY_ENTITY_QUAD;
-
 use super::native_entity::EntityRuns;
 use super::upload::Uploads;
 use crate::mesher::Vertex;
@@ -198,6 +196,9 @@ pub(super) struct EntitySkin {
     /// For a native pack's `[entity]` stage: the runs of the next frame's posed vertices that
     /// it lights (`Renderer::take_entity_runs`).
     pub(super) kinds: EntityRuns,
+    /// Each posed quad's `[[entity_materials]]` id as the last `dispatch` left it (`kinds`'
+    /// `EntityRuns::tags`), counted from the first posed vertex.
+    pub(super) quad_ids: Vec<u32>,
     /// The bind group and the buffers it binds (buffers compare by identity).
     group: Option<(wgpu::BindGroup, [wgpu::Buffer; 4])>,
 }
@@ -280,8 +281,15 @@ impl EntitySkin {
             },
             staged: Vec::new(),
             kinds: EntityRuns::default(),
+            quad_ids: Vec::new(),
             group: None,
         })
+    }
+
+    /// Drops the bind group and the buffers it holds, such as an entity buffer a world
+    /// left behind (#19332); the next dispatch binds the current ones.
+    pub(super) fn forget_group(&mut self) {
+        self.group = None;
     }
 
     /// The model vertices stored (`SkinFrame::base` of the next frame).
@@ -354,6 +362,17 @@ impl EntitySkin {
         outline_base: u32,
     ) {
         let kinds = std::mem::take(&mut self.kinds);
+        self.quad_ids.clear();
+        if !kinds.is_empty() {
+            self.quad_ids.resize(frame.vertices as usize / 4, 0);
+            let tags = kinds.tags(frame.jobs.iter().map(|job| job.dst));
+            for (job, (_, id)) in frame.jobs.iter().zip(tags) {
+                let quads = (job.dst / 4) as usize..((job.dst + job.count) / 4) as usize;
+                if let Some(slots) = self.quad_ids.get_mut(quads) {
+                    slots.fill(id);
+                }
+            }
+        }
         let bits = kinds.bits(frame.jobs.iter().map(|job| job.dst));
         self.dispatch_jobs(
             device,
@@ -365,7 +384,7 @@ impl EntitySkin {
                     dst: job.dst + base,
                     // As `EntityBatch::tag_kinds` marks the CPU copies: a quad with a kind is in
                     // the ray scene's entity layer too.
-                    overlay: job.overlay | if kind == 0 { 0 } else { kind | RAY_ENTITY_QUAD },
+                    overlay: job.overlay | super::native_entity::with_ray_layer(kind),
                     ..*job
                 })
                 .chain(frame.outline_jobs.iter().map(|job| SkinJob {

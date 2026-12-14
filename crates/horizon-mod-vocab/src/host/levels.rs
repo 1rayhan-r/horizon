@@ -263,6 +263,48 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn chunk_tickets(&self, chunk: ChunkRef) -> Option<Vec<ChunkTicket>>;
     /// Side: server.
+    /// Every section of a loaded chunk, bottom to top, each as `SectionData` says: blocks and
+    /// biomes as palettes of canonical text, the counts of non-air and fluid blocks, and the stored
+    /// block and sky light. A read of memory, about the cost of reading the chunk's blocks one by
+    /// one; it loads nothing. For a chunk that is not loaded read the save with
+    /// `read_saved_chunk`. None for a stale handle, a chunk that is not loaded, a chunk of a
+    /// level other than the one in place, and on a client.
+    #[access(WorldOnly)]
+    fn chunk_sections(&self, chunk: ChunkRef) -> Option<Vec<SectionData>>;
+    /// Side: server.
+    /// The 256 column heights of a loaded chunk by `kind`, in vanilla's heightmap order
+    /// (`x + z * 16`, each 0 to 15 inside the chunk): for each column the y one above its highest
+    /// block that counts for `kind`, as `surface_heights` gives it, or the level's bottom for a
+    /// column with none. A read of memory; it loads nothing, and it reads a chunk of a parked
+    /// level as well as one in place. None for a stale handle, a chunk that is not loaded and on a
+    /// client.
+    #[access(WorldOnly)]
+    fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>>;
+    /// Side: server.
+    /// When the saved chunk `pos` was last written to its region file, as the region header
+    /// stores it: whole seconds since the Unix epoch, which is what a map or backup mod compares
+    /// to know a chunk changed. A write still waiting for the region writer reads as the time of
+    /// this call. None for a chunk the save does not hold (never saved, erased, or still being
+    /// generated), a chunk outside the world, a stale handle and a client. Loaded chunks are
+    /// answered from the file too, so a chunk edited since its last save reads as older than it
+    /// is. A read of the header in memory; the disk is touched only to open a region file once.
+    /// Works for the level in place and for a parked one.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_modified(&self, level: LevelRef, pos: [i32; 2]) -> Option<i64>;
+    /// Side: server.
+    /// Where the chunk request `chunk_request_ticket` stands. None for a stale handle, a request
+    /// that was released, and one whose level closed.
+    #[access(WorldOnly)]
+    fn chunk_request_ticket_state(
+        &self,
+        chunk_request_ticket: ChunkRequestTicket,
+    ) -> Option<ChunkTicketState>;
+    /// Side: server.
+    /// Where the read `read` of `level_read_saved_chunk` stands. None for an id that was never
+    /// given, was taken, or expired, and for a stale handle.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_state(&self, level: LevelRef, read: u64) -> Option<SavedChunkState>;
+    /// Side: server.
     /// Whether the chunk passes vanilla's seeded slime-chunk test, independent of
     /// dimension, height, biome and other spawn conditions. Works for unloaded chunks
     /// in active or parked open levels. None for a stale level, a client or a chunk
@@ -324,6 +366,24 @@ pub trait LevelsBackend {
     /// O(n log n), followed by one authoritative handle lookup per candidate.
     #[access(WorldOnly)]
     fn level_all_entities(&self, level: LevelRef) -> Option<Vec<EntityRef>>;
+    /// Side: server.
+    /// Finds a loaded entity by UUID in this server level (`ServerLevel.getEntity(UUID)`).
+    /// Returns `None` on a remote client, for a stale handle or a parked level, for unloaded
+    /// entities, entities in another level, and dragon parts. It also returns `None` for
+    /// entities held out of lookup, taken from their resident storage, unavailable under a
+    /// scoped item loan, queued for removal, or vehicles undergoing destruction.
+    /// The lookup leaves entity and level state alone.
+    #[access(WorldOnly)]
+    fn level_entity_by_uuid(&self, level: LevelRef, uuid: EntityUuid) -> Option<EntityRef>;
+    /// Side: server.
+    /// Every dropped item entity of the level with its complete stack, in the order
+    /// `level_all_entities` walks (`Level.getEntitiesOfClass(ItemEntity.class, ...)` over
+    /// the whole level, without a box). An item held out while it ticks is left out, and a
+    /// stack's `ItemEntity` handle is not needed: the entity ID names the item. None for a
+    /// stale handle, a level not in place and a client. A mod that needs the items near a
+    /// point should use `level_entities_in` and `item_entity`, which return less.
+    #[access(WorldOnly)]
+    fn level_item_entities(&self, level: LevelRef) -> Option<Vec<(EntityRef, ItemStack)>>;
     /// Side: both.
     /// Entities whose bounding boxes intersect this box (`Level.getEntities`).
     /// Face-only contact does not intersect; spectator players are excluded.
@@ -411,6 +471,15 @@ pub trait LevelsBackend {
     /// (`ClientLevel.hasChunkAt`). API 381.
     #[access(WorldOnly)]
     fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
+    /// occupied village POI section, using the same occupied POI sections as raid logic).
+    /// Reads already-loaded chunks only, without loading chunks or adding tickets.
+    /// Returns [`LevelReadError::Stale`] for a stale or unopened level handle, and
+    /// [`LevelReadError::Unavailable`] on a client, without a backend, or when `pos` is
+    /// outside build height or in an unloaded chunk.
+    #[access(WorldOnly)]
+    fn level_is_village(&self, level: LevelRef, pos: [i32; 3]) -> Result<bool, LevelReadError>;
     /// Side: both.
     /// The stored light of one layer at `pos` (`BlockAndLightGetter.getBrightness`), 0 to 15.
     /// None as for `block_state`: a position that isn't loaded has no light to read. On a client,
@@ -534,6 +603,26 @@ pub trait LevelsBackend {
         face: BlockFace,
         support: SupportType,
     ) -> Option<bool>;
+    /// Side: both.
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` (NeoForge's
+    /// `IBlockExtension.getFireSpreadSpeed` and `getFlammability`) of `state` at `pos`,
+    /// asked from its side `face`: the `(ignite, burn)` pair the game uses for fire
+    /// spread, burning out and fire placement. Resolved through the same priority chain
+    /// as fire: the block's `fire_odds` parts on an authoritative server, then the
+    /// world's `neoforge:flammable` data map, then vanilla's table; a waterlogged state
+    /// is `(0, 0)`. On a client, predicts from the loaded level without asking
+    /// server-side parts.
+    /// Returns [`LevelReadError::Stale`] for a gone or reopened level, and
+    /// [`LevelReadError::Unavailable`] for an unknown state, an unloaded or
+    /// out-of-height position, a nested query, or a client before login.
+    #[access(WorldOnly)]
+    fn level_fire_odds(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+        face: Direction,
+    ) -> Result<(i32, i32), LevelReadError>;
     /// Side: server.
     /// How strongly the block at `pos` powers the block on its `direction` side, power it
     /// conducts included (`SignalGetter.getSignal(pos, direction)`, as a block reads its
@@ -590,6 +679,22 @@ pub trait LevelsBackend {
     /// The world's seed (`WorldOptions.seed`), as `/seed` shows it.
     #[access(WorldOnly)]
     fn level_seed(&self, level: LevelRef) -> Option<i64>;
+    /// Side: server.
+    /// The chunk generator that built this level, named as `BuiltInRegistries.CHUNK_GENERATOR`
+    /// names its codec: `minecraft:noise`, `minecraft:flat`, `minecraft:debug`, or the id a mod
+    /// registered its generator under.
+    ///
+    /// Matches what the server actually built the level with, following loader precedence:
+    /// a runtime level of layers or air (`RuntimeGenerator::Flat` or `RuntimeGenerator::Void`)
+    /// and a superflat overworld or flat stem report `minecraft:flat`; a saved Debug overworld
+    /// reports `minecraft:debug` even under a data pack's noise stem; a level built by a
+    /// registered mod generator (from a stem or `replace_level_generator`) reports that
+    /// generator's registered id; other vanilla levels report `minecraft:noise`.
+    ///
+    /// Reads active and parked server levels without loading chunks. `None` for a stale handle,
+    /// before a level's generator is recorded, or on a client.
+    #[access(WorldOnly)]
+    fn level_generator_type(&self, level: LevelRef) -> Option<Identifier>;
     /// Side: server.
     /// The difficulty (`Level.getDifficulty`): `peaceful`, `easy`, `normal`
     /// or `hard`, as `/difficulty` names it.
@@ -717,6 +822,12 @@ pub trait LevelsBackend {
     /// a map id nothing ever made.
     #[access(WorldOnly)]
     fn level_map_data(&self, level: LevelRef, id: i32) -> Option<MapState>;
+    /// Side: both.
+    /// Reads the per-map mod data entry stored under `key` on map `id`. On the server this reads
+    /// from memory or `data/minecraft/maps/<id>.dat`; on a client it reads the synced copy for a
+    /// map the client holds or sees framed. None for a missing map, missing key, or stale handle.
+    #[access(WorldOnly)]
+    fn level_map_custom_data(&self, level: LevelRef, id: i32, key: &str) -> Option<Compound>;
     /// Side: server.
     /// `BlockAndTintGetter.canSeeSky`: the sky light at `pos` is full (15), so nothing above
     /// blocks it. None as for `brightness`.
@@ -848,6 +959,34 @@ pub trait LevelsBackend {
     /// conducts. None for a position that isn't loaded, and as for `signal`.
     #[access(WorldOnly)]
     fn level_is_redstone_conductor(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool>;
+    /// Side: server.
+    /// Generates the chunk `chunk` (`[cx, cz]`) as the level's own generator makes a new one and
+    /// returns it as sections, bottom to top over the level's build height, without touching the
+    /// world: nothing is loaded, replaced or sent, and the chunk need not be loaded. The terrain is
+    /// followed by decoration over the chunk's 3x3 (features may spill into the ring, which is not
+    /// kept), so the result is what a chunk generated for the first time holds, minus entities and
+    /// block entities. `seed` builds the level's noise generator again under another seed, as a
+    /// world made with that seed would; `None` (or the level's own seed) uses the level's. A level
+    /// of a mod's chunk generator or a superflat one refuses a seed of its own
+    /// (`SeedUnsupported`). The work runs on the server thread, nine chunks per call, and a seed
+    /// other than the level's builds the generator once and keeps the last one: ask for many chunks
+    /// under the same seed in a row. Refused by `GenerateRefusal`: `Stale`, `Client`, `NotInPlace`,
+    /// `NoGenerator`, `SeedUnsupported` and `Failed`.
+    #[access(WorldOnly)]
+    fn level_generate_chunk(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+        seed: Option<i64>,
+    ) -> Result<Vec<GeneratedSection>, GenerateRefusal>;
+    /// Side: server.
+    /// Snapshot of the End's dragon fight (`EnderDragonFight`): whether the fight is won,
+    /// whether a dragon was killed before, the active respawn stage, and the alive spike
+    /// crystal count. Works whether or not the dragon is alive, and while the End is parked.
+    /// None for a stale handle, a client, a level other than the End, or before the fight's
+    /// first tick.
+    #[access(WorldOnly)]
+    fn level_dragon_fight(&self, level: LevelRef) -> Option<DragonFightState>;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -897,6 +1036,43 @@ pub trait LevelsBackendMut {
         kind: &str,
         pos: [f64; 3],
         reason: SpawnReason,
+    ) -> Option<EntityRef>;
+    /// Side: server.
+    /// Spawns an entity of `kind` at `pos` in the level as `spawn` describes
+    /// ([`EntitySpawn`]); its [`SpawnBody`] names the family, and a kind of
+    /// another family answers None.
+    /// - `General`: a general entity type a mod declared (`mymod:hull`, from
+    ///   `declare_general_entity`), made as a mod's `new Entity(type, level)`,
+    ///   `setPos` and `Level.addFreshEntity` make one: a new random UUID, the
+    ///   spawn's velocity and rotation (yaw and pitch 0 for `None`), no payload
+    ///   bytes at the type's declared payload version. The type creates it
+    ///   (`entity_constructing`), it joins the level (`entity_join_level`, not
+    ///   loaded from disk) and ticks through its `general_entity_tick` from the
+    ///   level's next entity pass; a `Save` type is saved with its chunk. Its
+    ///   own state goes into attachments on the returned handle, in the same
+    ///   call or transaction. Any mod may spawn any declared type.
+    /// - `Living`: a mob, as [`level_spawn_mob`](Self::level_spawn_mob) makes it
+    ///   with the body's reason; a velocity or rotation is then set on it, as a
+    ///   mod's own `setDeltaMovement` and `setYRot` after the spawn would.
+    /// - `Thrown`: not backed by Horizon yet; always None with nothing spawned.
+    ///
+    /// The new entity as a handle. None, with nothing spawned, for a kind not
+    /// of the body's family (a vanilla kind or a mob for `General`), an owner
+    /// (no family spawned here keeps one yet), a velocity or rotation that
+    /// isn't finite, a position that isn't finite or is outside the spawnable
+    /// bounds (`Level.isInSpawnableBounds`), an unloaded chunk, a stale handle,
+    /// a level not in place, a client, the entity ids exhausted, a
+    /// `finalize_spawn` that cancelled a mob, or an entity a mod kept out.
+    /// Inside a transaction (an `EntityPart` tick's included) its join waits for the root commit,
+    /// so a mod keeping it out is not known at the call: the handle is returned and reads stale
+    /// from the commit on.
+    #[access(WorldOnly)]
+    fn level_spawn_entity(
+        &mut self,
+        level: LevelRef,
+        kind: &str,
+        pos: [f64; 3],
+        spawn: &EntitySpawn,
     ) -> Option<EntityRef>;
     /// Side: server.
     /// Sets the level's natural spawning limits ([`SpawnLimits`]), from the next
@@ -1029,6 +1205,37 @@ pub trait LevelsBackendMut {
         flags: BlockUpdateFlags,
     ) -> Result<bool, LevelWriteError>;
     /// Side: server.
+    /// Writes `state` at `pos` on the level in place with a placement's flags
+    /// (`NEIGHBORS | CLIENTS`, plus `KNOWN_SHAPE` when `update_neighbour_shapes` is false;
+    /// without it the neighbours' shapes update, so fences, walls and stairs connect) and then
+    /// runs `Block.setPlacedBy` with no player (a bed places its head, a door its upper half,
+    /// a tall plant its top). Nothing else of vanilla's `BlockItem.place` runs: no survival,
+    /// obstruction, permission or protection checks, no sound, no game event and no item used.
+    /// Shares its flags and `setPlacedBy` step with `PlayerRef::place_block`.
+    /// Stale/unavailable levels and invalid states return typed errors without mutation;
+    /// `Ok(false)` means the write was refused (unchanged, unloaded, out of height or locked)
+    /// and `setPlacedBy` did not run.
+    #[access(WorldOnly)]
+    fn level_place_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+        update_neighbour_shapes: bool,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
+    /// Play the particles and sound of a block of `state` breaking at `pos` on the level in
+    /// place (`Level.levelEvent(null, 2001, pos, Block.getId(state))`), with the state id
+    /// resolved inside the game. Nothing is written; `level_event` keeps taking raw event data
+    /// for other events. Stale/unavailable levels and invalid states return typed errors.
+    #[access(WorldOnly)]
+    fn level_block_break_effect(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<(), LevelWriteError>;
+    /// Side: server.
     /// Remove a block in place (`Level.removeBlock`), preserving its fluid.
     #[access(WorldOnly)]
     fn level_remove_block(&mut self, level: LevelRef, pos: [i32; 3], moved: bool) -> bool;
@@ -1129,6 +1336,18 @@ pub trait LevelsBackendMut {
     #[access(WorldOnly)]
     fn level_set_map_locked(&mut self, level: LevelRef, id: i32, locked: bool) -> bool;
     /// Side: server.
+    /// Writes or removes (`None`) a per-map mod data compound under `key` on map `id`. The
+    /// entry is persisted in `data/minecraft/maps/<id>.dat` and synced to every player holding or
+    /// framing the map. False for an empty key, a stale handle, a client, or a map id nothing made.
+    #[access(WorldOnly)]
+    fn level_set_map_custom_data(
+        &mut self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+        data: Option<Compound>,
+    ) -> bool;
+    /// Side: server.
     /// `Bukkit.createMap(world)` / `MapItem.create`: a new unlocked map in the level's dimension,
     /// centred on `center` (`[x, z]`, kept as given, not snapped to the map grid as `createFresh`
     /// snaps it), at `scale` (0 to 4) and with `colors` (128 by 128 colour ids, row by row). Its
@@ -1150,6 +1369,112 @@ pub trait LevelsBackendMut {
     /// unloaded or out-of-height position.
     #[access(WorldOnly)]
     fn level_block_tick(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Start reading the saved chunk `pos` of the level in place from its region file, without
+    /// loading it, ticketing it or generating anything: the read and the decoding run on a worker
+    /// thread, so the server tick never waits for the disk. Returns the id of the read, to ask
+    /// about with `saved_chunk_state` and take with `saved_chunk_take`; a read nobody takes within
+    /// 600 seconds is dropped. At most 256 reads wait at once. A chunk that is loaded right now
+    /// is read from the save too, so it may be older than the live one: use `chunk_sections` for it.
+    /// None for a stale handle, a level other than the one in place, a client, a chunk outside the
+    /// world and a full queue.
+    #[access(WorldOnly)]
+    fn level_read_saved_chunk(&mut self, level: LevelRef, pos: [i32; 2]) -> Option<u64>;
+    /// Side: server.
+    /// The sections of a read that is `Ready`, bottom to top as `chunk_sections` gives them, and
+    /// forget the read. A `Missing` read is forgotten too and gives None, as does any id that
+    /// is pending, was never given, was taken, or expired.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_take(&mut self, level: LevelRef, read: u64) -> Option<Vec<SectionData>>;
+    /// Side: server.
+    /// Erase the saved chunks `chunks` (chunk x, z) of the level in place from the world: their
+    /// region records, entity records and points of interest, queued for the region writer as a
+    /// save is, so later reads see them gone at once. Chunks that are loaded now, held by a ticket
+    /// or forced are left alone, as are those outside the world: the count says how many were
+    /// erased, and a mod retries the rest once they unload. Chunks that were never saved count
+    /// as erased. A later visit generates them again. At most 4096 chunks per call.
+    /// None for a stale handle, a level other than the one in place, a client, and too long a list.
+    #[access(WorldOnly)]
+    fn level_delete_chunks(&mut self, level: LevelRef, chunks: &[(i32, i32)]) -> Option<usize>;
+    /// Side: server.
+    /// `level_delete_chunks` that first copies every region, entity and point-of-interest file
+    /// holding one of the chunks into `backups/delete_chunks/<unix seconds>/` of the level's
+    /// folder, after waiting for the region writer to finish what it has queued, so the copy
+    /// holds the chunks' last saves. Nothing is erased unless the copy worked. The wait and the
+    /// copy run on the server tick: they take as long as the files are big, so erase in
+    /// pieces. Only the files of regions that hold a chunk to erase are copied, at most 32
+    /// regions a call. Returns what `level_delete_chunks` does, and None also for a copy that
+    /// failed and for more regions than that.
+    #[access(WorldOnly)]
+    fn level_delete_chunks_with_backup(
+        &mut self,
+        level: LevelRef,
+        chunks: &[(i32, i32)],
+    ) -> Option<usize>;
+    /// Side: server.
+    /// Ask for the chunk `pos` of a level to be loaded and held for the calling mod, without
+    /// sending it to any player: a ticket of `controller` (the mod's own, as
+    /// `chunk_set_transient_forced` takes) that lasts until `chunk_request_ticket_release` or the end of
+    /// the level, and is never saved. The chunk loads over the next ticks; ask with
+    /// `chunk_request_ticket_state`. With `generate` false only a chunk the save already holds as a
+    /// finished chunk is requested: for any other the request answers `Absent` and holds
+    /// nothing (the save is checked with one chunk read, on the tick). With `generate` true a
+    /// chunk the save lacks is generated as a visit would. Works for the level in place and
+    /// for a parked, open level; a level the server has not opened is not opened. At most 1024
+    /// requests wait at once. None for a stale handle, a controller that is not the mod's own,
+    /// a client, a chunk outside the world, a level not open and a full table.
+    #[access(WorldOnly)]
+    fn level_request_chunk(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 2],
+        controller: TicketController,
+        generate: bool,
+    ) -> Option<ChunkRequestTicket>;
+    /// Side: server.
+    /// Give back a chunk request: the chunk is no longer held for it. True when the request was
+    /// live. False for a stale handle, a request already released and another mod's request.
+    #[access(WorldOnly)]
+    fn chunk_request_ticket_release(&mut self, chunk_request_ticket: ChunkRequestTicket) -> bool;
+    /// Side: server.
+    /// The state the block at `pos` takes when its neighbour in `direction` becomes `neighbour`
+    /// (`BlockState.updateShape` with the neighbour's position, as `Level.setBlock` runs it): fences
+    /// and walls connect, stairs reshape, a plant without support turns to air. Nothing is written:
+    /// the mod places the result with `level_set_block`. Ticks the block asks for are queued.
+    /// None for a stale or parked handle, a client, an unloaded or out-of-height position and a
+    /// `neighbour` that is no block state.
+    #[access(WorldOnly)]
+    fn level_update_shape(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        direction: Direction,
+        neighbour: BlockState,
+    ) -> Option<BlockState>;
+    /// Side: server.
+    /// The state the block at `pos` takes when it looks at all six neighbours as they are
+    /// (`Block.updateFromNeighbourShapes`, which a placement runs before it writes). Nothing is
+    /// written. None as for `level_update_shape`.
+    #[access(WorldOnly)]
+    fn level_update_from_neighbour_shapes(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<BlockState>;
+    /// Side: server.
+    /// The state `state` takes at `pos` when it looks at all six neighbours as they are
+    /// (`Block.updateFromNeighbourShapes`, which a placement runs before it writes: fence
+    /// connections, stair corners). Nothing is written; ticks neighbour shapes ask for are
+    /// queued as vanilla queues them. Stale/unavailable levels and invalid states return
+    /// typed errors; an unloaded, out-of-height or locked position returns `state` unchanged
+    /// without queuing ticks.
+    #[access(WorldOnly)]
+    fn level_update_from_neighbour_shapes_typed(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<BlockState, LevelWriteError>;
     /// Side: server.
     /// Ask for the level to be saved: its level data, chunks and entities, as the autosave and
     /// `/save-all` save a level, with its chunks on disk when it ends. The save runs at the start
@@ -1387,6 +1712,22 @@ pub trait LevelsBackendMut {
     /// True means queued, not drawn.
     #[access(WorldOnly)]
     fn level_send_particles(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        state: Option<BlockState>,
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool;
+    /// Side: server.
+    /// `level_send_particles` with `ServerLevel.sendParticles`' `force` set: the same
+    /// particle, validation and answer, sent to the players within 512 blocks instead of 32
+    /// and drawn whatever their particle setting (vanilla's `overrideLimiter`). True means
+    /// queued, not drawn.
+    #[access(WorldOnly)]
+    fn level_send_particles_forced(
         &mut self,
         level: LevelRef,
         options: &ParticleOptions,
@@ -1791,6 +2132,21 @@ pub trait LevelsBackendMut {
         max: [i32; 3],
         biome: &str,
     ) -> Result<u32, BiomeFillRefusal>;
+    /// Side: server.
+    /// Attempt to start the Ender Dragon respawn sequence (`EnderDragonFight.tryRespawn`),
+    /// as placing an End crystal on the exit portal does. Loads the fight first if needed.
+    /// Returns true if a new respawn started; false if the fight is not won, a respawn is
+    /// already running, fewer than four crystals sit around the exit portal, or the handle
+    /// is stale, on a client, not the End, or the End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_try_respawn(&mut self, level: LevelRef) -> bool;
+    /// Side: server.
+    /// Clear beams and invulnerability from crystals on the End's obsidian pillars
+    /// (`EnderDragonFight.resetSpikeCrystals`). Loads the fight first if needed.
+    /// Returns false for a stale handle, a client, a level other than the End, or when the
+    /// End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_reset_spike_crystals(&mut self, level: LevelRef) -> bool;
 }
 /// The handles' client writes of the `levels` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

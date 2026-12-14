@@ -73,6 +73,33 @@ pub trait PlayersServerHost {
         request: &PlayerInventoryMove,
     ) -> Result<(), PlayerInventoryError>;
     /// Side: server.
+    /// Take the exact stack an inventory snapshot showed out of one inventory, putting it nowhere:
+    /// the caller holds it (the stack it passed) and hands it on with `server_give_inventory_stack`,
+    /// in this game or, with regions on, in another region's through `schedule_entity_task`. Live or
+    /// the existing player file, as `server_move_inventory_stack`. Refuses with no change if the slot
+    /// no longer holds `expected`, or with `Elsewhere` for a player another region holds. Call
+    /// outside a transaction and a player swap.
+    #[access(WorldOnly)]
+    fn server_take_inventory_stack(
+        &mut self,
+        uuid: u128,
+        kind: PlayerInventoryKind,
+        slot: u32,
+        expected: &ItemStack,
+    ) -> Result<(), PlayerInventoryError>;
+    /// Side: server.
+    /// Put one complete stack into one inventory where it fits whole: onto equal stacks first, then
+    /// empty slots, the 36 main slots for a player inventory. Live or the existing player file, as
+    /// `server_move_inventory_stack`. Refuses with no change if it cannot fit, or with `Elsewhere`
+    /// for a player another region holds. Call outside a transaction and a player swap.
+    #[access(WorldOnly)]
+    fn server_give_inventory_stack(
+        &mut self,
+        uuid: u128,
+        kind: PlayerInventoryKind,
+        stack: &ItemStack,
+    ) -> Result<(), PlayerInventoryError>;
+    /// Side: server.
     /// Define or replace a view owned by the calling mod. Its ID is local to that mod.
     /// An identical definition does nothing. Replacing rules refreshes every selection of that ID.
     #[access(WorldOnly)]
@@ -93,6 +120,14 @@ pub trait PlayersServerHost {
         dimension: &str,
         view: Option<u32>,
     ) -> Result<(), TerrainViewError>;
+    /// Side: server.
+    /// Whether `uuid` has an entry on the dedicated server's whitelist (`whitelist.json`), read
+    /// live (Bukkit's `OfflinePlayer.isWhitelisted`). It answers for the entry, not the gate: an
+    /// unlisted player is false even while the whitelist is off, and an entry stays true even when
+    /// the whitelist is off. False on a client, on an integrated server and anywhere no server list
+    /// is loaded. Read only; adding or removing entries is not part of this method.
+    #[access(WorldOnly)]
+    fn server_is_whitelisted(&self, uuid: u128) -> bool;
     /// Side: server.
     /// The profile of the player with this UUID, as the server knows it,
     /// never asked of Mojang: an online player's whole profile (the properties
@@ -123,6 +158,17 @@ pub trait PlayersServerHost {
         data: Compound,
     ) -> Result<(), OfflinePlayerDataRefusal>;
     /// Side: server.
+    /// The statistics of the player with this UUID as their `players/stats/<uuid>.json` file
+    /// holds them, in the text `player_statistics` returns (`ServerStatsCounter.toJson`:
+    /// `{"stats":{"minecraft:mined":{"minecraft:stone":3},...},"DataVersion":n}`), so a mod
+    /// can read the counters of a player who is not online (a stats command for an offline
+    /// name, Paper's `OfflinePlayer#getStatistic`). A player who is online reads as of their last
+    /// save, not their live counters: ask `player.statistics(host)` for them. None for a player
+    /// with no stats file, a file that is not a `stats` object of whole numbers that fit an
+    /// `i32`, a file over 4 MiB, and on a client or in a remote world. Reads only: the file is
+    /// never written.
+    #[access(WorldOnly)]
+    fn offline_player_statistics(&self, uuid: u128) -> Option<String>;
     /// Side: server.
     /// Writes a fresh saved player file for a UUID that never joined (`players/data/<uuid>.dat`):
     /// empty inventory and ender chest, full health and food, the world's default game mode, the
@@ -147,6 +193,159 @@ pub trait PlayersServerHost {
     /// [`Profiles::resolve_name`](crate::Profiles).
     #[access(WorldOnly)]
     fn profile_by_name(&self, name: &str) -> Option<GameProfile>;
+    /// Side: server.
+    /// The entries of one of the dedicated server's ban lists, in the list's order: name bans
+    /// (`banned-players.json`, `BanListKind::Players`) or address bans (`banned-ips.json`,
+    /// `BanListKind::Ips`). An expired ban stays listed until the server next checks it, as
+    /// vanilla's list does. Read only: adding or removing a ban is not part of this method
+    /// (Paper's `Bukkit.getBanList(type).getEntries()`). Empty on a client, on an integrated
+    /// server and where no server list is loaded.
+    #[access(WorldOnly)]
+    fn server_ban_list(&self, kind: BanListKind) -> Vec<BanRecord>;
+    /// Side: server.
+    /// Adds a player to the dedicated server's whitelist (`whitelist.json`, saved at once), by UUID and name
+    /// (Paper's `OfflinePlayer.setWhitelisted(true)`). Returns true when the entry was added. Returns false,
+    /// changing nothing, when the UUID is already listed, when the name is not 1 to 16 ASCII letters, digits or
+    /// underscores, and where no server list is loaded (a client, an integrated server). An online player is not
+    /// kicked and the whitelist's on or off state is not changed.
+    #[access(WorldOnly)]
+    fn whitelist_add(&mut self, uuid: u128, name: &str) -> bool;
+    /// Side: server.
+    /// The entries of the dedicated server's whitelist (`whitelist.json`), in the list's order, each as a
+    /// profile with its UUID and name and no properties (the file keeps none). Read only, live: Paper's
+    /// `Bukkit.getWhitelistedPlayers()`. Empty on a client, on an integrated server and where no server list
+    /// is loaded.
+    #[access(WorldOnly)]
+    fn server_whitelist(&self) -> Vec<GameProfile>;
+    /// Side: server.
+    /// Removes a player from the dedicated server's whitelist by UUID (`whitelist.json`, saved at once), as
+    /// Paper's `OfflinePlayer.setWhitelisted(false)` does. Returns true when an entry was removed; false when
+    /// the UUID was not listed or no server list is loaded (a client, an integrated server). An online player
+    /// is not kicked and the whitelist's on or off state is not changed.
+    #[access(WorldOnly)]
+    fn whitelist_remove(&mut self, uuid: u128) -> bool;
+    /// Side: server.
+    /// When the player with this UUID last played, in milliseconds since the Unix epoch
+    /// (Paper's `OfflinePlayer#getLastPlayed`): the current time for a player who is on now,
+    /// else the time their player file was last saved (their leaving, or a periodic save of a
+    /// player who has since gone). None when the server has no file for them, which is also how
+    /// a mod tells a player who never joined (`OfflinePlayer#hasPlayedBefore` is
+    /// `player_last_played(uuid).is_some()` for a player who is not on), and where no world is
+    /// open to read from.
+    #[access(WorldOnly)]
+    fn player_last_played(&self, uuid: u128) -> Option<i64>;
+    /// Side: server.
+    /// Sends `player` their command tree again, as vanilla does on join, respawn, dimension
+    /// change and an operator change: the tree their permission level may use, with the mods' say
+    /// on it (a command whose check fails for them is left out). Only that player's client is sent
+    /// a packet. Call it when a mod's answers for that player change: the permission node answers
+    /// the server kept for that player (for their tree and `player_hide_node`) are asked again. The
+    /// server asks every run of a gated command afresh, so a stale tree affects suggestions only.
+    /// Refuses, sending nothing, with `PlayerWorldRefusal`: `Client`, `Stale` (no such player in
+    /// the server's list, or a handle of an earlier open of the world) and `NoConnection` (a fake
+    /// player).
+    #[access(WorldOnly)]
+    fn player_resend_command_tree(&mut self, player: PlayerRef) -> Result<(), PlayerWorldRefusal>;
+
+    /// Answers the permission node `node` for the player `uuid` through the one selected handler.
+    /// The built-in handler answers from the node's default, a custom one from its own policy.
+    /// Online and offline UUIDs are both accepted. Refuses with `Unregistered` for a node that is
+    /// not declared, `NotInitialized` before the server has gathered its nodes, and `InvalidInput`
+    /// for too many contexts or a badly named one. A handler's failure (including its own
+    /// `NotInitialized` or `Unregistered` for a declared node), a failed setup and a configured
+    /// handler no mod provides are `HandlerFailed`, never a grant. Writes nothing, changes no
+    /// operator level and does not fire `permissions_changed`.
+    #[access(WorldOnly)]
+    fn permission_query(
+        &mut self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionValue, PermissionError>;
+
+    /// Side: server.
+    /// The operator level, 0 to 4, of the player `uuid`, online or offline: an online player's
+    /// live level (as `player_permission_level` reads it), else the level the operator list
+    /// (`ops.json` on a dedicated server, the world's operators on a LAN or single-player one)
+    /// gives that UUID, else 0. A permission handler that grants by role or operator level reads
+    /// it for players who are not online. None on a client.
+    #[access(WorldOnly)]
+    fn operator_level(&self, uuid: u128) -> Option<u8>;
+    /// Side: server.
+    /// Bans the player with this UUID, online or not, as `/ban` does: an entry in
+    /// `banned-players.json` naming them `name`, made by `source` (empty: the calling mod's
+    /// id), with `reason` (None: vanilla's default reason) until `until` (milliseconds since the
+    /// Unix epoch, rounded up to a whole second as the file keeps it; None: for good). An online
+    /// player is then disconnected with vanilla's
+    /// `multiplayer.disconnect.banned`; the connection closes when the server next polls it.
+    /// The entry written comes back. Refuses with nothing written: `NotDedicated` anywhere but a
+    /// dedicated server, `AlreadyBanned` for a player with a ban that hasn't ended (the first
+    /// stands; `unban_player` first to replace it), `Expired` for an `until` not in the future,
+    /// `TooLong` for one further ahead than `player_ban_until` allows, `NotSaved` when
+    /// `banned-players.json` could not be written (the ban would not survive a restart).
+    #[access(WorldOnly)]
+    fn ban_player(
+        &mut self,
+        uuid: u128,
+        name: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<BanEntry, BanRefusal>;
+    /// Side: server.
+    /// Takes the player with this UUID off `banned-players.json`: whether they had a ban that
+    /// hadn't ended. An ended one is dropped and answers false, where `/pardon` counts it until it
+    /// is removed. False anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn unban_player(&mut self, uuid: u128) -> bool;
+    /// Side: server.
+    /// Bans an IP address as `/ban-ip` does: an entry in `banned-ips.json` made by `source`
+    /// (empty: the calling mod's id), with `reason` (None: vanilla's default) until `until`
+    /// (milliseconds since the Unix epoch, rounded up to a whole second; None: for good). The
+    /// entry keeps the canonical address (`::ffff:192.0.2.1` is `192.0.2.1`), and every existing
+    /// entry is found however it spells the address, here, at login and in `unban_ip`, which takes
+    /// them all off. Every online player
+    /// connected from that address (in any spelling) is disconnected with vanilla's
+    /// `multiplayer.disconnect.ip_banned`; their UUIDs come back. Refuses with nothing written: `NotDedicated` anywhere but a dedicated
+    /// server, `InvalidAddress` for text that isn't an IP address, `AlreadyBanned` for an address
+    /// with a ban that hasn't ended in any spelling, `Expired` for an `until` not in the future,
+    /// `TooLong` for one further ahead than `player_ban_until` allows, `NotSaved` when
+    /// `banned-ips.json` could not be written (the ban would not survive a restart).
+    #[access(WorldOnly)]
+    fn ban_ip(
+        &mut self,
+        address: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<Vec<u128>, BanRefusal>;
+    /// Side: server.
+    /// Takes an address off `banned-ips.json`, in every spelling: whether it had a ban that hadn't
+    /// ended. An ended one is dropped and answers false, where `/pardon-ip` counts it until it is
+    /// removed. False anywhere but a dedicated server and for text that isn't an IP address.
+    #[access(WorldOnly)]
+    fn unban_ip(&mut self, address: &str) -> bool;
+    /// Side: server.
+    /// The bans of `banned-players.json` that haven't ended, as `/banlist players` lists them.
+    /// Empty anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn bans(&self) -> Vec<BanEntry>;
+    /// Side: server.
+    /// The bans of `banned-ips.json` that haven't ended, as `/banlist ips` lists them. Empty
+    /// anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_bans(&self) -> Vec<IpBanEntry>;
+    /// Side: server.
+    /// The ban of the player with this UUID, if they have one that hasn't ended. None anywhere
+    /// but a dedicated server.
+    #[access(WorldOnly)]
+    fn ban_entry(&self, uuid: u128) -> Option<BanEntry>;
+    /// Side: server.
+    /// The ban of an IP address, if it has one that hasn't ended: the entry the login check
+    /// would refuse that address with (another spelling of the same address, as `::1` and
+    /// `0:0:0:0:0:0:0:1`, matches). None anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_ban_entry(&self, address: &str) -> Option<IpBanEntry>;
 }
 /// The client host's methods of the `players` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -212,6 +411,15 @@ pub trait PlayersClientHost {
     /// from `player_tick_pre`). A spectator or no local player is left alone.
     #[access(WorldOnly)]
     fn set_local_player_on_ground(&mut self, on_ground: bool);
+    /// Side: client.
+    /// For a client mod: sets the local player's raw glide flag
+    /// (`LivingEntity.startFallFlying`), typically from `player_tick_pre` so the tick's own
+    /// glide detection sends `START_FALL_FLYING` as a jump-started glide does. Does not run
+    /// `Player.tryToStartFallFlying` eligibility checks (glider item, ground, flight,
+    /// levitation, fluid or vehicle); this is a client prediction that the server may clear.
+    /// True when the client has a local player; false otherwise.
+    #[access(WorldOnly)]
+    fn start_local_player_gliding(&mut self) -> bool;
 }
 /// The handles' reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -392,6 +600,14 @@ pub trait PlayersBackend {
     #[access(WorldOnly)]
     fn player_permission_level(&self, player: PlayerRef) -> Option<u8>;
     /// Side: server.
+    /// `MinecraftServer.isSingleplayerOwner`: whether `player` is the integrated
+    /// server's owner, comparing the connected player's name with the launch
+    /// profile's name ignoring case (UUIDs are not compared, and permission
+    /// level does not affect the answer). `false` on a dedicated server, on a
+    /// client, or for a stale or unavailable handle.
+    #[access(WorldOnly)]
+    fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// `Player.hasInfiniteMaterials`: the `instabuild` ability, which
     /// creative mode gives.
     #[access(WorldOnly)]
@@ -434,6 +650,14 @@ pub trait PlayersBackend {
         face: BlockFace,
         stack: &ItemStack,
     ) -> Option<bool>;
+    /// Side: server.
+    /// `ServerLevel.mayInteract(player, pos)`: whether spawn protection and the
+    /// world border permit interaction at this block. This is one check to use
+    /// before a player-directed write, alongside any applicable build and item
+    /// rules. None for a stale or unavailable player or one in another level
+    /// than the one in place.
+    #[access(WorldOnly)]
+    fn player_may_interact(&self, player: PlayerRef, pos: [i32; 3]) -> Option<bool>;
     /// Side: server.
     /// `ServerPlayer.canHarmPlayer(other)`: whether `player` may hurt `other`: the `pvp` game
     /// rule is on, and their teams allow it (allies on a team without friendly fire cannot,
@@ -665,6 +889,13 @@ pub trait PlayersBackend {
         player: PlayerRef,
         state: BlockState,
     ) -> Option<bool>;
+    /// Side: server.
+    /// The packets waiting to leave the player's connection and their bytes: queued for the
+    /// network thread or held by the tick until it flushes. A queue that keeps growing tick
+    /// after tick is a client that cannot keep up. None for a stale or unavailable player, one
+    /// with no connection (a fake player), and on a client.
+    #[access(WorldOnly)]
+    fn player_outbound_queue(&self, player: PlayerRef) -> Option<OutboundQueue>;
 }
 /// The handles' client reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -706,6 +937,19 @@ pub trait PlayersClientBackendMut {
         book: &RecipeBookTypeKey,
         settings: RecipeBookSettings,
     ) -> bool;
+    /// Side: client.
+    /// Runs every mod's `anvil_update` listeners for the local client player at `pos` with
+    /// `update`'s inputs, vanilla result and starting edits (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is not
+    /// the logged-in local player, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_client(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
 }
 /// The handles' writes of the `players` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -763,6 +1007,18 @@ pub trait PlayersBackendMut {
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn player_disconnect(&mut self, player: PlayerRef, reason: Text)
     -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// Bans that player until `until` (milliseconds since the Unix epoch):
+    /// an entry with that expiry in `banned-players.json`, by the calling mod's id, with `reason`
+    /// (empty: vanilla's default), and the ban's disconnect screen. The connection closes when
+    /// the server next polls it, so the calling hook finishes first. Bans are a dedicated
+    /// server's: false elsewhere, for `until` not in the future or more than `MAX_DURATION`
+    /// (`i64::MAX / 2` milliseconds, about 146 million years) ahead, for a player already banned
+    /// (the first ban stands, a permanent one too), for a stale or unavailable player and for a
+    /// fake player. The list keeps whole seconds: `until` is rounded up to the next one, so the
+    /// ban never ends early. To kick without a ban use `player_disconnect`.
+    #[access(WorldOnly)]
+    fn player_ban_until(&mut self, player: PlayerRef, until: i64, reason: &str) -> bool;
     /// Side: server.
     /// Whether that player counts for `players_sleeping_percentage`: an
     /// ignored player who isn't in bed is left out of the players the night
@@ -834,8 +1090,8 @@ pub trait PlayersBackendMut {
     /// again. Hovering the shown name gives the real one, which stays in the
     /// log, commands, selectors and the server's events. Kept until a mod
     /// sets it again or the server stops (also if they leave and come back).
-    /// Plain text: the mod checks it (`Messages::text_allowed`, its length,
-    /// other players' names). False when the server list is unavailable,
+    /// Plain text: the mod checks it (its length, offensive words, other
+    /// players' names). False when the server list is unavailable,
     /// the handle is stale or the player isn't online.
     #[access(WorldOnly)]
     fn player_set_nickname(&mut self, player: PlayerRef, nickname: Option<&str>) -> bool;
@@ -914,6 +1170,20 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_hide(&mut self, player: PlayerRef, level: Option<u8>) -> bool;
     /// Side: server.
+    /// `player_hide` by a permission node: hides that player from every player the Boolean node
+    /// `node` does not grant (through the selected permission handler), or shows them again
+    /// (None); showing them again clears only a node hide, a level set by `player_hide` stays.
+    /// Players the node grants see them in the Tab list and the world, as players of the
+    /// level do for `player_hide`; a player the hidden player is not shown to does not read their
+    /// joining or leaving. Answers are asked once per viewer and kept until that viewer's
+    /// `player_resend_command_tree` (or an operator change), so call it for a viewer whose answer
+    /// changed. A failed answer hides. Replaces a `player_hide` level and is replaced by one;
+    /// `player_hidden` reads it as level 255 (nobody by level). Kept by UUID until a mod sets it
+    /// again or the server stops. False for a node that is not Boolean, a stale world epoch and
+    /// on a client.
+    #[access(WorldOnly)]
+    fn player_hide_node(&mut self, player: PlayerRef, node: Option<&PermissionNode>) -> bool;
+    /// Side: server.
     /// Sends one viewer different data for an entity than everyone else has
     /// (`ClientboundSetEntityDataPacket` to that player alone): a custom name, whether it shows
     /// from afar, the shared flags byte (invisible, glowing, crouching...) or the pose. A
@@ -936,6 +1206,33 @@ pub trait PlayersBackendMut {
         entity: EntityRef,
         data: EntityViewData,
     ) -> Result<(), EntityViewError>;
+    /// Side: server.
+    /// Opens the inventory screen of a horse, donkey, mule, llama, camel, nautilus or other mount
+    /// for the player (`ServerPlayer.openHorseInventory`): its saddle, armor and chest slots,
+    /// whether or not it is tamed and whether or not the player rides it. The open menu closes
+    /// first, as any menu does. False for a stale player or entity, a player with no connection, an
+    /// entity that is not such a mount, or when the open is refused (a menu the player cannot leave
+    /// or a `container_open` mod that cancels it).
+    #[access(WorldOnly)]
+    fn player_open_mount_inventory(&mut self, player: PlayerRef, entity: EntityRef) -> bool;
+    /// Side: server.
+    /// Keeps one viewer's version of an entity's data (`Some`), or lets go of it (`None`): the
+    /// data `player_send_entity_data` sends once, here sent again after every `SetEntityData` the
+    /// game sends that viewer for the entity (and with its pairing), so the entity's own changes
+    /// (a sneak changes the flags byte) never show the real value again. Each set field replaces
+    /// the entity's own, the whole flags byte included. It is sent now too, as
+    /// `player_send_entity_data` would. Only that viewer's client is touched and the server's
+    /// state stays; it is kept by the entity's UUID until released or the viewer leaves (a rejoin
+    /// starts with none). `None` sends nothing: the real values come back with the entity's
+    /// next data change or pairing. Returns whether a view was kept before. Refuses like
+    /// `player_send_entity_data`, and with `Empty` for `Some` with no field set.
+    #[access(WorldOnly)]
+    fn player_watch_entity_data(
+        &mut self,
+        viewer: PlayerRef,
+        entity: EntityRef,
+        data: Option<EntityViewData>,
+    ) -> Result<bool, EntityViewError>;
     /// Side: server.
     /// Opens a block entity's menu for a connected player (`ServerPlayer.openMenu`).
     /// Returns Stale for an invalidated entity; Ok(false) for a wrong-level player,
@@ -1109,10 +1406,8 @@ pub trait PlayersBackendMut {
     fn player_set_exp_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
-    /// they set off don't warn for `ticks` ticks. The level's players share
-    /// one tracker here, the integrated server owner's (the shriekers read it
-    /// for whoever sets them off), so this is every player's.
-    /// False, changing nothing, for anyone but the tracker's owner until each player has their own.
+    /// they set off, or set off near them, don't warn for `ticks` ticks. Each
+    /// player has a tracker of their own; the others' are unchanged.
     #[access(WorldOnly)]
     fn player_set_warden_warning_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
@@ -1510,6 +1805,8 @@ pub trait PlayersBackendMut {
     /// (not the level in place, where the player is), `UnknownState`, `OutOfWorld`, `NotLoaded`
     /// and `Unchanged` (that state already stands there, or the write was refused as
     /// `level_set_block` returns false).
+    /// Before calling this for a player-directed action, use `PlayerRef::may_interact`
+    /// to check spawn protection and the world border.
     #[access(WorldOnly)]
     fn player_place_block(
         &mut self,
@@ -1699,4 +1996,33 @@ pub trait PlayersBackendMut {
     /// stale, unavailable or fake player and a client.
     #[access(WorldOnly)]
     fn player_select_entities(&mut self, player: PlayerRef, token: &str) -> Option<Vec<EntityRef>>;
+    /// Side: server.
+    /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
+    /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is stale
+    /// or unavailable, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_server(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
+    /// `BlockState.getCloneItemStack(level, pos, include_data)`: the stack Pick Block gives
+    /// this player for the block at `pos`, before `addBlockDataToItem`. Returns the block's
+    /// own clone item (such as a crop's seed or a piston head's piston) unless a block part's
+    /// `clone_item_stack` answers in its place (run with this player as the acting player).
+    /// Block-entity data is not copied onto the stack; reach and game mode are not checked,
+    /// and nothing is given to the player. None for air (an empty stack), a stale or
+    /// unavailable player, a dead player, a level other than the one in place, an unloaded
+    /// position, or a client.
+    #[access(WorldOnly)]
+    fn player_clone_item_stack(
+        &mut self,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: [i32; 3],
+        include_data: bool,
+    ) -> Option<ItemStack>;
 }

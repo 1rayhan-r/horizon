@@ -25,12 +25,17 @@ impl Game<'_> {
         // Entity.commonTick belongs to each player, including spectators and
         // players whose client has not loaded yet, not to the server clock.
         if let Some(host) = self.lan.as_mut() {
-            for g in &host.hub.guests {
+            for i in 0..host.hub.guests.len() {
+                let g = &host.hub.guests[i];
                 if g.participates_in_player_simulation()
                     && host.hub.here(g)
                     && !self.server_trips.iter().any(|t| t.is(g.conn))
                 {
                     host.play.entry(g.conn).or_default().level_up_sound.tick();
+                    // ServerPlayer.tick: each player's own warden spawn tracker.
+                    if let Some(tracker) = host.hub.guests.warden_mut(i) {
+                        tracker.tick();
+                    }
                 }
             }
         }
@@ -79,6 +84,23 @@ impl Game<'_> {
                 || (host.hub.guests[gi].health <= 0.0 && host.hub.guests[gi].death_canceled)
             {
                 self.guest_tick_death(gi);
+                // ServerPlayer.doTick awards PLAY_TIME/TOTAL_WORLD_TIME (and
+                // TIME_SINCE_REST out of bed) and updates the score criteria
+                // dead or alive; TIME_SINCE_DEATH counts only while alive.
+                // `count_tick_stats` already carries that split.
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                let sleeping = host.hub.guests[gi].sleeping;
+                let mut recorded =
+                    std::mem::take(&mut host.play.entry(conn).or_default().score_recorded);
+                self.as_guest(conn, |g| {
+                    g.count_tick_stats(sleeping);
+                    g.record_player_scores(&mut recorded);
+                });
+                if let Some(host) = self.lan.as_mut() {
+                    host.play.entry(conn).or_default().score_recorded = recorded;
+                }
                 if let Some(host) = self.lan.as_ref() {
                     refresh_building_player(host, conn);
                 }
@@ -114,6 +136,7 @@ impl Game<'_> {
                 );
                 continue;
             }
+            self.guest_return_retained_inputs(gi);
             // ServerPlayerGameMode.tick: `gameTicks` counts on, then a delayed destroy, while one
             // stands, runs in place of the dig's branch for the whole tick (its `else if`): the
             // dig sends no level event 2019 or 2020 and no crack stage.
@@ -185,14 +208,15 @@ impl Game<'_> {
                     }
                 });
                 self.land_player_stabs();
-                // ServerPlayerGameMode.handleBlockBreakAction: creative and
-                // instant survival STARTs finish without a STOP from the client.
-                // tick_mining clears mining on completion; forget the START too,
-                // so a flower or crop planted here later is not broken again.
+                // ServerPlayerGameMode.handleBlockBreakAction: an instant survival
+                // START finishes without a STOP from the client. tick_mining clears
+                // mining on completion; forget the START too, so a flower or crop
+                // planted here later is not broken again. A guest who switched to
+                // creative mid-dig keeps the started dig until STOP, ABORT, or air.
                 if digging.is_some()
                     && let Some(host) = self.lan.as_mut()
                     && let Some(play) = host.play.get_mut(&conn)
-                    && (host.hub.guests[gi].creative() || play.mining.is_none())
+                    && play.mining.is_none()
                 {
                     play.digging = None;
                 }
@@ -393,6 +417,9 @@ impl Game<'_> {
 #[path = "tests/building_cache.rs"]
 mod building_cache_tests;
 #[cfg(test)]
+#[path = "tests/dead_guest_stats_tests.rs"]
+mod dead_guest_stats_tests;
+#[cfg(test)]
 #[path = "tests/guest_turn_merge.rs"]
 mod guest_turn_merge_tests;
 
@@ -402,3 +429,7 @@ mod fall_sound_tests;
 #[cfg(test)]
 #[path = "tests/player_cramming_tests.rs"]
 mod player_cramming_tests;
+
+#[cfg(test)]
+#[path = "tests/riptide_decided_tests.rs"]
+mod riptide_decided_tests;

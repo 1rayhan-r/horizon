@@ -118,7 +118,7 @@ use horizon_core::{
     connection_kind::ConnectionKind, dimension::Dimension, neighbour_update::NeighbourUpdate,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
     sync::Arc,
@@ -134,6 +134,7 @@ pub mod ticks;
 mod block_maps;
 mod bonemeal;
 mod buckets;
+pub mod change_cause;
 mod creaking;
 mod falling;
 mod feature_world;
@@ -315,6 +316,8 @@ pub struct GameRules {
     /// `fire_spread_radius_around_player`: -1 spreads everywhere.
     pub fire_spread_radius_around_player: i32,
     pub spread_vines: bool,
+    /// `tnt_explodes`: off, `TntBlock.prime` lights no fuse.
+    pub tnt_explodes: bool,
 }
 impl Default for GameRules {
     fn default() -> Self {
@@ -329,6 +332,7 @@ impl Default for GameRules {
             spawn_monsters: true,
             fire_spread_radius_around_player: 128,
             spread_vines: true,
+            tnt_explodes: true,
         }
     }
 }
@@ -407,18 +411,20 @@ pub enum LevelEvent {
         state: BlockStateId,
         feature: Arc<str>,
     },
-    /// `TntBlock.prime`: spawn primed TNT at `pos`. The push angle is drawn
-    /// by `new PrimedTnt` only on the successful path, so it belongs to the
-    /// client handler after the rule check, not here.
-    PrimeTnt { pos: BlockPos },
+    /// `TntBlock.prime`: spawn primed TNT at `pos`, pushed along `rot`
+    /// (radians, drawn from the level random by `new PrimedTnt` as the prime
+    /// happens, after the rule check). The primed sound and
+    /// game event follow as their own events. Only a prime that succeeded is
+    /// announced; each caller removes the block as vanilla's does.
+    PrimeTnt { pos: BlockPos, rot: f64 },
     /// Block-entity or entity side effects the caller implements: `"dispense"`
     /// (dispenser/dropper/crafter scheduled tick), `"brushable"` (a suspicious
     /// block's scheduled tick: `checkReset`), `"hatch"` (frogspawn
     /// hatched into tadpoles; the block is already destroyed), `"portal_spawn"`
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
-    /// `"golem"` (a carved pumpkin was placed; the caller builds the golem
-    /// its blocks complete).
+    /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
+    /// the caller builds the golem its blocks complete).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -487,12 +493,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         vanilla
     }
-
     /// `WorldBorder.isWithinBounds(BlockPos)` for block movement.
     fn within_world_border(&self, _pos: BlockPos) -> bool {
         true
     }
-
     /// Whether a hopper may pick up this dropped item stack. The default allows.
     fn allow_hopper_pickup_item(&self, _pos: BlockPos, _item: &str, _count: u32) -> bool {
         true
@@ -743,6 +747,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _handled: &mut bool,
     ) {
     }
+    /// `BlockBehaviour.onPlace` from `LevelChunk.setBlockState` on a server, before the placed
+    /// block's own `onPlace` runs. The level may change blocks (`Behaviours::set_block` with
+    /// `ticks`); setting `handled` skips the block's own `onPlace`. A level that changed the block
+    /// without setting `handled` must put the block's state as it is now in `state`: the block's
+    /// own `onPlace` then runs only if it is still the placed block. The default does nothing.
+    fn before_on_place(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: &mut BlockStateId,
+        _old: BlockStateId,
+        _moved: bool,
+        _handled: &mut bool,
+    ) {
+    }
     /// `BlockState.tick` from `ServerLevel.tickBlock` (a due scheduled tick
     /// whose block is still there), before the block handles it. The level
     /// may change the block (`Behaviours::set_block` with `ticks`); setting
@@ -957,6 +976,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn before_smoke_source(&self, _state: BlockStateId, _smoke: &mut Option<bool>) {}
     /// `getBlockState`. Unloaded or out-of-bounds positions read as air.
     fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    /// The six cardinal neighbour block states of `pos` in [`Direction::ALL`] order.
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        Direction::ALL.map(|d| self.block_state(update::rel(pos, d)))
+    }
     /// Storage write (`LevelChunkSection.setBlockState`). Returns the previous
     /// state, or None when nothing could be stored (unloaded chunk).
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId>;
@@ -1020,6 +1043,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     }
     /// `DimensionType.infiniburn` resolved once for this level; None lets the fire tick resolve the tag from the bundle.
     fn infiniburn(&self) -> Option<&data::BlockSet> {
+        None
+    }
+    /// `#horizon:golem_heads` resolved once for this level; `None` leaves vanilla carved pumpkins as the only heads.
+    fn golem_heads(&self) -> Option<&data::BlockSet> {
         None
     }
     /// The level's dimension type.
@@ -1439,6 +1466,10 @@ pub struct Behaviours {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<BlockData>,
     items: HashMap<String, ItemBinding>,
+    /// Item tags (`data/minecraft/tags/item`), by tag id, for the
+    /// `ItemStack.is(TagKey)` checks block behaviour makes (the statue's
+    /// `#minecraft:axes`).
+    pub(crate) item_tags: HashMap<String, HashSet<String>>,
     potted_by_content: HashMap<BlockId, BlockId>,
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
@@ -1510,6 +1541,12 @@ impl Behaviours {
     }
     pub fn item_binding(&self, item: &str) -> Option<&ItemBinding> {
         self.items.get(item)
+    }
+    /// `ItemStack.is(..)` against the loaded item tags.
+    pub(crate) fn item_in_tag(&self, tag: &str, item: &str) -> bool {
+        self.item_tags
+            .get(tag)
+            .is_some_and(|members| members.contains(item))
     }
     /// FlowerPotBlock.POTTED_BY_CONTENT: the potted flower pot block that
     /// holds plant, if any.
@@ -2184,8 +2221,6 @@ mod dimension_key_tests {
         assert_eq!(vanilla_sea_level(custom), 63);
     }
 }
-
 #[cfg(test)]
 mod block_entity_neighbor_tests;
-
 mod piston_reactions;

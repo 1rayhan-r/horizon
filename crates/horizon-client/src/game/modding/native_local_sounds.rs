@@ -19,6 +19,7 @@ pub(in crate::game) const MAX_PCM_SAMPLES: usize = 48_000 * 60 * 10;
 enum Change {
     Stop,
     Fade { volume: f32, ticks: u32 },
+    Pitch { pitch: f32 },
     Position([f64; 3]),
 }
 impl Change {
@@ -27,6 +28,7 @@ impl Change {
         match self {
             Change::Stop => true,
             Change::Fade { volume, ticks } => ticks == 0 && volume <= 0.0,
+            Change::Pitch { .. } => false,
             Change::Position(_) => false,
         }
     }
@@ -158,6 +160,7 @@ impl Game<'_> {
                 Change::Fade { volume, ticks } => {
                     self.audio.fade_mod_sound(instance, volume, ticks)
                 }
+                Change::Pitch { pitch } => self.audio.pitch_mod_sound(instance, pitch),
                 Change::Position(at) => self.audio.move_mod_sound(instance, at),
             }
             if change.stops() {
@@ -223,6 +226,16 @@ impl Game<'_> {
         }
         self.change_mod_sound(sound, Change::Fade { volume, ticks })
     }
+    /// For a client mod: from the next audio update its sound plays at `pitch` (as `SoundPlay`'s,
+    /// held to 0.5 to 2), the mixer gliding there, so a pitch set each tick (an engine's revs)
+    /// slides between the ticks. A later pitch replaces this one. False, changing nothing, for a
+    /// pitch that isn't a number above 0, a sound that is already over, and on a server.
+    pub(super) fn sound_set_pitch(&self, sound: SoundRef, pitch: f32) -> bool {
+        if !pitch.is_finite() || pitch <= 0.0 {
+            return false;
+        }
+        self.change_mod_sound(sound, Change::Pitch { pitch })
+    }
     /// For a client mod: from the next audio update, its sound plays at `position`, as a sound
     /// following its entity moves (a relative sound's is an offset from the listener). False,
     /// changing nothing, for a position that isn't finite, a sound that is already over, and on
@@ -266,6 +279,32 @@ impl Game<'_> {
     /// starts the next, as after `/stopsound`. False on a server.
     pub(super) fn sound_source_stop(&self, source: SoundSource) -> bool {
         self.change_sound_source(source, SourceChange::Stop)
+    }
+    /// For a client mod: scales `source`'s live volume (`0.0..=1.0`, clamped; `NaN` ignored)
+    /// without changing the player's volume sliders or overwriting vanilla category fades.
+    /// `SoundSource::Master` scales every source. No-op on a server.
+    pub(in crate::game) fn set_sound_source_scale(&mut self, source: SoundSource, scale: f32) {
+        if !self.native_window() {
+            return;
+        }
+        self.audio.set_source_scale(source.index(), scale);
+    }
+    /// For a client mod: effective volume scale for `source` (`SoundSource::Master` included).
+    /// `1.0` when unscaled or on a server.
+    pub(in crate::game) fn sound_source_scale(&self, source: SoundSource) -> f32 {
+        if !self.native_window() {
+            return 1.0;
+        }
+        self.audio.source_scale(source.index())
+    }
+    /// For a client mod: pauses every playing sound (`paused` true), music and UI included,
+    /// or resumes them (`false`), applied at the next audio tick (`tick_sound_engine`).
+    /// No-op on a server.
+    pub(in crate::game) fn set_sounds_paused(&mut self, paused: bool) {
+        if !self.native_window() {
+            return;
+        }
+        self.mod_sounds_paused = paused;
     }
     fn change_sound_source(&self, source: SoundSource, change: SourceChange) -> bool {
         if !self.native_window() {
@@ -479,6 +518,69 @@ mod tests {
                 super::super::execution_role::ExecutionRole::DedicatedServer;
             assert!(!game.sound_source_pause(SoundSource::Music, true));
             assert!(!game.sound_source_stop(SoundSource::Music));
+        });
+    }
+
+    /// Client mods can scale a sound source's live volume without touching the player's
+    /// slider settings, and pause/resume all audio composing cleanly with game pause and
+    /// per-source pauses.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_mod_scales_sound_sources_and_pauses_all_audio() {
+        use horizon_client::sound_engine::MUSIC;
+        use mod_api::SoundSource;
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let music_slider_before = game.audio.engine.source_volumes[MUSIC];
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+
+            game.set_sound_source_scale(SoundSource::Music, 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 0.5);
+            assert_eq!(
+                game.audio.engine.source_volumes[MUSIC], music_slider_before,
+                "player slider stays untouched"
+            );
+
+            game.set_sound_source_scale(SoundSource::Master, 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Master), 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 0.25);
+
+            game.set_sound_source_scale(SoundSource::Master, 1.0);
+            game.set_sound_source_scale(SoundSource::Music, 1.0);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+            assert_eq!(game.audio.engine.source_volumes[MUSIC], music_slider_before);
+
+            // Pause all audio applies on the next tick and composes with game & per-source pause.
+            game.set_sounds_paused(true);
+            assert!(!game.audio.engine.all_paused(), "applies on next tick");
+            game.tick_sound_engine();
+            assert!(game.audio.engine.all_paused());
+
+            // Game pause and resume never end a mod's pause-all.
+            game.pause = true;
+            game.tick_sound_engine();
+            assert!(game.audio.engine.game_paused());
+            assert!(game.audio.engine.all_paused());
+            game.set_screen(super::super::Screen::Playing);
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(!game.audio.engine.game_paused());
+            assert!(game.audio.engine.all_paused());
+
+            // Mod resuming while the game is paused leaves the game paused.
+            game.pause = true;
+            game.tick_sound_engine();
+            game.set_sounds_paused(false);
+            game.tick_sound_engine();
+            assert!(!game.audio.engine.all_paused());
+            assert!(game.audio.engine.game_paused());
+
+            // Dedicated server ignores scaling and pause-all.
+            game.options.execution_role =
+                super::super::execution_role::ExecutionRole::DedicatedServer;
+            game.set_sound_source_scale(SoundSource::Music, 0.25);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+            game.set_sounds_paused(true);
+            assert!(!game.mod_sounds_paused);
         });
     }
 }

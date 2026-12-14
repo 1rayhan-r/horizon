@@ -207,6 +207,7 @@ impl Game<'_> {
             &mut self.world.random,
             &mut self.rand_sequences,
             self.level.seed,
+            |_| {},
         );
         // The roll comes back as the saved tag's item: taken in against this world's prototypes.
         let mut item = tag.get("item").and_then(save::item_from_nbt);
@@ -218,7 +219,7 @@ impl Game<'_> {
             b.table_seed_tag = tag.get("LootTableSeed").cloned();
             b.item = item;
         }
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
 
     /// `BrushableBlockEntity.brushingCompleted`: the item drops out of the

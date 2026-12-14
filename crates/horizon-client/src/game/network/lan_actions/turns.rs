@@ -1,5 +1,35 @@
 use super::*;
 
+thread_local! {
+    /// Name buffers of finished turns, for the next turn's `lan_acting_name` (`acting_name`, `keep_name`): a turn
+    /// copied the guest's name into a new `String` and dropped it at its end.
+    static NAME_BUFFERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The most buffers kept (the turns nest only a few deep).
+const NAME_BUFFERS_KEPT: usize = 16;
+
+/// A copy of `name` for the acting name of a turn, in the buffer of an earlier turn's when there is one.
+fn acting_name(name: &str) -> String {
+    match NAME_BUFFERS.with_borrow_mut(Vec::pop) {
+        Some(mut buffer) => {
+            buffer.clear();
+            buffer.push_str(name);
+            buffer
+        }
+        None => name.to_owned(),
+    }
+}
+
+/// A turn's acting name is done with: its buffer waits for the next turn.
+fn keep_name(name: String) {
+    NAME_BUFFERS.with_borrow_mut(|buffers| {
+        if buffers.len() < NAME_BUFFERS_KEPT {
+            buffers.push(name);
+        }
+    });
+}
+
 impl Game<'_> {
     /// Run `f` as the guest `conn`: the host's player state is swapped for theirs.
     /// Returns `None` if the guest is missing or already active in a nested turn.
@@ -10,6 +40,21 @@ impl Game<'_> {
     ) -> Option<R> {
         let gi = self.guest_index(conn)?;
         self.as_guest_at(gi, conn, f).ok()
+    }
+
+    /// Run `f` as the guest `conn`, running in place when `conn`'s turn is already
+    /// active (`self.lan_acting == Some(conn)`), and otherwise swapping them in
+    /// through `as_guest`.
+    pub(in crate::game) fn as_guest_here<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if self.lan_acting == Some(conn) {
+            Some(f(self))
+        } else {
+            self.as_guest(conn, f)
+        }
     }
 
     /// `as_guest` for the guest at `gi` in the hub's list, which a caller that already found it
@@ -33,16 +78,27 @@ impl Game<'_> {
         outer_dimension: Dim,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TurnRefused> {
+        // What the guest's action changes is theirs (`block_changed_by`).
+        let player = horizon_world::level::change_cause::active()
+            .then(|| self.lan.as_ref()?.hub.guest(conn).map(|g| g.uuid))
+            .flatten();
         let swap = self.enter_guest_at(gi, conn, outer_dimension)?;
+        // The mod calls this turn makes are this player's, for an event trace that follows them.
+        let _turn = crate::game::native_profile_session::turn(self.lan_acting_uuid);
         Ok(self.in_entered_turn(swap, |game| {
             crate::game::dedicated::crash_fixture("guest", || {
                 game.lan
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
-                .then_some(game.dim.id());
-            let result = horizon_client::block_contact::in_level(dimension, || f(game));
+            let dimension = game.is_logical_server().then_some(game.dim.id());
+            let result = horizon_client::block_contact::in_level(dimension, || match player {
+                Some(uuid) => horizon_world::level::change_cause::scope(
+                    || horizon_world::level::change_cause::ChangeCause::Player(uuid),
+                    || f(game),
+                ),
+                None => f(game),
+            });
             game.drain_entity_inside();
             result
         }))
@@ -59,6 +115,8 @@ impl Game<'_> {
     ) -> R {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.leave_guest(swap);
+        // On a panic the record now holds what the turn did before it, as the world does: crash
+        // teardown saves both.
         match result {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -178,13 +236,13 @@ impl Game<'_> {
             let initialized = host
                 .hub
                 .guests
-                .update(i, |guest| super::guest_body::initialize(self.motion, guest));
+                .update_nameless(i, |guest| super::guest_body::initialize(self.motion, guest));
             if !initialized {
                 return Err(TurnRefused::Gone);
             }
         }
         // Refusal must leave canonical records and loan state untouched.
-        let Some(mut motion) = host.hub.guests.update(i, |g| g.motion.take()) else {
+        let Some(mut motion) = host.hub.guests.update_nameless(i, |g| g.motion.take()) else {
             return Err(TurnRefused::Gone);
         };
         host.hub.guests[i].residency.extract();
@@ -219,7 +277,7 @@ impl Game<'_> {
             self.guest_combat.remove(&conn).unwrap_or_default()
         };
         let host_combat = std::mem::replace(&mut self.combat, guest_combat);
-        host.hub.guests.update(i, |g| {
+        host.hub.guests.update_nameless(i, |g| {
             self.potions.swap_player(&mut g.effects, &mut play.potions)
         });
         let g = &host.hub.guests[i];
@@ -261,7 +319,7 @@ impl Game<'_> {
         let (yaw, pitch) = (self.yaw, self.pitch);
         self.yaw = g.yaw;
         self.pitch = g.pitch;
-        host.hub.guests.update(i, |g| {
+        host.hub.guests.update_nameless(i, |g| {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.location_armor, &mut g.location_armor);
@@ -370,7 +428,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
-        let simulated = host.hub.guests.update(i, |g| {
+        let simulated = host.hub.guests.update_nameless(i, |g| {
             std::mem::swap(&mut self.ender_items, &mut g.ender_items);
             g.participates_in_player_simulation()
         });
@@ -381,14 +439,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
-        host.hub.guests.update(i, |g| {
+        host.hub.guests.update_nameless(i, |g| {
             std::mem::swap(&mut self.adv.progress, &mut g.advancements);
             std::mem::swap(&mut self.adv.changed, &mut g.advancements_changed);
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            // `ServerPlayer.wardenSpawnTracker`: the guest's own for the turn.
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
         });
+        // Loaded already: `load_warden_tracker` would read `saved` over it.
+        let warden_loaded = std::mem::replace(&mut self.sculk.tracker_loaded, true);
         let player_save_projection = (
             self.level.player_impulse.take(),
             self.level.player_fall_particles.take(),
@@ -409,7 +471,7 @@ impl Game<'_> {
         let known_movement = std::mem::replace(&mut self.known_movement, Vec3::new(x, y, z));
         let acting = (
             self.lan_acting.replace(conn),
-            self.lan_acting_name.replace(g.name.clone()),
+            self.lan_acting_name.replace(acting_name(&g.name)),
             self.lan_acting_uuid.replace(g.uuid),
             self.lan_acting_permission.replace(g.permission),
             self.lan_acting_entity.replace(g.entity_id as u32),
@@ -467,6 +529,8 @@ impl Game<'_> {
         self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
         self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
+        #[cfg(test)]
+        LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
         Ok(GuestSwap {
             attachments,
             conn,
@@ -474,6 +538,7 @@ impl Game<'_> {
             play,
             player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -633,6 +698,7 @@ impl Game<'_> {
             mut play,
             mut player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -742,7 +808,7 @@ impl Game<'_> {
                 horizon_client::projectiles::ProjectileKind::EnderPearl => {
                     Some("minecraft:ender_pearl".to_owned())
                 }
-                horizon_client::projectiles::ProjectileKind::Trident => {
+                horizon_client::projectiles::ProjectileKind::Trident { .. } => {
                     Some("minecraft:trident".to_owned())
                 }
                 horizon_client::projectiles::ProjectileKind::Potion(stack, _) => {
@@ -820,6 +886,10 @@ impl Game<'_> {
         }
         host.hub.guests[i].residency.extract();
         self.hook.begin_loan();
+        // The guest's name buffer waits for the next turn (the outer name comes back).
+        if let Some(name) = self.lan_acting_name.take() {
+            keep_name(name);
+        }
         (
             self.lan_acting,
             self.lan_acting_name,
@@ -904,7 +974,7 @@ impl Game<'_> {
         let released_vehicle = host.hub.guests[i]
             .vehicle
             .filter(|id| Some(*id) != guest_vehicle);
-        let (stat_events, name, teleport) = host.hub.guests.update(i, |g| {
+        let (stat_events, name, teleport) = host.hub.guests.update_nameless(i, |g| {
             let mut teleport = None;
             g.attachments = std::mem::replace(&mut self.player_state.attachments, attachments);
             let left_vehicle = g.vehicle.filter(|_| guest_vehicle.is_none());
@@ -931,6 +1001,8 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
+            self.sculk.tracker_loaded = warden_loaded;
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
             self.level.player_impulse = player_save_projection.0;
             self.level.player_fall_particles = player_save_projection.1;
@@ -1055,7 +1127,7 @@ impl Game<'_> {
         }
         // The turn's previous mode, as `Game::set_mode` kept it: the mode left
         // by the turn's last change, when it changed more than once.
-        host.hub.guests.update(i, |g| {
+        host.hub.guests.update_nameless(i, |g| {
             g.previous_game_mode = turn_previous.map(GameMode::id);
             // The turn's abilities: a mode change made in it set the flags first
             // (`Game::set_mode`), then a mod's writes won, as in vanilla.
@@ -1096,12 +1168,31 @@ impl Game<'_> {
             self.release_removed_vehicle(vehicle);
         }
         self.bind_current_hook_residency();
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            if self.lan_guest_swaps.is_empty() {
+                self.observe_finished_guest(i);
+                while let Some(conn) = self.provenance_finished_guests.pop() {
+                    if let Some(index) = self.guest_index(conn) {
+                        self.observe_finished_guest(index);
+                    }
+                }
+            } else if !self.provenance_finished_guests.contains(&conn)
+                && self.provenance_guest_pending(i)
+            {
+                self.provenance_finished_guests.push(conn);
+            }
+        }
         for event in turn_events {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
                 }) => self.guest_damage_broadcast(conn, source),
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
         }
@@ -1187,6 +1278,34 @@ impl Game<'_> {
         self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
     }
 
+    /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
+    /// `playSound(null, ...)` in the player's source reaches every player
+    /// around, the burning one included.
+    pub(super) fn guest_lava_burn(&mut self, conn: u32, pitch: f32) {
+        let Some(at) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.position)
+        else {
+            return;
+        };
+        let sound = "minecraft:entity.generic.burn";
+        // The host's local copy takes the packet's Players source, so muting
+        // the player category silences it on this side too.
+        self.audio.play_unshared_on(
+            mod_api::SoundSource::Players as usize,
+            sound,
+            Some(at),
+            0.4,
+            pitch,
+        );
+        self.send_level_sound(
+            LevelSound::new(sound, at, 0.4, pitch).in_source(mod_api::SoundSource::Players),
+            None,
+        );
+    }
+
     /// `ServerLevel.players()` in turn: the host's own player, then each
     /// guest in the level in place with their state swapped in (`as_guest`).
     /// What reaches the players around a point (a beacon's powers, a splash
@@ -1211,6 +1330,45 @@ impl Game<'_> {
         }
     }
 
+    /// [`for_each_player`](Self::for_each_player) for an effect that reaches only the players whose box meets `area`:
+    /// the same calls in the same order for every player `f` can change, with the guests whose box cannot meet `area`
+    /// (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out before their turn is
+    /// entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose turn is running keeps
+    /// its place whatever its row says (its body is the one in play). A splash potion landing in a crowd
+    /// entered every player of it.
+    pub(in crate::game) fn for_each_player_meeting(
+        &mut self,
+        area: horizon_core::geometry::Aabb,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        if self.player.is_some() && !self.lan_acting_fake {
+            f(self);
+        }
+        let acting = self.lan_acting;
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let guests = &host.hub.guests;
+        let mut rows: Vec<usize> = Vec::new();
+        guests.each_meeting(area, |i, _| rows.push(i));
+        if let Some(conn) = acting
+            && let Some(i) = guests.iter().position(|g| g.conn == conn)
+        {
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let conns: Vec<u32> = rows
+            .into_iter()
+            .map(|i| &guests[i])
+            .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest(conn, &mut f);
+        }
+    }
+
     /// The game mode fields without `set_mode`'s side effects on the host.
     pub(super) fn set_mode_raw(&mut self, id: i32) {
         self.mode = crate::game::game_mode::mode_from_id(id);
@@ -1221,3 +1379,29 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/crash_teardown_tests.rs"]
 mod crash_teardown_tests;
+
+#[cfg(test)]
+#[path = "tests/players_meeting_tests.rs"]
+mod players_meeting_tests;
+
+#[cfg(test)]
+mod name_buffer_tests {
+    use super::{acting_name, keep_name};
+
+    /// The copy is the name whatever buffer it is made in, and a kept buffer is the next copy's (its allocation: no
+    /// new one for a name that fits).
+    #[test]
+    fn a_kept_buffer_is_the_next_names() {
+        let first = acting_name("LongerName_1234");
+        assert_eq!(first, "LongerName_1234");
+        let at = first.as_ptr();
+        keep_name(first);
+        let second = acting_name("Name_2");
+        assert_eq!(second, "Name_2");
+        assert_eq!(second.as_ptr(), at, "the kept buffer is reused");
+        keep_name(second);
+        let third = acting_name("Name_3");
+        assert_eq!(third, "Name_3");
+        assert_eq!(third.as_ptr(), at);
+    }
+}

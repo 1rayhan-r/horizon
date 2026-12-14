@@ -457,6 +457,10 @@ pub const COMMANDS: &[Cmd] = &[
         "Without --over the view jumps. With --over S the turn is mouse motion fed over S seconds with ease-in-out, through the same path as a real mouse (sensitivity, inverted axes, cinematic camera), and the reply comes once it is done.",
         ["horizon-ctl turn 45 0", "horizon-ctl turn -90 10 --over 0.5"],
         &[p("dyaw", Ty::Num, "yaw change in degrees"), p("dpitch", Ty::Num, "pitch change in degrees"), OVER], mcp: true, local: false),
+    cmd!("camera", Move, "camera pose X Y Z YAW PITCH | camera off | camera status", "draw the world from a view-only camera pose",
+        "Only the rendered picture, sound listener and camera-facing billboards use the pose. The player entity, input, movement packets and the chunks the server streams stay unchanged; camera off returns to normal. On a server this is the camera primitive to use where tp would be corrected as invalid movement. Values must be finite; pitch clamps to -90..90. Studio freecam keeps its existing precedence while it is flying.",
+        ["horizon-ctl camera pose 12 70 -8 42 -12", "horizon-ctl camera status", "horizon-ctl camera off"],
+        &[p("action", Ty::Enum(&["pose", "off", "status"]), "pose, off or status"), opt("x", Ty::Num, "camera X for pose"), opt("y", Ty::Num, "camera Y for pose"), opt("z", Ty::Num, "camera Z for pose"), opt("yaw", Ty::Num, "camera yaw for pose"), opt("pitch", Ty::Num, "camera pitch for pose")], mcp: true, local: false),
     cmd!("mouse-move", Move, "mouse-move DX DY", "move the mouse: relative motion that turns the view like a player's mouse",
         "DX and DY are mouse units (pixels of relative motion) added to the frame's accumulated movement and turned by MouseHandler.turnPlayer: degrees = units x 0.15 x (sensitivity x 0.6 + 0.2)^3 x 8 (without the 8 while scoping), inverted axes and the cinematic camera included. Positive DX turns right, positive DY looks down. Works in the world with no screen open; replies with yaw and pitch after the frame that turned.",
         ["horizon-ctl mouse-move 100 0", "horizon-ctl mouse-move -25 40"],
@@ -654,6 +658,10 @@ pub const COMMANDS: &[Cmd] = &[
           flag("format", Ty::Enum(&["png", "encoder"]), "start: PNG sequence (default) or external encoder"),
           flag("hud", Ty::Bool, "start: keep the HUD"), flag("hold", Ty::Bool, "start: wait for explicit steps"),
           flag("no-settle", Ty::Bool, "start: capture before pending terrain work has finished")], mcp: true, local: false),
+    cmd!("audio", Scripting, "audio status | audio record start PATH | audio record stop | audio record status", "the listener, the live output and an explicit capture of Horizon's own final mix to a float WAV",
+        "status replies with the listener position, yaw and pitch, the live output device and format (null without a stream) and the active or last capture. record start PATH records only Horizon's own finished mix (after spatialization and the limiter) as 32-bit float WAV in the output's format; it never starts by itself, never overwrites an existing file and needs the primary live output. record stop replies after the writer finalizes the WAV, with its final counters and timing (started_stream_frame, ended_stream_frame, started_unix_ms, started_tick, frames_written) for aligning audio with video. record status gives the same for the running or last capture; capture_error is a take failure, not a query failure. A capture that overflows, or whose output device is lost or reopened, ends as failed with the frames it wrote; starting twice is an error; stop reports the last take if it failed before the request.",
+        ["horizon-ctl audio status", "horizon-ctl audio record start take.wav", "horizon-ctl audio record status", "horizon-ctl audio record stop"],
+        &[p("kind", Ty::Enum(&["status", "record"]), "audio status, or record a capture"), opt("action", Ty::Enum(&["start", "stop", "status"]), "record: start, stop or status"), opt("path", Ty::Rest, "record start: the WAV file to write")], mcp: true, local: false),
     cmd!("screenshot-sequence", Scripting, "screenshot-sequence FRAMES STEP_MS PATH|cancel", "draw a shader pack's first FRAMES frames on a set clock and write the last as a PNG",
         "Needs HORIZON_STILL and a frozen world (docs/agent-control.md). The pack starts over, frame n's clock is n frames and (n - 1) × STEP_MS milliseconds, the PNG is written as screenshot PATH writes it, and the reply comes once it is. Relative paths are taken from horizon-ctl's directory. cancel stops a running sequence.",
         ["horizon-ctl screenshot-sequence 64 50 frame64.png", "horizon-ctl screenshot-sequence 64 16.666667 frame64.png", "horizon-ctl screenshot-sequence cancel"],
@@ -946,6 +954,12 @@ pub fn line_for(c: &Cmd, args: &Value) -> Result<Vec<String>, String> {
                 if p.ty != Ty::Bool {
                     return Err(format!("{} must be a {}", p.name, ty_name(p.ty)));
                 }
+                // A required boolean given false does not satisfy it: `confirm: false`
+                // must refuse here, not silently drop `--confirm` and fail later (or,
+                // on a command that never checks, run unconfirmed).
+                if p.required && !*b {
+                    return Err(format!("{} must be true", p.name));
+                }
                 if *b {
                     if p.flag {
                         flags.push(format!("--{}", p.name));
@@ -1075,6 +1089,35 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_tool_uses_the_same_commands_as_the_cli() {
+        let cmd = find("audio").unwrap();
+        assert!(cmd.mcp);
+        assert_eq!(
+            line_for(cmd, &json!({ "kind": "status" })).unwrap(),
+            ["audio", "status"]
+        );
+        assert_eq!(
+            line_for(
+                cmd,
+                &json!({ "kind": "record", "action": "start", "path": "take.wav" })
+            )
+            .unwrap(),
+            ["audio", "record", "start", "take.wav"]
+        );
+        for action in ["stop", "status"] {
+            assert_eq!(
+                line_for(cmd, &json!({ "kind": "record", "action": action })).unwrap(),
+                ["audio", "record", action]
+            );
+        }
+        assert!(
+            line_for(cmd, &json!({}))
+                .unwrap_err()
+                .contains("kind is required")
+        );
+    }
+
+    #[test]
     fn mcp_arguments_become_command_lines() {
         let goto = find("goto").unwrap();
         let words = line_for(
@@ -1108,6 +1151,19 @@ mod tests {
         assert_eq!(
             line_for(turn, &json!({ "dyaw": -90, "dpitch": 10.5, "over": 0.5 })).unwrap(),
             ["turn", "-90", "10.5", "--over", "0.5"]
+        );
+        let camera = find("camera").unwrap();
+        assert_eq!(
+            line_for(
+                camera,
+                &json!({ "action": "pose", "x": 12, "y": 70, "z": -8, "yaw": 42, "pitch": -12 })
+            )
+            .unwrap(),
+            ["camera", "pose", "12", "70", "-8", "42", "-12"]
+        );
+        assert_eq!(
+            line_for(camera, &json!({ "action": "off" })).unwrap(),
+            ["camera", "off"]
         );
         let mouse = find("mouse-move").unwrap();
         assert_eq!(tool_name(mouse), "mouse_move");
@@ -1221,6 +1277,14 @@ mod tests {
             line_for(delete, &json!({ "folder": "A", "confirm": true })).unwrap(),
             ["world-delete", "A", "--confirm"]
         );
+        // confirm: false (or missing) is a much earlier refusal than the game's:
+        // a required boolean is not satisfied by false.
+        for args in [
+            json!({ "folder": "A", "confirm": false }),
+            json!({ "folder": "A" }),
+        ] {
+            assert!(line_for(delete, &args).is_err(), "{args}");
+        }
         let lan = find("lan").unwrap();
         assert_eq!(
             line_for(lan, &json!({ "action": "open", "commands": true })).unwrap(),
