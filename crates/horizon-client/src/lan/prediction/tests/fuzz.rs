@@ -682,6 +682,8 @@ impl Flight {
 }
 
 /// Flies a client in `sim` as the server hears it.
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
     let Flight {
         start,

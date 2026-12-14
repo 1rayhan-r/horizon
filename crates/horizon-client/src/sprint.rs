@@ -225,6 +225,8 @@ mod tests {
     /// A stick resting on the tilt that starts walking, or swinging by an edge of the forward
     /// sectors, never double-taps forward into a sprint; a real double tap still sprints.
     #[test]
+    // parity: unaudited raw trig (#18123)
+    #[allow(clippy::disallowed_methods)]
     fn only_a_real_double_tap_of_the_stick_sprints() {
         let at = |degrees: f32, tilt: f32| {
             let (s, c) = degrees.to_radians().sin_cos();

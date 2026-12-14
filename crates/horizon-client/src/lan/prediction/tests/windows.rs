@@ -51,6 +51,8 @@ const LIES: [Lie; 7] = [
 
 /// The moves of the steps from `from` for `ticks` moves, as `lie` tells them. A client that lies
 /// stays where it said: each move goes on from the last lie.
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 fn liar(lie: Lie, from: usize, ticks: usize) -> impl FnMut(usize, &mut Op) {
     let (mut told, mut honest, mut yaw, mut left) =
         (None::<[f64; 3]>, None::<[f64; 3]>, 0.0f32, ticks);

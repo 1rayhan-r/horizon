@@ -1397,6 +1397,8 @@ mod tests {
     /// 1.8.9 held a blocking sword, mid-swing too: the same pose as the sword Legacy holds up
     /// while use is held.
     #[test]
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn legacy_hand_holds_up_a_sword_that_really_blocks() {
         use glam::Vec3;
         // 1.8.9 at rest: transformFirstPersonItem(0, 0) = translate(0.56, -0.52, -0.72) .

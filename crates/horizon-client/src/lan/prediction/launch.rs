@@ -146,6 +146,8 @@ fn off_path(p: [f64; 3], u: [f64; 3], far: f64, low: f64, high: f64) -> f64 {
 }
 
 /// The client's own view vector (`Entity.calculateViewVector`, as `TridentItem` takes it).
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 pub fn view(yaw: f32, pitch: f32) -> [f64; 3] {
     let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
     [

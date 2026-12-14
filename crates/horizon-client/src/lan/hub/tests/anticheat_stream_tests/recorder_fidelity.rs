@@ -280,6 +280,8 @@ enum Kept<'a> {
 }
 
 /// Plays `run`, its windows kept as `kept` says.
+// parity: unaudited raw trig (#18123)
+#[allow(clippy::disallowed_methods)]
 fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
     LEVEL.set(DIM);
     let mut rng = Rng::new(run.seed);

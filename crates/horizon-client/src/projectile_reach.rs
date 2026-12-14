@@ -219,6 +219,8 @@ mod tests {
     /// An arrow, a snowball and a fireball flying through a crowd hit the same player at the same point,
     /// tick for tick, with the selected boxes as with all of them, and leave their owner at the same tick.
     #[test]
+    // parity: unaudited raw trig (#18123)
+    #[allow(clippy::disallowed_methods)]
     fn projectiles_hit_the_same_with_the_selected_boxes() {
         let mut seed = 0x1234_5678_9abc_def1;
         let boxes = crowd(&mut seed, 1200);
