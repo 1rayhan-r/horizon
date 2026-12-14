@@ -5001,15 +5001,16 @@ impl LootData {
             // fail; an unprojected capture fails closed the same way.
             "minecraft:predicates" => v.as_object().into_iter().flatten().all(|(c, want)| {
                 match c.as_str() {
-                    // No registered predicate type: `AnyValue` on
-                    // `CUSTOM_NAME`, whose value is the unit (`{}`) —
-                    // presence only. A written component value is read
-                    // with the exact predicate's canonical equality.
-                    "minecraft:custom_name" => e.custom_name.as_ref().is_some_and(|have| {
-                        want.as_object().is_some_and(|o| o.is_empty())
-                            || horizon_assets::component_codec::canonical_component(have)
-                                == horizon_assets::component_codec::canonical_component(want)
-                    }),
+                    // No registered predicate type: `Type.CODEC` resolves
+                    // `custom_name` through its data-component-type arm to
+                    // an `AnyValueType` on `CUSTOM_NAME`, whose codec is
+                    // `MapCodec.unitCodec` — any map parses (contents
+                    // dropped), a non-map is a parse error — and
+                    // `AnyValue.matches` is presence only. So any map
+                    // matches a named entity; a non-map never does.
+                    "minecraft:custom_name" => {
+                        want.as_object().is_some() && e.custom_name.is_some()
+                    }
                     "minecraft:custom_data" => {
                         let data = match &e.custom_data {
                             Some(Tag::Compound(c)) => Some(c),
@@ -5388,10 +5389,11 @@ mod entity_place_tests {
     }
 
     /// `EntityPartialComponentsPredicate.matches` in a loot entity
-    /// condition: `custom_name` reads presence for the `AnyValue` unit
-    /// and canonical equality for a written component, `custom_data`
-    /// the typed subset, and `villager/variant` the holder set; an
-    /// unnamed entity, a mismatch, and an item component all fail.
+    /// condition: `custom_name` is an `AnyValue` — the unit codec takes
+    /// any map (contents dropped) and rejects a non-map, and matching is
+    /// presence only; `custom_data` the typed subset, and
+    /// `villager/variant` the holder set; an unnamed entity, a non-map
+    /// name value, a mismatch, and an item component all fail.
     #[test]
     fn predicates_read_custom_name_custom_data_and_villager_variant() {
         let data = data("partials");
@@ -5408,11 +5410,15 @@ mod entity_place_tests {
             &zombie
         ));
         assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_name": {"text": "Alice"}})),
+            &zombie
+        ));
+        assert!(!ask(
             &named(serde_json::json!({"minecraft:custom_name": "Bob"})),
             &zombie
         ));
         assert!(!ask(
-            &named(serde_json::json!({"minecraft:custom_name": "Alice"})),
+            &named(serde_json::json!({"minecraft:custom_name": ["Bob"]})),
             &zombie
         ));
         zombie.custom_data = Some(horizon_core::nbt::parse_snbt("{h:1b}").unwrap().0);

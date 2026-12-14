@@ -929,9 +929,10 @@ fn entity_predicates_read_custom_data_and_villager_variant() {
         }})),
         "an entity carries no item damage component"
     );
-    // `custom_name` (`AnyValue` on `CUSTOM_NAME`): the unit value reads
-    // presence, a written component the exact predicate's equality, and
-    // an unnamed entity never matches.
+    // `custom_name` (`AnyValue` on `CUSTOM_NAME`): the unit codec takes
+    // any map (contents dropped) and rejects a non-map, and matching is
+    // presence only, so a named entity takes every map value and no
+    // scalar, whatever text the map or the name says.
     assert!(
         !ask(serde_json::json!({"minecraft:predicates": {
             "minecraft:custom_name": {}
@@ -945,10 +946,13 @@ fn entity_predicates_read_custom_data_and_villager_variant() {
         "minecraft:custom_name": {}
     }})));
     assert!(ask(serde_json::json!({"minecraft:predicates": {
+        "minecraft:custom_name": {"text": "Alice"}
+    }})));
+    assert!(!ask(serde_json::json!({"minecraft:predicates": {
         "minecraft:custom_name": "Bob"
     }})));
     assert!(!ask(serde_json::json!({"minecraft:predicates": {
-        "minecraft:custom_name": "Alice"
+        "minecraft:custom_name": ["Bob"]
     }})));
     let mut bare = mob("minecraft:villager");
     bare.variant = Some("minecraft:taiga".into());

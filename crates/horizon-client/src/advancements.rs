@@ -1539,17 +1539,17 @@ fn entity_tags(p: &Value, e: &EntityView) -> bool {
 fn entity_components(v: &Value, e: &EntityView, w: &dyn World) -> bool {
     v.as_object().is_some_and(|map| {
         map.iter().all(|(key, want)| match &*full(key) {
-            // `custom_name` has no registered predicate type, so it resolves
-            // as `DataComponentPredicate.AnyValue` on the `CUSTOM_NAME`
-            // component type: its value is the unit (`{}`), and it matches
-            // when the entity is named. A written component value is read
-            // with the exact predicate's equality (`components` above).
-            "minecraft:custom_name" => e.custom_name.as_ref().is_some_and(|have| {
-                // The empty object is the `AnyValue` unit: presence only.
-                (want.as_object().is_some_and(|o| o.is_empty()))
-                    || crate::scoreboard::canonical_component(have)
-                        == crate::scoreboard::canonical_component(want)
-            }),
+            // `custom_name` has no registered predicate type, so
+            // `DataComponentPredicate.Type.CODEC` resolves it through the
+            // data-component-type arm to an `AnyValueType` on `CUSTOM_NAME`.
+            // That type's codec is `MapCodec.unitCodec`: decoding calls
+            // `getMap` on the written value, so any map parses (its contents
+            // are dropped) and a non-map is a parse error. `AnyValue.matches`
+            // is then presence only (`get(CUSTOM_NAME) != null`), so a map
+            // value of any contents matches a named entity and a non-map
+            // never does. (The exact predicate in `components` above is a
+            // different codec and keeps value equality.)
+            "minecraft:custom_name" => want.as_object().is_some() && e.custom_name.is_some(),
             "minecraft:custom_data" => want.as_str().is_some_and(|s| {
                 e.custom_data.as_ref().is_some_and(|actual| {
                     horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {

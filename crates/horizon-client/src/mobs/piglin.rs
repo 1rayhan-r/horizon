@@ -4478,6 +4478,7 @@ mod crossbow_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let mut apple = piglin();
         hold_in_offhand(

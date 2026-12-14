@@ -501,9 +501,17 @@ impl Game<'_> {
         if e.captain.is_some() && !e.has_raid {
             e.has_raid = self.raid_at_mob(m);
         }
-        // `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved
-        // entity (empty when it has none), as `custom_data_of` answers.
-        e.custom_data = Some(horizon_core::nbt::Tag::Compound(
+        e.custom_data = Some(self.custom_data_tag(m));
+        e
+    }
+    /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity
+    /// (empty when it has none), as `custom_data_of` answers. Shared by the
+    /// live-mob projection above and the death roll's capture.
+    pub(in crate::game) fn custom_data_tag(
+        &self,
+        m: &Mob,
+    ) -> horizon_core::nbt::Tag {
+        horizon_core::nbt::Tag::Compound(
             self.persist
                 .raw
                 .get(&m.id)
@@ -512,8 +520,7 @@ impl Game<'_> {
                     _ => None,
                 })
                 .unwrap_or_default(),
-        ));
-        e
+        )
     }
     /// `/raid start`: a raid in the local village at the given omen level.
     /// `RaidCommand.start` reaches it through `Raids.createOrExtendRaid`, so
