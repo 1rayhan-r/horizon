@@ -44,6 +44,10 @@ impl Game<'_> {
                 self.streaming.reload_resources(&mut self.world, context);
             }
         }
+        // The server's painting variants (a pack's included, data and all)
+        // replace the prepared table, so this window resolves remote
+        // paintings by the same names and sizes the server placed them with.
+        self.install_synced_painting_variants(&registries);
         let biomes: Vec<u16> = registries
             .registries
             .get(BIOME_REGISTRY)
@@ -64,6 +68,7 @@ impl Game<'_> {
             r.registries = registries;
             r.resolve_clocks();
         }
+        self.sync_enchantment_registries();
         self.invalidate_tagged_shader_ids();
     }
     /// Switch to a (possibly new) dimension: a fresh client level.

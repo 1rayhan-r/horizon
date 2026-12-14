@@ -47,14 +47,19 @@ fn root_namespaces(root: &std::path::Path) -> std::collections::BTreeSet<String>
 
 fn parse_variant(id: &str, v: &serde_json::Value) -> Option<Variant> {
     let default_asset = id.split_once(':').map_or(id, |(_, path)| path);
-    let width = v["width"].as_i64().unwrap_or(1) as i32;
-    let height = v["height"].as_i64().unwrap_or(1) as i32;
-    if !(1..=16).contains(&width) || !(1..=16).contains(&height) {
+    // Range-check the i64 before narrowing, so an out-of-range pack size
+    // (e.g. 4294967297) wraps into range instead of being rejected/wrapped
+    // after the cast (the 1..=16 bound `lan::data` also validates against).
+    let raw_width = v["width"].as_i64().unwrap_or(1);
+    let raw_height = v["height"].as_i64().unwrap_or(1);
+    if !(1..=16).contains(&raw_width) || !(1..=16).contains(&raw_height) {
+        let (width, height) = (raw_width, raw_height);
         log::warn!(
             "Horizon: painting_variant {id} has out-of-range size {width}x{height}, skipped"
         );
         return None;
     }
+    let (width, height) = (raw_width as i32, raw_height as i32);
     Some(Variant {
         id: Arc::from(id),
         asset: v["asset_id"]
@@ -69,7 +74,68 @@ fn parse_variant(id: &str, v: &serde_json::Value) -> Option<Variant> {
     })
 }
 
+/// The atlas sprite key for a variant's `asset_id`: the texture lives at
+/// `assets/<ns>/textures/painting/<path>.png`, packed as `painting/<path>`
+/// for the `minecraft` namespace and `<ns>:painting/<path>` for any other
+/// (the name the atlas walk gives a non-minecraft texture).
+fn sprite_key(asset: &str) -> String {
+    match asset.split_once(':') {
+        Some((ns, path)) if ns != "minecraft" => format!("{ns}:painting/{path}"),
+        _ => format!("painting/{}", asset.strip_prefix("minecraft:").unwrap_or(asset)),
+    }
+}
+
 impl PaintingVariants {
+    /// The table a connected client plays with: the server's synced
+    /// `painting_variant` registry, in network order. A pack-added or
+    /// pack-replaced entry carries its data (see `lan::data`); an entry
+    /// without data keeps the prepared table's variant of that name, and
+    /// `#minecraft:placeable` comes from the server's synced tag when sent.
+    /// `None` when the server sent no painting registry at all.
+    pub fn from_synced(
+        registries: &horizon_protocol::registry::Dynamic,
+        fallback: &Self,
+    ) -> Option<Self> {
+        let entries = registries.registries.get("minecraft:painting_variant")?;
+        if entries.is_empty() {
+            return None;
+        }
+        let all: Vec<Variant> = entries
+            .iter()
+            .filter_map(|(name, data)| match data {
+                Some(tag) => {
+                    let json = horizon_client::scoreboard::tag_to_json(tag);
+                    parse_variant(name, &json)
+                }
+                None => fallback.get(name).cloned(),
+            })
+            .collect();
+        let known: std::collections::HashSet<&str> = all.iter().map(|v| &*v.id).collect();
+        let placeable = match registries
+            .tags
+            .get("minecraft:painting_variant")
+            .and_then(|tags| tags.get("minecraft:placeable"))
+        {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| entries.get(*id as usize))
+                .map(|(name, _)| name.clone())
+                .filter(|name| known.contains(name.as_str()))
+                .map(Arc::from)
+                .collect(),
+            None => fallback
+                .placeable
+                .iter()
+                .filter(|id| {
+                    let id: &str = id;
+                    known.contains(&id)
+                })
+                .cloned()
+                .collect(),
+        };
+        Some(Self { all, placeable })
+    }
+
     pub fn load(root: &std::path::Path) -> Self {
         Self::load_with_overlay(root, &horizon_world::loot::PackOverlay::NONE)
     }
@@ -419,7 +485,7 @@ impl Game<'_> {
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", at, ctx);
         self.paintings.push(candidate);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         if !self.creative {
             self.consume_held_for_transfer();
         }
@@ -481,7 +547,7 @@ impl Game<'_> {
         };
         // BlockAttachedEntity.kill, before dropItem.
         self.entity_killed_event_by(at, source);
-        self.drop_painting(p, at, by_player);
+        self.drop_painting_from(p, at, source);
         true
     }
     /// `BlockAttachedEntity.tick`: a painting whose `survives()` failed is
@@ -509,13 +575,24 @@ impl Game<'_> {
             (lo[1] + hi[1]) / 2.0,
             (lo[2] + hi[2]) / 2.0,
         ];
-        self.world.modified.insert((p.pos[0] >> 4, p.pos[2] >> 4));
+        self.world.mark_dirty((p.pos[0] >> 4, p.pos[2] >> 4));
         Some((p, at))
     }
     /// `Painting.dropItem`: the break sound, then the item unless drops are off
     /// or the player who broke it has infinite materials. The item carries the
     /// painting's `getCustomName` as `DataComponents.CUSTOM_NAME`.
     fn drop_painting(&mut self, p: Painting, at: [f64; 3], by_player: bool) {
+        let source = by_player.then_some(super::commands::Target::Player);
+        self.drop_painting_from(p, at, source);
+    }
+    /// `drop_painting` with the damage source's entity: a blast's cause can be
+    /// the player whose infinite materials suppress the drop.
+    fn drop_painting_from(
+        &mut self,
+        p: Painting,
+        at: [f64; 3],
+        source: Option<super::commands::Target>,
+    ) {
         if !self
             .ui
             .rules
@@ -525,7 +602,9 @@ impl Game<'_> {
         }
         self.audio
             .play("minecraft:entity.painting.break", Some(at), 1.0, 1.0);
-        if by_player && self.creative {
+        // Painting.dropItem: a causing player with infinite materials drops
+        // nothing, and neither does a blast they set off.
+        if self.causing_abilities(source).0 {
             return;
         }
         let mut stack = ItemStack::new("minecraft:painting", 1);
@@ -569,6 +648,19 @@ impl Game<'_> {
             i += 1;
         }
     }
+    /// A connected window's painting table is the server's synced registry
+    /// (a singleplayer window's server included), so placed paintings and
+    /// tooltips agree with the server about a pack's variants; the prepared
+    /// table stays the fallback for entries the server sent without data.
+    pub(super) fn install_synced_painting_variants(
+        &mut self,
+        registries: &horizon_protocol::registry::Dynamic,
+    ) {
+        if let Some(table) = PaintingVariants::from_synced(registries, &self.painting_variants) {
+            self.painting_variants = table;
+        }
+    }
+
     /// PaintingRenderer: the variant on the front, the back texture behind and
     /// on the edges.
     pub(super) fn painting_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
@@ -597,8 +689,7 @@ impl Game<'_> {
                 continue;
             };
             key.clear();
-            key.push_str("painting/");
-            key.push_str(&v.asset);
+            key.push_str(&sprite_key(&v.asset));
             let Some(front) = sprites.get(key.as_str()).copied() else {
                 continue;
             };
@@ -885,6 +976,87 @@ mod tests {
         let picked = vanilla.placeable_candidates(|_| true);
         assert_eq!(picked.len(), 1);
         assert_eq!(&*picked[0].id, "minecraft:kebab");
+    }
+
+    #[test]
+    fn out_of_range_sizes_are_rejected_before_narrowing() {
+        // 4294967297 cast to i32 first would wrap to 1 and slip through.
+        let wrapped =
+            serde_json::json!({"asset_id": "demo:mural", "width": 4294967297u64, "height": 1});
+        assert!(parse_variant("demo:mural", &wrapped).is_none());
+        let wrapped_height =
+            serde_json::json!({"asset_id": "demo:mural", "width": 1, "height": 4294967312u64});
+        assert!(parse_variant("demo:mural", &wrapped_height).is_none());
+        for (width, height, ok) in [(1, 1, true), (16, 16, true), (17, 1, false), (0, 1, false)] {
+            let v = serde_json::json!({"width": width, "height": height});
+            assert_eq!(
+                parse_variant("demo:mural", &v).is_some(),
+                ok,
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn sprite_keys_place_the_namespace_before_the_painting_path() {
+        assert_eq!(sprite_key("kebab"), "painting/kebab");
+        assert_eq!(sprite_key("minecraft:kebab"), "painting/kebab");
+        assert_eq!(sprite_key("demo:mural"), "demo:painting/mural");
+    }
+
+    #[test]
+    fn a_connected_client_builds_its_table_from_the_synced_registry() {
+        use horizon_core::nbt::{JavaString, Tag};
+        let fallback = PaintingVariants {
+            all: vec![Variant {
+                id: Arc::from("minecraft:kebab"),
+                asset: "kebab".to_owned(),
+                width: 1,
+                height: 1,
+                title: None,
+                author: None,
+            }],
+            placeable: vec![Arc::from("minecraft:kebab")],
+        };
+        // The server's registry: a pack's 2x1 kebab override and its new
+        // demo:mural, both carried with data; placeable replaced by tag.
+        let mural = Tag::compound([
+            ("asset_id", Tag::String(JavaString::from("demo:mural"))),
+            ("width", Tag::Int(2)),
+            ("height", Tag::Int(1)),
+        ]);
+        let kebab_override = Tag::compound([
+            ("asset_id", Tag::String(JavaString::from("minecraft:kebab"))),
+            ("width", Tag::Int(2)),
+            ("height", Tag::Int(1)),
+        ]);
+        let mut registries = horizon_protocol::registry::Dynamic::default();
+        registries.registries.insert(
+            "minecraft:painting_variant".to_owned(),
+            vec![
+                ("minecraft:kebab".to_owned(), Some(kebab_override)),
+                ("demo:mural".to_owned(), Some(mural)),
+            ],
+        );
+        registries.tags.insert(
+            "minecraft:painting_variant".to_owned(),
+            [("minecraft:placeable".to_owned(), vec![1, 0])]
+                .into_iter()
+                .collect(),
+        );
+        let table = PaintingVariants::from_synced(&registries, &fallback)
+            .expect("the synced registry builds a table");
+        let mural = table.get("demo:mural").expect("pack variant present");
+        assert_eq!((mural.width, mural.height, mural.asset.as_str()), (2, 1, "demo:mural"));
+        let kebab = table.get("minecraft:kebab").expect("kebab present");
+        assert_eq!((kebab.width, kebab.height), (2, 1));
+        let placeable: Vec<&str> = table.placeable.iter().map(AsRef::as_ref).collect();
+        assert_eq!(placeable, vec!["demo:mural", "minecraft:kebab"]);
+        assert!(PaintingVariants::from_synced(
+            &horizon_protocol::registry::Dynamic::default(),
+            &fallback
+        )
+        .is_none());
     }
 }
 
