@@ -3125,21 +3125,59 @@ impl Mob {
     #[inline]
     pub fn seen(&self, _player: Option<[i32; 4]>, items: &crate::items::Items) -> Seen {
         let (m, villager) = (self, self.species() == Species::Villager);
+        let species = m.species();
+        // One `dims()` for the box, the hitbox and the eye height: `bounds()`,
+        // `hitbox()` and `eye_y()` each recomputed it. The box is `bounds_at`'s
+        // arithmetic on the same numbers (every `dims` branch returns an
+        // `f64::from(f32)`, so its `as f32` round-trip is the identity) and the
+        // hitbox is `hitbox()`'s seat cut on that box. A shulker's box is its
+        // lid's (`bounds_at`), which reads no dims; its eye height still does.
+        let (width, height, eye_height) = m.dims();
+        let bounds = if species == Species::Shulker {
+            m.bounds()
+        } else {
+            let w = f64::from(width as f32) / 2.0;
+            Aabb::new(
+                Vec3::new(m.position.x - w, m.position.y, m.position.z - w),
+                Vec3::new(
+                    m.position.x + w,
+                    m.position.y + f64::from(height as f32),
+                    m.position.z + w,
+                ),
+            )
+        };
+        let hitbox = match m.extra.seat.filter(|s| m.extra.mount == Some(s.0)) {
+            Some((_, offset, _)) => {
+                let (lo, hi) = (bounds.min_position(), bounds.max_position());
+                let y = (m.position.y + offset).max(lo.y);
+                Aabb::new(Vec3::new(lo.x, y, lo.z), hi)
+            }
+            None => bounds,
+        };
+        let baby = m.is_baby();
+        let category = m.category();
+        // The effects list and the invisibility flag read the same pass.
+        let mut invisible = m.invisible;
+        let mut effects = Vec::with_capacity(m.extra.effects.len());
+        for e in &m.extra.effects {
+            invisible |= e.id == "minecraft:invisibility";
+            effects.push(e.id.trim_start_matches("minecraft:"));
+        }
         Seen {
             kind: Arc::clone(&m.kind),
             in_water: self.fluids.in_water,
             playing_dead: axolotl::is_playing_dead(self),
             last_damage: self.last_damage.map(|(d, _)| d),
             id: m.id,
-            species: m.species(),
+            species,
             position: m.position,
-            bounds: m.bounds(),
-            hitbox: m.hitbox(),
-            eye_y: m.eye_y(),
+            bounds,
+            hitbox,
+            eye_y: m.position.y + eye_height,
             alive: m.alive(),
             removed: m.removed,
             invulnerable: m.is_invulnerable(),
-            baby: m.is_baby(),
+            baby,
             // A villager is "in love" when it is willing to breed (`canBreed`).
             in_love: if villager {
                 villager::can_breed(m, items)
@@ -3149,8 +3187,16 @@ impl Mob {
             tame: m.extra.tame,
             bred: m.extra.bred,
             owner: m.extra.owner,
-            invisible: m.invisible || m.has_effect("minecraft:invisibility"),
-            hostile: m.is_enemy(),
+            invisible,
+            // `MobType::is_enemy` on the category read for the field below.
+            hostile: category == "monster"
+                && !matches!(
+                    species,
+                    Species::ZombieHorse
+                        | Species::CamelHusk
+                        | Species::ZombieNautilus
+                        | Species::SulfurCube
+                ),
             targetable: !m.behaviour.untargetable,
             target: m.ai.target,
             health: m.health,
@@ -3176,9 +3222,9 @@ impl Mob {
             vehicle: m.extra.mount,
             pushable: m.pushable(),
             sleeping: villager::sleeping(m)
-                || (m.species() == Species::Fox && fox::flag(m, fox::SLEEPING)),
+                || (species == Species::Fox && fox::flag(m, fox::SLEEPING)),
             cold_strider: strider::suffocating(m),
-            category: m.category(),
+            category,
             potential_job: villager_brain::potential_job_site(m),
             meeting: villager.then_some(m.extra.meeting).flatten(),
             profession: villager.then(|| m.extra.profession.index()).flatten(),
@@ -3194,23 +3240,18 @@ impl Mob {
             sitting: m.extra.sitting,
             sitting_pose: m.extra.sitting_pose,
             silent: m.silent,
-            lying: m.species() == Species::Cat && (m.extra.flag || m.extra.relax_one),
+            lying: species == Species::Cat && (m.extra.flag || m.extra.relax_one),
             ridden: m.rider.is_some() || m.extra.rider.is_some() || m.extra.mount.is_some(),
             is_vehicle: equine::is_vehicle(m),
-            still: m.species() == Species::HappyGhast && happy_ghast::on_still_timeout(m),
-            armadillo_scared: m.species() == Species::Armadillo && armadillo::scared(m),
+            still: species == Species::HappyGhast && happy_ghast::on_still_timeout(m),
+            armadillo_scared: species == Species::Armadillo && armadillo::scared(m),
             carrying: m.rider.is_some() || m.extra.rider.is_some(),
             collisions: 0,
             knockback_resistance: m.attrs.knockback_resistance,
-            effects: m
-                .extra
-                .effects
-                .iter()
-                .map(|e| e.id.trim_start_matches("minecraft:"))
-                .collect(),
-            hunted_recently: m.species() == Species::Piglin && m.extra.ints[0] > 0,
-            hurt_recently: m.species() == Species::Piglin && m.extra.piglin.hurt,
-            huntable: m.species() == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted,
+            effects,
+            hunted_recently: species == Species::Piglin && m.extra.ints[0] > 0,
+            hurt_recently: species == Species::Piglin && m.extra.piglin.hurt,
+            huntable: species == Species::Hoglin && !baby && !m.extra.cannot_be_hunted,
             cannot_hunt: m.extra.piglin.cannot_hunt,
             follow_range: m.attrs.follow_range,
         }
@@ -6990,6 +7031,108 @@ mod totem_tests {
             Some("minecraft:totem_of_undying"),
             "the totem is still in the mouth"
         );
+    }
+}
+#[cfg(test)]
+mod seen_snapshot_tests {
+    use super::sensor_scan_tests::kind;
+    use super::*;
+    use horizon_core::geometry::Vec3;
+
+    fn mob(kind: Arc<MobType>) -> Mob {
+        Mob::new(1, kind, Vec3::new(1.0, 64.0, 2.0), 0.0)
+    }
+
+    /// `seen`'s box, hitbox and eye height come from one `dims()` read: the
+    /// same numbers `bounds_at`, `hitbox` and `eye_y` produce, for a plain
+    /// mob (checked against the kind's own box), a seated rider, a baby and a
+    /// shulker, whose box is its lid's.
+    #[test]
+    fn the_snapshot_box_hitbox_and_eye_match_the_mob() {
+        let items = crate::items::Items::empty();
+        let plain = mob(kind());
+        let s = plain.seen(None, &items);
+        let w = f64::from(0.9_f32) / 2.0;
+        assert_eq!(
+            s.bounds,
+            Aabb::new(
+                Vec3::new(1.0 - w, 64.0, 2.0 - w),
+                Vec3::new(1.0 + w, 64.0 + f64::from(1.4_f32), 2.0 + w),
+            ),
+            "the kind's box at the mob's feet"
+        );
+        assert_eq!(s.hitbox, s.bounds, "no seat: the hitbox is the box");
+        assert_eq!(s.eye_y, 64.0 + f64::from(1.3_f32), "the kind's eye height");
+
+        let mut seated = mob(kind());
+        seated.extra.mount = Some(9);
+        seated.seated(9, 0.6, seated.bounds());
+        let s = seated.seen(None, &items);
+        assert_eq!(s.bounds, seated.bounds());
+        assert_eq!(s.hitbox, seated.hitbox(), "the seat cuts the hitbox");
+        assert_eq!(s.hitbox.min_position().y, 64.0 + 0.6);
+
+        let mut baby = mob(kind());
+        baby.extra.age = -1;
+        let s = baby.seen(None, &items);
+        assert!(s.baby);
+        assert_eq!(
+            (s.bounds, s.hitbox, s.eye_y),
+            (baby.bounds(), baby.hitbox(), baby.eye_y()),
+            "a baby's scaled box"
+        );
+
+        let mut shulker_kind = (*kind()).clone();
+        shulker_kind.species = Species::Shulker;
+        let shulker = mob(Arc::new(shulker_kind));
+        let s = shulker.seen(None, &items);
+        assert_eq!(
+            (s.bounds, s.hitbox, s.eye_y),
+            (shulker.bounds(), shulker.hitbox(), shulker.eye_y()),
+            "a shulker's lid box and eye height"
+        );
+    }
+
+    /// The snapshot's invisibility and effect list are one pass over the
+    /// mob's effects, and its hostility is the type's enemy rule on its
+    /// category: a monster-category type that is no `Enemy` is not hostile.
+    #[test]
+    fn the_snapshot_invisibility_effects_and_hostility() {
+        let items = crate::items::Items::empty();
+        let mut m = mob(kind());
+        m.extra.effects.push(StoredEffect {
+            id: "minecraft:invisibility",
+            duration: 100,
+            amplifier: 0,
+            registry_index: None,
+            show_icon: true,
+            pass_slot: None,
+        });
+        m.extra.effects.push(StoredEffect {
+            id: "minecraft:speed",
+            duration: 100,
+            amplifier: 0,
+            registry_index: None,
+            show_icon: true,
+            pass_slot: None,
+        });
+        let s = m.seen(None, &items);
+        assert!(s.invisible, "the invisibility effect hides it");
+        assert_eq!(s.effects, ["invisibility", "speed"], "namespace-stripped");
+        assert!(!s.hostile && s.category == "creature");
+
+        let mut horse_kind = (*kind()).clone();
+        horse_kind.species = Species::ZombieHorse;
+        horse_kind.category = "monster".into();
+        let s = mob(Arc::new(horse_kind)).seen(None, &items);
+        assert_eq!(s.category, "monster");
+        assert!(!s.hostile, "a zombie horse is no Enemy");
+
+        let mut zombie_kind = (*kind()).clone();
+        zombie_kind.species = Species::Zombie;
+        zombie_kind.category = "monster".into();
+        let s = mob(Arc::new(zombie_kind)).seen(None, &items);
+        assert!(s.hostile, "a monster-category zombie is an Enemy");
     }
 }
 #[cfg(test)]
