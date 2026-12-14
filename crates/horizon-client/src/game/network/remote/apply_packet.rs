@@ -56,6 +56,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // Per-map mod data synced alongside map updates.
+            C::CustomPayload(p) if p.channel == horizon_protocol::map_custom_data::CHANNEL => {
+                self.remote_map_custom_data(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;
@@ -290,6 +294,7 @@ impl Game<'_> {
             // ClientPacketListener.handleBlockDestruction: another player's crack.
             C::BlockDestruction(p) => {
                 self.destroy_block_progress(p.id, p.pos, i32::from(p.progress));
+                self.client_break_progress(p.id, p.pos, i32::from(p.progress));
             }
             C::SectionBlocksUpdate(p) => {
                 for (pos, state) in super::super::remote_chunks::section_blocks(&p) {
