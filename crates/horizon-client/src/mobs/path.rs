@@ -131,7 +131,22 @@ impl MobWorld<'_> {
     /// A mod's supplied path is classified through here, so every block step
     /// saturates: a finite coordinate at `i32::MIN` or `i32::MAX` is never
     /// refused, and never overflows a checked build either (arismoko/horizon#4443).
+    ///
+    /// With no positional hooks and the vanilla `#minecraft:fire` tag the
+    /// answer is memoized on the world: it depends only on this block, the
+    /// one below, and the 24 neighbours `check_neighbours` scans, and
+    /// `path_type_block_updated` clears the cube around a changed block.
+    /// A hook or a custom fire tag keeps the direct computation, so mod
+    /// answers are asked exactly as before.
     pub fn path_type_static(&self, x: i32, y: i32, z: i32) -> PathType {
+        if self.mob_hooks.is_none() && matches!(FireTag::of(self.block_tags), FireTag::Vanilla) {
+            return self.world.cached_static_path_type(BlockPos::new(x, y, z), || {
+                self.compute_static_path_type(x, y, z)
+            });
+        }
+        self.compute_static_path_type(x, y, z)
+    }
+    fn compute_static_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let t = self.path_type_from_state(x, y, z);
         if t == PathType::Open && y > self.world.bottom_y() {
             match self.path_type_from_state(x, y.saturating_sub(1), z) {
@@ -845,7 +860,19 @@ impl<'a, 'w> Finder<'a, 'w> {
         let distance = dist_sqr([x, y, z]);
         distance > MAX_DISTANCE_TO_HOME_SQ && distance >= dist_sqr(self.mob.block_position())
     }
+    /// The walk evaluator's static type, memoized on the world under the
+    /// same terms as [`MobWorld::path_type_static`]: no positional hooks and
+    /// the vanilla fire tag. The per-query `statics` cache in
+    /// [`Self::path_type`] still answers repeats within one search first.
     pub fn walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
+        if self.w.mob_hooks.is_none() && matches!(self.fire_tag, FireTag::Vanilla) {
+            return self.w.world.cached_static_path_type(BlockPos::new(x, y, z), || {
+                self.compute_walk_path_type(x, y, z)
+            });
+        }
+        self.compute_walk_path_type(x, y, z)
+    }
+    fn compute_walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let t = self.type_from_state(x, y, z);
         if t == PathType::Open && y > self.w.world.bottom_y() {
             match self.type_from_state(x, y.saturating_sub(1), z) {

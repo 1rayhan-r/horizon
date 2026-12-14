@@ -1,4 +1,8 @@
-//! One direct-mapped static path cache per logical server level, shared by its workers.
+//! Direct-mapped static path caches per logical server level, shared by its
+//! workers: one for a block's own path type, one for the walk evaluator's
+//! static type at a position (which also reads the block below and the
+//! surrounding 24 neighbours, so a block update clears the whole 3x3x3 cube
+//! around the changed block from the second cache).
 use super::World;
 use horizon_core::position::BlockPos;
 use mod_api::PathType;
@@ -6,6 +10,9 @@ use std::hint::spin_loop;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 const SLOTS: usize = 4096;
+/// Slots in the static walk-type cache: its entries cost a neighbour scan to
+/// recompute, so it keeps four times the raw cache's positions.
+const STATIC_SLOTS: usize = 16384;
 /// Sentinel stored in [`Entry::kind`] when a slot is empty or invalidated.
 const EMPTY: u8 = u8::MAX;
 const _: () = assert!(PathType::COUNT < EMPTY as usize);
@@ -128,22 +135,28 @@ impl Entry {
 }
 pub(super) struct PathTypeCache {
     slots: Box<[Entry]>,
+    mask: usize,
 }
-fn slot(packed: u64) -> usize {
+fn slot(packed: u64, mask: usize) -> usize {
     let mut mixed = packed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     mixed ^= mixed >> 32;
     mixed ^= mixed >> 16;
-    mixed as usize & (SLOTS - 1)
+    mixed as usize & mask
 }
 impl PathTypeCache {
     fn new() -> Self {
+        Self::with_slots(SLOTS)
+    }
+    fn with_slots(slots: usize) -> Self {
+        debug_assert!(slots.is_power_of_two());
         Self {
-            slots: (0..SLOTS).map(|_| Entry::new()).collect(),
+            mask: slots - 1,
+            slots: (0..slots).map(|_| Entry::new()).collect(),
         }
     }
     fn get_or_compute(&self, pos: BlockPos, compute: impl FnOnce() -> PathType) -> PathType {
         let packed = pos.pack() as u64;
-        let cell = &self.slots[slot(packed)];
+        let cell = &self.slots[slot(packed, self.mask)];
         if let Some(kind) = cell.try_get(packed) {
             return kind;
         }
@@ -154,7 +167,7 @@ impl PathTypeCache {
     }
     fn invalidate(&self, pos: BlockPos) {
         let packed = pos.pack() as u64;
-        self.slots[slot(packed)].invalidate(packed);
+        self.slots[slot(packed, self.mask)].invalidate(packed);
     }
 }
 impl World {
@@ -162,6 +175,8 @@ impl World {
     /// borrow the World. Clients and raw storage worlds leave this uninitialized.
     pub fn enable_path_type_cache(&self) {
         self.path_type_cache.get_or_init(PathTypeCache::new);
+        self.static_path_type_cache
+            .get_or_init(|| PathTypeCache::with_slots(STATIC_SLOTS));
     }
     /// Cache the final static classification, including Open for void air.
     /// Hits read lock-free through a per-slot seqlock with no RMW; misses run
@@ -173,6 +188,22 @@ impl World {
             None => compute(),
         }
     }
+    /// Cache the walk evaluator's static type at `pos`
+    /// (`WalkNodeEvaluator.getPathTypeStatic`): the block's own type, and for
+    /// an open block the type below it and the neighbour scan, all of which a
+    /// hit skips. Callers gate this to the vanilla fire tag with no positional
+    /// hooks, whose answers the raw cache above already memoizes the same way;
+    /// `path_type_block_updated` clears every position this can depend on.
+    pub fn cached_static_path_type(
+        &self,
+        pos: BlockPos,
+        compute: impl FnOnce() -> PathType,
+    ) -> PathType {
+        match self.static_path_type_cache.get() {
+            Some(cache) => cache.get_or_compute(pos, compute),
+            None => compute(),
+        }
+    }
     /// The cache side of sendBlockUpdated, independent of optional client logs.
     /// Ordinary writes call this only after their actual-change, UPDATE_CLIENTS
     /// and full-status checks. Direct block-entity notifications clear even when
@@ -180,6 +211,24 @@ impl World {
     pub fn path_type_block_updated(&self, pos: BlockPos) {
         if let Some(cache) = self.path_type_cache.get() {
             cache.invalidate(pos);
+        }
+        if let Some(cache) = self.static_path_type_cache.get() {
+            // A static type reads its own block, the block below, and the 24
+            // neighbours around it, so the changed block can be part of any
+            // of those for the 27 positions in the cube around it. Clearing
+            // that whole cube (a superset of the exact dependents) is what
+            // keeps a cached static type from outliving a neighbour change.
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        cache.invalidate(BlockPos::new(
+                            pos.x.saturating_add(dx),
+                            pos.y.saturating_add(dy),
+                            pos.z.saturating_add(dz),
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -198,7 +247,10 @@ mod tests {
             ((100, 70, 200), 1753),
             ((-30_000_000, -64, 29_999_999), 69),
         ] {
-            assert_eq!(slot(BlockPos::new(x, y, z).pack() as u64), expected);
+            assert_eq!(
+                slot(BlockPos::new(x, y, z).pack() as u64, SLOTS - 1),
+                expected
+            );
         }
     }
     #[test]
@@ -209,7 +261,7 @@ mod tests {
         let (a, b) = (0..=SLOTS)
             .find_map(|x| {
                 let pos = BlockPos::new(x as i32, 64, 0);
-                let index = slot(pos.pack() as u64);
+                let index = slot(pos.pack() as u64, SLOTS - 1);
                 let old = previous[index].replace(pos);
                 old.map(|old| (old, pos))
             })
@@ -265,6 +317,40 @@ mod tests {
             PathType::Blocked
         );
     }
+    /// A static walk type reads the block below and the 24 neighbours, so a
+    /// block update clears the cached static types of the whole cube around
+    /// the changed block, and no others: a far update leaves a hit intact.
+    #[test]
+    fn static_cache_clears_the_cube_around_an_updated_block() {
+        let world = World::new(BlockStateId(0), 0);
+        world.enable_path_type_cache();
+        let at = BlockPos::new(10, 65, 10);
+        let calls = Cell::new(0);
+        let read = |pos: BlockPos| {
+            world.cached_static_path_type(pos, || {
+                calls.set(calls.get() + 1);
+                PathType::Walkable
+            })
+        };
+        assert_eq!(read(at), PathType::Walkable);
+        assert_eq!(read(at), PathType::Walkable);
+        assert_eq!(calls.get(), 1, "a second read is a static-cache hit");
+        // A neighbour one step away in x, y and z is part of the static
+        // type's neighbourhood scan, below it, and beside it alike.
+        for changed in [
+            BlockPos::new(11, 65, 10),
+            BlockPos::new(10, 64, 10),
+            BlockPos::new(10, 66, 10),
+            BlockPos::new(9, 64, 9),
+        ] {
+            world.path_type_block_updated(changed);
+            assert_eq!(read(at), PathType::Walkable);
+        }
+        assert_eq!(calls.get(), 5, "each neighbouring update cleared the entry");
+        world.path_type_block_updated(BlockPos::new(12, 65, 10));
+        assert_eq!(read(at), PathType::Walkable);
+        assert_eq!(calls.get(), 5, "an update two blocks away leaves the hit");
+    }
     #[test]
     fn seqlock_slot_size_and_all_path_types_round_trip() {
         let cache = PathTypeCache::new();
@@ -275,7 +361,7 @@ mod tests {
         // Origin packs to 0; verify EMPTY sentinel distinguishes an empty slot from (0, 0, 0).
         let origin = BlockPos::new(0, 0, 0);
         assert_eq!(origin.pack(), 0);
-        assert_eq!(cache.slots[slot(0)].try_get(0), None);
+        assert_eq!(cache.slots[slot(0, SLOTS - 1)].try_get(0), None);
         for (i, &kind) in PathType::ALL.iter().enumerate() {
             let pos = if i == 0 {
                 origin
@@ -298,15 +384,15 @@ mod tests {
         let cache = PathTypeCache::new();
         // Collect colliding keys across two hot slots so threads hammer the exact same cells.
         let target_slots = [
-            slot(BlockPos::new(0, 64, 0).pack() as u64),
-            slot(BlockPos::new(1, 64, 0).pack() as u64),
+            slot(BlockPos::new(0, 64, 0).pack() as u64, SLOTS - 1),
+            slot(BlockPos::new(1, 64, 0).pack() as u64, SLOTS - 1),
         ];
         let mut keys = Vec::new();
         for target in target_slots {
             let mut found = 0;
             for x in 0..(SLOTS * 8) as i32 {
                 let pos = BlockPos::new(x, 64, target as i32);
-                if slot(pos.pack() as u64) == target {
+                if slot(pos.pack() as u64, SLOTS - 1) == target {
                     keys.push(pos);
                     found += 1;
                     if found == 4 {

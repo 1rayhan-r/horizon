@@ -96,6 +96,8 @@ pub fn recorder_order() -> u64 {
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
+    // The walk evaluator's static type per position, on the same terms.
+    static_path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
     /// The dimension type's fire-source tag, resolved at entry and data reload.
     pub infiniburn: Option<Arc<horizon_world::level::data::BlockSet>>,
     /// The `#horizon:golem_heads` block tag, resolved at entry and data reload.
@@ -382,6 +384,7 @@ impl World {
     pub fn new(air: BlockStateId, seed: i64) -> Self {
         Self {
             path_type_cache: OnceLock::new(),
+            static_path_type_cache: OnceLock::new(),
             infiniburn: None,
             golem_heads: None,
             shape: LevelShape::OVERWORLD,
