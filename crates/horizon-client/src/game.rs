@@ -7713,6 +7713,12 @@ impl Game<'_> {
                     self.sculk_actor(),
                     None,
                 );
+                // `FlintAndSteelItem.useOn`: only flint and steel (never a
+                // fire charge) fires PLACED_BLOCK, at the fire's cell, for a
+                // server player.
+                if item == "flint_and_steel" {
+                    self.trigger_block("minecraft:placed_block", target, stack);
+                }
                 self.award_stat("used", &stack.item, 1);
                 if item == "fire_charge" {
                     self.consume_held();

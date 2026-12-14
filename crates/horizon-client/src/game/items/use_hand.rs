@@ -1052,3 +1052,7 @@ mod jigsaw_place_tests;
 #[cfg(test)]
 #[path = "tests/flower_pot_stat_tests.rs"]
 mod flower_pot_stat_tests;
+
+#[cfg(test)]
+#[path = "tests/flint_placed_block_tests.rs"]
+mod flint_placed_block_tests;
