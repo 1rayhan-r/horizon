@@ -615,6 +615,7 @@ mod tests {
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
+            experience: Default::default(),
         };
         let at = |fluid: u32, above: u32| {
             move |b: [i32; 3]| {
