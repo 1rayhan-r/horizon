@@ -567,6 +567,19 @@ impl Game<'_> {
         let Some(victim_kind) = victim_kind else {
             return;
         };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position, as
+        // the melee and mob loops supply it, so a `location_check` gate
+        // evaluates where the victim stands.
+        let origin = match victim_index {
+            Some(i) => self
+                .mobs
+                .get(i)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+            None => self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+        };
         let ctx = EffectContext {
             this: Some(&victim_kind),
             attacker: Some(&attacker_kind),
@@ -574,6 +587,7 @@ impl Game<'_> {
             is_direct: attacker_kind == direct,
             damage_type: Some(damage_type),
             items: Some(world_items!(self)),
+            origin,
             ..Default::default()
         };
         let mut ignite = 0.0f32;
@@ -739,11 +753,23 @@ impl Game<'_> {
         owner: Option<Who>,
         guest: Option<u32>,
     ) {
+        // The hit location clamped into its block
+        // (`BlockPos.clampLocationWithin`), computed before requirements
+        // are evaluated: vanilla's block-hit context names it as ORIGIN.
+        let edge = f64::from(1.0e-5f32);
+        let clamp =
+            |v: f64, origin: i32| v.clamp(f64::from(origin) + edge, f64::from(origin) + 1.0 - edge);
+        let at = [
+            clamp(location.x, pos.x),
+            clamp(location.y, pos.y),
+            clamp(location.z, pos.z),
+        ];
         // Vanilla's block-hit context supplies the projectile as `this`
         // and no attacker or direct-attacker at all.
         let ctx = EffectContext {
             this: Some(projectile),
             items: Some(world_items!(self)),
+            origin: Some(at),
             ..Default::default()
         };
         let mut run = Vec::new();
@@ -769,14 +795,6 @@ impl Game<'_> {
                 }
             }
         }
-        let edge = f64::from(1.0e-5f32);
-        let clamp =
-            |v: f64, origin: i32| v.clamp(f64::from(origin) + edge, f64::from(origin) + 1.0 - edge);
-        let at = [
-            clamp(location.x, pos.x),
-            clamp(location.y, pos.y),
-            clamp(location.z, pos.z),
-        ];
         // `SummonEntityEffect` names the summoning player as the bolt's
         // cause, as Channeling's strike does.
         let cause = (owner == Some(Who::Player)).then_some(guest);

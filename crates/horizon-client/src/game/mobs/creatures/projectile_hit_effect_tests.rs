@@ -106,6 +106,35 @@ fn install_hit_effects(game: &mut Game<'_>) -> std::path::PathBuf {
         .unwrap(),
     )
     .unwrap();
+    // The same ignite, gated on the victim's position (x in [4, 5]): it
+    // fires only where ORIGIN (the victim) satisfies the `location_check`.
+    std::fs::write(
+        definitions.join("flame_on_hit_located.json"),
+        serde_json::to_vec(&base(serde_json::json!({
+            "minecraft:post_attack": [{
+                "effect": {"type": "minecraft:ignite",
+                           "duration": {"type": "minecraft:linear", "base": 4.0, "per_level_above_first": 4.0}},
+                "enchanted": "attacker", "affected": "victim",
+                "requirements": {"type": "minecraft:location_check",
+                                 "predicate": {"position": {"x": {"min": 4.0, "max": 5.0}}}},
+            }],
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    // The same bolt, gated on the hit location (x in [4, 5]).
+    std::fs::write(
+        definitions.join("storm_on_block_located.json"),
+        serde_json::to_vec(&base(serde_json::json!({
+            "minecraft:hit_block": [{
+                "effect": {"type": "minecraft:summon_entity", "entity": "minecraft:lightning_bolt"},
+                "requirements": {"type": "minecraft:location_check",
+                                 "predicate": {"position": {"x": {"min": 4.0, "max": 5.0}}}},
+            }],
+        })))
+        .unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         definitions.join("storm_on_block.json"),
         serde_json::to_vec(&base(serde_json::json!({
@@ -129,6 +158,16 @@ fn install_hit_effects(game: &mut Game<'_>) -> std::path::PathBuf {
         .stations()
         .enchantments
         .get("testhit:storm_on_block")
+        .is_some());
+    assert!(game
+        .stations()
+        .enchantments
+        .get("testhit:flame_on_hit_located")
+        .is_some());
+    assert!(game
+        .stations()
+        .enchantments
+        .get("testhit:storm_on_block_located")
         .is_some());
     root
 }
@@ -178,12 +217,17 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
         let root = install_hit_effects(game);
         let lit = pig(game, 2, 4.5, 4.5);
         let plain = pig(game, 3, 8.5, 4.5);
+        let outside = pig(game, 4, 8.5, 8.5);
         for (victim, weapon) in [
             (
                 lit,
-                bow_with(Some(("testhit:flame_on_hit", 1))),
+                bow_with(Some(("testhit:flame_on_hit_located", 1))),
             ),
             (plain, bow_with(None)),
+            (
+                outside,
+                bow_with(Some(("testhit:flame_on_hit_located", 1))),
+            ),
         ] {
             let mut arrow = Projectile::new(
                 ProjectileKind::Arrow {
@@ -200,6 +244,11 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
         let fire = |id| game.mobs.iter().find(|m| m.id == id).unwrap().fire_ticks;
         assert_eq!(fire(lit), 80, "4 seconds of fire from the bow's effect");
         assert_eq!(fire(plain), 0, "a plain bow lights nothing");
+        assert_eq!(
+            fire(outside),
+            0,
+            "the location-gated effect does not fire outside its bound"
+        );
         std::fs::remove_dir_all(root).unwrap();
     });
 }
@@ -213,7 +262,7 @@ fn a_stuck_arrow_runs_its_weapons_hit_block_effects() {
         let root = install_hit_effects(game);
         assert!(game.bolts.is_empty());
         for weapon in [
-            bow_with(Some(("testhit:storm_on_block", 1))),
+            bow_with(Some(("testhit:storm_on_block_located", 1))),
             bow_with(None),
         ] {
             game.arrow_event(
@@ -229,6 +278,23 @@ fn a_stuck_arrow_runs_its_weapons_hit_block_effects() {
             );
         }
         assert_eq!(game.bolts.len(), 1, "only the enchanted bow strikes");
+        // The same located effect struck at x=9.25: outside its bound, no bolt.
+        game.arrow_event(
+            Vec3::new(9.5, 200.5, 4.5),
+            ArrowEvent::HitBlock {
+                pos: BlockPos::new(9, 200, 4),
+                location: Vec3::new(9.25, 200.25, 4.75),
+                weapon: bow_with(Some(("testhit:storm_on_block_located", 1))),
+                projectile: "minecraft:arrow",
+                owner: Some(Who::Player),
+                guest: None,
+            },
+        );
+        assert_eq!(
+            game.bolts.len(),
+            1,
+            "the location-gated effect does not fire outside its bound"
+        );
         assert_eq!(
             game.bolts[0].at,
             [4.25, 200.25, 4.75],

@@ -447,9 +447,21 @@ impl Game<'_> {
             g.with_attack(attack, |g| {
                 g.combat.refuse_player_hit = refused;
                 g.combat.projectile_attacker = shooter;
-                g.attack_hits_player(damage, from, "minecraft:trident");
+                let hurt = g.attack_hits_player(damage, from, "minecraft:trident");
                 g.combat.refuse_player_hit = false;
                 g.combat.projectile_attacker = None;
+                // `ThrownTrident.onHitEntity` on a hurt player victim: the
+                // trident stack's own post-attack effects land on them, in
+                // their own game (as the generic path's guest scope does).
+                if hurt {
+                    g.projectile_weapon_post_attack(
+                        Some(Who::Player),
+                        &t.stack,
+                        Who::Player,
+                        "minecraft:trident",
+                        "minecraft:trident",
+                    );
+                }
             })
         });
     }
@@ -959,13 +971,23 @@ impl Game<'_> {
                         if let Some(conn) = self.trident_guest_conn(id) {
                             self.trident_hits_guest(&t, conn, damage, attack);
                         }
-                        // `doPostAttackEffectsWithItemSource` for the
-                        // trident's own stack: a datapack ignite or applied
-                        // effect on it lands on the mob it hurt, as on the
-                        // generic trident path. Channeling's post-attack
-                        // kinds (summon/sound) are not ones that loop
+                        // `ThrownTrident.onHitEntity`'s
+                        // `doPostAttackEffectsWithItemSourceOnBreak`: the
+                        // victim's own post-attack enchantments answer first
+                        // (Thorns), then the trident's own stack's attacker
+                        // effects land on the mob it hurt, as on the generic
+                        // trident path. Channeling's post-attack kinds
+                        // (summon/sound) are not ones the weapon loop
                         // applies, so `channel_lightning` below stays its
                         // only strike.
+                        if hurt_at.is_some() {
+                            self.mob_post_attack(
+                                id,
+                                Some(Who::Player),
+                                Some("minecraft:trident"),
+                                Some("minecraft:trident"),
+                            );
+                        }
                         if hurt_at.is_some() {
                             self.projectile_weapon_post_attack(
                                 Some(Who::Player),
@@ -1055,6 +1077,7 @@ impl Game<'_> {
                             at,
                         )
                     });
+                    let hit_at = clip.map(|(at, _, _)| at);
                     let clip = clip.map(|(at, block, face)| (back_off(at, flight), block, face));
                     if canceled_block && let Some((stop, _, _)) = clip {
                         t.position = stop;
@@ -1074,6 +1097,19 @@ impl Game<'_> {
                         );
                         if t.stack.enchantment_level("minecraft:channeling") > 0 {
                             self.channel_rod_hit(from, flight, t.guest);
+                        }
+                        // `ThrownTrident.hitBlockEnchantmentEffects`: the
+                        // stack's datapack hit-block effects at the struck
+                        // block, as on the generic trident path.
+                        if let Some(at) = hit_at {
+                            self.hit_block_enchantment_effects(
+                                &t.stack,
+                                block,
+                                at,
+                                "minecraft:trident",
+                                Some(Who::Player),
+                                t.guest,
+                            );
                         }
                         // 0.05 back along signum(movement), stopped, stuck, shaking.
                         t.position = stop;

@@ -2466,8 +2466,9 @@ impl Game<'_> {
     /// inertia and before the tick's left-owner check. A projectile's pushes
     /// are not clamped (`Projectile.onInsideBubbleColumn` /
     /// `onAboveBubbleColumn`).
-    fn thrown_first_tick_bubble_column(&self, t: &mut ThrownPotion) {
+    fn thrown_first_tick_bubble_column(&mut self, t: &mut ThrownPotion) {
         let at = t.position;
+        let mut surfaces = Vec::new();
         for x in (at.x - 0.125).floor() as i32..=(at.x + 0.125).floor() as i32 {
             for y in at.y.floor() as i32..=(at.y + 0.25).floor() as i32 {
                 for z in (at.z - 0.125).floor() as i32..=(at.z + 0.125).floor() as i32 {
@@ -2478,6 +2479,11 @@ impl Game<'_> {
                         self.collision,
                         horizon_core::position::BlockPos::new(x, y, z),
                     ) {
+                        if column.surface {
+                            // `Projectile.onAboveBubbleColumn` also sends
+                            // the column's splash/bubble particles.
+                            surfaces.push(horizon_core::position::BlockPos::new(x, y, z));
+                        }
                         t.velocity.y += match (column.drag, column.surface) {
                             (true, _) => -0.03,
                             (false, true) => 0.1,
@@ -2486,6 +2492,9 @@ impl Game<'_> {
                     }
                 }
             }
+        }
+        for pos in surfaces {
+            self.bubble_column_particles(pos);
         }
     }
     /// `ThrowableProjectile.tick`'s `applyGravity` and `applyInertia`, which
