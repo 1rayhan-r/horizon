@@ -29,8 +29,6 @@
 //!
 //! The float arithmetic follows vanilla and JOML's default (non-FMA,
 //! non-fast-math) code paths operation by operation.
-// Raw trig is fine here: rendering, sound or UI math, not simulation (#18123).
-#![allow(clippy::disallowed_methods)]
 
 use horizon_core::geometry::trig;
 pub use mod_api::client::camera::{
@@ -86,6 +84,8 @@ pub mod joml {
     const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;
 
     /// `Math.sin(float)`: `java.lang.Math.sin` narrowed.
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     pub fn sin(rad: f32) -> f32 {
         f64::from(rad).sin() as f32
     }
@@ -1125,6 +1125,8 @@ mod tests {
     }
 
     #[test]
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn projected_points_ahead_land_on_screen_and_behind_or_nan_are_none() {
         let ahead = project([0.0, 64.0, 10.0]).unwrap();
         assert!(ahead[0].abs() < 1e-6 && ahead[1].abs() < 1e-6, "{ahead:?}");
@@ -1146,6 +1148,8 @@ mod tests {
         assert_eq!(project([0.0, f64::INFINITY, 10.0]), None);
     }
     #[test]
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn near_plane_bounds_sit_half_a_near_distance_ahead_of_the_eye() {
         // Facing +Z (yaw 0): the zero-to-one culling projection puts NDC
         // z = -1 at -far * near / (2 far - near) in front of the camera.

@@ -5,9 +5,6 @@
 //! (streams on a worker thread) and OpenAL Soft's mixing: mono sources panned
 //! and attenuated, multi-channel buffers (stereo music and records) played
 //! direct as OpenAL does.
-// Raw trig is fine here: rendering, sound or UI math, not simulation (#18123).
-#![allow(clippy::disallowed_methods)]
-
 pub(crate) mod capture;
 
 use crate::Result;
@@ -1560,6 +1557,8 @@ fn stereo_gains(right: f32, up: f32, forward: f32) -> [f32; 2] {
     stereo_gains_with_length(right, up, forward, length)
 }
 #[inline]
+// Raw trig is fine here: sound math, not simulation (#18123).
+#[allow(clippy::disallowed_methods)]
 fn stereo_gains_with_length(right: f32, up: f32, forward: f32, length: f32) -> [f32; 2] {
     if length <= f32::EPSILON {
         return stereo_gains_with_length(0.0, 0.0, 1.0, 1.0);
@@ -1715,6 +1714,8 @@ fn mix_channel(
 }
 // Only the output stream mixes; a build without one (no `audio` feature) never does.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+// Raw trig is fine here: sound math, not simulation (#18123).
+#[allow(clippy::disallowed_methods)]
 fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     data.fill(0.0);
     if channels == 0 {

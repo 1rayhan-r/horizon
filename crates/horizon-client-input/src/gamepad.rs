@@ -2434,6 +2434,8 @@ bind_key.hotbar.2:north
     }
 
     /// A stick `degrees` from forward, towards the left.
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn at(degrees: f32, tilt: f32) -> [f32; 2] {
         let (s, c) = degrees.to_radians().sin_cos();
         [tilt * s, tilt * c]

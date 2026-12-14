@@ -965,6 +965,8 @@ fn a_mono_output_plays_sources_unpanned() {
 }
 
 /// One second of a `hz` sine at 48 kHz, amplitude 0.3 (looped, it repeats seamlessly).
+// Raw trig is fine here: sound math, not simulation (#18123).
+#[allow(clippy::disallowed_methods)]
 fn sine(hz: f32) -> Vec<f32> {
     (0..48_000)
         .map(|i| 0.3 * (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin())
