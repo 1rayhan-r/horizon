@@ -140,9 +140,11 @@ impl MobWorld<'_> {
     /// answers are asked exactly as before.
     pub fn path_type_static(&self, x: i32, y: i32, z: i32) -> PathType {
         if self.mob_hooks.is_none() && matches!(FireTag::of(self.block_tags), FireTag::Vanilla) {
-            return self.world.cached_static_path_type(BlockPos::new(x, y, z), || {
-                self.compute_static_path_type(x, y, z)
-            });
+            return self
+                .world
+                .cached_static_path_type(BlockPos::new(x, y, z), || {
+                    self.compute_static_path_type(x, y, z)
+                });
         }
         self.compute_static_path_type(x, y, z)
     }
@@ -866,9 +868,12 @@ impl<'a, 'w> Finder<'a, 'w> {
     /// [`Self::path_type`] still answers repeats within one search first.
     pub fn walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         if self.w.mob_hooks.is_none() && matches!(self.fire_tag, FireTag::Vanilla) {
-            return self.w.world.cached_static_path_type(BlockPos::new(x, y, z), || {
-                self.compute_walk_path_type(x, y, z)
-            });
+            return self
+                .w
+                .world
+                .cached_static_path_type(BlockPos::new(x, y, z), || {
+                    self.compute_walk_path_type(x, y, z)
+                });
         }
         self.compute_walk_path_type(x, y, z)
     }
