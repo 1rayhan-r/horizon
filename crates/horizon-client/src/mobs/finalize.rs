@@ -1156,7 +1156,11 @@ pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
 /// parent's, but a mooshroom's colour rolled by `MushroomCow.getOffspringVariant`).
 pub fn spawn_egg_offspring(child: &mut Mob, species: Species, variant: u8, color: u8) {
     set_baby(child, true);
-    child.extra.variant = variant;
+    if species == Species::Rabbit {
+        super::rabbit::set_variant(child, variant);
+    } else {
+        child.extra.variant = variant;
+    }
     if species == Species::Sheep {
         child.extra.color = color;
     }
@@ -2142,7 +2146,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                     }
                     _ => Group::Rabbit(Ageable::chance(1.0), variant),
                 };
-                m.extra.variant = variant;
+                super::rabbit::set_variant(m, variant);
                 self.ageable(m, Some(g))
             }
             S::Horse => {

@@ -635,6 +635,19 @@ impl Game<'_> {
                         horizon_client::mobs::shulker::keep_eased_peek(slot, &old);
                     }
                     slot.ai = old.ai;
+                    // The load kitted an evil variant's goals into the fresh
+                    // copy the copy-back just replaced: put them on the
+                    // resident AI (`Rabbit.setVariant` on the loaded entity;
+                    // the goal guard keeps an already-evil resident from
+                    // registering them twice).
+                    if slot.species() == horizon_client::mobs::Species::Rabbit
+                        && slot.extra.variant == horizon_client::mobs::rabbit::EVIL
+                    {
+                        horizon_client::mobs::rabbit::set_variant(
+                            slot,
+                            horizon_client::mobs::rabbit::EVIL,
+                        );
+                    }
                     // Mob.readAdditionalSaveData updates persistent home fields,
                     // while retaining the rest of the live AI/runtime state.
                     entity_nbt::read_mob_home(slot, &tag);
