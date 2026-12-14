@@ -3,6 +3,8 @@ use super::{Arg, Context, Game, R, Target, err, texts};
 use horizon_client::{
     brewing::{self, namespaced},
     effects::EffectInstance,
+    items::ItemStack,
+    mobs::finalize,
     text::{self, Style, Text},
 };
 
@@ -23,7 +25,7 @@ impl Tracker {
 fn effect_name(id: &str) -> Text {
     Text::translate(&brewing::description_id(id), &[])
 }
-/// What `EnchantCommand.enchant` did to one player's main hand item.
+/// What `EnchantCommand.enchant` did to one living entity's main hand item.
 enum HandEnchant {
     Applied,
     Itemless,
@@ -31,13 +33,13 @@ enum HandEnchant {
     Incompatible(String),
 }
 impl Game<'_> {
-    /// `EnchantCommand.enchant`'s body for the player in place: `getMainHandItem()`,
-    /// `canEnchant` and `isEnchantmentCompatible` against what it already carries, then
-    /// `item.enchant(enchantment, level)`.
-    fn enchant_main_hand(&mut self, id: &str, level: i32) -> HandEnchant {
-        let Some(stack) = self.inventory.get(self.selected).cloned().flatten() else {
+    /// `EnchantCommand.enchant`'s check-and-apply step on one held stack:
+    /// `canEnchant` and `isEnchantmentCompatible` against what it already
+    /// carries, then `item.enchant(enchantment, level)`.
+    fn enchant_stack(&self, stack: &mut ItemStack, id: &str, level: i32) -> HandEnchant {
+        if stack.is_empty() {
             return HandEnchant::Itemless;
-        };
+        }
         let e = &self.stations().enchantments;
         let compatible = e.can_enchant(self.items(), id, &stack.item)
             && stack
@@ -52,10 +54,43 @@ impl Game<'_> {
                     .unwrap_or_else(|| self.pack.names.item(&stack.item).to_string()),
             );
         }
-        if let Some(s) = self.inventory[self.selected].as_mut() {
-            s.enchant(id, level.max(0) as u32);
-        }
+        stack.enchant(id, level.max(0) as u32);
         HandEnchant::Applied
+    }
+    /// `EnchantCommand.enchant`'s body for the player in place: `getMainHandItem()`,
+    /// `canEnchant` and `isEnchantmentCompatible` against what it already carries, then
+    /// `item.enchant(enchantment, level)`.
+    fn enchant_main_hand(&mut self, id: &str, level: i32) -> HandEnchant {
+        let Some(mut stack) = self.inventory.get(self.selected).cloned().flatten() else {
+            return HandEnchant::Itemless;
+        };
+        let outcome = self.enchant_stack(&mut stack, id, level);
+        if matches!(outcome, HandEnchant::Applied) {
+            self.inventory[self.selected] = Some(stack);
+        }
+        outcome
+    }
+    fn apply_enchant_outcome(
+        &self,
+        t: Target,
+        outcome: HandEnchant,
+        single: bool,
+        tracker: &mut Tracker,
+    ) -> R<()> {
+        match outcome {
+            HandEnchant::Applied => tracker.track(t, true),
+            HandEnchant::Itemless if single => {
+                return Err(err(
+                    "commands.enchant.failed.itemless",
+                    &[&self.target_name(t).plain()],
+                ));
+            }
+            HandEnchant::Incompatible(item) if single => {
+                return Err(err("commands.enchant.failed.incompatible", &[&item]));
+            }
+            _ => {}
+        }
+        Ok(())
     }
     fn effect_arg(ctx: &Context) -> R<&'static brewing::EffectDef> {
         let Some(Arg::Resource(id)) = ctx.get("effect") else {
@@ -221,9 +256,9 @@ impl Game<'_> {
         self.feedback(message);
         Ok(tracker.total)
     }
-    /// `EnchantCommand.enchant` (mobs hold bare item ids, so only a player's
-    /// main hand item can carry the enchantment): every player the selector
-    /// returns, the one in place or another server player (`for_player`).
+    /// `EnchantCommand.enchant`: every living entity the selector returns
+    /// (the player in place, another server player via `for_player`, a mob via
+    /// `finalize::item_stack` / `set_item_stack`, or an armor stand).
     pub(super) fn cmd_enchant(&mut self, ctx: &Context) -> R<i32> {
         let Some(Arg::Resource(id)) = ctx.get("enchantment").cloned() else {
             return Ok(0);
@@ -247,39 +282,53 @@ impl Game<'_> {
             match t {
                 Target::Player | Target::Guest(_) => {
                     // `getMainHandItem()` of that player: theirs, with their state in place.
-                    let outcome = self.for_player(t, |g| g.enchant_main_hand(&id, level));
-                    match outcome {
-                        Some(HandEnchant::Applied) => tracker.track(t, true),
-                        Some(HandEnchant::Itemless) if single => {
-                            return Err(err(
-                                "commands.enchant.failed.itemless",
-                                &[&self.target_name(t).plain()],
-                            ));
-                        }
-                        Some(HandEnchant::Incompatible(item)) if single => {
-                            return Err(err("commands.enchant.failed.incompatible", &[&item]));
-                        }
-                        _ => {}
+                    if let Some(outcome) = self.for_player(t, |g| g.enchant_main_hand(&id, level)) {
+                        self.apply_enchant_outcome(t, outcome, single, &mut tracker)?;
                     }
                 }
                 Target::Mob(mob) => {
-                    let held = self
-                        .mobs
-                        .iter()
-                        .find(|m| m.id == mob)
-                        .and_then(|m| m.extra.main_hand_id().map(str::to_owned));
-                    if single {
-                        return Err(match held {
-                            None => err(
-                                "commands.enchant.failed.itemless",
-                                &[&self.target_name(t).plain()],
-                            ),
-                            Some(item) => err(
-                                "commands.enchant.failed.incompatible",
-                                &[&self.pack.names.item(&item)],
-                            ),
-                        });
-                    }
+                    let Some(index) = self.mobs.iter().position(|m| m.id == mob && !m.removed)
+                    else {
+                        continue;
+                    };
+                    let outcome = match finalize::item_stack(&self.mobs[index], finalize::MAINHAND)
+                    {
+                        None => HandEnchant::Itemless,
+                        Some(mut stack) => {
+                            let outcome = self.enchant_stack(&mut stack, &id, level);
+                            if matches!(outcome, HandEnchant::Applied) {
+                                finalize::set_item_stack(
+                                    &mut self.mobs[index],
+                                    finalize::MAINHAND,
+                                    stack,
+                                );
+                            }
+                            outcome
+                        }
+                    };
+                    self.apply_enchant_outcome(t, outcome, single, &mut tracker)?;
+                }
+                Target::Stand(stand) => {
+                    let Some(index) = self.armor_stands.iter().position(|a| a.id == stand) else {
+                        continue;
+                    };
+                    let outcome = match self.armor_stands[index]
+                        .equipment
+                        .get(finalize::MAINHAND)
+                        .cloned()
+                    {
+                        None => HandEnchant::Itemless,
+                        Some(mut stack) => {
+                            let outcome = self.enchant_stack(&mut stack, &id, level);
+                            if matches!(outcome, HandEnchant::Applied) {
+                                self.armor_stands[index]
+                                    .equipment
+                                    .set(finalize::MAINHAND, Some(stack));
+                            }
+                            outcome
+                        }
+                    };
+                    self.apply_enchant_outcome(t, outcome, single, &mut tracker)?;
                 }
                 _ if single => {
                     return Err(err(
@@ -315,3 +364,7 @@ impl Game<'_> {
         Ok(tracker.total)
     }
 }
+
+#[cfg(test)]
+#[path = "enchant_mob_tests.rs"]
+mod enchant_mob_tests;
