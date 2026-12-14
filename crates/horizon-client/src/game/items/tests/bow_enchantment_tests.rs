@@ -122,7 +122,10 @@ fn a_bow_without_ammunition_fails_instead_of_starting() {
     let mut game = game_with_player(&root, &mut resources);
     game.creative = false;
     *game.held_mut() = Some(ItemStack::new("minecraft:bow", 1));
-    assert!(game.use_hand(None).unwrap(), "FAIL ends the click");
+    assert!(
+        !game.use_hand(None).unwrap(),
+        "FAIL does not consume the action: the other hand gets its turn"
+    );
     assert!(game.use_failed, "no ammunition: FAIL, not a consuming use");
     assert!(game.using.is_none(), "the bow is not drawn");
     game.use_failed = false;

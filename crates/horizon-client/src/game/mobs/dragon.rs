@@ -904,6 +904,13 @@ impl Dragon {
     pub(super) fn part_geometry(&self, i: usize) -> (Vec3, Aabb) {
         (self.parts[i].0, self.part_box(i))
     }
+    /// Every part's box while the dragon is present, dying included
+    /// (`EnderDragonPart.isPickable` is unconditional): the boat eye guard's
+    /// pickable enumeration, where `special_targets`' alive gate (the
+    /// crosshair model) does not apply.
+    pub(in crate::game) fn part_boxes(&self) -> [Aabb; 8] {
+        std::array::from_fn(|i| self.part_box(i))
+    }
     fn part_box(&self, i: usize) -> Aabb {
         let (w, h) = PART_SIZES[i];
         let p = self.parts[i].0;

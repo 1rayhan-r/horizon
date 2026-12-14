@@ -555,15 +555,17 @@ impl Game<'_> {
             self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
             if cancel {
                 // `ArrowNockEvent` cancelled: fail the use, as the hook's
-                // contract promises, not a consuming success.
+                // contract promises, not a consuming success. FAIL does not
+                // consume the action, so the other hand still gets its turn
+                // (as the remote prediction already models it).
                 self.use_failed = true;
-                return Ok(true);
+                return Ok(false);
             }
             if !has_ammo {
-                // `BowItem.use` FAIL: the click ends here (the other hand gets
-                // no turn) but no use starts and nothing is consumed.
+                // `BowItem.use` FAIL: no use starts and nothing is consumed,
+                // and the other hand gets its turn.
                 self.use_failed = true;
-                return Ok(true);
+                return Ok(false);
             }
             self.start_using_item();
             return Ok(true);

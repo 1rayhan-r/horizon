@@ -25,7 +25,7 @@ use horizon_client::{
     collisions::{EntityCollisions, SceneCollisions},
     items::ItemStack,
     mesher::Vertex,
-    mobs::anim::Poses,
+    mobs::{anim::Poses, leash::knot_state},
     motion::{BubbleColumn, RiddenBoat, bubble_column_at},
     projectiles::ProjectileKind,
 };
@@ -1324,6 +1324,15 @@ impl Game<'_> {
         if self.special_targets().iter().any(|(_, b)| b.contains(eye)) {
             return true;
         }
+        // `EnderDragonPart.isPickable` is unconditional while the parent is
+        // present, dying included; `special_targets` keeps Horizon's
+        // alive-gated crosshair model, so a dying dragon's parts join the
+        // guard here.
+        if let Some(d) = self.dragon.as_ref()
+            && d.part_boxes().iter().any(|b| b.contains(eye))
+        {
+            return true;
+        }
         // Paintings and cushions are `BlockAttachedEntity`s (pickable), their
         // boxes as ([f64; 3], [f64; 3]) pairs.
         let tuple_box = |(lo, hi): ([f64; 3], [f64; 3])| {
@@ -1350,21 +1359,30 @@ impl Game<'_> {
         {
             return true;
         }
-        // A leash knot held in `others` is a pickable `BlockAttachedEntity`
-        // too: 0.375 by 0.5 at its position (the fence knot's dimensions in
-        // `mobs::leash::knot_state`).
+        // Leash knots are pickable `BlockAttachedEntity`s too: 0.375 by 0.5
+        // at the knot position (`mobs::leash::knot_state`). They live in
+        // `others` (a remote guest's knot), in `resident_entities.knots`
+        // (natural fence knots) and in `remote_knots` (a remote world's).
+        let knot_box = |p: Vec3| {
+            Aabb::new(
+                Vec3::new(p.x - 0.1875, p.y, p.z - 0.1875),
+                Vec3::new(p.x + 0.1875, p.y + 0.5, p.z + 0.1875),
+            )
+        };
         if self
             .others
             .iter()
             .filter(|o| o.kind == "minecraft:leash_knot")
-            .any(|o| {
-                let p = o.position;
-                Aabb::new(
-                    Vec3::new(p.x - 0.1875, p.y, p.z - 0.1875),
-                    Vec3::new(p.x + 0.1875, p.y + 0.5, p.z + 0.1875),
-                )
-                .contains(eye)
-            })
+            .any(|o| knot_box(o.position).contains(eye))
+            || self
+                .resident_entities
+                .knots
+                .iter()
+                .any(|k| knot_box(knot_state(k.fence).position).contains(eye))
+            || self
+                .remote_knots
+                .values()
+                .any(|f| knot_box(knot_state(*f).position).contains(eye))
         {
             return true;
         }
@@ -2122,6 +2140,37 @@ mod tests {
                 eye: None,
             });
             assert!(game.eye_inside_pickable(), "inside the leash knot");
+            assert!(game.boat_to_place(&stack).is_none());
+            // Natural fence knots (`resident_entities`) and a remote world's
+            // knots (`remote_knots`) are the same pickable entity.
+            game.others.clear();
+            game.resident_entities.knots.push(crate::game::leads::Knot {
+                attachment_lifetime: Default::default(),
+                id: 92,
+                join: Default::default(),
+                fence: [8, 65, 8],
+                base: Default::default(),
+            });
+            assert!(game.eye_inside_pickable(), "inside a resident fence knot");
+            assert!(game.boat_to_place(&stack).is_none());
+            game.resident_entities.knots.clear();
+            game.remote_knots.insert(93, [8, 65, 8]);
+            assert!(game.eye_inside_pickable(), "inside a remote fence knot");
+            assert!(game.boat_to_place(&stack).is_none());
+            game.remote_knots.clear();
+            assert!(game.boat_to_place(&stack).is_some(), "all knots gone");
+            // A dying dragon's parts stay pickable (`EnderDragonPart` is
+            // unconditionally pickable while the parent is present), even
+            // though `special_targets` drops them with the dragon's health.
+            game.summon_with_nbt("minecraft:ender_dragon", [8.5, 65.0, 8.5], "{}")
+                .unwrap();
+            let dragon = game.dragon.as_mut().expect("the summoned dragon");
+            dragon.health = 0.0;
+            dragon.parts[0].0 = Vec3::new(8.5, 65.0, 8.5);
+            assert!(
+                game.eye_inside_pickable(),
+                "inside a dying dragon's head part"
+            );
             assert!(game.boat_to_place(&stack).is_none());
         });
     }
