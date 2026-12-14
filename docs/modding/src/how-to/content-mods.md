@@ -246,6 +246,13 @@ that other item instead, an item of the mod or a vanilla one, such as `"minecraf
 `Block.asItem` both read it, and the load fails naming the block when no such item exists. `"none"` is not an item id;
 write `"item": false`.
 
+By default, a block's item takes the block's translation key, `block.<namespace>.<path>`
+(`"use_block_description_prefix": true`, matching vanilla's `Item.Properties.useBlockDescriptionPrefix`).
+Setting `"use_block_description_prefix": false` (native: `use_block_description_prefix` on
+`mod_api::Block`) names the block's item with its own key, `item.<namespace>.<path>`, for mods whose
+language files key block items under `item.`. It requires `"item": true`, and an explicit
+`minecraft:item_name` component in `components` (set or removed) still wins.
+
 Pick-block takes the block's item by default. `"pick_item": "<item id>"` names a different one, with any `item` and
 `block_item`: vanilla's `getCloneItemStack`, which lets a mature crop pick its seed while `Block.asItem` stays what it
 is (air for `"item": false`). It is an item of the mod or a vanilla one, and the load fails naming the block when no
@@ -415,8 +422,11 @@ outline passes skylight without attenuation when dry, but attenuates it by 1 whe
 
 Movement collision is independently selectable with `collision_shapes`; it does not change the outline,
 render solidity, occlusion or lighting. Both take the same table format. Boxes are
-`[minX,minY,minZ,maxX,maxY,maxZ]` in block units (one block is 1), at most 16 per shape.
+`[minX,minY,minZ,maxX,maxY,maxZ]` in block units (one block is 1).
 Coordinates must be finite and each minimum must not exceed its maximum. `[]` is an empty shape.
+A block's legacy solid bit (`is_solid`) follows its declared collision shape (`collision_shapes`, else
+`shapes`) unless the template forces solidity on or off; blocks without a declared shape keep their
+template's bit.
 
 ```json
 {
@@ -989,7 +999,8 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 `data/<id>/`, and those its manifest lists), plus additions to vanilla tags
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
-(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), and sources added to vanilla's atlases
+(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
+(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
 (`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 

@@ -73,6 +73,33 @@ pub trait PlayersServerHost {
         request: &PlayerInventoryMove,
     ) -> Result<(), PlayerInventoryError>;
     /// Side: server.
+    /// Take the exact stack an inventory snapshot showed out of one inventory, putting it nowhere:
+    /// the caller holds it (the stack it passed) and hands it on with `server_give_inventory_stack`,
+    /// in this game or, with regions on, in another region's through `schedule_entity_task`. Live or
+    /// the existing player file, as `server_move_inventory_stack`. Refuses with no change if the slot
+    /// no longer holds `expected`, or with `Elsewhere` for a player another region holds. Call
+    /// outside a transaction and a player swap.
+    #[access(WorldOnly)]
+    fn server_take_inventory_stack(
+        &mut self,
+        uuid: u128,
+        kind: PlayerInventoryKind,
+        slot: u32,
+        expected: &ItemStack,
+    ) -> Result<(), PlayerInventoryError>;
+    /// Side: server.
+    /// Put one complete stack into one inventory where it fits whole: onto equal stacks first, then
+    /// empty slots, the 36 main slots for a player inventory. Live or the existing player file, as
+    /// `server_move_inventory_stack`. Refuses with no change if it cannot fit, or with `Elsewhere`
+    /// for a player another region holds. Call outside a transaction and a player swap.
+    #[access(WorldOnly)]
+    fn server_give_inventory_stack(
+        &mut self,
+        uuid: u128,
+        kind: PlayerInventoryKind,
+        stack: &ItemStack,
+    ) -> Result<(), PlayerInventoryError>;
+    /// Side: server.
     /// Define or replace a view owned by the calling mod. Its ID is local to that mod.
     /// An identical definition does nothing. Replacing rules refreshes every selection of that ID.
     #[access(WorldOnly)]
@@ -910,6 +937,19 @@ pub trait PlayersClientBackendMut {
         book: &RecipeBookTypeKey,
         settings: RecipeBookSettings,
     ) -> bool;
+    /// Side: client.
+    /// Runs every mod's `anvil_update` listeners for the local client player at `pos` with
+    /// `update`'s inputs, vanilla result and starting edits (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is not
+    /// the logged-in local player, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_client(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
 }
 /// The handles' writes of the `players` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -1366,10 +1406,8 @@ pub trait PlayersBackendMut {
     fn player_set_exp_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
-    /// they set off don't warn for `ticks` ticks. The level's players share
-    /// one tracker here, the integrated server owner's (the shriekers read it
-    /// for whoever sets them off), so this is every player's.
-    /// False, changing nothing, for anyone but the tracker's owner until each player has their own.
+    /// they set off, or set off near them, don't warn for `ticks` ticks. Each
+    /// player has a tracker of their own; the others' are unchanged.
     #[access(WorldOnly)]
     fn player_set_warden_warning_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
@@ -1959,6 +1997,18 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_select_entities(&mut self, player: PlayerRef, token: &str) -> Option<Vec<EntityRef>>;
     /// Side: server.
+    /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
+    /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is stale
+    /// or unavailable, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_server(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
     /// `BlockState.getCloneItemStack(level, pos, include_data)`: the stack Pick Block gives
     /// this player for the block at `pos`, before `addBlockDataToItem`. Returns the block's
     /// own clone item (such as a crop's seed or a piston head's piston) unless a block part's

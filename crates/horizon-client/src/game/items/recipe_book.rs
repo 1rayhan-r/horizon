@@ -461,6 +461,7 @@ impl Game<'_> {
                 can_equip: None,
                 known_recipes: Some(&self.level.recipe_book),
                 slot_rules: Some(self),
+                item_names: Some(self),
             };
             for i in 0..36 {
                 menu.set_player_item(i, self.inventory[i].clone());
@@ -559,19 +560,19 @@ impl Game<'_> {
                 .or_else(|| r.registries.name(registry, id))
                 .map(str::to_owned)
         };
-        let item = |id: i32| name_of("minecraft:item", id);
         let category = |id: i32| {
             name_of("minecraft:recipe_book_category", id).or_else(|| {
                 horizon_client::recipe_book::Category::from_id(id).map(|c| c.name().to_owned())
             })
         };
-        let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
         book.use_server_entries(
             entries,
             &horizon_client::recipe_book::PacketNames {
-                item: &item,
+                item: &|id| name_of("minecraft:item", id),
                 category: &category,
-                tag: &tag,
+                tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
+                dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
+                stack: Some(&|sent| self.to_stack(&Some(sent.clone()))),
             },
         );
     }
@@ -1978,7 +1979,7 @@ impl Game<'_> {
                         .map(|e| vec![book.entries[e.0].result.clone()])
                         .collect();
                     let stack = screen::display_stack(&results, self.swap_index());
-                    let item = horizon_client::stations::hover_name(&self.pack.names, &stack);
+                    let item = self.stack_hover_name(&stack);
                     let (x, y) = Self::button_pos(xo, yo, n);
                     in_book(
                         Narratable::recipe(item, b.entries.len() > 1, [x, y, 25.0, 25.0]),

@@ -1769,7 +1769,10 @@ pub struct Mob {
     pub ticks_frozen: i32,
     /// `Entity.isInPowderSnow` as of the last mob tick, for the skeleton's
     /// freezing tracker read at save time.
+    /// Whether this mob is in powder snow this tick (`Entity.isInPowderSnow`).
     pub in_powder_snow: bool,
+    /// Whether this mob was in powder snow last tick (`Entity.wasInPowderSnow`).
+    pub was_in_powder_snow: bool,
     pub glowing: bool,
     pub air: i32,
     pub last_hurt: f32,
@@ -2692,6 +2695,13 @@ pub enum MobEvent {
     /// yet: the level rolls them (the brain has no trade data), so the
     /// behaviour that asked reads them from the next tick on.
     VillagerOffers {
+        mob: u32,
+    },
+    /// `WorkAtPoi.start`'s restock for a villager whose offers are not made
+    /// yet: vanilla's `shouldRestock` asks `getOffers` first, so the level
+    /// rolls them and runs the restock counters and catch-up demand there,
+    /// all within the tick.
+    VillagerRestock {
         mob: u32,
     },
     /// `Villager.restock` / `catchUpDemand`: refresh the trading player.
@@ -4073,6 +4083,7 @@ impl Mob {
             fire_ticks: 0,
             ticks_frozen: 0,
             in_powder_snow: false,
+            was_in_powder_snow: false,
             glowing: false,
             air: 300,
             last_hurt: 0.0,
@@ -4811,6 +4822,7 @@ impl Mob {
             && !self.fluids.in_water
             && !self.fluids.in_lava
             && !self.in_powder_snow
+            && !self.was_in_powder_snow
             && self.air >= self.max_air_supply()
             && self.outbox.is_empty()
             && self.extra.effect_chains.is_empty()

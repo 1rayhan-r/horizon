@@ -124,9 +124,10 @@ pub trait MenusBackend {
     /// the client this is a prediction for the open container screen.
     #[access(WorldOnly)]
     fn menu_slot_holds(&self, menu: MenuRef, slot: usize, stack: &ItemStack) -> Option<u32>;
-    /// Side: server.
+    /// Side: both.
     /// Whether menu slot `slot` gives up what it holds (`Slot.mayPickup`): bound armour stays
-    /// on outside creative.
+    /// on outside creative. `None` means unavailable or out of range; on the client this is a
+    /// prediction for the open container screen.
     #[access(WorldOnly)]
     fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool>;
 }
@@ -144,6 +145,21 @@ pub trait MenusClientBackend {
     /// scale and the recipe book's horizontal offset.
     #[access(WorldOnly)]
     fn menu_slot_boxes(&self, menu: MenuRef) -> Option<Vec<Option<[f32; 4]>>>;
+    /// Side: client.
+    /// The open creative screen's 9x5 catalog cells in row-major order (left to
+    /// right, then top to bottom), as `(box, stack)` pairs.
+    ///
+    /// Each box is `[x, y, width, height]` in GUI pixels (`leftPos + 9 + col*18`,
+    /// `topPos + 18 + row*18`, 16x16), under the same conventions as
+    /// [`MenuRef::slot_boxes`]. Each stack is the entry at `first_row * 9 + cell`
+    /// of the selected tab's scrolled list (components included), or `None` for
+    /// an empty cell or one past the end of the list.
+    ///
+    /// Returns `Some(vec![])` on the creative inventory tab, which shows no
+    /// catalog grid. Returns `None` for a stale or foreign menu, any screen
+    /// other than creative, or when no window is open.
+    #[access(WorldOnly)]
+    fn menu_creative_catalog(&self, menu: MenuRef) -> Option<Vec<([f32; 4], Option<ItemStack>)>>;
     /// Side: client.
     /// Slot roles from the client layout and content menu declaration, in menu order.
     /// The length equals `slot_count`. Unknown roles are `Other`; these describe
