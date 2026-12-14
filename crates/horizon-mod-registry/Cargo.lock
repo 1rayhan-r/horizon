@@ -550,10 +550,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "horizon-addresses"
-version = "0.1.0"
-
-[[package]]
 name = "horizon-bench"
 version = "0.1.0"
 dependencies = [
@@ -653,9 +649,7 @@ dependencies = [
  "base64",
  "getrandom 0.3.4",
  "hmac",
- "horizon-addresses",
  "horizon-platform",
- "horizon-release-sign",
  "http-body-util",
  "ring",
  "rusqlite",
@@ -736,17 +730,6 @@ dependencies = [
  "horizon-mod-package",
  "horizon-perf-format",
  "horizon-system",
-]
-
-[[package]]
-name = "horizon-release-sign"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "ring",
- "serde",
- "serde_json",
 ]
 
 [[package]]

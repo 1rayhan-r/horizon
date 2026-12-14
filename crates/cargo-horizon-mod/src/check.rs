@@ -85,7 +85,7 @@ impl Report {
             out += &format!("  {w}\n");
         }
         if self.kind == Kind::NativeMod {
-            out += "  native source: unsandboxed; not executed by the registry check. Compile and test against the exact pinned Horizon and Mixins revisions before review.\n";
+            out += "  native source: unsandboxed; not compiled or executed by registry checks. Build and test with the signed SDK for the exact pinned game, target and toolchain before review.\n";
         }
         if self.kind == Kind::Mod && self.wasm {
             out += "  WebAssembly code: runs sandboxed in the game, with time and memory limits; the registry check doesn't run it\n";

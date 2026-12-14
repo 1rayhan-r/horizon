@@ -78,6 +78,21 @@ registry-produced metadata, independent of project package keys. The launcher
 builds native mods locally with its pinned Rust toolchain against the prebuilt
 game; registry-built native binaries are not used.
 
+### Frozen pre-SDK native catalogue
+
+The registry's `archive/native-v1/mods/` keeps historical `.hnmod` entries and dependent modpacks unchanged,
+including author keys, signatures and source/release links. They are not part of `index.json`, do not pass through
+a legacy validator and are incompatible with the `.hmod` SDK runtime. A separate historical catalogue labels
+them non-installable; it is not another runtime index. Unrelated content/wasm and pack listings stay live.
+Published assets and Git history are retained. Current modpacks must refer only to versions in the current index.
+
+Archive activation waits for a published matching signed game, SDK and launcher, plus real native/wasm
+staging/index/install canaries. The registry checker is pinned by an exact reviewed engine commit (`HORIZON_REV`),
+and the submission service must be deployed from that coordinated release. Old project IDs stay reserved;
+reactivation requires an owner-reviewed new `.hmod` version preserving kind, owners and signing key.
+No third-party native build scripts execute in registry validation/publishing jobs and no trusted job restores
+shared Actions caches. The source package and existing signed SDK provenance contract are unchanged.
+
 ## Before a file is installed
 
 `index::check_file` runs on the downloaded file, before it reaches the game folder:

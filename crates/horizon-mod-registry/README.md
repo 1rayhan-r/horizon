@@ -1,15 +1,14 @@
 # horizon-mod-registry
 
-The service behind the registry's submission form (`playhorizon.dev/mods/submit`). A creator signs in with GitHub and
-**lists a project by its GitHub repository and a page** (`repo` plus name, summary, licence...): the service checks that the
-repository is public and opens a pull request adding `mods/<id>.toml` to
-[horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods), where a reviewer reads the repository once.
-**It takes no versions for such a project**: they are the repository's GitHub releases, read and checked by that
-repository's CI with no pull request ("publish a GitHub release in <repo>", a 409). Projects listed before that
-(no `repo`) can still be sent as a file: the service runs the file's own checks
-(`horizon_mod_package::index::inspect`, the signature, the entry's fields), uploads it to the `staging` release as
-`<sha256>.<extension>` and opens a pull request adding or updating the entry. Formats and rules:
-[docs/modding/src/reference/registry-index.md](../../docs/modding/src/reference/registry-index.md).
+The service behind the registry's submission form (`playhorizon.dev/mods/submit`). A creator signs in with GitHub,
+submits a package and its page, and the service opens a reviewed pull request adding a version to `mods/<id>.toml`
+in [horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods).
+The service checks package structure, manifest, content, SHA-256, author signatures and entry fields, then uploads
+the package to `staging` as `<sha256>.<extension>`. It never compiles or executes submitted Rust or wasm.
+`kind = "mod"` includes content and wasm; `native-mod` is a source `.hmod` built by the launcher against the exact
+signed SDK. Native updates always require review, even when ownership is known by numeric GitHub ID.
+New repository-following listings are refused; old linked entries must be pinned manually before file updates.
+Formats and rules: [the registry reference](../../docs/modding/src/reference/registry-index.md).
 
 Signed-in players also rate published projects, 1 to 5 stars: one rating per GitHub account and project, which they can
 change, never their own project's. That is the only data it keeps, in one SQLite file (`REGISTRY_DB`); it only ever
@@ -22,7 +21,7 @@ is used once, to read them, and dropped. The sign-in asks for no scope.
 | `GET /api/mods/auth/callback` | GitHub's redirect: sets the session, back to `/mods/submit` or the `back` page |
 | `POST /api/mods/auth/logout` | Ends it |
 | `GET /api/mods/me` | `{login, csrf}`, or 401 |
-| `POST /api/mods/submit` | Multipart: `entry` (JSON: `id kind name summary description authors license icon key`, and either `repo` (no file: lists the project) or `source signature version game changelog` with the `file` (a project with no `repo`)); `{pull_request}` or `{error}` |
+| `POST /api/mods/submit` | Multipart: `entry` (JSON page and `id kind source signature version game changelog`) and `file`, plus images; `{pull_request}` or `{error}` |
 | `GET /api/mods/ratings` | `{projects: {<id>: {average, count}}}` for every rated project; cached a minute |
 | `GET /api/mods/<id>/rating` | The signed-in account's own `{stars}` (null when it hasn't rated), or 401 |
 | `POST /api/mods/<id>/rating` | JSON `{stars}`, 1 to 5: sets or changes it; `{stars, average, count}` or `{error}` |
@@ -32,6 +31,23 @@ A submission or a rating must come from `REGISTRY_PUBLIC_URL`'s origin with the 
 submissions per account and sixty in all per hour; thirty ratings per account and 600 in all. A project's owners can't
 rate it, and only projects on the registry's `main` can be rated. Only an entry's `owners` publish its updates; a key change, an icon in the repository or anything else
 is a pull request by hand.
+
+## SDK cutover deployment
+
+Deploy this service from the same reviewed engine release as the registry's exact `HORIZON_REV` checker.
+Do not activate the catalogue removal or public submission cutover before the matching signed game/SDK/launcher
+are published and real native and wasm staging, index and install canaries pass. `/healthz` is a liveness check,
+not evidence that a particular package format or SDK has shipped.
+
+Historical `.hnmod` projects and dependent modpacks live in the registry's frozen
+`archive/native-v1/mods/`, with original metadata, release assets and signatures retained. They are explicitly
+incompatible with the SDK runtime, not completed ports. Their IDs cannot be reclaimed through the submission
+form: owners reactivate through a manually reviewed current `.hmod` entry, preserving owners, kind and key and
+using a new version. There is no legacy runtime or package-validator fallback.
+
+The obsolete combined-game native-build request/status endpoints and workflow dispatch client are removed.
+Registry-built native binaries are not used by this launcher; source packages and signed SDK provenance remain
+the existing authorities. No signing key or third-party build credentials belong in this service.
 
 ## Owner updates
 
@@ -84,7 +100,6 @@ REGISTRY_PUBLIC_URL=http://localhost:4173 REGISTRY_SESSION_KEY=... GITHUB_CLIENT
 | `REGISTRY_DB` | The ratings' SQLite file: default `/data/registry.sqlite3`, the volume |
 | `PORT` | Default 8080 |
 | `HOST` | Default `0.0.0.0` |
-| `REGISTRY_TRUST_PROXY` | `1` behind a proxy that overwrites `CF-Connecting-IP` (the Cloudflare Tunnel): the per-address limits then count that header (else the last `X-Forwarded-For` hop). Unset, the TCP peer counts and the headers are ignored, so a service reachable directly can't have its limits dodged. Behind a proxy without it, every client shares the proxy's address |
 
 ### The bot: a GitHub App or a token
 
@@ -96,9 +111,8 @@ token, need these repository permissions:
 
 | Permission | For |
 | --- | --- |
-| Contents: read and write | the entry and `revoked.toml` on `main`, a submission's branch (refs, compare) and its commits, the `staging` release and its uploads, native-build releases |
+| Contents: read and write | the entry and `revoked.toml` on `main`, a submission's branch (refs, compare) and its commits, the `staging` release and its uploads |
 | Pull requests: read and write | finding a branch's open pull request, opening it, its `owner-update` or `owner-edit` label |
-| Actions: read and write | starting `native-build.yml` for a prebuilt request |
 | Metadata: read | every App has it |
 
 With all three `REGISTRY_APP_*` set, the service signs a JWT with the key (ten minutes), exchanges it for an
@@ -107,12 +121,6 @@ it (one retry a call). The log at start names the bot (`as the GitHub App <id>` 
 put the key file where the service user can read it (mode 0400), add the three variables to the environment file and
 restart: `GITHUB_BOT_TOKEN` may stay. To switch back, remove the three variables and restart. A pull request opened
 before the switch keeps its author.
-
-Native build dispatches also need to read commit comparisons in `horizon-rust/horizon` as the
-bot, token or App. The game repository is public, and GitHub lets both a fine-grained token and an
-App installation token read a public repository outside the ones they were given, so neither needs
-access to it, nor the App an installation there. If the comparison cannot be read, the registry
-does not dispatch the build.
 
 Production runs on Ludovic's home server **ludothinkpad** (NixOS) since 2026-11-22, next to the website, declared in
 `nixos/ludothinkpad/horizon.nix` of ludovic111/LifeOS: the system service `horizon-registry` (user `horizon`, a
@@ -125,5 +133,4 @@ goes live** when it changes a path in `deploy.json` (`watchPatterns`): the host'
 build script reads the game's hook sources and that inventory, and `horizon-mod-package` includes that patch),
 restarts the service, checks `/healthz` and rolls back if it fails. The `Dockerfile` builds the same thing as an image
 (the `mod-registry` workflow checks it). Secrets are one environment file in 1Password (Agents, `Horizon host env
-registry`), written to the host by `horizon-secrets registry`. The service sets `REGISTRY_TRUST_PROXY=1`, so the client
-address for limits is Cloudflare's `CF-Connecting-IP`.
+registry`), written to the host by `horizon-secrets registry`.
