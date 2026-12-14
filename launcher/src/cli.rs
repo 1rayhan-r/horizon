@@ -1739,7 +1739,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             if let Some(key) = key {
                 let value = value.ok_or("settings KEY VALUE: the value is missing")?;
                 if key == "selected-version" {
-                    instances::use_version(&value)?;
+                    instances::use_version(value.trim())?;
                 } else {
                     set_setting(&mut settings, &key, &value)?;
                     settings.save()?;
