@@ -55,6 +55,8 @@ as vanilla's parser so `~`, `^` and the dimension list complete as in a vanilla 
 |---|---|---|
 | `vec3` | `minecraft:vec3`, whole `x` and `z` centred on the block | `Vec3([f64; 3])` |
 | `vec3_uncentered` | `minecraft:vec3`, coordinates as written | `Vec3([f64; 3])` |
+| `vec2` | `minecraft:vec2`, whole `x` and `z` centred on the block | `Vec2([f64; 2])` |
+| `vec2_uncentered` | `minecraft:vec2`, coordinates as written | `Vec2([f64; 2])` |
 | `column_pos` | `minecraft:column_pos` | `ColumnPos([i32; 2])`, floored |
 | `rotation` | `minecraft:rotation` | `Rotation([f32; 2])`, yaw then pitch |
 | `dimension` | `minecraft:dimension` | `Dimension(LevelRef)` |
@@ -63,7 +65,7 @@ as vanilla's parser so `~`, `^` and the dimension list complete as in a vanilla 
 
 `~` and `^` resolve against the command source's position and rotation, as `block_pos` does. A
 `dimension` the world has not loaded is refused with `argument.dimension.invalid` before a
-listener runs. A `vec3` and a `vec3_uncentered` cannot share a position in one command's
+listener runs. A `vec3` and a `vec3_uncentered` (or `vec2` and `vec2_uncentered`) cannot share a position in one command's
 usages, as they look the same to a client.
 A player's source is their position and rotation. The console has no source
 entity and uses the Overworld spawn's block corner with zero rotation, so `@s`
