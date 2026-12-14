@@ -2130,12 +2130,21 @@ impl AvoidEntity {
         let y = m.position.y;
         let seen_when = self.seen_when;
         let mut hit = None;
-        for s in cx.w.nearby(m.position, max, move |s| {
+        // `nearby_species`: the same mobs in the same (nearest-first) order,
+        // read from the species' slots when they are few instead of scanning
+        // every mob the grid finds in the box.
+        for s in cx.w.nearby_species(m.position, max, list, move |s| {
             s.id != id
                 && list.contains(&s.species)
                 && seen_when.is_none_or(|f| f(s))
                 && (s.position.y - y).abs() <= 3.0 + max
         }) {
+            // Nearest first, so past `max` every later candidate is too
+            // (`can_use` refuses the species arm there): no line-of-sight
+            // test for them.
+            if m.distance_sqr(s.position) > max * max {
+                break;
+            }
             if m.sees(cx.w, Who::Mob(s.id)) {
                 hit = Some((s.id, s.position));
                 break;
@@ -2161,7 +2170,7 @@ impl Goal for AvoidEntity {
             return false;
         };
         // The player arm already applied the visibility-scaled range (floor 2);
-        // the species arm only got a box test from `nearby`.
+        // the species arm only got a box test from the search.
         if !matches!(self.what, Avoid::Player) && m.distance_sqr(from) > max * max {
             return false;
         }
