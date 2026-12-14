@@ -570,9 +570,9 @@ impl Game<'_> {
                     // loaded from the saved `invulnerable_time` key above.
                     slot.invulnerable = old.invulnerable;
                     slot.last_hurt = old.last_hurt;
-                    // Entity.isInPowderSnow isn't saved data either: a skeleton in
-                    // powder snow stays afflicted through a merge.
+                    // Entity.isInPowderSnow / wasInPowderSnow aren't saved data.
                     slot.in_powder_snow = old.in_powder_snow;
+                    slot.was_in_powder_snow = old.was_in_powder_snow;
                     // Entity.load updates saved data on the existing entity;
                     // lastTradedPlayer is transient and survives a live NoAI edit.
                     if slot.species() == horizon_client::mobs::Species::Villager {
@@ -1088,7 +1088,7 @@ impl Game<'_> {
         if let Some(changed) = self.load_comparator_output(pos, &tag) {
             let changed = changed.unwrap_or(false);
             if changed {
-                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
             }
             return changed;
         }
@@ -1137,7 +1137,7 @@ impl Game<'_> {
         self.world.block_entities.insert(key, new);
         self.update_spawner_display(key);
         self.command_block_loaded(key, was_auto);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         true
     }
     fn normalize_command_block_components(&self, pos: [i32; 3], tag: &mut Tag) {

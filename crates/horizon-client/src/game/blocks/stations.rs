@@ -556,20 +556,17 @@ impl Game<'_> {
         matches!(self.container_kind(), Some(BlockEntity::Brewing(_)))
     }
     /// Opens a workstation menu for the block; false when it is not one.
-    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str) -> bool {
+    /// `award_stat` is false for a spectator's open, whose `useWithoutItem`
+    /// never ran (see `spectator_open_menu`).
+    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str, award_stat: bool) -> bool {
         let Some(kind) = Kind::from_block(name) else {
             return false;
         };
-        if self.level.xp_seed == 0 {
-            self.level.xp_seed = random_source::entity().next_int();
-        }
         self.station = Some(Station::new(kind, pos));
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        if let Some(stat) = station_open_stat(name) {
-            self.award_custom_stat(stat, 1);
-        }
+        if award_stat && let Some(stat) = station_open_stat(name) { self.award_custom_stat(stat, 1); }
         true
     }
     /// `AbstractContainerMenu.clearContainer`: inputs go back to the player.
@@ -664,8 +661,7 @@ impl Game<'_> {
     pub(super) fn anvil_item_name(&self, s: &Station) -> String {
         match &s.inputs[0] {
             Some(input)
-                if input.custom_name().is_none()
-                    && s.name == self.pack.names.display_item(&input.item) =>
+                if input.custom_name().is_none() && s.name == self.stack_hover_name(input) =>
             {
                 String::new()
             }
@@ -736,7 +732,7 @@ impl Game<'_> {
                 let name = self.anvil_item_name(&s);
                 let hover = s.inputs[0]
                     .as_ref()
-                    .map(|i| stations::hover_name(&self.pack.names, i))
+                    .map(|i| self.stack_hover_name(i))
                     .unwrap_or_default();
                 s.anvil = stations::anvil_result(
                     &enchantments,
@@ -1109,7 +1105,7 @@ impl Game<'_> {
         let pos = s.pos;
         let enchanted_item = enchanted.clone();
         self.enchantment_performed(lapis_needed as i32);
-        self.level.xp_seed = random_source::entity().next_int();
+        self.level.xp_seed = self.next_enchantment_seed();
         if let Some(s) = self.station.as_mut() {
             s.inputs[0] = Some(enchanted);
             if !self.creative
@@ -1221,17 +1217,21 @@ impl Game<'_> {
     }
     /// Recompute after slot changes; the anvil box follows its input item.
     fn station_after_input(&mut self) {
-        let Some(s) = self.station.as_mut() else {
-            return;
-        };
-        if s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last {
+        let anvil_input = self
+            .station
+            .as_ref()
+            .filter(|s| s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last)
+            .map(|s| s.inputs[0].clone());
+        if let Some(input) = anvil_input {
             // AnvilScreen.slotChanged: the box follows its input item.
-            s.anvil_last = s.inputs[0].clone();
-            let name = s.inputs[0]
+            let name = input
                 .as_ref()
-                .map(|i| stations::hover_name(&self.pack.names, i))
+                .map(|i| self.stack_hover_name(i))
                 .unwrap_or_default();
-            anvil::input_changed(s, name);
+            if let Some(s) = self.station.as_mut() {
+                s.anvil_last = input;
+                anvil::input_changed(s, name);
+            }
         }
         self.station_changed();
     }
@@ -1546,33 +1546,60 @@ impl Game<'_> {
             _ => u32::MAX,
         }
     }
-    /// `ItemStack.getHoverName`: the custom name, a potion's or tipped
-    /// arrow's contents, a written book's title, the item name component,
-    /// else the item's name.
-    fn stack_hover_name(&self, stack: &ItemStack) -> String {
-        if let Some(n) = stack.custom_name() {
-            n.to_owned()
-        } else if let Some(key) = brewing::contents_name_key(stack) {
-            self.pack
-                .names
-                .display_get(&key)
-                .unwrap_or_else(|| self.pack.names.display_item(&stack.item))
-        } else if let Some(title) = stack
-            .data()
-            .and_then(|d| d.written.as_ref())
-            .map(|w| w.title.as_str())
-            .filter(|t| !horizon_core::java_character::is_blank(t))
-        {
-            title.to_owned()
-        } else if let Some(n) = stack.item_name() {
-            n
-        } else if stack.data().is_some_and(|d| d.ominous_banner) {
-            self.translate_with_fallback("block.minecraft.ominous_banner", "Ominous Banner")
-        } else if let Some(head) = horizon_client::item_tooltip::player_head_name(stack) {
-            head.title(&|key| self.pack.names.display_get(key))
-        } else {
-            self.pack.names.display_item(&stack.item)
+}
+
+impl horizon_client::menu::ItemNames for Game<'_> {
+    fn hover_name(&self, stack: &ItemStack) -> String {
+        self.stack_hover_name(stack)
+    }
+}
+
+impl Game<'_> {
+    /// `ItemPart::item_name` (`Item.getName(ItemStack)`): a part-supplied name
+    /// for `stack`, or `None` to keep the default (`minecraft:item_name`, else
+    /// the item's own name). Costs one lookup when no part listens for the item.
+    pub(in crate::game) fn part_item_name(
+        &self,
+        stack: &ItemStack,
+    ) -> Option<horizon_client::text::Text> {
+        if !mod_api::__private::item_listens(mod_api::HookId::ItemName, &stack.item) {
+            return None;
         }
+        let mut name = None;
+        self.native_item_name(stack, &mut name);
+        name
+    }
+    /// `ItemStack.getHoverName` as plain text: the custom name, a part's
+    /// `item_name`, else vanilla's hover name (potion/tipped arrow contents,
+    /// written book title, player head, `item_name` component, ominous banner,
+    /// or the item's name).
+    pub(in crate::game) fn stack_hover_name(&self, stack: &ItemStack) -> String {
+        if let Some(n) = stack.custom_name() {
+            return n;
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name.plain();
+        }
+        stations::hover_name(&self.pack.names, stack)
+    }
+    /// `ItemStack.getStyledHoverName`: the custom name in italics, a part's
+    /// `item_name` with its own style, else vanilla's styled hover name.
+    pub(in crate::game) fn styled_stack_name(
+        &self,
+        stack: &ItemStack,
+    ) -> horizon_client::text::Text {
+        if let Some(component) = stack.data().and_then(|d| d.custom_name.as_ref()) {
+            return horizon_client::entity_nbt::name_text(component).with_style(
+                &horizon_client::text::Style {
+                    italic: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name;
+        }
+        horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack))
     }
     /// `ItemStack.getTooltipLines`. A `nested` stack is a crossbow's
     /// projectile: `ChargedProjectiles.addProjectileTooltip` takes its details
@@ -1637,8 +1664,7 @@ impl Game<'_> {
         }
         let shown = !nested;
         if shown {
-            let name =
-                horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+            let name = self.styled_stack_name(stack);
             lines.push((name, color));
         }
         let translate = |k: &str| self.pack.names.display_get(k);
@@ -2319,45 +2345,14 @@ impl Game<'_> {
             &mut border_top,
             &mut border_bottom,
         );
-        // `AbstractContainerScreen`: without a mod's style, the stack's own
-        // `minecraft:tooltip_style` component names it.
-        let component_style = stack
-            .and_then(|stack| stack.tooltip_style())
-            .and_then(|style| Identifier::parse(&style).ok());
-        if let Some(style) = texture.as_ref().or(component_style.as_ref()) {
-            let [background, frame] =
-                horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
-            let sprites = [background.as_str(), frame.as_str()];
-            if horizon_client::ui::tooltip_sprites(batch, &self.gui.atlas, sprites, [x, y, w, h]) {
-                return;
-            }
-        }
-        let convert = |color: u32| {
-            let [a, r, g, b] = color.to_be_bytes();
-            rgba(r, g, b, a)
-        };
-        let (background, border_top, border_bottom) = (
-            convert(background),
-            convert(border_top),
-            convert(border_bottom),
-        );
-        let atlas = &self.gui.atlas;
-        batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
-        batch.fill(atlas, x - 3.0, y - 3.0, w + 6.0, 1.0, border_top);
-        batch.fill(atlas, x - 3.0, y + h + 2.0, w + 6.0, 1.0, border_bottom);
-        batch.fill_gradient(
-            atlas,
-            (x - 3.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
-        );
-        batch.fill_gradient(
-            atlas,
-            (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
+        tooltip::draw_tooltip_box(
+            batch,
+            &self.gui.atlas,
+            self.items(),
+            stack,
+            texture.as_ref(),
+            [background, border_top, border_bottom],
+            [x, y, w, h],
         );
     }
     pub(super) fn tooltip_text(
@@ -2388,8 +2383,7 @@ impl Game<'_> {
         let Some((_, stack)) = layout.selected.and_then(|i| layout.slots.get(i)) else {
             return;
         };
-        let name =
-            horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+        let name = self.styled_stack_name(stack);
         let lines = Self::resolved(&[(name, self.rarity_color(stack))]);
         let atlas = &self.gui.atlas;
         let tw = atlas.font.width_text(&lines[0].0);
@@ -2592,7 +2586,7 @@ impl Game<'_> {
             };
             let brewing = &world_stations!(self).brewing;
             b.brew_after_pre(asked, brewing, &|_| rest.clone(), &mut out);
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             post = hooked && (out.brewed || cancelled);
         }
         if out.fuel_taken
@@ -2631,7 +2625,7 @@ impl Game<'_> {
         };
         b.sync_bottles(&mut out);
         if out != brewing::BrewTick::default() {
-            self.world.modified.insert((x >> 4, z >> 4));
+            self.world.mark_dirty((x >> 4, z >> 4));
             if let Some(bottles) = out.bottles {
                 let state = self.world.block(x, y, z);
                 if let Some(mut s) = self.pack.assets.registry.state(state).cloned()
@@ -3359,6 +3353,7 @@ mod tests {
             limited_crafting: false,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
         let input = ItemStack::new("minecraft:stone", 99);

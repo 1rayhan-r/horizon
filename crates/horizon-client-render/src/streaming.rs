@@ -1897,8 +1897,23 @@ impl Streaming {
         if !forced_ring::basis_changed(self) {
             return;
         }
-        let mut queue = self.shared.queue.lock().unwrap();
+        // Take the heap under the lock, but do the O(n) distance pass without it. Workers can
+        // keep choosing other sources while a large teleport's queue is being ranked. Jobs
+        // submitted during the pass already compute their priority from the new basis in
+        // `submit`; merge them into the rebuilt heap before waking the workers again.
+        let mut queue = {
+            let mut guard = self.shared.queue.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
         rank_again(&mut queue, |x, z| self.distance(x, z));
+        let mut guard = self.shared.queue.lock().unwrap();
+        queue.append(&mut *guard);
+        *guard = queue;
+        let wake_workers = !guard.is_empty();
+        drop(guard);
+        if wake_workers {
+            self.jobs.notify_all();
+        }
     }
     fn receive_decorated(
         &mut self,
@@ -2016,10 +2031,8 @@ impl Streaming {
         }
         self.decorated.insert(key);
         // Generated columns are saved like edited ones, as vanilla saves
-        // every chunk it generates.
-        if chunk.fresh {
-            world.modified.insert(key);
-        }
+        // every chunk it generates (marked once the column is installed).
+        let fresh = chunk.fresh;
         world.install_chunk_block_entities(&mut chunk);
         world
             .block_names
@@ -2037,6 +2050,9 @@ impl Streaming {
         world.loaded_chunks.push((key.0, key.1, new));
         chunk.dynamic_pending = self.light_tables.holds_dynamic(&chunk);
         world.chunks.insert(key, Arc::new(chunk));
+        if fresh {
+            world.mark_dirty(key);
+        }
         if loaded {
             self.lit.insert(key);
             for sy in 0..world.layout().sections() as i32 {
@@ -3072,6 +3088,8 @@ impl Streaming {
     /// changed is saved again (`ChunkHolder.sectionLightChanged` marks the
     /// chunk unsaved): an edit's light reaches up to 15 blocks into columns
     /// the edit itself did not mark, which may already have been saved.
+    /// Queued directly, not through `World::mark_dirty`: a light spread can
+    /// reach a column with no resident data, and the save pass skips those.
     fn mark_light_changes(world: &mut World, changed: &LightChanges) {
         for (x, sy, z) in changed.sections() {
             world.modified.insert((x, z));

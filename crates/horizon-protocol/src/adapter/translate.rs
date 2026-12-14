@@ -135,10 +135,15 @@ pub fn clientbound(
             return v1_21_1::recipes::clientbound(session, id, payload)
                 .map(|body| body.map(|body| (id, Some(body))));
         }
-        if id == cb::CONTAINER_SET_SLOT
-            && let Some((id, body)) = v1_21_1::container_slot(session, payload)?
-        {
-            return Ok(Some((id, Some(body))));
+        if id == cb::CONTAINER_SET_SLOT {
+            // The old client ignored a window that was neither its menu nor -1 (cursor) or -2
+            // (inventory), rather than disconnecting.
+            if matches!(payload.first().map(|&b| b as i8), Some(i8::MIN..=-3)) {
+                return Ok(None);
+            }
+            if let Some((id, body)) = v1_21_1::container_slot(session, payload)? {
+                return Ok(Some((id, Some(body))));
+            }
         }
         if id == cb::EXPLODE {
             return v1_21_1::explosion(session, payload).map(|body| Some((id, Some(body))));
@@ -389,7 +394,8 @@ pub fn clientbound(
             | cb::SOUND_ENTITY
             | cb::RECIPE_BOOK_ADD
             | cb::PLACE_GHOST_RECIPE
-            | cb::COMMANDS,
+            | cb::COMMANDS
+            | cb::AWARD_STATS,
         ) => redecode(ids, id, payload)?,
         _ => return Ok(Some((id, before.or(normalized_text)))),
     };
@@ -2657,6 +2663,30 @@ pub(crate) mod client_layout_v1_21_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn award_stats_take_the_pinned_ids_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // 1.21.11 numbers: crafted emerald 899 (1013 pinned), custom bell_ring 70 (71).
+        let mut w = Writer::new();
+        w.varint(2);
+        for (kind, value, count) in [(1, 899, 3), (8, 70, 5)] {
+            w.varint(kind);
+            w.varint(value);
+            w.varint(count);
+        }
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::AWARD_STATS,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, packet_ids::play::clientbound::AWARD_STATS);
+        let stats = play::StatList::read(&mut Reader::new(&body.unwrap())).unwrap();
+        assert_eq!(stats, vec![(1, 1013, 3), (8, 71, 5)]);
+    }
 
     #[test]
     fn a_1_21_11_unknown_entity_is_dropped_and_vanilla_entities_are_remapped() {

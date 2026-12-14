@@ -4,7 +4,10 @@ use super::guest::{Guest, SavedBody};
 use super::provenance::maybe_disk_codec;
 use crate::{
     items::ItemStack,
-    save::{Level, put, read_dat, uuid_from_tag, uuid_tag, write_dat},
+    save::{
+        Level, put, read_dat, read_player_dat, upgrade_player_tag, uuid_from_tag, uuid_tag,
+        write_dat,
+    },
 };
 use horizon_protocol::crypto::uuid_string;
 use std::{
@@ -100,11 +103,11 @@ pub fn load_disk(
     // (`<uuid>_corrupted_<time>.dat`) before the `.dat_old` is tried, so the
     // guest's next save does not bury the only copy of it. The owner's load
     // from level.dat defers the same copy to its own save (`save_owner`).
-    let main = read_dat(&file);
+    let main = read_player_dat(&file);
     if main.is_none() {
         crate::save::back_up_unreadable_player(&file);
     }
-    let Some(tag) = main.or_else(|| read_dat(&file.with_extension("dat_old"))) else {
+    let Some(tag) = main.or_else(|| read_player_dat(&file.with_extension("dat_old"))) else {
         return false;
     };
     let mut level = Level {
@@ -238,6 +241,10 @@ pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> b
         return false;
     }
     if let Some(mut tag) = source {
+        // `PlayerDataStorage.load` (#20903): an older file is upgraded as it is
+        // read, here on the file that won, before it is written under the
+        // account's name and loaded into `level`.
+        upgrade_player_tag(&mut tag);
         // The player file is named after its `UUID` (`PlayerDataStorage.save`).
         put(&mut tag, "UUID", uuid_tag(new_ints));
         if let Err(e) = write_dat(&new_file, tag.clone()) {
@@ -392,6 +399,11 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
             .is_some_and(|v| v != 0),
         invulnerable_time: short("invulnerable_time", 0),
         impulse: crate::save::saved_impulse(extra),
+        // ServerPlayer.readAdditionalSaveData:
+        // `getBooleanOr("spawn_extra_particles_on_fall", false)` (byte value).
+        spawn_extra_particles_on_fall: level.player_fall_particles.unwrap_or_else(|| {
+            extra.is_some_and(|t| crate::entity_nbt::flag(t, "spawn_extra_particles_on_fall"))
+        }),
     });
     guest.saved_vehicle = level.root_vehicle;
     guest.recipe_book = level.recipe_book.clone();
@@ -921,6 +933,7 @@ fn store_with_attachments(
         .or(guest.loaded_body);
     // LivingEntity.addAdditionalSaveData's impulse context, the live body's or the file's.
     level.player_impulse = body.map(|b| b.impulse);
+    level.player_fall_particles = body.map(|b| b.spawn_extra_particles_on_fall);
     if let Some(body) = body {
         level.fall_distance = body.fall_distance;
         level.motion = body.velocity;

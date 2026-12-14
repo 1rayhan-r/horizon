@@ -156,7 +156,8 @@ impl Game<'_> {
                 )
                 .unwrap_or(InteractionResult::Pass)
             };
-            (result, (level.changed.into_iter().collect(), level.sounds))
+            let sounds = std::mem::take(&mut level.sounds);
+            (result, (level.into_changes(), sounds))
         })
     }
 
@@ -183,6 +184,7 @@ impl Game<'_> {
     /// (`BlockStatePredictionHandler.retainKnownServerState`): a use the
     /// server refused goes back.
     pub(super) fn predict_blocks_body(&mut self, changes: &DryChanges, seq: i32) {
+        let mut written = Vec::with_capacity(changes.len());
         for &(p, state) in changes {
             let pos = [p.x, p.y, p.z];
             let before = self.world.block(p.x, p.y, p.z);
@@ -197,7 +199,12 @@ impl Game<'_> {
                         player_pos: here,
                     });
             }
-            self.set_block(pos, state.0 as i32, true);
+            if let Some((previous, new)) = self.apply_block_write(pos, state.0 as i32) {
+                written.push((pos, previous, new));
+            }
+        }
+        for (pos, previous, new) in written {
+            self.client_block_written(pos, previous, new, true);
         }
     }
 
@@ -233,7 +240,7 @@ impl Game<'_> {
                 &ctx,
             ) {
                 horizon_world::level::PlaceOutcome::Placed { pos, .. } => {
-                    Some((pos, level.changed.into_iter().collect()))
+                    Some((pos, level.into_changes()))
                 }
                 horizon_world::level::PlaceOutcome::Failed => None,
             }
@@ -272,11 +279,8 @@ impl Game<'_> {
             return self.with_level(|b, level, ticks| {
                 let mut level = DryLevel::new(level);
                 let picked = b.bucket_pickup(&mut level, ticks, pos, creative).is_some();
-                (
-                    picked,
-                    Some(level.changed.into_iter().collect()),
-                    std::mem::take(&mut level.sounds),
-                )
+                let sounds = std::mem::take(&mut level.sounds);
+                (picked, Some(level.into_changes()), sounds)
             });
         }
         let Some((content, sound, _)) = self.predicted_bucket_contents(stack) else {
@@ -303,10 +307,11 @@ impl Game<'_> {
                     use horizon_world::level::LevelAccess as _;
                     b.is_liquid_container(level.block_state(at))
                 }));
+            let sounds = std::mem::take(&mut level.sounds);
             (
                 emptied.is_some(),
-                client_change.then(|| level.changed.into_iter().collect()),
-                std::mem::take(&mut level.sounds),
+                client_change.then(|| level.into_changes()),
+                sounds,
             )
         })
     }
@@ -435,7 +440,7 @@ impl Game<'_> {
     /// durability bar moves when the server's slot update arrives, not at the
     /// click.
     pub(super) fn remote_use_instrument_body(&mut self, held: &ItemStack) {
-        let Some(instrument) = self.res.items().instrument(held) else {
+        let Some(instrument) = self.items().instrument(held) else {
             return;
         };
         let group = horizon_client::cooldowns::group(held, None);
@@ -599,7 +604,7 @@ impl Game<'_> {
         // A goat horn is held up for its instrument's use duration.
         if let Some(duration) = stack
             .as_ref()
-            .and_then(|s| self.res.items().instrument(s))
+            .and_then(|s| self.items().instrument(s))
             .map(|i| i.use_ticks().max(0) as u32)
         {
             self.using = (in_hand && ticks + 1 < duration).then_some((slot, ticks + 1));
