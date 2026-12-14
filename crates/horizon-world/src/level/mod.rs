@@ -1348,8 +1348,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
         false
     }
     /// The `piston_carries_block_entity` hook (Horizon's own) for the block
-    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, for a block that got
-    /// past its push reaction: `Some(false)` keeps it in place, `Some(true)`
+    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, only on the
+    /// tableswitch's default branch (IMMOVEABLE, POPPED and PUSH return before it): `Some(false)`
+    /// keeps it in place, `Some(true)`
     /// lets a piston move it with its block entity, and `None` keeps
     /// vanilla's rule (a block with a block entity does not move). The default
     /// answers `None`.

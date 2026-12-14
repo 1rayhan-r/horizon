@@ -325,6 +325,52 @@ fn a_block_stuck_to_slime_takes_its_block_entity_along() {
     assert!(w.level.dropped.is_empty());
 }
 
+/// `PistonBaseBlock.isPushable`: the PUSH tableswitch branch returns
+/// `direction == connection` immediately (offsets 181-192), never reaching the
+/// block-entity veto the default branch ends in. Glazed terracotta carries the
+/// PUSH reaction in 26.3 and holds no block entity of its own; the test level's
+/// mod entity at its position stands in for a modded PUSH block with one, and
+/// no hook answers for it.
+#[test]
+#[ignore = "daily"]
+fn a_push_only_block_with_a_block_entity_moves_only_in_line() {
+    // In line with the push (`direction == connection`): it moves, block
+    // entity and all carried along, although nothing answered the hook.
+    let mut w = carry_world!(|_| None);
+    let block = w.id("white_glazed_terracotta", &[("facing", "north")]);
+    w.level
+        .set_raw(PISTON, w.id("piston", &[("facing", "east")]));
+    w.level.set_raw(BLOCK, block);
+    w.level.entities.insert(BLOCK, CONTENTS);
+    w.set(POWER, w.id("redstone_block", &[]));
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(w.get(PUSHED), block, "pushed in line");
+    assert_eq!(w.level.entities.get(&PUSHED), Some(&CONTENTS));
+    assert!(!w.level.entities.contains_key(&BLOCK));
+
+    // Dragged sideways by the slime block (`direction != connection`): it
+    // stays, with its block entity.
+    let mut w = carry_world!(|_| None);
+    let side = BlockPos::new(1, 1, -1);
+    w.level
+        .set_raw(PISTON, w.id("piston", &[("facing", "east")]));
+    w.level.set_raw(BLOCK, w.id("slime_block", &[]));
+    w.level.set_raw(side, block);
+    w.level.entities.insert(side, CONTENTS);
+    w.set(POWER, w.id("redstone_block", &[]));
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(
+        w.get(side),
+        block,
+        "the slime block cannot drag it sideways"
+    );
+    assert_eq!(w.level.entities.get(&side), Some(&CONTENTS));
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_block_stuck_to_honey_takes_its_block_entity_along() {
