@@ -118,7 +118,7 @@ use horizon_core::{
     connection_kind::ConnectionKind, dimension::Dimension, neighbour_update::NeighbourUpdate,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
     sync::Arc,
@@ -746,6 +746,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: &mut BlockStateId,
+        _handled: &mut bool,
+    ) {
+    }
+    /// `BlockBehaviour.onPlace` from `LevelChunk.setBlockState` on a server, before the placed
+    /// block's own `onPlace` runs. The level may change blocks (`Behaviours::set_block` with
+    /// `ticks`); setting `handled` skips the block's own `onPlace`. A level that changed the block
+    /// without setting `handled` must put the block's state as it is now in `state`: the block's
+    /// own `onPlace` then runs only if it is still the placed block. The default does nothing.
+    fn before_on_place(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: &mut BlockStateId,
+        _old: BlockStateId,
+        _moved: bool,
         _handled: &mut bool,
     ) {
     }
@@ -1445,6 +1460,10 @@ pub struct Behaviours {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<BlockData>,
     items: HashMap<String, ItemBinding>,
+    /// Item tags (`data/minecraft/tags/item`), by tag id, for the
+    /// `ItemStack.is(TagKey)` checks block behaviour makes (the statue's
+    /// `#minecraft:axes`).
+    pub(crate) item_tags: HashMap<String, HashSet<String>>,
     potted_by_content: HashMap<BlockId, BlockId>,
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
@@ -1516,6 +1535,12 @@ impl Behaviours {
     }
     pub fn item_binding(&self, item: &str) -> Option<&ItemBinding> {
         self.items.get(item)
+    }
+    /// `ItemStack.is(..)` against the loaded item tags.
+    pub(crate) fn item_in_tag(&self, tag: &str, item: &str) -> bool {
+        self.item_tags
+            .get(tag)
+            .is_some_and(|members| members.contains(item))
     }
     /// FlowerPotBlock.POTTED_BY_CONTENT: the potted flower pot block that
     /// holds plant, if any.

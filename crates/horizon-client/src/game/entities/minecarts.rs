@@ -862,7 +862,7 @@ impl Game<'_> {
             map.remove(&"Fire".into());
         }
     }
-    fn cart_loaded_on_fire(&self, id: u32) -> bool {
+    pub(in crate::game) fn cart_loaded_on_fire(&self, id: u32) -> bool {
         self.persist
             .raw
             .get(&id)
@@ -910,6 +910,7 @@ impl Game<'_> {
         }
 
         c.tick_count += 1;
+        c.last_tick = Some(self.ticks);
         c.previous = c.position;
         c.previous_yaw = c.yaw;
         c.previous_pitch = c.pitch;
@@ -2614,6 +2615,12 @@ impl Game<'_> {
             .block_entity_render()
             .render_state(&scene, state.0, m, light, out);
     }
+}
+
+/// Converts packed vertex light (`sky * 16 | (block * 16) << 8`) into the level's
+/// `sky << 4 | block` byte that [`horizon_client::block_entity_render::BlockEntityRenderer`] expects.
+pub(super) fn special_light(light: u32) -> u8 {
+    ((((light & 0xFF) / 16) << 4) | (((light >> 8) & 0xFF) / 16)) as u8
 }
 
 #[cfg(test)]

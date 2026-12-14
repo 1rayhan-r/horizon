@@ -42,6 +42,21 @@ impl Game<'_> {
         self.as_guest_at(gi, conn, f).ok()
     }
 
+    /// Run `f` as the guest `conn`, running in place when `conn`'s turn is already
+    /// active (`self.lan_acting == Some(conn)`), and otherwise swapping them in
+    /// through `as_guest`.
+    pub(in crate::game) fn as_guest_here<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if self.lan_acting == Some(conn) {
+            Some(f(self))
+        } else {
+            self.as_guest(conn, f)
+        }
+    }
+
     /// `as_guest` for the guest at `gi` in the hub's list, which a caller that already found it
     /// passes with its `conn`: the turn starts without another scan, and is refused when the
     /// guest there isn't `conn`.
@@ -76,8 +91,7 @@ impl Game<'_> {
                     .as_ref()
                     .is_some_and(|host| host.hub.guest(conn).is_some_and(|g| g.placed))
             });
-            let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
-                .then_some(game.dim.id());
+            let dimension = game.is_logical_server().then_some(game.dim.id());
             let result = horizon_client::block_contact::in_level(dimension, || match player {
                 Some(uuid) => horizon_world::level::change_cause::scope(
                     || horizon_world::level::change_cause::ChangeCause::Player(uuid),
@@ -788,7 +802,7 @@ impl Game<'_> {
                 horizon_client::projectiles::ProjectileKind::EnderPearl => {
                     Some("minecraft:ender_pearl".to_owned())
                 }
-                horizon_client::projectiles::ProjectileKind::Trident => {
+                horizon_client::projectiles::ProjectileKind::Trident { .. } => {
                     Some("minecraft:trident".to_owned())
                 }
                 horizon_client::projectiles::ProjectileKind::Potion(stack, _) => {
