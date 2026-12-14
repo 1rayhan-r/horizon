@@ -958,6 +958,58 @@ fn moves_never_replace_what_arrived_late() {
     assert_eq!(fs::read(to_dir.join("sub/file")).unwrap(), b"payload");
 }
 
+#[cfg(unix)]
+#[test]
+fn claim_move_cleans_up_destination_when_source_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro = dir.path().join("readonly");
+    let dst = dir.path().join("writable");
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let file_from = ro.join("file.txt");
+    let file_to = dst.join("file.txt");
+    fs::write(&file_from, b"keep").unwrap();
+
+    let dir_from = ro.join("folder");
+    let dir_to = dst.join("folder");
+    fs::create_dir_all(dir_from.join("sub")).unwrap();
+    fs::write(dir_from.join("sub/data"), b"nested").unwrap();
+
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("probe"), "").is_ok() {
+        eprintln!("skipped: permissions don't stop this user (root?)");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let file_err = transaction::claim_move(&file_from, &file_to);
+    let dir_err = transaction::claim_move(&dir_from, &dir_to);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        file_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !file_to.exists(),
+        "failed claim_move must not leave destination file"
+    );
+    assert_eq!(fs::read(&file_from).unwrap(), b"keep");
+
+    assert_eq!(
+        dir_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !dir_to.exists(),
+        "failed claim_move must not leave destination dir"
+    );
+    assert_eq!(fs::read(dir_from.join("sub/data")).unwrap(), b"nested");
+}
+
 #[test]
 fn recovery_reclaims_abandoned_staging_and_detached_journals() {
     let dir = tempfile::tempdir().unwrap();
@@ -1076,4 +1128,54 @@ fn a_damaged_cached_port_cannot_replace_a_working_mod() {
     assert!(install(&fake, &project, false, home, NONE).is_err());
     assert_eq!(fs::read(path).unwrap(), before);
     assert_eq!(Installed::load(home).unwrap().entries, entries);
+}
+
+#[test]
+fn tampered_or_oversized_journal_is_refused_without_touching_outside_files() {
+    let outer = tempfile::tempdir().unwrap();
+    let home = outer.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let outside = outer.path().join("escape.txt");
+    fs::write(&outside, b"keep").unwrap();
+
+    let pending = home.join(transaction::PENDING);
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join(MANIFEST), r#"{"entries":[]}"#).unwrap();
+
+    // Oversized journal is rejected before parsing.
+    let huge = vec![b' '; 70 * 1024];
+    fs::write(pending.join("moves.json"), &huge).unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+    // Path-escaping journal entry is rejected before any move runs, even when paired
+    // with an otherwise valid entry.
+    fs::create_dir_all(home.join("resourcepacks")).unwrap();
+    fs::write(home.join("resourcepacks/pack-1.zip"), b"existing").unwrap();
+    fs::write(pending.join("old-0"), b"tampered").unwrap();
+    fs::write(
+        pending.join("moves.json"),
+        serde_json::json!([
+            {
+                "old": "../escape.txt",
+                "new": null,
+                "digest": null,
+                "old_digest": null
+            },
+            {
+                "old": null,
+                "new": "resourcepacks/pack-1.zip",
+                "digest": format!("{:x}", sha2::Sha256::digest(b"existing")),
+                "old_digest": null
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(home.join("resourcepacks/pack-1.zip")).unwrap(),
+        b"existing"
+    );
 }
