@@ -25,6 +25,7 @@ mod condition;
 mod config;
 mod custom;
 mod discover;
+mod glsl;
 mod lang;
 mod macros;
 mod options;
@@ -34,6 +35,7 @@ mod preprocess;
 mod properties;
 mod screens;
 mod sky_visibility;
+mod subgroups;
 mod textures;
 mod translate;
 
@@ -49,6 +51,9 @@ pub use config::{
 };
 pub use custom::{Custom, Val};
 pub use discover::{Found, discover};
+pub use glsl::{
+    GLSL_NESTING_LIMIT, GLSL_PARSE_STACK, on_glsl_stack, parse_glsl, spawn_on_glsl_stack,
+};
 pub use lang::Lang;
 pub use macros::{MC_VERSION, Macros, RENDER_STAGES, render_stage};
 pub use options::{
@@ -65,6 +70,7 @@ pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};
 pub use properties::{Entry, Note, Properties};
 pub use screens::{Item as ScreenItem, Screens};
 pub use sky_visibility::SkyVisibility;
+pub use subgroups::module_uses_subgroup;
 pub use textures::{
     CustomTexture, Dim as TextureDim, EVERY_STAGE, Texels, Texture, TextureSource, decode_png,
     load_textures, resolve_resources,

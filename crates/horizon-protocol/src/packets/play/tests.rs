@@ -55,10 +55,78 @@ fn a_command_tree_with_a_cycle_is_refused() {
 }
 
 #[test]
+fn a_command_tree_without_its_root_is_refused() {
+    let root = || CommandNode {
+        kind: 0,
+        executable: false,
+        restricted: false,
+        children: Vec::new(),
+        redirect: None,
+        name: String::new(),
+        parser: None,
+        suggestions: None,
+    };
+    let read = |nodes: Vec<CommandNode>, root: i32| {
+        let mut w = Writer::new();
+        Commands::write(&Commands { nodes, root }, &mut w);
+        Commands::read(&mut Reader::new(&w.data))
+    };
+    assert!(read(vec![root()], 0).is_ok());
+    assert!(read(Vec::new(), 0).is_err());
+    for outside in [-1, 1, i32::MAX] {
+        assert!(read(vec![root()], outside).is_err(), "root {outside}");
+    }
+}
+
+#[test]
+fn a_command_tree_has_at_most_max_command_nodes() {
+    let read = |count: usize| {
+        let mut w = Writer::new();
+        w.varint(count as i32);
+        for _ in 0..count {
+            // A root node without children: flags, no children.
+            w.u8(0);
+            w.varint(0);
+        }
+        w.varint(0);
+        Commands::read(&mut Reader::new(&w.data))
+    };
+    assert!(read(MAX_COMMAND_NODES).is_ok());
+    assert!(read(MAX_COMMAND_NODES + 1).is_err());
+}
+
+#[test]
 fn vec_delta_quantizes_the_base_like_math_round() {
     // Math.round(-2.5) is -2, so a delta of 1 lands on -1/4096, not -2/4096.
     let out = VecDelta::apply([-2.5 / 4096.0, 0.0, 0.0], [1, 0, 0]);
     assert_eq!(out[0], -1.0 / 4096.0);
+}
+
+#[test]
+fn an_older_servers_award_stats_are_renumbered() {
+    use crate::adapter::{
+        ServerVersion,
+        ids::{self, Way},
+    };
+    // 1.21.11 numbers: crafted emerald 899 (1013 pinned), custom bell_ring 70 (71),
+    // killed zombie 150 (154); stat types and mined stone keep their ids there.
+    let mut w = Writer::new();
+    w.varint(5);
+    for (kind, value, count) in [
+        (1, 899, 3),
+        (8, 70, 5),
+        (6, 150, 2),
+        (0, 1, 7),
+        (1, 99999, 7),
+    ] {
+        w.varint(kind);
+        w.varint(value);
+        w.varint(count);
+    }
+    let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+    let read = StatList::read(&mut Reader::new(&w.data)).unwrap();
+    // The crafted stat for item 99999 has no pinned counterpart and drops out.
+    assert_eq!(read, vec![(1, 1013, 3), (8, 71, 5), (6, 154, 2), (0, 1, 7)]);
 }
 
 #[test]
@@ -92,6 +160,85 @@ fn merchant_cost_predicate_is_a_typed_list_without_patch_counts() {
     for len in 0..bytes.len() {
         assert!(Offers::read(&mut Reader::new(&bytes[..len])).is_err());
     }
+}
+
+#[test]
+fn a_trade_cost_is_written_in_an_older_clients_item_and_component_ids() {
+    use crate::adapter::{
+        ServerVersion,
+        ids::{self, Way},
+    };
+    // The 1.21.1 tables map 26.3's item 1013 (emerald in the bug report) to 806, its component type 53
+    // (potion_contents) to 31, and item 1 to 1.
+    let offers = vec![NetOffer {
+        cost_a: NetCost {
+            item: 1013,
+            count: 24,
+            components: vec![(
+                53,
+                Component::Potion {
+                    potion: Some(0),
+                    color: None,
+                    rest: Vec::new(),
+                },
+            )],
+        },
+        result: Stack::new(1, 1),
+        cost_b: None,
+        out_of_stock: false,
+        uses: 0,
+        max_uses: 0,
+        xp: 0,
+        special_price: 0,
+        price_multiplier: 0.0,
+        demand: 0,
+    }];
+    let mut w = Writer::new();
+    {
+        let _down = ids::renumbering(ServerVersion::V1_21_1.ids().unwrap(), Way::Down);
+        Offers::write(&offers, &mut w);
+    }
+    // One offer; cost_a: 806, 24, one component (31: a present potion 0, no colour, no effects; 1.21.1 has no
+    // custom name yet); the result item 1 x1 with no patch; no second cost; not out of stock; then 24 bytes of
+    // zeros (uses, max uses, xp, special price, multiplier, demand).
+    let mut expected = vec![1, 0xA6, 0x06, 24, 1, 31, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0];
+    expected.extend_from_slice(&[0; 24]);
+    assert_eq!(w.data, expected);
+}
+
+#[test]
+fn a_trade_item_an_older_client_lacks_is_shown_as_a_barrier() {
+    use crate::adapter::{
+        ServerVersion,
+        ids::{self, Way},
+    };
+    // 26.3's item 26 (sulfur) has no id and no stand-in in 1.21.6; the barrier (577) is 473 there.
+    let offers = vec![NetOffer {
+        cost_a: NetCost {
+            item: 26,
+            count: 2,
+            components: Vec::new(),
+        },
+        result: Stack::new(26, 1),
+        cost_b: None,
+        out_of_stock: false,
+        uses: 0,
+        max_uses: 0,
+        xp: 0,
+        special_price: 0,
+        price_multiplier: 0.0,
+        demand: 0,
+    }];
+    let mut w = Writer::new();
+    {
+        let _down = ids::renumbering(ServerVersion::V1_21_6.ids().unwrap(), Way::Down);
+        Offers::write(&offers, &mut w);
+    }
+    // One offer; cost_a: 473 (0xD9 0x03), 2, no components; the result: 473 x1 with no patch; no second cost;
+    // not out of stock; then 24 bytes of zeros (uses, max uses, xp, special price, multiplier, demand).
+    let mut expected = vec![1, 0xD9, 0x03, 2, 0, 1, 0xD9, 0x03, 0, 0, 0, 0];
+    expected.extend_from_slice(&[0; 24]);
+    assert_eq!(w.data, expected);
 }
 
 #[test]
@@ -530,7 +677,7 @@ fn clientbound_round_trips() {
             unsigned_content: None,
             filter: (0, vec![]),
             chat_type: ChatTypeBound {
-                chat_type: 0,
+                chat_type: ChatTypeHolder::Registry(0),
                 name: literal("Steve"),
                 target: None,
             },
@@ -1014,6 +1161,30 @@ fn post_effects_round_trips() {
     );
 }
 
+/// `ClientboundPlayerCombatEnterPacket` is a unit codec and
+/// `ClientboundPlayerCombatEndPacket` writes one VarInt duration: the wire
+/// bytes are the packet id (68, 67) and, for the end, the VarInt 301
+/// (`0xAD 0x02`).
+#[test]
+fn player_combat_enter_and_end_round_trip() {
+    let enter = Clientbound::PlayerCombatEnter(Empty);
+    assert_eq!(enter.encode(), [68]);
+    assert_eq!(
+        Clientbound::decode(crate::ids::play::clientbound::PLAYER_COMBAT_ENTER, &[]).unwrap(),
+        enter
+    );
+    let end = Clientbound::PlayerCombatEnd(PlayerCombatEnd { duration: 301 });
+    assert_eq!(end.encode(), [67, 0xAD, 0x02]);
+    assert_eq!(
+        Clientbound::decode(
+            crate::ids::play::clientbound::PLAYER_COMBAT_END,
+            &[0xAD, 0x02]
+        )
+        .unwrap(),
+        end
+    );
+}
+
 /// ClientboundChunksBiomesPacket is read, not passed through as an
 /// unknown packet: one column (1, -2) with two bytes of biomes.
 #[test]
@@ -1284,7 +1455,7 @@ fn set_command_minecart_writes_entity_command_then_track_output() {
 }
 
 #[test]
-fn set_structure_block_round_trips_and_clamps_like_vanilla() {
+fn set_structure_block_reads_offsets_and_sizes_without_upper_clamp() {
     let packet = SetStructureBlock {
         pos: [-3, 70, 12],
         update_type: 1,
@@ -1311,18 +1482,20 @@ fn set_structure_block_round_trips_and_clamps_like_vanilla() {
     let mut w = Writer::new();
     SetStructureBlock::write(&packet, &mut w);
     assert_eq!(*w.data.last().unwrap(), 1 | 2 | 4);
-    // Offsets clamp to +-48, sizes to 0..=48 and the integrity to 0..=1.
+    // Sizes are clamped from below to 0 and the integrity to 0..=1, but offsets
+    // and sizes are not clamped above: sizes past 48 must reach the
+    // `structure_block_size_limit` hook, which may widen vanilla's limit.
     let wild = SetStructureBlock {
-        offset: [-100, 100, 0],
-        size: [-5, 100, 7],
+        offset: [-64, 100, 0],
+        size: [-5, 64, 127],
         integrity: 4.0,
         ..packet
     };
     let mut w = Writer::new();
     SetStructureBlock::write(&wild, &mut w);
     let read = SetStructureBlock::read(&mut Reader::new(&w.data)).unwrap();
-    assert_eq!(read.offset, [-48, 48, 0]);
-    assert_eq!(read.size, [0, 48, 7]);
+    assert_eq!(read.offset, [-64, 100, 0]);
+    assert_eq!(read.size, [0, 64, 127]);
     assert_eq!(read.integrity, 1.0);
 }
 
@@ -1494,7 +1667,7 @@ fn a_signature_index_vanilla_never_sends_is_refused() {
             unsigned_content: None,
             filter: (0, vec![]),
             chat_type: ChatTypeBound {
-                chat_type: 0,
+                chat_type: ChatTypeHolder::Registry(0),
                 name: literal("Steve"),
                 target: None,
             },
@@ -1507,5 +1680,40 @@ fn a_signature_index_vanilla_never_sends_is_refused() {
         chat(vec![(3, None), (-1, Some(vec![7; 256]))])
             .try_encode()
             .is_ok()
+    );
+}
+
+#[test]
+fn disguised_chat_roundtrips_inline_chat_type() {
+    let packet = DisguisedChat {
+        message: literal("hi"),
+        chat_type: ChatTypeBound {
+            chat_type: ChatTypeHolder::Direct(InlineChatType {
+                chat: ChatTypeDecoration {
+                    translation_key: "commands.message.display.incoming".into(),
+                    parameters: vec![0, 2],
+                    style: Tag::Compound(
+                        [(
+                            horizon_core::nbt::JavaString::from("color"),
+                            literal("gray"),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                },
+                narration: ChatTypeDecoration {
+                    translation_key: "chat.type.text.narrate".into(),
+                    parameters: vec![0, 2],
+                    style: Tag::Compound(Default::default()),
+                },
+            }),
+            name: literal("Steve"),
+            target: None,
+        },
+    };
+    round_trip(
+        Clientbound::DisguisedChat(packet),
+        Clientbound::encode,
+        Clientbound::decode,
     );
 }

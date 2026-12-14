@@ -5,7 +5,7 @@
 use crate::{block_entity_render::DYES, items::ItemStack, items::Items};
 use horizon_core::nbt::Tag;
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fs, path::Path, sync::Arc};
 
 pub use horizon_items::banner_layer::{BannerLayer, PatternRef, layers_from_nbt, layers_to_nbt};
 
@@ -18,13 +18,17 @@ pub struct Pattern {
     pub id: Arc<str>,
     /// `asset_id` path, the texture under `entity/banner` and `entity/shield`.
     pub asset: String,
+    /// Pre-formatted `entity/banner/{asset}` sprite key for zero-alloc per-frame banner rendering.
+    banner_texture: String,
     pub translation_key: String,
 }
 
 /// The pattern registry, its tags and the item components the loom reads.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Banners {
     patterns: Vec<Pattern>,
+    /// `Pattern::id` -> index in `patterns` for O(1) lookup.
+    by_id: HashMap<Arc<str>, usize>,
     /// `#minecraft:no_item_required`, in tag order.
     no_item_required: Vec<Arc<str>>,
     /// Item -> `dye` component.
@@ -35,31 +39,77 @@ pub struct Banners {
     pattern_tags: HashMap<String, Vec<Arc<str>>>,
 }
 
-fn read_tag(root: &Path, name: &str, depth: u32) -> Vec<Arc<str>> {
+/// TagLoader: entries dedupe in order; a missing required entry (or a
+/// missing nested tag) drops the whole tag, a missing optional one is
+/// skipped. The inner read's None is a tag that failed to build.
+fn read_tag(
+    root: &Path,
+    name: &str,
+    depth: u32,
+    known: &HashMap<Arc<str>, usize>,
+) -> Vec<Arc<str>> {
+    read_tag_inner(root, name, depth, known).unwrap_or_default()
+}
+
+fn read_tag_inner(
+    root: &Path,
+    name: &str,
+    depth: u32,
+    known: &HashMap<Arc<str>, usize>,
+) -> Option<Vec<Arc<str>>> {
     if depth > 8 {
-        return Vec::new();
+        return None;
     }
     let path = root.join(format!(
         "data/minecraft/tags/banner_pattern/{}.json",
         name.trim_start_matches("minecraft:")
     ));
-    let Some(v) = fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for value in v["values"].as_array().into_iter().flatten() {
-        let Some(s) = value.as_str().or_else(|| value["id"].as_str()) else {
-            continue;
+    let v: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let values = v["values"].as_array()?;
+    let mut out: Vec<Arc<str>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for value in values {
+        let (s, required) = match value.as_str() {
+            Some(s) => (s, true),
+            None => {
+                let id = value["id"].as_str()?;
+                (id, value["required"].as_bool().unwrap_or(true))
+            }
         };
         match s.strip_prefix('#') {
-            Some(tag) => out.extend(read_tag(root, tag, depth + 1)),
-            None => out.push(Arc::from(s)),
+            Some(tag) => match read_tag_inner(root, tag, depth + 1, known) {
+                Some(members) => {
+                    for member in members {
+                        if seen.insert(member.clone()) {
+                            out.push(member);
+                        }
+                    }
+                }
+                None => {
+                    if required {
+                        return None;
+                    }
+                }
+            },
+            None => {
+                // A bare id resolves in the minecraft namespace, like
+                // ResourceLocation parsing of vanilla tag entries.
+                let normalized: Cow<'_, str> = match s.split_once(':') {
+                    Some(_) => Cow::Borrowed(s),
+                    None => Cow::Owned(format!("minecraft:{s}")),
+                };
+                let id: Arc<str> = Arc::from(normalized.as_ref());
+                if known.contains_key(&id) {
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                } else if required {
+                    return None;
+                }
+            }
         }
     }
-    out
+    Some(out)
 }
 
 impl Banners {
@@ -88,13 +138,18 @@ impl Banners {
                 .unwrap_or(stem)
                 .trim_start_matches("minecraft:")
                 .to_owned();
+            let id: Arc<str> = Arc::from(format!("minecraft:{stem}").as_str());
+            let banner_texture = format!("entity/banner/{asset}");
+            let index = banners.patterns.len();
+            banners.by_id.insert(id.clone(), index);
             banners.patterns.push(Pattern {
-                id: Arc::from(format!("minecraft:{stem}").as_str()),
+                id,
                 asset,
+                banner_texture,
                 translation_key: v["translation_key"].as_str().unwrap_or_default().to_owned(),
             });
         }
-        banners.no_item_required = read_tag(root, "no_item_required", 0);
+        banners.no_item_required = read_tag(root, "no_item_required", 0, &banners.by_id);
         // Every tag, `pattern_item/globe` included, for a component naming one.
         let tags = root.join("data/minecraft/tags/banner_pattern");
         let mut dirs = vec![tags.clone()];
@@ -113,7 +168,7 @@ impl Banners {
                         .ok()
                         .and_then(|p| p.with_extension("").to_str().map(|s| s.replace('\\', "/")))
                 {
-                    let members = read_tag(root, &name, 0);
+                    let members = read_tag(root, &name, 0, &banners.by_id);
                     banners
                         .pattern_tags
                         .insert(format!("minecraft:{name}"), members);
@@ -127,7 +182,9 @@ impl Banners {
             }
             match &c["minecraft:provides_banner_patterns"] {
                 Value::String(tag) if tag.starts_with('#') => {
-                    banners.provided.insert(id, read_tag(root, &tag[1..], 0));
+                    banners
+                        .provided
+                        .insert(id, read_tag(root, &tag[1..], 0, &banners.by_id));
                 }
                 Value::String(single) => {
                     banners
@@ -140,14 +197,24 @@ impl Banners {
         banners
     }
     pub fn pattern(&self, id: &str) -> Option<&Pattern> {
-        self.patterns.iter().find(|p| &*p.id == id)
+        self.by_id
+            .get(id)
+            .and_then(|&index| self.patterns.get(index))
+    }
+    /// `Sheets.getBannerSprite` texture name of a pattern, borrowing the pre-formatted
+    /// sprite key for registered patterns without heap allocation.
+    pub fn banner_texture_cow(&self, id: &str) -> Cow<'_, str> {
+        match self.pattern(id) {
+            Some(p) => Cow::Borrowed(&p.banner_texture),
+            None => Cow::Owned(format!(
+                "entity/banner/{}",
+                id.trim_start_matches("minecraft:")
+            )),
+        }
     }
     /// `Sheets.getBannerSprite` texture name of a pattern.
     pub fn banner_texture(&self, id: &str) -> String {
-        match self.pattern(id) {
-            Some(p) => format!("entity/banner/{}", p.asset),
-            None => format!("entity/banner/{}", id.trim_start_matches("minecraft:")),
-        }
+        self.banner_texture_cow(id).into_owned()
     }
     /// `Sheets.getShieldSprite` texture name of a pattern.
     pub fn shield_texture(&self, id: &str) -> String {
@@ -156,15 +223,21 @@ impl Banners {
             None => format!("entity/shield/{}", id.trim_start_matches("minecraft:")),
         }
     }
+    /// `Sheets.getBannerSprite` texture name of a layer: borrows the pre-formatted
+    /// sprite key for registered pattern ids; direct inline holders format their `asset_id`.
+    pub fn layer_texture_cow(&self, layer: &BannerLayer) -> Cow<'_, str> {
+        match &layer.pattern {
+            PatternRef::Id(id) => self.banner_texture_cow(id),
+            PatternRef::Inline { asset, .. } => Cow::Owned(format!(
+                "entity/banner/{}",
+                asset.trim_start_matches("minecraft:")
+            )),
+        }
+    }
     /// `Sheets.getBannerSprite` texture name of a layer: a direct holder names
     /// its own `asset_id`.
     pub fn layer_texture(&self, layer: &BannerLayer) -> String {
-        match &layer.pattern {
-            PatternRef::Id(id) => self.banner_texture(id),
-            PatternRef::Inline { asset, .. } => {
-                format!("entity/banner/{}", asset.trim_start_matches("minecraft:"))
-            }
-        }
+        self.layer_texture_cow(layer).into_owned()
     }
     /// `BannerPatternLayers.Layer.description` translation key.
     pub fn layer_key(&self, layer: &BannerLayer) -> String {
@@ -462,5 +535,93 @@ mod tests {
             BannerLayer::new("minecraft:border", "black"),
         ];
         assert_eq!(layers_from_nbt(Some(&layers_to_nbt(&l))), l);
+    }
+
+    #[test]
+    fn banner_texture_cow_borrows_registered_and_matches_owned() {
+        let mut b = Banners::default();
+        let id: Arc<str> = Arc::from("minecraft:flower");
+        b.by_id.insert(id.clone(), 0);
+        b.patterns.push(Pattern {
+            id,
+            asset: "flower".to_owned(),
+            banner_texture: "entity/banner/flower".to_owned(),
+            translation_key: "block.minecraft.banner.flower".to_owned(),
+        });
+
+        let registered = BannerLayer::new("minecraft:flower", "red");
+        let cow = b.layer_texture_cow(&registered);
+        assert!(matches!(cow, Cow::Borrowed("entity/banner/flower")));
+        assert_eq!(&*cow, b.layer_texture(&registered));
+
+        let fallback = BannerLayer::new("minecraft:custom_pattern", "blue");
+        let cow_fallback = b.layer_texture_cow(&fallback);
+        assert_eq!(&*cow_fallback, "entity/banner/custom_pattern");
+        assert_eq!(&*cow_fallback, b.layer_texture(&fallback));
+
+        let inline = BannerLayer {
+            pattern: PatternRef::Inline {
+                asset: Arc::from("minecraft:inline_art"),
+                translation_key: Arc::from(""),
+            },
+            color: Arc::from("white"),
+        };
+        let cow_inline = b.layer_texture_cow(&inline);
+        assert_eq!(&*cow_inline, "entity/banner/inline_art");
+        assert_eq!(&*cow_inline, b.layer_texture(&inline));
+    }
+
+    #[test]
+    fn banner_tag_entries_dedupe_and_honor_required() {
+        // Vanilla `TagLoader.tryBuildTag` collects into a LinkedHashSet and
+        // `TagEntry.build` fails the whole tag on a missing required entry
+        // (or nested tag) while skipping a missing optional one; a bare id
+        // parses in the minecraft namespace.
+        let root = std::env::temp_dir().join(format!("horizon-banner-tag-{}", std::process::id()));
+        let dir = root.join("data/minecraft/tags/banner_pattern");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, values: &str| {
+            fs::write(
+                dir.join(format!("{name}.json")),
+                format!("{{\"values\":{values}}}"),
+            )
+            .unwrap();
+        };
+        write(
+            "mixed",
+            r#"["flower",{"id":"minecraft:flower"},{"id":"minecraft:missing","required":false},"minecraft:creeper","minecraft:creeper"]"#,
+        );
+        write(
+            "required_missing",
+            r#"[{"id":"minecraft:missing"},"flower"]"#,
+        );
+        write("nested", r##"["#mixed","minecraft:creeper"]"##);
+        write("nested_required_missing", r##"["#nope","flower"]"##);
+        write(
+            "nested_optional_missing",
+            r##"[{"id":"#nope","required":false},"flower"]"##,
+        );
+        let known: HashMap<Arc<str>, usize> = ["minecraft:flower", "minecraft:creeper"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (Arc::from(*id), i))
+            .collect();
+        let flower: Arc<str> = Arc::from("minecraft:flower");
+        let creeper: Arc<str> = Arc::from("minecraft:creeper");
+        assert_eq!(
+            read_tag(&root, "mixed", 0, &known),
+            [flower.clone(), creeper.clone()]
+        );
+        assert!(read_tag(&root, "required_missing", 0, &known).is_empty());
+        assert_eq!(
+            read_tag(&root, "nested", 0, &known),
+            [flower.clone(), creeper.clone()]
+        );
+        assert!(read_tag(&root, "nested_required_missing", 0, &known).is_empty());
+        assert_eq!(
+            read_tag(&root, "nested_optional_missing", 0, &known),
+            [flower]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

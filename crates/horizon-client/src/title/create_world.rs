@@ -19,6 +19,13 @@ const TABS: [(&str, &str); 3] = [
 /// Difficulty ids, in the cycle button's order.
 pub const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 
+/// Whether a restored dimension snapshot also records its original preset id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoredPreset {
+    Named,
+    Unnamed,
+}
+
 /// WorldCreationUiState beyond the name and seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldOptions {
@@ -26,6 +33,8 @@ pub struct WorldOptions {
     pub custom_preset: Option<String>,
     /// Committed editor output, saved as the world's dimension stems.
     pub preset_dimensions: Option<horizon_core::nbt::Tag>,
+    /// A saved choice persists through pack refresh until World Type is changed.
+    pub restored_preset: Option<RestoredPreset>,
     /// Available enabled data-pack presets, refreshed when the pack selection changes.
     pub presets: std::collections::BTreeMap<String, horizon_core::nbt::Tag>,
     /// The enabled `minecraft:normal` world-preset tag's selection order.
@@ -98,6 +107,7 @@ impl Default for WorldOptions {
         Self {
             custom_preset: None,
             preset_dimensions: None,
+            restored_preset: None,
             presets: Default::default(),
             preset_order: crate::save::WorldPreset::ALL
                 .iter()
@@ -166,7 +176,21 @@ impl WorldOptions {
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
     ) -> Self {
         let generation = crate::save::WorldGen::read(dir).unwrap_or_default();
-        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir);
+        let (preset, preset_dimensions, restored_preset) = match crate::save::read_saved_preset(dir)
+        {
+            Some((preset, dimensions)) => {
+                let restored = if preset.is_some() {
+                    RestoredPreset::Named
+                } else {
+                    RestoredPreset::Unnamed
+                };
+                (preset, Some(dimensions), Some(restored))
+            }
+            None => (None, None, None),
+        };
+        let vanilla_preset = preset.as_deref().and_then(crate::save::WorldPreset::of_id);
+        let saved = crate::datapack::legacy_selection(dir).or_else(|| level.data_packs.clone());
+        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir, saved.as_ref());
         Self {
             hardcore: level.hardcore,
             difficulty: DIFFICULTIES
@@ -174,7 +198,10 @@ impl WorldOptions {
                 .position(|d| *d == level.difficulty)
                 .unwrap_or(2),
             commands: Some(commands),
-            world_type: generation.preset,
+            custom_preset: preset.filter(|_| vanilla_preset.is_none()),
+            preset_dimensions,
+            restored_preset,
+            world_type: vanilla_preset.unwrap_or(generation.preset),
             single_biome: fixed_biome(dir).unwrap_or_else(|| "minecraft:plains".into()),
             flat_settings: (generation.preset == crate::save::WorldPreset::Flat)
                 .then(|| super::flat::FlatSettings::from_world(dir))
@@ -797,6 +824,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_NAME, name, 32),
                     [gx + 1.0, gy + 13.0, 208.0],
                     focus == 0,
@@ -818,6 +846,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_SEED, seed, 32),
                     [gx, gy + 41.0, 308.0],
                     focus == 1,
@@ -847,15 +876,23 @@ impl Title {
         &self,
         atlas: &HudAtlas,
         batch: &mut HudBatch,
+        cursor: (f32, f32),
         (id, value, max): (crate::clipboard::FieldId, &str, usize),
         [x, y, width]: [f32; 3],
         focused: bool,
         hint: Option<&str>,
     ) {
         let rect = [x, y, width, 20.0];
-        self.caret
-            .borrow_mut()
-            .draw(batch, atlas, (id, value, max), rect, focused, self.started);
+        let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+        self.caret.borrow_mut().draw_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            self.started,
+            hovered,
+        );
         crate::widgets::name_last_edit_box(|| {
             tr(if id == super::WORLD_NAME {
                 "selectWorld.enterName"

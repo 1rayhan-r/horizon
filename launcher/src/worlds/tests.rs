@@ -121,6 +121,21 @@ fn lists_what_each_world_is() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// A world's picture is drawn made small, and one wider than any GPU's texture limit (20000 × 1,
+/// under a kilobyte) not at all: GPUI's atlas added a max-size texture for it on every frame.
+#[test]
+fn a_world_picture_is_drawn_small_or_not_at_all() {
+    let home = scratch("pictures");
+    let dir = world(&home, "W", vec![("LevelName", name("W"))]);
+    assert_eq!(icon_picture(&dir), None);
+    fs::write(dir.join("icon.png"), crate::test_support::png(20000, 1)).unwrap();
+    assert_eq!(icon_picture(&dir), None);
+    fs::write(dir.join("icon.png"), crate::test_support::png(64, 64)).unwrap();
+    let icon = icon_picture(&dir).unwrap();
+    assert_eq!(crate::test_support::dimensions(&icon), (64, 64));
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_last_played_that_cannot_be_a_time_lists_the_world_with_its_files_time() {
     let home = scratch("bad-last-played");
@@ -169,6 +184,28 @@ fn a_backup_is_named_and_laid_out_as_vanillas() {
         .read_to_end(&mut region)
         .unwrap();
     assert_eq!(region, [7u8; 1000]);
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// A dangling symlink at the first candidate name is occupied, not free:
+/// the backup takes the next name and nothing is written through the link.
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_is_not_a_free_backup_name() {
+    let home = scratch("backup-link");
+    world(&home, "World", vec![("LevelName", name("World"))]);
+    let w = find(&home, "World").unwrap();
+    let at = chrono::Local
+        .with_ymd_and_hms(2026, 10, 27, 1, 2, 3)
+        .unwrap();
+    let backups = home.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    let target = home.join("elsewhere.zip");
+    std::os::unix::fs::symlink(&target, backups.join("2026-10-27_01-02-03_World.zip")).unwrap();
+    let made = backup_at(&home, &w, at).unwrap();
+    assert_eq!(made, backups.join("2026-10-27_01-02-03_World (1).zip"));
+    assert!(made.is_file());
+    assert!(!target.exists(), "nothing was written through the link");
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -242,5 +279,106 @@ fn the_mods_a_world_was_saved_with_are_read_and_matched() {
     assert_eq!(at_stake[0].0.name, "Home");
     assert_eq!(at_stake[0].1, ["greeter"]);
     assert!(saved_with(&all, &["other".into()]).is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn mods_recorded_only_in_the_backup_level_file_are_listed() {
+    fn record(id: &str) -> Tag {
+        Tag::compound([("ModId", name(id)), ("ModVersion", name("1.0.0"))])
+    }
+    fn write_level(dir: &Path, file: &str, root: Tag) {
+        let bytes = nbt::write_named(
+            &nbt::NamedTag {
+                name: "".into(),
+                tag: root,
+            },
+            Limits::default(),
+        )
+        .unwrap();
+        fs::write(dir.join(file), bytes).unwrap();
+    }
+
+    let home = scratch("backup-saved-mods");
+    let dir = home.join("saves").join("Home");
+    fs::create_dir_all(&dir).unwrap();
+    write_level(
+        &dir,
+        "level.dat",
+        Tag::compound([
+            (
+                "Data",
+                Tag::compound([
+                    ("LevelName", name("Current")),
+                    ("GameType", Tag::Int(1)),
+                    ("LastPlayed", Tag::Long(1_700_000_000_000)),
+                    ("Version", Tag::compound([("Name", name("26.3"))])),
+                ]),
+            ),
+            (
+                "fml",
+                Tag::compound([("LoadingModList", Tag::List(vec![record("greeter")]))]),
+            ),
+            (
+                "horizon",
+                Tag::compound([("ContentModList", Tag::List(vec![record("bricks")]))]),
+            ),
+        ]),
+    );
+    write_level(
+        &dir,
+        "level.dat_old",
+        Tag::compound([
+            (
+                "Data",
+                Tag::compound([
+                    ("LevelName", name("Backup")),
+                    ("GameType", Tag::Int(0)),
+                    ("LastPlayed", Tag::Long(1_600_000_000_000)),
+                    ("Version", Tag::compound([("Name", name("26.2"))])),
+                ]),
+            ),
+            (
+                "fml",
+                Tag::compound([(
+                    "LoadingModList",
+                    Tag::List(vec![record("greeter"), record("vault")]),
+                )]),
+            ),
+            (
+                "horizon",
+                Tag::compound([("ContentModList", Tag::List(vec![record("lantern")]))]),
+            ),
+        ]),
+    );
+    // A corrupt backup level file is ignored, not fatal to the scan.
+    let broken = world(&home, "Broken", vec![("LevelName", name("Broken"))]);
+    fs::write(broken.join("level.dat_old"), b"not nbt").unwrap();
+
+    let all = list(&home);
+    let current = all.iter().find(|w| w.folder == "Home").unwrap();
+    assert_eq!(current.name, "Current");
+    assert_eq!(current.mode, "Creative");
+    assert_eq!(
+        current.last_played,
+        UNIX_EPOCH + Duration::from_millis(1_700_000_000_000)
+    );
+    assert_eq!(current.version.as_deref(), Some("26.3"));
+    assert_eq!(current.mods, ["greeter", "bricks", "vault", "lantern"]);
+    let broken = all.iter().find(|w| w.folder == "Broken").unwrap();
+    assert_eq!(broken.name, "Broken");
+    assert!(broken.mods.is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_level_dat_over_the_cap_is_not_read() {
+    let home = scratch("huge-level");
+    let path = home.join("level.dat");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(crate::instances::MAX_LEVEL_DAT + 1)
+        .unwrap();
+    assert!(level_dat(&path).is_none());
     fs::remove_dir_all(home).unwrap();
 }
