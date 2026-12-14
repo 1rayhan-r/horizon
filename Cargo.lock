@@ -2984,6 +2984,7 @@ dependencies = [
  "horizon-client",
  "horizon-engine-slots",
  "horizon-guest-stack",
+ "horizon-hooks",
  "horizon-mod-api",
  "horizon-mod-package",
  "horizon-mod-points",
