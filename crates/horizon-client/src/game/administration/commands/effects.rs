@@ -410,7 +410,7 @@ impl Game<'_> {
                             crate::mobs::finalize::MAINHAND,
                             stack,
                         );
-                        tracker.track(t, true);
+                        tracker.track(t, 1);
                     } else if single {
                         // getHoverName().getString(): the custom or item name, no brackets.
                         return Err(err(

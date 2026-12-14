@@ -16,7 +16,11 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
         // An older sender's embedded sign lines and custom names are JSON strings;
         // stored raw values are pinned, so they become components here (the mirror
         // of the down conversion, which would otherwise encode the string again).
-        return entity_data_up(kind, r).map(Some);
+        // Then 26.3's entity and block entity type ids, which this early return would skip.
+        let up = entity_data_up(kind, r)?;
+        return Ok(Some(
+            super::v26_3::read(kind, &mut Reader::new(&up))?.unwrap_or(up),
+        ));
     }
     if ids::quirks().components_before_1_21_6 {
         rewrite(kind, r, true)
@@ -35,17 +39,25 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         && ids::quirks_written().components_before_1_21_5
     {
         // Entity-data compounds carry text (CustomName, sign lines) that a pre-1.21.5
-        // client reads as JSON strings, like the block-entity packets' tags.
-        let converted = match kind {
-            component::ENTITY_DATA | component::BLOCK_ENTITY_DATA => {
-                entity_data_down(bytes, true).ok()
-            }
-            component::BUCKET_ENTITY_DATA => entity_data_down(bytes, false).ok(),
-            component::BEES => bees_down(bytes).ok(),
-            _ => None,
-        };
-        if let Some(converted) = converted {
-            return Some(converted);
+        // client reads as JSON strings, like the block-entity packets' tags. Their type
+        // ids are renumbered first (26.3's bridge), which this return would skip.
+        if matches!(
+            kind,
+            component::ENTITY_DATA
+                | component::BLOCK_ENTITY_DATA
+                | component::BUCKET_ENTITY_DATA
+                | component::BEES
+        ) {
+            let renumbered = super::v26_3::write(kind, bytes).transpose()?;
+            let base = renumbered.as_deref().unwrap_or(bytes);
+            let converted = match kind {
+                component::ENTITY_DATA | component::BLOCK_ENTITY_DATA => {
+                    entity_data_down(base, true).ok()
+                }
+                component::BUCKET_ENTITY_DATA => entity_data_down(base, false).ok(),
+                _ => bees_down(base).ok(),
+            };
+            return Ok(converted.or(renumbered));
         }
     }
     if matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_6) {
@@ -339,19 +351,32 @@ mod tests {
             (component::BLOCK_ENTITY_DATA, true),
             (component::BUCKET_ENTITY_DATA, false),
         ] {
+            // 26.4's block entity 54 has no 1.21.4 counterpart; 7 has one.
+            let id = if kind == component::BLOCK_ENTITY_DATA {
+                7
+            } else {
+                54
+            };
             let mut raw = Writer::new();
             if typed {
-                raw.varint(54);
+                raw.varint(id);
             }
             raw.nbt(&Tag::compound([("CustomName", styled_click())]));
             let mut w = Writer::new();
-            {
+            // The type id is renumbered for the client too (26.4 moved them).
+            let expected = {
                 let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
                 Component::Raw(raw.data).write(kind, &mut w);
-            }
+                match ids::active() {
+                    Some((ids, _)) if kind == component::BLOCK_ENTITY_DATA => {
+                        ids.block_entity_type.down(id).unwrap()
+                    }
+                    _ => ids::entity_type(id),
+                }
+            };
             let mut r = Reader::new(&w.data);
             if typed {
-                assert_eq!(r.varint().unwrap(), 54, "kind {kind}");
+                assert_eq!(r.varint().unwrap(), expected, "kind {kind}");
             }
             let tag = r.nbt().unwrap();
             let Tag::String(json) = tag.get("CustomName").unwrap() else {
@@ -402,15 +427,15 @@ mod tests {
             "CustomName",
             Tag::String("{\"text\":\"Bob\"}".into()),
         )]));
-        let pinned = {
+        let (pinned, pinned_id) = {
             let _up = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Up);
             match Component::read(component::ENTITY_DATA, &mut Reader::new(&legacy.data)).unwrap() {
-                Component::Raw(bytes) => bytes,
+                Component::Raw(bytes) => (bytes, ids::entity_type(54)),
                 _ => panic!("entity data reads raw"),
             }
         };
         let mut r = Reader::new(&pinned);
-        assert_eq!(r.varint().unwrap(), 54);
+        assert_eq!(r.varint().unwrap(), pinned_id);
         let tag = r.nbt().unwrap();
         assert_eq!(
             tag.get("CustomName"),
