@@ -383,6 +383,29 @@ impl super::GameLevel<'_> {
             _ => "minecraft:empty".to_owned(),
         });
         let packed = loaded.then(|| self.world.light(at.0, at.1, at.2));
+        // The named clocks' totals this tick (`ClockManager.getTotalTicks`):
+        // what `time_check` and timeline attributes read. This level carries
+        // no scoreboard, so `entity_scores` stays uncaptured here.
+        let clocks: Vec<(String, i64)> =
+            self.clock_times.iter().map(|(n, t)| (n.clone(), *t)).collect();
+        // `Level.environmentAttributes().getValue` at the origin, as
+        // `Game::loot_place_with_block` samples it for a player's roll.
+        let weather = self.world.weather.levels(1.0);
+        let biome_map = self
+            .world
+            .chunks
+            .get(&(at.0 >> 4, at.1 >> 4))
+            .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)))
+            .map(|info| self.environment.biome(&info.name).unwrap_or(&info.attributes));
+        let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
+        let environment_attributes = horizon_world::environment_attributes::ATTRIBUTES
+            .iter()
+            .filter_map(|attribute| {
+                self.environment
+                    .value_at(attribute.id, &clock, weather, biome_map, biome_map)
+                    .map(|value| (attribute.id.to_owned(), value))
+            })
+            .collect::<Vec<_>>();
         horizon_world::loot::LootPlace {
             origin: Some(origin),
             block_entity_components: block_entity.as_ref().map(|tag| {
@@ -411,6 +434,8 @@ impl super::GameLevel<'_> {
             can_see_sky: packed.map(|packed| packed >> 4 >= 15),
             fluid,
             fluid_captured: state.is_some(),
+            clocks: Some(clocks),
+            environment_attributes: Some(environment_attributes),
             ..Default::default()
         }
     }

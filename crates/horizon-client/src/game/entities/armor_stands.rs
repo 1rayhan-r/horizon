@@ -1936,6 +1936,12 @@ impl Game<'_> {
                         on_fire: stand.fire_ticks > 0,
                         baby: false,
                         position: Some([stand.position.x, stand.position.y, stand.position.z]),
+                        // `Entity.getScoreHolder`: a stand's holder is its UUID text.
+                        score_holder: self
+                            .persist
+                            .uuids
+                            .get(&stand.id)
+                            .map(|u| horizon_client::save::uuid_text(*u)),
                         ..horizon_world::loot::LootEntity::new("minecraft:armor_stand")
                     },
                     origin: Some([stand.position.x, stand.position.y, stand.position.z]),

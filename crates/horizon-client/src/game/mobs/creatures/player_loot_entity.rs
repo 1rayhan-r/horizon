@@ -11,6 +11,8 @@ impl Game<'_> {
     ) -> horizon_world::loot::LootEntity {
         let own = |g: &Self| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
+            // `Entity.getScoreHolder`: a player's holder is their name.
+            e.score_holder = Some(g.acting_player_name().to_owned());
             e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
             e.position = g
                 .player
@@ -46,14 +48,23 @@ impl Game<'_> {
         &self,
         mount: Option<u32>,
     ) -> Option<horizon_world::loot::LootEntity> {
-        resolve_vehicle_loot_entity(
+        let mut e = resolve_vehicle_loot_entity(
             mount,
             &self.mobs,
             &self.boats,
             &self.carts,
             |id| self.cart_loaded_on_fire(id),
             |m| self.raid_at_mob(m),
-        )
+        );
+        // `Entity.getScoreHolder`: a non-player entity's holder is its UUID text.
+        if let (Some(e), Some(id)) = (&mut e, mount) {
+            e.score_holder = self
+                .persist
+                .uuids
+                .get(&id)
+                .map(|u| horizon_client::save::uuid_text(*u));
+        }
+        e
     }
 }
 

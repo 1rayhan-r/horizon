@@ -249,6 +249,46 @@ pub struct LootPlace {
     /// crosses the smoke's post comes first. None when the place had no
     /// loaded level to ask, so a `smokey` predicate fails there.
     pub smokey: Option<bool>,
+    /// The named world clocks' total ticks at the roll (`ClockManager`
+    /// `getTotalTicks` per clock id, the level's own clocks first): what
+    /// `time_check` and a timeline attribute read. None when the place
+    /// captured no clocks, so a `time_check` fails there; a clock the place
+    /// has not met reads 0, as the game's clock tables answer for one.
+    pub clocks: Option<Vec<(String, i64)>>,
+    /// The level scoreboard as the roll reads it (`LootContext.getLevel`'s
+    /// `ServerScoreboard`): what `entity_scores` and a `score` provider test.
+    /// None when the place captured no scoreboard, so those checks fail (or
+    /// read a provider's fallback) there.
+    pub scoreboard: Option<Arc<LootScoreboard>>,
+    /// Each registered environment attribute's value sampled at
+    /// [`Self::origin`] (`Level.environmentAttributes().getValue`): what an
+    /// `environment_attribute_check` and an `environment_attribute` provider
+    /// read. Attributes with no sampled value (an unported type) are absent.
+    /// None when the place captured no level environment, so those checks
+    /// fail there.
+    pub environment_attributes: Option<Vec<(String, crate::environment_attributes::Value)>>,
+}
+
+/// The scoreboard a loot roll reads, as [`LootPlace`] captured it: the
+/// objectives that exist and each holder's score in them.
+/// `Scoreboard.getObjective`/`getPlayerScoreInfo` in loot form: a score reads
+/// only under an objective the board holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LootScoreboard {
+    /// The objectives the board holds, by name.
+    pub objectives: Vec<String>,
+    /// Each holder's scores by objective name.
+    pub scores: std::collections::HashMap<String, std::collections::HashMap<String, i32>>,
+}
+impl LootScoreboard {
+    /// `getPlayerScoreInfo(holder, objective).value`, or `None` where the
+    /// objective or the score does not exist.
+    pub fn score(&self, holder: &str, objective: &str) -> Option<i32> {
+        if !self.objectives.iter().any(|o| o == objective) {
+            return None;
+        }
+        self.scores.get(holder)?.get(objective).copied()
+    }
 }
 
 /// One structure whose start box reaches a loot roll's origin, as
@@ -429,6 +469,11 @@ pub struct LootData {
     tables: Arc<LootTables>,
     modifiers: HashMap<String, Value>,
     predicates: HashMap<String, Value>,
+    /// `Registries.CONTEXT_INT_PROVIDER` by id: what an `int_value_check`'s
+    /// string `value` (and an int provider's string input) names.
+    int_providers: HashMap<String, Value>,
+    /// `Registries.CONTEXT_FLOAT_PROVIDER` by id, as `int_providers`.
+    float_providers: HashMap<String, Value>,
     items: HashMap<String, ItemFacts>,
     /// Enchantments in registry (identifier) order.
     enchantments: Vec<Enchantment>,
@@ -475,6 +520,11 @@ pub struct LootEntity {
     /// Worn and held items by `EquipmentSlot` name (mainhand, offhand,
     /// feet, legs, chest, head, body, saddle).
     pub equipment: Vec<(String, LootStack)>,
+    /// The entity's scoreboard holder name (`Entity.getScoreHolder`: a
+    /// player's name, another entity's UUID text), when the capture site
+    /// named it: what `entity_scores` and a `score` provider test for this
+    /// entity. None where the site held no holder, so those checks fail.
+    pub score_holder: Option<String>,
 }
 impl LootEntity {
     pub fn new(kind: &str) -> Self {
@@ -827,7 +877,15 @@ fn int_value(v: &Value) -> Option<i64> {
 mod loot_conditions;
 use loot_conditions::overlay_map;
 mod predicates;
-pub use predicates::load_predicates;
+pub use predicates::{load_predicates, load_providers};
+
+#[path = "loot/providers.rs"]
+mod providers;
+pub use providers::{
+    ProviderHost, entity_scores_matches, environment_attribute_matches, eval_float_provider,
+    eval_int_provider, float_range_matches, int_range_matches, time_check_matches,
+    weather_check_matches,
+};
 
 /// Loot tables by id. Each is kept as its JSON text and read into a [`Value`]
 /// the first time it is rolled: of vanilla's ~1,450 tables a game rolls a
@@ -966,6 +1024,7 @@ impl LootData {
         load_kind(&all, "item_modifier", &mut modifiers, overlay)?;
         overlay_map(overlay, "item_modifier", &mut modifiers);
         let predicates = load_predicates(root, overlay)?;
+        let (int_providers, float_providers) = load_providers(root, overlay)?;
         let items = defaults
             .entries()
             .iter()
@@ -1067,6 +1126,8 @@ impl LootData {
             tables,
             modifiers,
             predicates,
+            int_providers,
+            float_providers,
             items,
             enchantments,
             tags,
@@ -1754,6 +1815,27 @@ pub fn block_predicate_matches(
         .is_some_and(|p| !p.is_empty())
 }
 
+impl<R: RandomSource> ProviderHost<R> for Context<'_, R> {
+    fn rand(&mut self) -> &mut R {
+        &mut self.random
+    }
+    fn enchant_level(&self) -> i32 {
+        self.enchant_level
+    }
+    fn score_holder(&self, target: &str) -> Option<String> {
+        self.target(target).and_then(|e| e.score_holder.clone())
+    }
+    fn eval_condition(&mut self, c: &Value) -> bool {
+        self.condition(c)
+    }
+    fn int_providers(&self) -> &HashMap<String, Value> {
+        &self.data.int_providers
+    }
+    fn float_providers(&self) -> &HashMap<String, Value> {
+        &self.data.float_providers
+    }
+}
+
 impl<R: RandomSource> Context<'_, R> {
     /// A `LootContext.EntityTarget` parameter.
     fn target(&self, name: &str) -> Option<&LootEntity> {
@@ -1986,6 +2068,39 @@ impl<R: RandomSource> Context<'_, R> {
                     self.random.next_float() < chance
                 }
                 "minecraft:location_check" => self.location_matches(c),
+                // WeatherCheck.test reads the level the roll happens in.
+                "minecraft:weather_check" => {
+                    weather_check_matches(c, current_native_loot_place().as_deref())
+                }
+                // TimeCheck.test reads the named clock's total ticks.
+                "minecraft:time_check" => {
+                    time_check_matches(c, current_native_loot_place().as_deref())
+                }
+                // EntityHasScoreCondition.test reads the target entity's
+                // scoreboard holder in the roll's level.
+                "minecraft:entity_scores" => {
+                    let holder = self
+                        .target(c["entity"].as_str().unwrap_or("this"))
+                        .and_then(|e| e.score_holder.as_deref());
+                    entity_scores_matches(c, holder, current_native_loot_place().as_deref())
+                }
+                // IntValueCheck.test: the range (`test`) of the provider's int.
+                "minecraft:int_value_check" if !c["test"].is_null() => {
+                    let place = current_native_loot_place();
+                    eval_int_provider(self, place.as_deref(), &c["value"])
+                        .is_some_and(|x| int_bounds(&c["test"], x))
+                }
+                // FloatValueCheck.test: the range (`test`) of the provider's float.
+                "minecraft:float_value_check" if !c["test"].is_null() => {
+                    let place = current_native_loot_place();
+                    eval_float_provider(self, place.as_deref(), &c["value"])
+                        .is_some_and(|x| float_range_matches(&c["test"], x))
+                }
+                // EnvironmentAttributeCheck.test compares the level's sampled
+                // attribute value for equality.
+                "minecraft:environment_attribute_check" => {
+                    environment_attribute_matches(c, current_native_loot_place().as_deref())
+                }
                 // A mod's own kind: the hook answers; a bare type name is
                 // minecraft's own and an unknown one fails.
                 k if k.contains(':') && !k.starts_with("minecraft:") => {
@@ -4210,6 +4325,416 @@ mod location_check_biome_tests {
             place("minecraft:jungle"),
             Some("minecraft:desert")
         ));
+    }
+}
+
+#[cfg(test)]
+mod level_fact_condition_tests {
+    use super::*;
+
+    /// One stone drop gated on `condition`, with any registered int provider
+    /// files (`context_int_provider/<file>` -> JSON) beside it.
+    fn table(name: &str, condition: &str, providers: &[(&str, &str)]) -> LootData {
+        let root =
+            std::env::temp_dir().join(format!("loot-level-facts-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        fs::create_dir_all(&dir).unwrap();
+        let json = [
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone","condition":"#,
+            condition,
+            "}]}]}",
+        ]
+        .concat();
+        fs::write(dir.join("test.json"), json).unwrap();
+        for (file, body) in providers {
+            let dir = root.join("data/minecraft/context_int_provider");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), body).unwrap();
+        }
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        data
+    }
+
+    fn rolls(data: &LootData, place: Option<LootPlace>) -> bool {
+        let roll = || {
+            !data
+                .roll("minecraft:test", &mut LegacyRandom::new(1), 0.0, None, None)
+                .is_empty()
+        };
+        match place {
+            Some(place) => with_native_loot_place(place, roll),
+            None => roll(),
+        }
+    }
+
+    fn with_level(
+        raining: bool,
+        thundering: bool,
+        clocks: Option<Vec<(String, i64)>>,
+    ) -> LootPlace {
+        LootPlace {
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                raining,
+                thundering,
+                ..LootLevel::default()
+            }),
+            clocks,
+            ..LootPlace::default()
+        }
+    }
+
+    #[test]
+    fn weather_check_reads_the_captured_level() {
+        let raining = table(
+            "weather",
+            r#"{"type":"minecraft:weather_check","raining":true}"#,
+            &[],
+        );
+        assert!(rolls(&raining, Some(with_level(true, false, None))));
+        assert!(!rolls(&raining, Some(with_level(false, false, None))));
+        assert!(!rolls(&raining, None), "no captured level fails");
+        let storm = table(
+            "storm",
+            r#"{"type":"minecraft:weather_check","raining":true,"thundering":true}"#,
+            &[],
+        );
+        assert!(rolls(&storm, Some(with_level(true, true, None))));
+        assert!(!rolls(&storm, Some(with_level(true, false, None))));
+        let either = table("either", r#"{"type":"minecraft:weather_check"}"#, &[]);
+        assert!(
+            rolls(&either, Some(with_level(false, false, None))),
+            "absent fields constrain nothing"
+        );
+    }
+
+    #[test]
+    fn time_check_reads_the_named_clock() {
+        let clocks = || {
+            Some(vec![
+                ("minecraft:overworld".to_owned(), 25000),
+                ("minecraft:the_end".to_owned(), 7000),
+            ])
+        };
+        let placed = table(
+            "clock",
+            r#"{"type":"minecraft:time_check","clock":"minecraft:overworld","period":24000,"value":{"min":1000,"max":1000}}"#,
+            &[],
+        );
+        assert!(rolls(&placed, Some(with_level(false, false, clocks()))));
+        let exact = table(
+            "clockexact",
+            r#"{"type":"minecraft:time_check","clock":"minecraft:overworld","value":25000}"#,
+            &[],
+        );
+        assert!(rolls(&exact, Some(with_level(false, false, clocks()))));
+        let end = table(
+            "clockend",
+            r#"{"type":"minecraft:time_check","clock":"minecraft:the_end","period":24000,"value":{"min":7000}}"#,
+            &[],
+        );
+        assert!(rolls(&end, Some(with_level(false, false, clocks()))));
+        let unknown = table(
+            "clockunknown",
+            r#"{"type":"minecraft:time_check","clock":"minecraft:nope","value":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&unknown, Some(with_level(false, false, clocks()))),
+            "a clock the place has not met reads 0"
+        );
+        let zero_period = table(
+            "clockzero",
+            r#"{"type":"minecraft:time_check","clock":"minecraft:overworld","period":0,"value":0}"#,
+            &[],
+        );
+        assert!(!rolls(
+            &zero_period,
+            Some(with_level(false, false, clocks()))
+        ));
+        assert!(
+            !rolls(&exact, Some(with_level(false, false, None))),
+            "no captured clocks fails"
+        );
+        assert!(!rolls(&exact, None), "no place fails");
+    }
+
+    fn scoreboard() -> LootScoreboard {
+        LootScoreboard {
+            objectives: vec!["kills".to_owned(), "deaths".to_owned()],
+            scores: [
+                (
+                    "Holder".to_owned(),
+                    [("kills".to_owned(), 5)].into_iter().collect(),
+                ),
+                (
+                    "Attacker".to_owned(),
+                    [("kills".to_owned(), 9)].into_iter().collect(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn entity_rolls(data: &LootData, place: Option<LootPlace>, params: &EntityLootParams) -> bool {
+        let roll = || {
+            !data
+                .roll_entity("minecraft:test", &mut LegacyRandom::new(1), params)
+                .is_empty()
+        };
+        match place {
+            Some(place) => with_native_loot_place(place, roll),
+            None => roll(),
+        }
+    }
+
+    #[test]
+    fn entity_scores_read_the_targets_holder() {
+        let place = || LootPlace {
+            scoreboard: Some(std::sync::Arc::new(scoreboard())),
+            ..LootPlace::default()
+        };
+        let mut this = LootEntity::new("minecraft:zombie");
+        this.score_holder = Some("Holder".to_owned());
+        let mut attacker = LootEntity::new("minecraft:zombie");
+        attacker.score_holder = Some("Attacker".to_owned());
+        let params = EntityLootParams {
+            this,
+            damage: Some(LootDamage {
+                kind: "minecraft:mob_attack".to_owned(),
+                source: Some(attacker),
+                direct: None,
+            }),
+            ..EntityLootParams::default()
+        };
+        let rolls = |name: &str, condition: &str| {
+            let data = table(name, condition, &[]);
+            entity_rolls(&data, Some(place()), &params)
+        };
+        assert!(rolls(
+            "scoresin",
+            r#"{"type":"minecraft:entity_scores","entity":"this","scores":{"kills":{"min":5}}}"#
+        ));
+        assert!(!rolls(
+            "scoresout",
+            r#"{"type":"minecraft:entity_scores","entity":"this","scores":{"kills":4}}"#
+        ));
+        assert!(
+            !rolls(
+                "scoresmissing",
+                r#"{"type":"minecraft:entity_scores","entity":"this","scores":{"deaths":{"min":0}}}"#
+            ),
+            "a missing score fails"
+        );
+        assert!(
+            !rolls(
+                "scoresnoobj",
+                r#"{"type":"minecraft:entity_scores","entity":"this","scores":{"nope":0}}"#
+            ),
+            "a missing objective fails"
+        );
+        assert!(rolls(
+            "scoresattacker",
+            r#"{"type":"minecraft:entity_scores","entity":"attacker","scores":{"kills":9}}"#
+        ));
+        let data = table(
+            "scoresnoplace",
+            r#"{"type":"minecraft:entity_scores","entity":"this","scores":{"kills":{"min":5}}}"#,
+            &[],
+        );
+        assert!(
+            !entity_rolls(&data, None, &params),
+            "no captured scoreboard fails"
+        );
+    }
+
+    #[test]
+    fn int_value_check_evaluates_providers() {
+        let place = || LootPlace {
+            scoreboard: Some(std::sync::Arc::new(scoreboard())),
+            ..LootPlace::default()
+        };
+        let constant = table(
+            "intconstant",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:constant","value":3},"test":{"min":3,"max":3}}"#,
+            &[],
+        );
+        assert!(rolls(&constant, None));
+        let added = table(
+            "intadd",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:add","inputs":[{"type":"minecraft:constant","value":2},{"type":"minecraft:constant","value":3}]},"test":5}"#,
+            &[],
+        );
+        assert!(rolls(&added, None));
+        let div_zero = table(
+            "intdivzero",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:div","left":{"type":"minecraft:constant","value":1},"right":{"type":"minecraft:constant","value":0}},"test":0}"#,
+            &[],
+        );
+        assert!(
+            !rolls(&div_zero, None),
+            "an erroring provider fails closed, not as 0"
+        );
+        let fixed = table(
+            "intscorefixed",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:score","target":{"type":"minecraft:fixed","name":"Holder"},"score":"kills","fallback":{"type":"minecraft:constant","value":0}},"test":5}"#,
+            &[],
+        );
+        assert!(rolls(&fixed, Some(place())));
+        let fallback = table(
+            "intscorefallback",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:score","target":{"type":"minecraft:fixed","name":"Holder"},"score":"deaths","fallback":{"type":"minecraft:constant","value":0}},"test":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&fallback, Some(place())),
+            "a missing score reads the fallback"
+        );
+        let registered = table(
+            "intregistered",
+            r#"{"type":"minecraft:int_value_check","value":"minecraft:test_seven","test":7}"#,
+            &[(
+                "test_seven.json",
+                r#"{"type":"minecraft:constant","value":7}"#,
+            )],
+        );
+        assert!(rolls(&registered, None));
+        let unregistered = table(
+            "intunregistered",
+            r#"{"type":"minecraft:int_value_check","value":"minecraft:nope","test":0}"#,
+            &[],
+        );
+        assert!(!rolls(&unregistered, None));
+        let conditional = table(
+            "intconditional",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:conditional","condition":{"type":"minecraft:random_chance","chance":1.0},"on_true":{"type":"minecraft:constant","value":8},"on_false":{"type":"minecraft:constant","value":9}},"test":8}"#,
+            &[],
+        );
+        assert!(rolls(&conditional, None));
+        let env_int = table(
+            "intenv",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:environment_attribute","attribute":"minecraft:visual/cloud_height"},"test":192}"#,
+            &[],
+        );
+        assert!(
+            !rolls(&env_int, Some(place())),
+            "a float attribute has no int conversion (vanilla throws)"
+        );
+    }
+
+    #[test]
+    fn float_value_check_evaluates_providers() {
+        let place = || LootPlace {
+            environment_attributes: Some(vec![
+                (
+                    "visual/cloud_height".to_owned(),
+                    crate::environment_attributes::Value::Float(192.33),
+                ),
+                (
+                    "gameplay/can_start_raid".to_owned(),
+                    crate::environment_attributes::Value::Bool(true),
+                ),
+            ]),
+            ..LootPlace::default()
+        };
+        let constant = table(
+            "floatconstant",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:constant","value":2.5},"test":2.5}"#,
+            &[],
+        );
+        assert!(rolls(&constant, None));
+        let sqrt = table(
+            "floatsqrt",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:sqrt","input":{"type":"minecraft:constant","value":16}},"test":4.0}"#,
+            &[],
+        );
+        assert!(rolls(&sqrt, None));
+        let level = table(
+            "floatlevel",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:enchantment_level","amount":{"type":"minecraft:linear","base":1.0,"per_level_above_first":2.0}},"test":-1.0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&level, None),
+            "no enchantment level bound reads level 0's amount"
+        );
+        let env = table(
+            "floatenv",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:environment_attribute","attribute":"minecraft:visual/cloud_height"},"test":192.33}"#,
+            &[],
+        );
+        assert!(rolls(&env, Some(place())));
+        let env_bool = table(
+            "floatenvbool",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:environment_attribute","attribute":"minecraft:gameplay/can_start_raid"},"test":1.0}"#,
+            &[],
+        );
+        assert!(
+            !rolls(&env_bool, Some(place())),
+            "a boolean attribute has no float conversion (vanilla throws)"
+        );
+    }
+
+    #[test]
+    fn environment_attribute_check_compares_sampled_values() {
+        use crate::environment_attributes::{TriState, Value as EnvValue};
+        let place = || LootPlace {
+            environment_attributes: Some(vec![
+                ("gameplay/can_start_raid".to_owned(), EnvValue::Bool(true)),
+                ("visual/cloud_height".to_owned(), EnvValue::Float(192.33)),
+                (
+                    "gameplay/eyeblossom_open".to_owned(),
+                    EnvValue::TriState(TriState::True),
+                ),
+                ("gameplay/sky_light_level".to_owned(), EnvValue::Float(15.0)),
+            ]),
+            ..LootPlace::default()
+        };
+        let raid = table(
+            "envraid",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"minecraft:gameplay/can_start_raid","value":true}"#,
+            &[],
+        );
+        assert!(rolls(&raid, Some(place())));
+        let no_raid = table(
+            "envnoraid",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"minecraft:gameplay/can_start_raid","value":false}"#,
+            &[],
+        );
+        assert!(!rolls(&no_raid, Some(place())));
+        let height = table(
+            "envheight",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"visual/cloud_height","value":192.33}"#,
+            &[],
+        );
+        assert!(rolls(&height, Some(place())));
+        let blossom = table(
+            "envblossom",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"minecraft:gameplay/eyeblossom_open","value":true}"#,
+            &[],
+        );
+        assert!(rolls(&blossom, Some(place())));
+        let unknown = table(
+            "envunknown",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"minecraft:visual/nope","value":1}"#,
+            &[],
+        );
+        assert!(!rolls(&unknown, Some(place())));
+        let out_of_range = table(
+            "envrange",
+            r#"{"type":"minecraft:environment_attribute_check","attribute":"minecraft:gameplay/sky_light_level","value":99.0}"#,
+            &[],
+        );
+        assert!(
+            !rolls(&out_of_range, Some(place())),
+            "an expected value outside the attribute's range is refused"
+        );
+        assert!(!rolls(&raid, None), "no captured environment fails");
     }
 }
 

@@ -2956,6 +2956,78 @@ impl Game<'_> {
             crate::blocks::Fluid::Lava => "minecraft:lava".to_owned(),
             _ => "minecraft:empty".to_owned(),
         });
+        // `ClockManager.getTotalTicks` of the clocks this world has met: the
+        // Overworld's and the End's, then every command clock's, at this
+        // roll's totals (`time_check` and timeline attributes read them).
+        let mut clocks = vec![
+            (
+                "minecraft:overworld".to_owned(),
+                self.command_clock_time("minecraft:overworld"),
+            ),
+            (
+                "minecraft:the_end".to_owned(),
+                self.command_clock_time("minecraft:the_end"),
+            ),
+        ];
+        for name in self.ui.command_clocks.keys() {
+            if !clocks.iter().any(|(n, _)| n == name) {
+                clocks.push((name.clone(), self.command_clock_time(name)));
+            }
+        }
+        // `ServerLevel.getScoreboard` as this roll reads it: the objectives
+        // that exist and each holder's scores in them (`entity_scores` and a
+        // `score` provider read this snapshot).
+        let scoreboard = std::sync::Arc::new(horizon_world::loot::LootScoreboard {
+            objectives: self
+                .score
+                .board
+                .objectives
+                .iter()
+                .map(|o| o.name.clone())
+                .collect(),
+            scores: self
+                .score
+                .board
+                .scores
+                .iter()
+                .map(|(holder, scores)| {
+                    (
+                        holder.clone(),
+                        scores
+                            .iter()
+                            .map(|(objective, score)| (objective.clone(), score.value))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        });
+        // `Level.environmentAttributes().getValue` of every registered
+        // attribute at the origin, sampled as `level_environment_float`
+        // samples one: the level's stack over the one biome there (no
+        // interpolator), each timeline on its own clock.
+        let (environment, _, _) = self.level_environment_in(&self.world, self.dim);
+        let biomes = world_biomes!(self);
+        let biome_index = self
+            .world
+            .chunks
+            .get(&(pos[0] >> 4, pos[2] >> 4))
+            .map(|chunk| chunk.biome(pos[0], pos[1], pos[2]));
+        // The one biome at the origin stands for both the noise and the
+        // full-resolution layer: a loot roll samples no interpolator.
+        let biome_map = biome_index
+            .map(|i| biomes.get(i))
+            .map(|info| environment.biome(&info.name).unwrap_or(&info.attributes));
+        let noise_map = biome_map;
+        let full_map = biome_map;
+        let clock = |name: &str| self.command_clock_time(name);
+        let environment_attributes = horizon_world::environment_attributes::ATTRIBUTES
+            .iter()
+            .filter_map(|attribute| {
+                environment
+                    .value_at(attribute.id, &clock, (rain, thunder), noise_map, full_map)
+                    .map(|value| (attribute.id.to_owned(), value))
+            })
+            .collect::<Vec<_>>();
         horizon_world::loot::LootPlace {
             origin: Some(origin),
             block_entity,
@@ -3011,6 +3083,9 @@ impl Game<'_> {
             // `CampfireBlock.isSmokeyPos` at the origin's block, as the
             // advancement predicate view reads it.
             smokey: loaded.then(|| self.smokey_at(pos)),
+            clocks: Some(clocks),
+            scoreboard: Some(scoreboard),
+            environment_attributes: Some(environment_attributes),
         }
     }
     /// `Block.getDrops` for a block a player breaks: the block's loot table

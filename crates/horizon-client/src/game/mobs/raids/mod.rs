@@ -542,6 +542,12 @@ impl Game<'_> {
         if e.captain.is_some() && !e.has_raid {
             e.has_raid = self.raid_at_mob(m);
         }
+        // `Entity.getScoreHolder`: a mob's holder is its UUID text.
+        e.score_holder = self
+            .persist
+            .uuids
+            .get(&m.id)
+            .map(|u| horizon_client::save::uuid_text(*u));
         e
     }
     /// `/raid start`: a raid in the local village at the given omen level.

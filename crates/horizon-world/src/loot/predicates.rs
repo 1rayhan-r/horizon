@@ -20,3 +20,31 @@ pub fn load_predicates(root: &Path, overlay: &PackOverlay) -> io::Result<HashMap
     overlay_map(overlay, "predicate", &mut predicates);
     Ok(predicates)
 }
+
+/// The registered number providers (`Registries.CONTEXT_INT_PROVIDER` and
+/// `Registries.CONTEXT_FLOAT_PROVIDER`): what an `int_value_check`'s or
+/// `float_value_check`'s string `value` names, read from
+/// `data/<ns>/context_int_provider/` resp. `context_float_provider/` with the
+/// packs over them, as [`load_predicates`] reads predicates.
+pub fn load_providers(
+    root: &Path,
+    overlay: &PackOverlay,
+) -> io::Result<(HashMap<String, Value>, HashMap<String, Value>)> {
+    let mut ints = HashMap::new();
+    load_kind(
+        &root.join("data"),
+        "context_int_provider",
+        &mut ints,
+        overlay,
+    )?;
+    overlay_map(overlay, "context_int_provider", &mut ints);
+    let mut floats = HashMap::new();
+    load_kind(
+        &root.join("data"),
+        "context_float_provider",
+        &mut floats,
+        overlay,
+    )?;
+    overlay_map(overlay, "context_float_provider", &mut floats);
+    Ok((ints, floats))
+}

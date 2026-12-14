@@ -275,6 +275,11 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
             world_seed: self.level.seed,
             raid_at: self.raid_at_mob(m),
+            this_score_holder: self
+                .persist
+                .uuids
+                .get(&m.id)
+                .map(|u| horizon_client::save::uuid_text(*u)),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {

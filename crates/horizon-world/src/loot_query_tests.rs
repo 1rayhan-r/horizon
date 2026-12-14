@@ -7,6 +7,8 @@ fn data(tables: Vec<(&str, Value)>) -> LootData {
         tables: Arc::new(tables.into_iter().map(|(k, v)| (k.into(), v)).collect()),
         modifiers: HashMap::new(),
         predicates: HashMap::new(),
+        int_providers: HashMap::new(),
+        float_providers: HashMap::new(),
         items: HashMap::new(),
         enchantments: vec![],
         tags: HashMap::new(),

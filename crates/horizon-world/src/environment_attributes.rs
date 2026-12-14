@@ -416,6 +416,13 @@ impl Attribute {
         }
     }
 
+    /// `value` read as this attribute's value (`valueCodec` with its range
+    /// validation), for a reader that compares a sampled value against a
+    /// JSON expectation (the loot `environment_attribute_check`).
+    pub fn parse_value(&self, json: &Json) -> Result<Value, String> {
+        self.value(json)
+    }
+
     /// `EnvironmentAttribute.valueCodec`: the type's codec, then `AttributeRange.validate`.
     fn value(&self, json: &Json) -> Result<Value, String> {
         let value = match self.kind {

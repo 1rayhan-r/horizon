@@ -592,6 +592,11 @@ pub struct Items {
     /// `Registries.PREDICATE`: what a table's string condition names, which a
     /// pack replaces or adds to (`LootItemCondition.CODEC`).
     predicates: Arc<HashMap<String, Value>>,
+    /// `Registries.CONTEXT_INT_PROVIDER`: what an `int_value_check`'s string
+    /// `value` names (the world loot data loads the same registry).
+    int_providers: Arc<HashMap<String, Value>>,
+    /// `Registries.CONTEXT_FLOAT_PROVIDER`, as `int_providers`.
+    float_providers: Arc<HashMap<String, Value>>,
     /// The `jukebox_song` registry.
     pub songs: HashMap<String, Song>,
     /// The `instrument` registry (goat horns).
@@ -1353,6 +1358,7 @@ impl Items {
         // game's own: one map with the loot data of the same root and packs.
         let loot = horizon_world::loot::shared_tables(root, overlay)?;
         let predicates = horizon_world::loot::load_predicates(root, overlay)?;
+        let (int_providers, float_providers) = horizon_world::loot::load_providers(root, overlay)?;
         let registry_order = registry_order(root, &order);
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
@@ -1380,6 +1386,8 @@ impl Items {
             entity_type_tags: Arc::new(entity_tags),
             loot,
             predicates: Arc::new(predicates),
+            int_providers: Arc::new(int_providers),
+            float_providers: Arc::new(float_providers),
             songs: load_songs(root, overlay),
             instruments: load_instruments(root, overlay),
             enchantments,
@@ -1449,6 +1457,8 @@ impl Items {
             entity_type_tags: Default::default(),
             loot: Default::default(),
             predicates: Default::default(),
+            int_providers: Default::default(),
+            float_providers: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
             enchantments: Arc::new(crate::enchant::Enchantments::default()),
@@ -2487,6 +2497,41 @@ struct LootContext<'a, R> {
     /// Command replacement consumes the emitted list positions, including empty stacks.
     keep_empty: bool,
 }
+/// A [`LootContext`] as the shared provider evaluator reads it: this
+/// context's entity slots (for a `score` provider's context target), its
+/// condition evaluator, and the roll's random.
+struct ProviderHostAdapter<'c, 'a, R> {
+    ctx: &'c LootContext<'a, R>,
+    random: &'c mut R,
+}
+impl<R: RandomSource> horizon_world::loot::ProviderHost<R> for ProviderHostAdapter<'_, '_, R> {
+    fn rand(&mut self) -> &mut R {
+        self.random
+    }
+    /// This engine's rolls bind no `ENCHANTMENT_LEVEL`.
+    fn enchant_level(&self) -> i32 {
+        0
+    }
+    fn score_holder(&self, target: &str) -> Option<String> {
+        let slot = match target {
+            "this" => self.ctx.target,
+            "target_entity" => self.ctx.interact_target,
+            "interacting_entity" => self.ctx.interact_actor,
+            _ => None,
+        };
+        slot.and_then(|(e, _)| e.score_holder.clone())
+    }
+    fn eval_condition(&mut self, c: &Value) -> bool {
+        self.ctx.condition(c, self.random)
+    }
+    fn int_providers(&self) -> &HashMap<String, Value> {
+        &self.ctx.items.int_providers
+    }
+    fn float_providers(&self) -> &HashMap<String, Value> {
+        &self.ctx.items.float_providers
+    }
+}
+
 impl<R: RandomSource> LootContext<'_, R> {
     /// Level of an enchantment on the tool / killer's weapon.
     fn enchantment_level(&self, id: &str) -> u32 {
@@ -2708,6 +2753,53 @@ impl<R: RandomSource> LootContext<'_, R> {
             // Entity flags, equipment and damage-source predicates: none hold
             // for an unenchanted player kill without fire or lightning.
             "minecraft:entity_properties" | "minecraft:damage_source_properties" => false,
+            // WeatherCheck/TimeCheck/EnvironmentAttributeCheck read the
+            // captured place's level facts, as loot.rs does; with none
+            // captured they fail there.
+            "minecraft:weather_check" => horizon_world::loot::weather_check_matches(
+                c,
+                horizon_world::loot::current_native_loot_place().as_deref(),
+            ),
+            "minecraft:time_check" => horizon_world::loot::time_check_matches(
+                c,
+                horizon_world::loot::current_native_loot_place().as_deref(),
+            ),
+            "minecraft:environment_attribute_check" => {
+                horizon_world::loot::environment_attribute_matches(
+                    c,
+                    horizon_world::loot::current_native_loot_place().as_deref(),
+                )
+            }
+            // EntityHasScoreCondition: the named entity slot's holder in the
+            // captured place's scoreboard.
+            "minecraft:entity_scores" => {
+                let slot = match c["entity"].as_str().unwrap_or("this") {
+                    "this" => self.target,
+                    "target_entity" => self.interact_target,
+                    "interacting_entity" => self.interact_actor,
+                    _ => None,
+                };
+                let holder = slot.and_then(|(e, _)| e.score_holder.as_deref());
+                horizon_world::loot::entity_scores_matches(
+                    c,
+                    holder,
+                    horizon_world::loot::current_native_loot_place().as_deref(),
+                )
+            }
+            // IntValueCheck/FloatValueCheck: the `test` range of the shared
+            // provider evaluator's value.
+            "minecraft:int_value_check" if !c["test"].is_null() => {
+                let place = horizon_world::loot::current_native_loot_place();
+                let mut host = ProviderHostAdapter { ctx: self, random };
+                horizon_world::loot::eval_int_provider(&mut host, place.as_deref(), &c["value"])
+                    .is_some_and(|x| horizon_world::loot::int_range_matches(&c["test"], x))
+            }
+            "minecraft:float_value_check" if !c["test"].is_null() => {
+                let place = horizon_world::loot::current_native_loot_place();
+                let mut host = ProviderHostAdapter { ctx: self, random };
+                horizon_world::loot::eval_float_provider(&mut host, place.as_deref(), &c["value"])
+                    .is_some_and(|x| horizon_world::loot::float_range_matches(&c["test"], x))
+            }
             // A command's block-loot roll binds its own reader. Every other
             // roll reads the place the game captured around it (a broken
             // block's drops, an explosion's): the fields it holds answer, and
@@ -5332,6 +5424,215 @@ mod tests {
         assert_eq!(drops(json!({"type":"mymod:always"}), ""), 0);
         assert_eq!(drops(json!("mymod:always"), "minecraft:stone"), 0);
         assert_eq!(drops(Value::Null, "minecraft:stone"), 1);
+    }
+
+    fn condition_table(condition: Value) -> Value {
+        json!({"pools":[{"rolls":1,"entries":[
+            {"type":"minecraft:item","name":"minecraft:stone","condition":condition}]}]})
+    }
+
+    /// `WeatherCheck`/`TimeCheck` read the captured place's level and clocks,
+    /// as loot.rs does; with none captured they fail here too.
+    #[test]
+    fn weather_and_time_conditions_read_the_captured_place() {
+        use horizon_world::loot::{LootLevel, LootPlace, with_native_loot_place};
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let mut random = LegacyRandom::new(7);
+        let mut drops = |condition: Value, place: Option<LootPlace>| {
+            let table = condition_table(condition);
+            let mut roll = || {
+                ctx(&items, None, &props, "minecraft:stone")
+                    .evaluate(&table, &mut random)
+                    .len()
+            };
+            match place {
+                Some(place) => with_native_loot_place(place, roll),
+                None => roll(),
+            }
+        };
+        let place = |raining: bool, clocks: Option<Vec<(String, i64)>>| LootPlace {
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                raining,
+                thundering: false,
+                ..LootLevel::default()
+            }),
+            clocks,
+            ..LootPlace::default()
+        };
+        let weather = json!({"type":"minecraft:weather_check","raining":true});
+        assert_eq!(drops(weather.clone(), Some(place(true, None))), 1);
+        assert_eq!(drops(weather, Some(place(false, None))), 0);
+        let time = json!({"type":"minecraft:time_check","clock":"minecraft:overworld",
+            "period":24000,"value":{"min":1000,"max":1000}});
+        assert_eq!(
+            drops(
+                time.clone(),
+                Some(place(
+                    false,
+                    Some(vec![("minecraft:overworld".to_owned(), 25000)])
+                ))
+            ),
+            1
+        );
+        assert_eq!(drops(time, Some(place(false, None))), 0);
+    }
+
+    /// `EntityHasScoreCondition` and the `score` provider read the target
+    /// slot's holder in the captured place's scoreboard.
+    #[test]
+    fn entity_scores_and_the_score_provider_read_the_target_holder() {
+        use horizon_world::loot::{LootEntity, LootPlace, LootScoreboard, with_native_loot_place};
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let mut entity = LootEntity::new("minecraft:zombie");
+        entity.score_holder = Some("Holder".to_owned());
+        let place = LootPlace {
+            scoreboard: Some(Arc::new(LootScoreboard {
+                objectives: vec!["kills".to_owned()],
+                scores: [(
+                    "Holder".to_owned(),
+                    [("kills".to_owned(), 5)].into_iter().collect(),
+                )]
+                .into_iter()
+                .collect(),
+            })),
+            ..LootPlace::default()
+        };
+        let matcher = |_: &Value, _: &LootEntity| true;
+        let mut random = LegacyRandom::new(7);
+        let mut drops = |condition: Value| {
+            let table = condition_table(condition);
+            let mut c = ctx(&items, None, &props, "");
+            c.target = Some((&entity, &matcher));
+            with_native_loot_place(place.clone(), || c.evaluate(&table, &mut random).len())
+        };
+        assert_eq!(
+            drops(json!({"type":"minecraft:entity_scores","entity":"this",
+                "scores":{"kills":{"min":5}}})),
+            1
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:entity_scores","entity":"this",
+                "scores":{"kills":9}})),
+            0
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:int_value_check",
+                "value":{"type":"minecraft:score",
+                    "target":{"type":"minecraft:context","target":"this"},
+                    "score":"kills",
+                    "fallback":{"type":"minecraft:constant","value":0}},
+                "test":5})),
+            1
+        );
+    }
+
+    /// `IntValueCheck` evaluates the shared providers (`add`, a failing
+    /// division) in this engine too.
+    #[test]
+    fn int_value_check_evaluates_providers() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let mut random = LegacyRandom::new(7);
+        let mut drops = |condition: Value| {
+            ctx(&items, None, &props, "minecraft:stone")
+                .evaluate(&condition_table(condition), &mut random)
+                .len()
+        };
+        assert_eq!(
+            drops(json!({"type":"minecraft:int_value_check",
+                "value":{"type":"minecraft:add","inputs":[
+                    {"type":"minecraft:constant","value":2},
+                    {"type":"minecraft:constant","value":3}]},
+                "test":5})),
+            1
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:int_value_check",
+                "value":{"type":"minecraft:div",
+                    "left":{"type":"minecraft:constant","value":1},
+                    "right":{"type":"minecraft:constant","value":0}},
+                "test":0})),
+            0,
+            "an erroring provider fails closed, not as 0"
+        );
+    }
+
+    /// `FloatValueCheck` evaluates the shared float providers; this engine
+    /// binds no enchantment level, so `enchantment_level` reads level 0's
+    /// amount, as vanilla's missing parameter does.
+    #[test]
+    fn float_value_check_evaluates_providers() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let mut random = LegacyRandom::new(7);
+        let mut drops = |condition: Value| {
+            ctx(&items, None, &props, "minecraft:stone")
+                .evaluate(&condition_table(condition), &mut random)
+                .len()
+        };
+        assert_eq!(
+            drops(json!({"type":"minecraft:float_value_check",
+                "value":{"type":"minecraft:sqrt",
+                    "input":{"type":"minecraft:constant","value":16}},
+                "test":4.0})),
+            1
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:float_value_check",
+                "value":{"type":"minecraft:enchantment_level",
+                    "amount":{"type":"minecraft:linear","base":1.0,"per_level_above_first":2.0}},
+                "test":-1.0})),
+            1
+        );
+    }
+
+    /// `EnvironmentAttributeCheck` compares the captured place's sampled
+    /// value, and the float `environment_attribute` provider reads it.
+    #[test]
+    fn environment_attribute_check_and_provider_read_the_sampled_value() {
+        use horizon_world::environment_attributes::Value as EnvValue;
+        use horizon_world::loot::{LootPlace, with_native_loot_place};
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let place = LootPlace {
+            environment_attributes: Some(vec![
+                ("gameplay/can_start_raid".to_owned(), EnvValue::Bool(true)),
+                ("visual/cloud_height".to_owned(), EnvValue::Float(192.33)),
+            ]),
+            ..LootPlace::default()
+        };
+        let mut random = LegacyRandom::new(7);
+        let mut drops = |condition: Value| {
+            let table = condition_table(condition);
+            with_native_loot_place(place.clone(), || {
+                ctx(&items, None, &props, "minecraft:stone")
+                    .evaluate(&table, &mut random)
+                    .len()
+            })
+        };
+        assert_eq!(
+            drops(json!({"type":"minecraft:environment_attribute_check",
+                "attribute":"minecraft:gameplay/can_start_raid","value":true})),
+            1
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:float_value_check",
+                "value":{"type":"minecraft:environment_attribute",
+                    "attribute":"minecraft:visual/cloud_height"},
+                "test":192.33})),
+            1
+        );
+        assert_eq!(
+            drops(json!({"type":"minecraft:float_value_check",
+                "value":{"type":"minecraft:environment_attribute",
+                    "attribute":"minecraft:gameplay/can_start_raid"},
+                "test":1.0})),
+            0,
+            "a boolean attribute has no float conversion (vanilla throws)"
+        );
     }
 
     /// A mod's function kind changes the stack the items engine drops: what

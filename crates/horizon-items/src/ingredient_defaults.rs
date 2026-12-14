@@ -28,6 +28,8 @@ impl Items {
             entity_type_tags: Arc::new(entity_type_tags),
             loot: Default::default(),
             predicates: Default::default(),
+            int_providers: Default::default(),
+            float_providers: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
             enchantments,
