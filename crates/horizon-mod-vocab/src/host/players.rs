@@ -384,6 +384,15 @@ pub trait PlayersClientHost {
     /// from `player_tick_pre`). A spectator or no local player is left alone.
     #[access(WorldOnly)]
     fn set_local_player_on_ground(&mut self, on_ground: bool);
+    /// Side: client.
+    /// For a client mod: sets the local player's raw glide flag
+    /// (`LivingEntity.startFallFlying`), typically from `player_tick_pre` so the tick's own
+    /// glide detection sends `START_FALL_FLYING` as a jump-started glide does. Does not run
+    /// `Player.tryToStartFallFlying` eligibility checks (glider item, ground, flight,
+    /// levitation, fluid or vehicle); this is a client prediction that the server may clear.
+    /// True when the client has a local player; false otherwise.
+    #[access(WorldOnly)]
+    fn start_local_player_gliding(&mut self) -> bool;
 }
 /// The handles' reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -563,6 +572,14 @@ pub trait PlayersBackend {
     /// None for a stale or unavailable player.
     #[access(WorldOnly)]
     fn player_permission_level(&self, player: PlayerRef) -> Option<u8>;
+    /// Side: server.
+    /// `MinecraftServer.isSingleplayerOwner`: whether `player` is the integrated
+    /// server's owner, comparing the connected player's name with the launch
+    /// profile's name ignoring case (UUIDs are not compared, and permission
+    /// level does not affect the answer). `false` on a dedicated server, on a
+    /// client, or for a stale or unavailable handle.
+    #[access(WorldOnly)]
+    fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool;
     /// Side: server.
     /// `Player.hasInfiniteMaterials`: the `instabuild` ability, which
     /// creative mode gives.

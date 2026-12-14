@@ -367,6 +367,15 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_all_entities(&self, level: LevelRef) -> Option<Vec<EntityRef>>;
     /// Side: server.
+    /// Finds a loaded entity by UUID in this server level (`ServerLevel.getEntity(UUID)`).
+    /// Returns `None` on a remote client, for a stale handle or a parked level, for unloaded
+    /// entities, entities in another level, and dragon parts. It also returns `None` for
+    /// entities held out of lookup, taken from their resident storage, unavailable under a
+    /// scoped item loan, queued for removal, or vehicles undergoing destruction.
+    /// The lookup leaves entity and level state alone.
+    #[access(WorldOnly)]
+    fn level_entity_by_uuid(&self, level: LevelRef, uuid: EntityUuid) -> Option<EntityRef>;
+    /// Side: server.
     /// Every dropped item entity of the level with its complete stack, in the order
     /// `level_all_entities` walks (`Level.getEntitiesOfClass(ItemEntity.class, ...)` over
     /// the whole level, without a box). An item held out while it ticks is left out, and a
@@ -944,6 +953,14 @@ pub trait LevelsBackend {
         chunk: [i32; 2],
         seed: Option<i64>,
     ) -> Result<Vec<GeneratedSection>, GenerateRefusal>;
+    /// Side: server.
+    /// Snapshot of the End's dragon fight (`EnderDragonFight`): whether the fight is won,
+    /// whether a dragon was killed before, the active respawn stage, and the alive spike
+    /// crystal count. Works whether or not the dragon is alive, and while the End is parked.
+    /// None for a stale handle, a client, a level other than the End, or before the fight's
+    /// first tick.
+    #[access(WorldOnly)]
+    fn level_dragon_fight(&self, level: LevelRef) -> Option<DragonFightState>;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -2032,6 +2049,21 @@ pub trait LevelsBackendMut {
         max: [i32; 3],
         biome: &str,
     ) -> Result<u32, BiomeFillRefusal>;
+    /// Side: server.
+    /// Attempt to start the Ender Dragon respawn sequence (`EnderDragonFight.tryRespawn`),
+    /// as placing an End crystal on the exit portal does. Loads the fight first if needed.
+    /// Returns true if a new respawn started; false if the fight is not won, a respawn is
+    /// already running, fewer than four crystals sit around the exit portal, or the handle
+    /// is stale, on a client, not the End, or the End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_try_respawn(&mut self, level: LevelRef) -> bool;
+    /// Side: server.
+    /// Clear beams and invulnerability from crystals on the End's obsidian pillars
+    /// (`EnderDragonFight.resetSpikeCrystals`). Loads the fight first if needed.
+    /// Returns false for a stale handle, a client, a level other than the End, or when the
+    /// End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_reset_spike_crystals(&mut self, level: LevelRef) -> bool;
 }
 /// The handles' client writes of the `levels` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
