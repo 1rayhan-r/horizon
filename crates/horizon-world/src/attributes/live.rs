@@ -678,12 +678,12 @@ mod tests {
         // The by-id reads answer what the by-name reads do.
         let hp_id = extended.id("minecraft:max_health").unwrap();
         let armor_id = extended.id("minecraft:armor").unwrap();
-        assert_eq!(
-            attrs.value_of_id(hp_id, ValueKind::Computed).unwrap(),
-            6.0
-        );
+        assert_eq!(attrs.value_of_id(hp_id, ValueKind::Computed).unwrap(), 6.0);
         assert_eq!(attrs.value_of_id(hp_id, ValueKind::Base).unwrap(), 2.0);
-        assert_eq!(attrs.value_of_id(armor_id, ValueKind::Computed).unwrap(), 2.0);
+        assert_eq!(
+            attrs.value_of_id(armor_id, ValueKind::Computed).unwrap(),
+            2.0
+        );
         assert_eq!(attrs.cached_value_of_id(hp_id).unwrap(), 6.0);
         assert_eq!(attrs.computed_value_of_id(hp_id).unwrap(), 6.0);
         assert_eq!(attrs.clean_value_of_id(armor_id), Some(2.0));
