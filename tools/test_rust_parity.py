@@ -226,9 +226,9 @@ def compare(reference, candidate, context=0):
                 before.append(_excerpt(left))
     raise AssertionError('Parity outputs changed during comparison')
 
-def run(command, **kwargs):
+def run(command, timeout=900, **kwargs):
     # A hang guard only: a loaded machine (14 harnesses at once on the Mac mini) can take minutes for one oracle.
-    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=900, **kwargs)
+    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=timeout, **kwargs)
 
 
 def repo_path(path):
