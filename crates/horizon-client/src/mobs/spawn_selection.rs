@@ -989,6 +989,10 @@ pub struct SpawnState {
     cells: PlayerCells,
     /// Each chunk asked about: its players' run in `near_list`.
     players_near: FxHashMap<(i32, i32), (u32, u32)>,
+    /// The last chunk `players_near` answered for and its run: counted mobs
+    /// and spawn attempts ask about one chunk after another, often the same
+    /// chunk again, and a run already in `near_list` never moves.
+    last_near: Option<((i32, i32), (u32, u32))>,
     near_list: Vec<usize>,
     /// The mobs counted near each player (`playerMobCounts`), by category.
     player_counts: Vec<[i32; 8]>,
@@ -1055,20 +1059,33 @@ impl SpawnState {
         I::Item: std::borrow::Borrow<Counted<'a>>,
     {
         let mut state = Self::uncounted_in(spawnable_chunks, players, buffers);
+        // The last chunk asked about and whether it is loaded: the counted
+        // entities of a chunk tend to stand together, and the answer for a
+        // chunk does not change while the state is built.
+        let mut loaded: Option<((i32, i32), bool)> = None;
         for e in entities {
             let e = e.borrow();
             if e.is_mob && e.persistent || e.category == Category::Misc {
                 continue;
             }
             let [x, y, z] = e.block;
-            if !chunk_loaded(x >> 4, z >> 4) {
+            let chunk = (x >> 4, z >> 4);
+            let is_loaded = match loaded {
+                Some((asked, answer)) if asked == chunk => answer,
+                _ => {
+                    let answer = chunk_loaded(chunk.0, chunk.1);
+                    loaded = Some((chunk, answer));
+                    answer
+                }
+            };
+            if !is_loaded {
                 continue;
             }
             if let Some(cost) = l.spawn_cost(e.entity, x, y, z) {
                 state.add_charge(e.block, cost.charge);
             }
             if e.is_mob {
-                state.add_local(x >> 4, z >> 4, e.category);
+                state.add_local(chunk.0, chunk.1, e.category);
             }
             state.counts[e.category.index()] += 1;
         }
@@ -1094,6 +1111,7 @@ impl SpawnState {
             cells: PlayerCells::new(players.iter().map(|p| (p.position[0], p.position[2]))),
             players,
             players_near: buffers.players_near,
+            last_near: None,
             near_list: buffers.near_list,
             nearby: buffers.nearby,
             tracked: buffers.tracked,
@@ -1140,6 +1158,11 @@ impl SpawnState {
     /// chunk tracker's range of 8 chunks from every player, else the
     /// non-spectators within 128 blocks of the chunk's centre.
     fn players_near(&mut self, cx: i32, cz: i32) -> std::ops::Range<usize> {
+        if let Some((asked, (start, len))) = self.last_near
+            && asked == (cx, cz)
+        {
+            return start as usize..(start + len) as usize;
+        }
         let (list, players, cells) = (&mut self.near_list, &self.players, &self.cells);
         let tracked = &mut self.tracked;
         let (start, len) = *self.players_near.entry((cx, cz)).or_insert_with(|| {
@@ -1157,6 +1180,7 @@ impl SpawnState {
             }
             (start, list.len() as u32 - start)
         });
+        self.last_near = Some(((cx, cz), (start, len)));
         start as usize..(start + len) as usize
     }
     fn add_local(&mut self, cx: i32, cz: i32, category: Category) {

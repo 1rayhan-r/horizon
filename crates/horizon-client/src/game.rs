@@ -388,8 +388,11 @@ struct GameLevel<'w> {
     /// The environment of the level's dimension (`SUN_ANGLE`).
     environment: &'w Environment,
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
-    /// for the level's timeline environment attributes.
-    clock_times: std::collections::HashMap<String, i64>,
+    /// for the level's timeline environment attributes: the active clock and
+    /// the End clock first, then every clock the world has met, in that
+    /// order (a name asked twice reads its last total, as the map it
+    /// replaced did; the totals for a name are one value recomputed).
+    clock_times: Vec<(&'w str, i64)>,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -3299,18 +3302,22 @@ impl Game<'_> {
         let native_authoritative = self.native_authoritative();
         let environment = self.res.environment_of(&self.dimension_type().id);
         // The clocks a timeline layer may read: the active and End clocks and
-        // every clock this world has met, at this tick's totals.
-        let mut clock_times: std::collections::HashMap<String, i64> = Default::default();
-        for name in [
-            self.active_clock().to_owned(),
-            "minecraft:the_end".to_owned(),
-        ] {
-            let total = self.named_clock_time(&name);
-            clock_times.insert(name, total);
+        // every clock this world has met, at this tick's totals. The names
+        // borrow the game's own clock strings, so building the level hashes
+        // and allocates for none of them.
+        let active_clock: &str = if self.ui.active_clock.is_empty() {
+            "minecraft:overworld"
+        } else {
+            &self.ui.active_clock
+        };
+        let mut clock_times: Vec<(&str, i64)> = Vec::new();
+        for name in [active_clock, "minecraft:the_end"] {
+            let total = self.named_clock_time(name);
+            clock_times.push((name, total));
         }
         for name in self.ui.command_clocks.keys() {
             let total = self.named_clock_time(name);
-            clock_times.insert(name.clone(), total);
+            clock_times.push((name.as_str(), total));
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let mut level = GameLevel {

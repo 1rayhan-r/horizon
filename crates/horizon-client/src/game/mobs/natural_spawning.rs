@@ -1656,29 +1656,48 @@ impl<'a> Game<'a> {
     /// then its general rows, each under its type's category. A general row is no `Mob`, so
     /// it is never persistent and adds to no player's local cap, as vanilla's own non-mob
     /// entities; a `Misc` one is skipped by the count itself.
+    #[cfg(test)]
     pub(super) fn natural_counted(&self) -> Vec<Counted<'_>> {
-        let mobs = self.mobs.iter().map(|m| Counted {
-            entity: &m.kind.id,
-            category: Category::from_name(&m.kind.category),
-            block: [
-                m.position.x.floor() as i32,
-                m.position.y.floor() as i32,
-                m.position.z.floor() as i32,
-            ],
-            is_mob: true,
-            persistent: m.persistent || horizon_client::mobs::ai::requires_custom_persistence(m),
+        self.natural_counted_iter().collect()
+    }
+    /// The entities above as an iterator, for the spawn
+    /// pass to count in one pass over the mobs instead of building the list
+    /// first. What `createState` skips before any charge, cap or count (a
+    /// persistent mob, a `Misc` category) is left out here, before its block
+    /// position and category name are read: the count sees the survivors in
+    /// the same order either way.
+    fn natural_counted_iter<'s>(&'s self) -> impl Iterator<Item = Counted<'s>> + 's {
+        let mobs = self.mobs.iter().filter_map(|m| {
+            if m.persistent || horizon_client::mobs::ai::requires_custom_persistence(m) {
+                return None;
+            }
+            let category = Category::from_name(&m.kind.category);
+            if category == Category::Misc {
+                return None;
+            }
+            Some(Counted {
+                entity: &m.kind.id,
+                category,
+                block: [
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32,
+                    m.position.z.floor() as i32,
+                ],
+                is_mob: true,
+                persistent: false,
+            })
         });
         let catalog = crate::game::general::general_type_catalog();
-        let general = self.resident_entities.general.rows.iter().map(|row| {
+        let general = self.resident_entities.general.rows.iter().filter_map(|row| {
             use mod_api::MobCategory as M;
             let category = match crate::game::general::mob_category(catalog.category(row.type_slot))
             {
                 M::Monster => Category::Monster,
                 M::Creature => Category::Creature,
                 M::WaterCreature => Category::WaterCreature,
-                _ => Category::Misc,
+                _ => return None,
             };
-            Counted {
+            Some(Counted {
                 entity: catalog.key(row.type_slot),
                 category,
                 block: [
@@ -1688,20 +1707,24 @@ impl<'a> Game<'a> {
                 ],
                 is_mob: false,
                 persistent: false,
-            }
+            })
         });
-        mobs.chain(general).collect()
+        mobs.chain(general)
     }
     /// `NaturalSpawner.createState` for a pass over the level in place, under
     /// its spawn limits (`SpawnPolicy`).
-    pub(super) fn natural_spawn_state(
+    pub(super) fn natural_spawn_state<'s, I>(
         &self,
         level: &GameLevel<'_, '_>,
         spawnable: i32,
         players: Vec<SpawnPlayer>,
         buffers: SpawnBuffers,
-        counted: &[Counted],
-    ) -> SpawnState {
+        counted: I,
+    ) -> SpawnState
+    where
+        I: IntoIterator,
+        I::Item: std::borrow::Borrow<Counted<'s>>,
+    {
         SpawnState::new_in(level, spawnable, players, buffers, counted, |cx, cz| {
             self.world.chunks.contains_key(&(cx, cz))
         })
@@ -1820,7 +1843,6 @@ impl<'a> Game<'a> {
         let extras = {
             let level = self.natural_level();
             laps.lap("sn_level");
-            let counted = self.natural_counted();
             scratch.spawn_players.clear();
             scratch
                 .spawn_players
@@ -1831,8 +1853,13 @@ impl<'a> Game<'a> {
             let spawn_players = std::mem::take(&mut scratch.spawn_players);
             laps.lap("sn_materialize");
             let buffers = std::mem::take(&mut scratch.spawn_buffers);
-            let mut state =
-                self.natural_spawn_state(&level, spawnable, spawn_players, buffers, &counted);
+            let mut state = self.natural_spawn_state(
+                &level,
+                spawnable,
+                spawn_players,
+                buffers,
+                self.natural_counted_iter(),
+            );
             laps.lap("sn_state");
             last_state = state.counts();
             // With regions the caps are the level's: this game's chunks and mobs, and the others' as the global
