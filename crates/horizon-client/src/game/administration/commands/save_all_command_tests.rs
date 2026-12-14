@@ -355,7 +355,8 @@ fn block_alice(dir: &std::path::Path) -> std::path::PathBuf {
 #[ignore = "daily"]
 fn a_failed_player_write_fails_save_all_until_rewritten() {
     let dir = world("save-all-player");
-    let (mut game, _alice, bob) = server_with_two_operators(&dir);
+    let mut resources = None;
+    let (mut game, _alice, bob) = server_with_two_operators(&dir, &mut resources);
     let blocked = block_alice(&dir);
     let (ok, lines) = save_all(&mut game, 1, false);
     assert!(!ok, "{lines:?}");
@@ -373,6 +374,38 @@ fn a_failed_player_write_fails_save_all_until_rewritten() {
     assert!(ok, "{lines:?}");
     assert!(horizon_client::lan::playerdata::path(&dir, 1).is_file());
     assert_eq!(admin_lines(&chats(&bob)).len(), 1);
+}
+
+/// A guest whose write failed at logout and who has since left is not covered by
+/// the next save: once the disk recovers, `/save-all` of the players still here
+/// succeeds instead of failing on the departed player's stale entry forever.
+#[test]
+#[ignore = "daily"]
+fn a_departed_guests_failed_write_does_not_fail_later_saves() {
+    let dir = world("save-all-departed");
+    let mut resources = None;
+    let (mut game, _alice, _bob) = server_with_two_operators(&dir, &mut resources);
+    let blocked = horizon_client::lan::playerdata::path(&dir, 7).with_extension("dat_new");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let (ok, lines) = save_all(&mut game, 1, false);
+    assert!(!ok, "{lines:?}");
+    // Bob leaves with his write failed; his entry stays in the writer's ledger.
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .retain(|guest| guest.uuid != 7);
+    std::fs::remove_dir(&blocked).unwrap();
+    let (ok, lines) = save_all(&mut game, 1, false);
+    assert!(ok, "a save of the current players succeeds: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.translation_key() == Some("commands.save.success")),
+        "{lines:?}"
+    );
+    assert!(horizon_client::lan::playerdata::path(&dir, 1).is_file());
 }
 
 #[test]
@@ -397,7 +430,8 @@ fn a_failed_periodic_save_has_no_success_callback_and_can_be_retried() {
     let probe = Probe(events.clone());
     mod_platform::testing::with_mods(vec![ModEntry::new("probe", Box::new(probe))].into(), || {
         let dir = world("periodic-player");
-        let (mut game, _alice, _bob) = server_with_two_operators(&dir);
+        let mut resources = None;
+        let (mut game, _alice, _bob) = server_with_two_operators(&dir, &mut resources);
         let blocked = block_alice(&dir);
         game.message = None;
         game.save_game_with(false).unwrap();
@@ -407,7 +441,14 @@ fn a_failed_periodic_save_has_no_success_callback_and_can_be_retried() {
 
         std::fs::remove_dir(blocked).unwrap();
         game.save_game_with(false).unwrap();
-        game.finish_player_autosaves(true).unwrap();
+        // The tick polls without waiting (`levels.rs`): the deferred success
+        // notification lands on the poll that sees the batch finish.
+        for _ in 0..10_000 {
+            if game.finish_player_autosaves(false).unwrap() {
+                break;
+            }
+            std::thread::yield_now();
+        }
         assert_eq!(*events.lock().unwrap(), [7, 1, 7, 0]);
         assert!(game.message.is_some());
     });

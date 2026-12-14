@@ -67,15 +67,41 @@ impl Game<'_> {
 
     // Completion errors are consumed once, including by tick polling. A later save
     // can supersede them only by actually replacing the affected players' files.
+    // The check is scoped to the players this save covers (the placed guests and
+    // the owner): an earlier failure of a player who has since left was already
+    // reported by the batch or logout write that failed, and must not fail every
+    // later save. `unsaved_players()` stays the unscoped anti-dupe ledger.
     pub(super) fn check_player_saves(&self) -> Result<()> {
-        let failed = self.failed_stop_saves();
+        let covered = self.save_player_uuids();
+        let failed = self.failed_stop_saves_among(&covered);
         if failed > 0 {
             return Err(format!("player files not saved: {failed}").into());
         }
-        if self.player_autosaves.unsaved_players() {
+        if self.player_autosaves.unsaved_among(covered) {
             return Err("player files not saved".into());
         }
         Ok(())
+    }
+
+    /// The players a save covers now: every placed guest, plus the owner (whose
+    /// file the level names even when a panic displaced them from `placed`).
+    fn save_player_uuids(&self) -> Vec<u128> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let mut uuids: Vec<u128> = host
+            .hub
+            .guests
+            .iter()
+            .filter(|guest| guest.placed)
+            .map(|guest| guest.uuid)
+            .collect();
+        if let Some(owner) = host.owner.as_ref()
+            && !uuids.contains(&owner.uuid)
+        {
+            uuids.push(owner.uuid);
+        }
+        uuids
     }
 
     pub(super) fn save_game_metadata(&mut self) -> Result<()> {

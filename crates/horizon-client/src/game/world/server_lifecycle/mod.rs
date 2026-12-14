@@ -142,6 +142,18 @@ impl Game<'_> {
             .count()
     }
 
+    /// The stop failures among `uuids` only: a save is judged by the players it
+    /// covered, so a departed player's failed stop write does not fail later saves.
+    pub(super) fn failed_stop_saves_among(&self, uuids: &[u128]) -> usize {
+        self.stop_players
+            .iter()
+            .flatten()
+            .filter(|(uuid, state)| {
+                matches!(state, super::lan::StopSave::Failed { .. }) && uuids.contains(uuid)
+            })
+            .count()
+    }
+
     /// `PlayerList.removeAll` and the shutdown kick, in vanilla's order: an integrated
     /// server first tears down its published state (`stop_serving`, which
     /// `finish_server_save` repeats idempotently), then every player earns the leave
