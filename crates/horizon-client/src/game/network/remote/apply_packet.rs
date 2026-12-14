@@ -56,6 +56,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // Per-map mod data synced alongside map updates.
+            C::CustomPayload(p) if p.channel == horizon_protocol::map_custom_data::CHANNEL => {
+                self.remote_map_custom_data(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;
@@ -1424,12 +1428,19 @@ impl Game<'_> {
             C::GameRuleValues(p) => self.remote_world_options_rules(p.entries),
             // ClientPacketListener.handleSetHealth: LocalPlayer.hurtTo.
             C::SetHealth(p) => {
+                let previous = self.remote.as_ref().map(|r| r.health.0);
                 let flash = self.remote.as_mut().is_some_and(|r| {
                     r.health = (p.health, p.food, p.saturation);
                     std::mem::replace(&mut r.flash_on_set_health, true)
                 });
                 if flash && let Some(pl) = self.player.as_mut() {
                     pl.health.flash_health_change(p.health);
+                }
+                if flash
+                    && self.player.is_some()
+                    && let Some(damage) = previous.map(|health| health - p.health).filter(|v| *v > 0.0)
+                {
+                    self.input_feedback(horizon_client::input_source::Feedback::Hurt(damage));
                 }
                 self.apply_remote_health();
                 // The death screen opens (or the respawn is asked for) with the

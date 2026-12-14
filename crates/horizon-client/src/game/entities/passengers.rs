@@ -5,7 +5,7 @@
 use super::Game;
 #[path = "passengers/mob_seating.rs"]
 mod mob_seating;
-use horizon_client::mobs::{Species, riders};
+use horizon_client::mobs::{Species, happy_ghast, riders};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{LegacyRandom, RandomSource},
@@ -96,9 +96,21 @@ impl Game<'_> {
     /// decides (`canAddPassenger` and the boarding cooldown): false when the
     /// mob did not board.
     pub(super) fn start_riding_mob(&mut self, rider: u32, vehicle: u32) -> bool {
+        // `HappyGhast.addPassenger`: the goggles go down for the first rider
+        // aboard, before it joins. The event is made now (the rider is not
+        // linked yet) and played only if the boarding succeeds.
+        let down = if self.aboard_passenger_count(vehicle) == 0 {
+            self.mobs
+                .iter()
+                .find(|m| m.id == vehicle && m.species() == Species::HappyGhast)
+                .and_then(|m| happy_ghast::goggles(true, m))
+        } else {
+            None
+        };
         if !horizon_client::mobs::riders::start_riding(&mut self.mobs, rider, vehicle) {
             return false;
         }
+        let _ = self.handle_mob_events_reusable(&mut down.into_iter().collect::<Vec<_>>());
         self.seat_mob(rider);
         self.boarded_mob(rider, vehicle);
         true
@@ -2140,7 +2152,7 @@ mod nested_vehicle_discard_tests {
                             crate::game::minecarts::CartHit::default(),
                         ),
                         2 => {
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                         }
                         3 | 4 => {
                             assert!(game.run_command(&format!("kill @e[type=minecraft:{kind}]")));
@@ -2489,7 +2501,7 @@ mod nested_vehicle_discard_tests {
                     } else {
                         game.carts
                             .update(0, |cart| cart.kind = super::super::minecarts::CartKind::Tnt);
-                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                     }
                     assert_eq!(calls.load(Ordering::Relaxed), 1);
                     assert!(game.entity(71).is_none());
@@ -2766,7 +2778,7 @@ mod nested_vehicle_discard_tests {
                             game.carts.update(0, |cart| {
                                 cart.kind = super::super::minecarts::CartKind::Tnt
                             });
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                         }
                     }
                     assert_eq!(game.mob_object(72).unwrap().extra.mount, Some(71));

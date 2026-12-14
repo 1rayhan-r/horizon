@@ -179,7 +179,18 @@ impl Game<'_> {
                 | S::SelectBundleItem(_)
                 | S::PlaceRecipe(_)
         ) {
+            // Vanilla compares the window id with the current menu before
+            // `stillValid`: a window-0 click or placement sent behind another
+            // window is ignored, even when that window is the stale one the
+            // validation below closes (after which window 0 would look
+            // current). Capture that before validating, and drop the packet.
+            let behind = (matches!(&packet, S::ContainerClick(p) if p.container == 0)
+                || matches!(&packet, S::PlaceRecipe(p) if p.container == 0))
+                && self.guest_window_open(conn);
             self.guest_validate_menu(conn);
+            if behind {
+                return;
+            }
         }
         let Some(host) = self.lan.as_ref() else {
             return;
@@ -1199,18 +1210,7 @@ impl Game<'_> {
                     // The block's item, a part's in its place, then the block
                     // entity's data on whichever won (addBlockDataToItem).
                     let include_data = g.creative && p.include_data;
-                    let stack = g.clone_stack(p.pos, include_data);
-                    let state = g.world.block(p.pos[0], p.pos[1], p.pos[2]);
-                    let mut replacement = None;
-                    g.native_clone_item_stack(
-                        g.dim.level(),
-                        horizon_core::position::BlockPos::new(p.pos[0], p.pos[1], p.pos[2]),
-                        &g.res.facts().get(state).name,
-                        state,
-                        include_data,
-                        &mut replacement,
-                    );
-                    let mut stack = replacement.or(stack)?;
+                    let mut stack = g.acting_clone_stack(p.pos, include_data)?;
                     if include_data {
                         g.add_block_data(p.pos, &mut stack);
                     }
@@ -1221,7 +1221,7 @@ impl Game<'_> {
             S::PickItemFromEntity(p) => {
                 self.guest_pick_item(conn, true, [0; 3], p.id, |g| {
                     g.within_entity_range(p.id)
-                        .then(|| g.entity_pick_result(p.id))
+                        .then(|| g.pick_result_of(p.id))
                         .flatten()
                 });
                 self.guest_pick_avatar_profile(conn, p.id, p.include_data);
@@ -1435,9 +1435,11 @@ impl Game<'_> {
                 .push(crate::game::server_travel::LevelTeleport {
                     conn: own,
                     dim,
+                    from: None,
                     at,
                     rotation: Some([yaw, pitch]),
                     vehicle: None,
+                    hurt: None,
                 });
             return;
         }
