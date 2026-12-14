@@ -140,8 +140,16 @@ pub fn update(change: impl FnOnce(&mut Look)) {
     if next.hide_attack_particles != before.hide_attack_particles {
         cur.hide_attack_particles = next.hide_attack_particles;
     }
-    if next.frame != before.frame {
-        cur.frame = next.frame;
+    // Committed member by member, so a nested update's change to a sibling member
+    // (an outer outline, an inner glint) is not overwritten when the outer returns.
+    if next.frame.outline != before.frame.outline {
+        cur.frame.outline = next.frame.outline;
+    }
+    if next.frame.hurt_texel != before.frame.hurt_texel {
+        cur.frame.hurt_texel = next.frame.hurt_texel;
+    }
+    if next.frame.glint != before.frame.glint {
+        cur.frame.glint = next.frame.glint;
     }
     if next.shield_size != before.shield_size {
         cur.shield_size = next.shield_size;
@@ -158,8 +166,17 @@ pub fn update(change: impl FnOnce(&mut Look)) {
     if next.clear_water != before.clear_water {
         cur.clear_water = next.clear_water;
     }
-    if next.chat != before.chat {
-        cur.chat = next.chat;
+    if next.chat.timestamps != before.chat.timestamps {
+        cur.chat.timestamps = next.chat.timestamps;
+    }
+    if next.chat.compact != before.chat.compact {
+        cur.chat.compact = next.chat.compact;
+    }
+    if next.chat.copy != before.chat.copy {
+        cur.chat.copy = next.chat.copy;
+    }
+    if next.chat.search != before.chat.search {
+        cur.chat.search = next.chat.search;
     }
     if next.hide_effect_icons != before.hide_effect_icons {
         cur.hide_effect_icons = next.hide_effect_icons;
@@ -224,6 +241,20 @@ mod tests {
         });
         let look = engine::get();
         assert!(look.legacy_pose && look.clear_lava && look.clear_water);
+        // A nested update to a sibling member survives the outer update's commit:
+        // the outer changes the outline and timestamps, the inner the glint and search.
+        update(|look| {
+            look.frame.outline = Some((0xffff_0000, 1.0));
+            look.chat.timestamps = true;
+            update(|inner| {
+                inner.frame.glint = 0x00ff_00ff;
+                inner.chat.search = true;
+            });
+        });
+        let look = engine::get();
+        assert_eq!(look.frame.outline, Some((0xffff_0000, 1.0)));
+        assert_eq!(look.frame.glint, 0x00ff_00ff);
+        assert!(look.chat.timestamps && look.chat.search);
         crate::engine::set_seat(0);
     }
 

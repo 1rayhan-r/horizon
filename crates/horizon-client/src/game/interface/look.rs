@@ -2,7 +2,7 @@
 //! it here only, and each reading is vanilla's while nothing set a look. PvP & HUD sets it today
 //! (`game/entities/pvp.rs`, whose `pvp_*` methods, the mod points mods know, read through these).
 use super::Game;
-use horizon_client::{chat::ChatQol, particles::ParticleType};
+use horizon_client::particles::ParticleType;
 use horizon_hooks::look::{Chat, Frame, Look, engine};
 
 /// Whether `look` leaves out a particle of kind `ty`: with the attack particles hidden, the
@@ -75,14 +75,6 @@ impl Game<'_> {
     /// The chat's extras: Ctrl+F search, copy on click, timestamps, repeats counted.
     pub(super) fn chat_look(&self) -> Chat {
         self.look().chat
-    }
-    /// What the chat lays its lines out with.
-    pub(super) fn chat_qol(&self) -> ChatQol {
-        let chat = self.look().chat;
-        ChatQol {
-            timestamps: chat.timestamps,
-            compact: chat.compact,
-        }
     }
     /// Whether vanilla's status effect icons are left out (`Hud.extractEffects`).
     pub(super) fn effect_icons_hidden(&self) -> bool {
