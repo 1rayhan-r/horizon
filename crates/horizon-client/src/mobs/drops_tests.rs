@@ -62,6 +62,7 @@ fn death(loot: &LootData) -> Death<'_> {
         mob_drops: true,
         world_seed: 0,
         raid_at: false,
+        custom_data: None,
     }
 }
 

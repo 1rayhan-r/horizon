@@ -1032,6 +1032,8 @@ impl LootData {
             "instrument",
             "entity_type",
             "damage_type",
+            // What a `villager/variant` predicate's holder set names.
+            "villager_type",
             // What `location_check`'s `biomes` names.
             "worldgen/biome",
             // What `location_check`'s `structures` names.
@@ -5019,9 +5021,14 @@ impl LootData {
                     }
                     "minecraft:villager/variant" => {
                         e.villager_variant.as_ref().is_some_and(|variant| {
-                            data.holder_set("villager_type", want)
-                                .iter()
-                                .any(|id| id == variant)
+                            // A bare id names the `minecraft` namespace.
+                            data.holder_set("villager_type", want).iter().any(|id| {
+                                if id.contains(':') {
+                                    id == variant
+                                } else {
+                                    format!("minecraft:{id}") == *variant
+                                }
+                            })
                         })
                     }
                     _ => false,
@@ -5432,6 +5439,11 @@ mod entity_place_tests {
         villager.villager_variant = Some("minecraft:taiga".to_owned());
         assert!(ask(
             &named(serde_json::json!({"minecraft:villager/variant": "minecraft:taiga"})),
+            &villager
+        ));
+        // A bare variant id names the `minecraft` namespace.
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "taiga"})),
             &villager
         ));
         assert!(!ask(

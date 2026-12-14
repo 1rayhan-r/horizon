@@ -57,6 +57,10 @@ pub struct Death<'a> {
     /// dying raider's `hasRaid` reads at the roll, since `Raider.die` takes
     /// it out of its own raid before `super.die` drops the loot.
     pub raid_at: bool,
+    /// `Entity.get(CUSTOM_DATA)` of the dying mob: its saved `data`
+    /// compound (empty when it has none). `None` is an unprojected capture
+    /// (a `custom_data` predicate fails closed there).
+    pub custom_data: Option<horizon_core::nbt::Tag>,
 }
 
 /// What a death's loot rolls with: the world's random sequences, the level's
@@ -470,8 +474,17 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
     // `Entity.get(CUSTOM_NAME)`: the styled component, as the advancement
-    // views project it.
-    e.custom_name = m.custom_name_text.as_ref().map(|t| t.component());
+    // views project it; a plain name with no component (a mod's) is still
+    // a literal text component.
+    e.custom_name = m
+        .custom_name_text
+        .as_ref()
+        .map(|t| t.component())
+        .or_else(|| {
+            m.custom_name
+                .as_ref()
+                .map(|n| crate::text::Text::literal(n.as_str()).component())
+        });
     // `Villager.getVillagerData().type()` (also ZombieVillager's), the
     // `minecraft:villager/variant` a predicate reads.
     if matches!(s, S::Villager | S::ZombieVillager) {
@@ -548,6 +561,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     if this.captain.is_some() {
         this.has_raid = d.raid_at;
     }
+    this.custom_data = d.custom_data.clone();
     let mut skulls = false;
     // Creeper.killedEntity: a charged creeper's victim drops its head.
     if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
@@ -915,6 +929,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let items = |seed: i64, own: bool| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -964,6 +979,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let kind = crate::mobs::sensor_scan_tests::kind();
         let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -1008,6 +1024,7 @@ mod death_loot_table_tests {
                 mob_drops: true,
                 world_seed: 0,
                 raid_at,
+                custom_data: None,
             };
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:pillager".into();
@@ -1108,6 +1125,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let run = |mut level_random: LegacyRandom, draws: bool| {
             let mut sequences = RandomSequences::default();
@@ -1152,6 +1170,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let run = |chosen: Option<f32>| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -1293,6 +1312,7 @@ mod slot_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let zombie = |helmet: bool| {
             let mut m = mob("minecraft:zombie", Species::Zombie);
