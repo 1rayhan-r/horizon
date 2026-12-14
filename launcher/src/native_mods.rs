@@ -392,9 +392,9 @@ fn lease(progress: &dyn Fn(Step)) -> Result<Result<crate::native_cache::Cache, S
     }
 }
 
-/// The old-build cleanup after an attempt, inside its lease; what it freed and kept is logged.
+/// Stamps shared build caches after an attempt, inside its lease, without evicting.
 fn clean_up(cache: &crate::native_cache::Cache) {
-    crate::storage::eviction::after_build_logged(cache, append_log, log_warning)
+    crate::storage::eviction::after_build_logged(cache, log_warning)
 }
 
 /// [`logged`] with the `cache` [`lease`] gave, handing the result to `deliver` as soon as it is
@@ -2980,7 +2980,7 @@ pub fn build_then<R>(
                 meta.version = Some(built.version.clone());
             }
         })?;
-        // logged_then() runs central eviction under the retained build lease.
+        // logged_then() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3071,7 +3071,7 @@ pub fn build_server(
         )
         .map_err(String::from)?;
         export(&Target::Server.directory(&built.version), &output)?;
-        // logged() runs central eviction under the retained build lease.
+        // logged() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3607,6 +3607,38 @@ mod tests {
 
     /// A reinstall that can neither move its new folder in nor put the old one back keeps the old
     /// version whole in its staging folder, and the error names it.
+    #[test]
+    fn a_reinstall_that_fails_to_publish_restores_the_old_version() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_that_fails_to_publish_restores_the_old_version",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.10";
+        install_release(tag, "first").unwrap();
+        on_step(|step| {
+            if step == "publish" {
+                return Err("publish failed".into());
+            }
+            Ok(())
+        });
+        let error = install_release(tag, "second").unwrap_err();
+        on_step(|_| Ok(()));
+        assert!(error.contains("publish failed"), "{error}");
+        assert!(
+            backend::is_installed(tag),
+            "the old version is installed again"
+        );
+        let target = backend::version_dir(tag);
+        for name in FILES {
+            assert_eq!(
+                fs::read_to_string(target.join(name)).unwrap(),
+                "first",
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_reinstall_that_cant_put_the_old_version_back_keeps_it() {
         if !in_own_home(

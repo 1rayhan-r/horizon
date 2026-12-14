@@ -228,7 +228,7 @@ pub fn register(m: &mut Mob) {
         g.add(
             9,
             RandomStand {
-                next: -stand_interval,
+                next: stand_interval.wrapping_neg(),
             },
         );
     }
@@ -673,9 +673,9 @@ impl Goal for RandomStand {
         0
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        self.next += 1;
+        self.next = self.next.wrapping_add(1);
         if self.next > 0 && m.random.next_int_bound(1000).unwrap_or(1000) < self.next {
-            self.next = -m.kind.ambient_interval;
+            self.next = m.kind.ambient_interval.wrapping_neg();
             return !immobile(m) && m.random.next_int_bound(10).unwrap_or(1) == 0;
         }
         false
@@ -1085,7 +1085,8 @@ pub fn animate(m: &mut Mob) {
         let s = v[STAND];
         v[STAND] = (s + (0.8 * s * s * s - s) * 0.6 - 0.05).max(0.0);
     }
-    v[MOUTH] = (v[MOUTH] - v[MOUTH] * 0.7 - 0.05).max(0.0);
+    // The mouth runs down over the 30 ticks of `eatingTime`, not in three.
+    v[MOUTH] = (v[MOUTH] - 1.0 / 30.0).max(0.0);
 }
 /// `AbstractHorse.tick` on a client that is not the server: the animations
 /// follow the flags of the synched data (`set_flags`).
@@ -1781,6 +1782,19 @@ mod tests {
         stand_tick(&mut m);
         animate(&mut m);
         assert!(m.anim.v[STAND] < 1.0, "falls once the flag is gone");
+    }
+
+    #[test]
+    fn a_fed_horses_mouth_stays_open_thirty_ticks() {
+        let mut m = equine(1, Species::Horse, "minecraft:horse");
+        m.anim.v[MOUTH] = 1.0;
+        for _ in 0..29 {
+            animate(&mut m);
+        }
+        assert!(m.anim.v[MOUTH] > 0.0, "still open at 29 ticks");
+        animate(&mut m);
+        animate(&mut m);
+        assert_eq!(m.anim.v[MOUTH], 0.0, "shut by 31 ticks");
     }
 
     #[test]

@@ -166,7 +166,13 @@ impl Game<'_> {
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
         let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
+        let abandoning_menu =
+            leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
         self.screen = screen;
+        if leaving_mod_screen {
+            self.native_mod_screen = None;
+            self.native_mod_screen_menu = None;
+        }
         if leaving_mod_screen || owner.is_some() {
             // The mod screen is removed, or a new mod screen takes
             // ownership (`ModScreen` replacing a shown one): the menu
@@ -174,6 +180,9 @@ impl Game<'_> {
             // it, so the new screen cannot inherit it. The hooks already
             // ran, with the snapshot still serving their views.
             self.mod_screen_detached_menu = None;
+        }
+        if abandoning_menu {
+            self.close_container();
         }
         if screen == Screen::Playing {
             // `Gui.setScreen(null)`: `SoundManager.resume` (the grab below
@@ -266,7 +275,11 @@ impl Game<'_> {
                 })
                 .filter(|_| !none),
             rect,
-            slots: if none { 0 } else { self.slot_count() },
+            slots: if none || screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -887,9 +900,10 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
+        let held = self.toasts_held();
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            title.take_pending_toast()
+            (!held).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -1002,7 +1016,11 @@ impl Game<'_> {
                         .and_then(|detached| detached.title_snapshot.as_deref())
                 }),
             rect,
-            slots: self.slot_count(),
+            slots: if screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -2427,6 +2445,18 @@ impl Game<'_> {
     /// A mod's own screen closes (Escape, or `mod_screen_close`).
     pub(super) fn close_mod_screen(&mut self) {
         if self.screen == Screen::Mod {
+            if self.mod_screen_menu().is_some() {
+                self.set_screen(Screen::Inventory);
+                if self.screen == Screen::Mod {
+                    // `screen_opening` kept it open (or replaced it with another mod screen).
+                    return;
+                }
+                self.pad_clear_focus();
+                self.native_mod_screen = None;
+                self.native_mod_screen_menu = None;
+                self.mod_screen_detached_menu = None;
+                return;
+            }
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
@@ -2435,6 +2465,7 @@ impl Game<'_> {
             self.capture(true);
         }
         self.native_mod_screen = None;
+        self.native_mod_screen_menu = None;
         // Removed now (or never up): the detached menu drops with the
         // screen. Kept by a veto, the early return above leaves it up
         // until a later close removes the screen.
@@ -3593,6 +3624,12 @@ impl Game<'_> {
                     value,
                     category: mod_api::__private::setting_category(mod_id, &spec.key)
                         .map(str::to_owned),
+                    show_when: mod_api::__private::setting_visibility(mod_id, &spec.key).map(
+                        |(when_key, value)| NativeSettingVisibility {
+                            key: when_key.to_owned(),
+                            value,
+                        },
+                    ),
                 }
             })
             .collect()
@@ -4109,18 +4146,86 @@ mod tests {
         super::super::native_entity_refs::tests::with_game(|game| {
             let all = game.enchantments();
             let sharpness = all.iter().find(|e| e.id == "minecraft:sharpness").unwrap();
-            assert_eq!((sharpness.max_level, sharpness.curse), (5, false));
+            assert_eq!(
+                (
+                    sharpness.max_level,
+                    sharpness.weight,
+                    sharpness.anvil_cost,
+                    sharpness.curse,
+                ),
+                (5, 10, 1, false)
+            );
             let binding = all
                 .iter()
                 .find(|e| e.id == "minecraft:binding_curse")
                 .unwrap();
-            assert!(binding.curse);
+            assert_eq!(
+                (
+                    binding.max_level,
+                    binding.weight,
+                    binding.anvil_cost,
+                    binding.curse,
+                ),
+                (1, 1, 8, true)
+            );
+            let mending = all.iter().find(|e| e.id == "minecraft:mending").unwrap();
+            assert_eq!(
+                (
+                    mending.max_level,
+                    mending.weight,
+                    mending.anvil_cost,
+                    mending.curse,
+                ),
+                (1, 2, 4, false)
+            );
             assert!(
                 game.enchantment_min_cost("minecraft:sharpness", 1)
                     .is_some()
             );
             assert_eq!(game.enchantment_min_cost("missing:unknown", 1), None);
         });
+    }
+    #[test]
+    #[ignore = "daily"]
+    fn a_servers_synced_enchantment_reaches_the_registry_reads() {
+        use crate::game::{execution_role::ExecutionRole, game_tests::tests::server_game};
+        use horizon_protocol::connection::Pipe;
+        use std::sync::Arc;
+
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "EnchantReadTest").unwrap();
+        let definition = serde_json::json!({
+            "description": "Drill",
+            "supported_items": "minecraft:diamond_pickaxe",
+            "weight": 3,
+            "max_level": 3,
+            "min_cost": { "base": 11, "per_level_above_first": 7 },
+            "max_cost": { "base": 30, "per_level_above_first": 7 },
+            "anvil_cost": 4,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let synced = game
+            .stations()
+            .enchantments
+            .with_entries([("fixture:drill", &definition)])
+            .expect("fixture:drill is a valid enchantment")
+            .expect("the game's own table lacks fixture:drill");
+        game.remote.as_mut().unwrap().enchantments = Some(Arc::new(synced));
+
+        let all = game.enchantments();
+        let drill = all
+            .iter()
+            .find(|e| e.id == "fixture:drill")
+            .expect("synced enchantment must appear in enchantments()");
+        assert_eq!(
+            (drill.max_level, drill.weight, drill.anvil_cost, drill.curse),
+            (3, 3, 4, false)
+        );
+        assert_eq!(game.enchantment_min_cost("fixture:drill", 2), Some(18));
     }
     #[test]
     #[ignore = "daily"]
