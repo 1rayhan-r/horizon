@@ -648,6 +648,8 @@ pub fn render_live_pose(
     )
 }
 
+// Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+#[allow(clippy::disallowed_methods)]
 fn render_into(
     palette: Palette,
     yaw_deg: f32,

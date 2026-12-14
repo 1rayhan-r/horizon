@@ -557,6 +557,8 @@ impl Mesh {
         }
     }
 
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn rebuild_tiles(&mut self, _radius: i32) {
         self.tiles.clear();
         self.tile_indices.clear();

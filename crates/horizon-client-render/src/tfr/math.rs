@@ -374,6 +374,8 @@ mod tests {
     }
 
     #[test]
+    // Raw trig is fine here: drawing, UI or input math, not simulation (#18123).
+    #[allow(clippy::disallowed_methods)]
     fn sky_reprojects_rotation_without_translation_parallax() {
         let reference = CameraState {
             position: DVec3::new(0.0, 64.0, 0.0),
