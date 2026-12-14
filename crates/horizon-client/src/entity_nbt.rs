@@ -970,10 +970,7 @@ pub fn mob_to_nbt(
     // impact leaves the key out, dropping any stale raw-compound copy.
     match m.impulse_impact {
         Some(at) => {
-            map.insert(
-                IMPACT_POS_KEY.into(),
-                doubles(&[at.x, at.y, at.z]),
-            );
+            map.insert(IMPACT_POS_KEY.into(), doubles(&[at.x, at.y, at.z]));
         }
         None => {
             map.remove(&horizon_core::nbt::JavaString::from(IMPACT_POS_KEY));
