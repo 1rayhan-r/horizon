@@ -17,9 +17,7 @@ use super::{
     biome::BiomeId,
     biome_chunk::{BiomeChunk, BiomeRegionError},
     biome_chunks::BiomeChunks,
-    biome_source::{
-        BiomeSourceCatalog, BiomeSourceDefinition, ResolvedBiomeSource, regions::RegionLayout,
-    },
+    biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask},
     carving::{CarvingBlocks, apply_carving_mask_shared},
@@ -706,7 +704,7 @@ where
             .resolve(&data.presets, seed)
             .map_err(|e| resource(format!("biome source: {e}")))?;
         // Only the multi-noise presets (Overworld, Nether) take regions, not inline point lists.
-        let source = if matches!(definition, BiomeSourceDefinition::Preset { .. }) {
+        let source = if definition.uses_regions() {
             source
                 .with_regions(regions, &root)
                 .map_err(|e| resource(format!("biome regions: {e}")))?
@@ -3920,6 +3918,94 @@ mod tests {
             dropped.iter().any(|w| w.contains("p:broken")),
             "{dropped:?}"
         );
+    }
+    #[test]
+    fn malformed_prepared_biome_tags_are_skipped_and_valid_ones_still_load() {
+        let raw = BTreeMap::from([
+            (
+                "minecraft:valid".to_owned(),
+                r#"{"values":["minecraft:a"]}"#.to_owned(),
+            ),
+            // Not JSON at all: skipped, and no tag is left behind.
+            ("minecraft:broken_json".to_owned(), "{".to_owned()),
+            // Valid JSON whose file codec rejects it: skipped, leaving the
+            // empty tag the loader created before decoding.
+            (
+                "minecraft:broken_codec".to_owned(),
+                r#"{"values":[false]}"#.to_owned(),
+            ),
+        ]);
+        let none = WorldgenOverrides::default();
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &none, "biome_tags", &mut dropped, |_| true).unwrap();
+        assert_eq!(tags["minecraft:valid"], ["minecraft:a"]);
+        assert!(!tags.contains_key("minecraft:broken_json"), "{tags:?}");
+        assert!(tags["minecraft:broken_codec"].is_empty(), "{tags:?}");
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        for id in ["minecraft:broken_json", "minecraft:broken_codec"] {
+            assert!(
+                dropped
+                    .iter()
+                    .any(|w| w.contains(id) && w.contains("vanilla")),
+                "{dropped:?}"
+            );
+        }
+        // A skipped file a sibling tag requires still trips the no-packs
+        // unresolved check, naming the tag that cannot resolve.
+        let referencing = BTreeMap::from([
+            (
+                "minecraft:uses".to_owned(),
+                r##"{"values":["#minecraft:broken_json"]}"##.to_owned(),
+            ),
+            ("minecraft:broken_json".to_owned(), "{".to_owned()),
+        ]);
+        let error = build_tags(&referencing, &none, "biome_tags", &mut Vec::new(), |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unresolved tag entries"), "{error}");
+        assert!(error.contains("minecraft:uses"), "{error}");
+    }
+    #[test]
+    fn malformed_pack_biome_tag_layers_are_skipped_without_clearing_valid_ones() {
+        let raw = BTreeMap::from([
+            (
+                "minecraft:valid".to_owned(),
+                r#"{"values":["minecraft:a"]}"#.to_owned(),
+            ),
+            (
+                "minecraft:target".to_owned(),
+                r#"{"values":["minecraft:x"]}"#.to_owned(),
+            ),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.add_tag(
+            "biome_tags",
+            "minecraft:valid",
+            "file/p",
+            r#"{"values":["minecraft:b"]}"#.into(),
+        );
+        ov.add_tag(
+            "biome_tags",
+            "minecraft:target",
+            "file/p",
+            r#"{"replace":true,"values":[false]}"#.into(),
+        );
+        ov.add_tag("biome_tags", "p:broken_json", "file/p", "{".into());
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &ov, "biome_tags", &mut dropped, |_| true).unwrap();
+        assert_eq!(tags["minecraft:valid"], ["minecraft:a", "minecraft:b"]);
+        // The skipped replace layer cleared nothing.
+        assert_eq!(tags["minecraft:target"], ["minecraft:x"]);
+        assert!(!tags.contains_key("p:broken_json"), "{tags:?}");
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        for id in ["minecraft:target", "p:broken_json"] {
+            assert!(
+                dropped
+                    .iter()
+                    .any(|w| w.contains(id) && w.contains("file/p")),
+                "{dropped:?}"
+            );
+        }
     }
 
     /// A worldgen fluid tag binds against every registered fluid, not the five

@@ -24,7 +24,7 @@ use crate::{
 use horizon_core::random::LegacyRandom;
 use horizon_protocol::ids::play::clientbound as ids;
 use horizon_protocol::{
-    entity_data::{Particle, ParticleData, Value, serializer},
+    entity_data::{Particle, ParticleData, Value, encode_optional_unsigned_int, serializer},
     packets::play::{self, Clientbound as C, Serverbound as S},
     text::{literal, translatable},
 };
@@ -484,8 +484,23 @@ pub struct Hub {
     /// The Overworld clock's total while `World.day_time` follows another clock (the level in
     /// place has its own); None while it follows the Overworld's.
     pub overworld_day: Option<i64>,
-    /// The clock `World.day_time` follows when it is not the Overworld's, with its rate.
-    pub level_clock: Option<(String, f32)>,
+    /// The clock `World.day_time` follows when it is not the Overworld's, with its rate
+    /// and partial tick (`ServerClockInstance.packNetworkState`).
+    pub level_clock: Option<(String, f32, f32)>,
+    /// The Overworld clock instance's partial tick, as told to guests.
+    pub overworld_partial: f32,
+    /// The End clock instance's partial tick, told for the other clocks.
+    pub end_partial: f32,
+    /// Bumped by every `/time` command mutation (`ServerClockManager.modifyClock`):
+    /// the next publication for an audience tells that audience the full clock
+    /// state at once, even when the change is inside `sync_world`'s jump threshold
+    /// (a partial reset on a paused clock). Each level keeps the revision it last
+    /// published (`clock_revision_told`, swapped by `set_dimension`) and each
+    /// viewed level keeps its own in its `Clock`, so a mutation is retained until
+    /// every level's pass has published it, later dimension passes included.
+    pub clock_revision: u64,
+    /// The `clock_revision` last published to the level in place's players.
+    clock_revision_told: u64,
     ticking: (f32, bool),
     /// The `tick_steps` count last broadcast.
     stepping: u32,
@@ -531,6 +546,10 @@ pub struct Hub {
     /// Each placed guest's entities gone this tick, where they were last sent (only while the
     /// prediction records).
     entity_gone: Vec<Vec<[f64; 3]>>,
+    /// Placed guest indices collected during `track_entities`, kept between ticks.
+    entity_placed_scratch: Vec<usize>,
+    /// Placed guests' `EntityState`s built during `track_entities`, kept between ticks.
+    guest_entity_states_scratch: Vec<EntityState>,
     /// Server mods' commands, a root in the commands report's format, sent
     /// after vanilla's; the key the game last set them for.
     mod_commands: (serde_json::Value, Option<u64>),
@@ -645,9 +664,11 @@ const PLAYER_META_DEFAULTS: usize = 9;
 fn shoulder_meta(state: &mut EntityState, shoulders: [Option<i32>; 2]) {
     for (index, variant) in [(19, shoulders[0]), (20, shoulders[1])] {
         if let Some(v) = variant {
-            state
-                .meta
-                .push((index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(v + 1)));
+            state.meta.push((
+                index,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(encode_optional_unsigned_int(Some(v))),
+            ));
         }
         state
             .defaults
@@ -662,7 +683,7 @@ fn shoulder_changes(now: [Option<i32>; 2], sent: [Option<i32>; 2]) -> Vec<(u8, i
         .zip(now.into_iter().zip(sent))
         .filter(|(_, (now, sent))| now != sent)
         .map(|(index, (now, _))| {
-            let id = now.map_or(0, |v| v + 1);
+            let id = encode_optional_unsigned_int(now);
             (index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(id))
         })
         .collect()
@@ -838,6 +859,7 @@ struct LevelSync {
     last_clock: i64,
     last_rate: f32,
     last_level_clock: (i64, f32),
+    clock_revision_told: u64,
     weather: (bool, f32, f32),
 }
 
@@ -847,6 +869,7 @@ impl Default for LevelSync {
             last_clock: i64::MIN,
             last_rate: 0.0,
             last_level_clock: (i64::MIN, 0.0),
+            clock_revision_told: 0,
             weather: (false, 0.0, 0.0),
         }
     }
@@ -904,6 +927,10 @@ impl Hub {
             last_level_clock: (i64::MIN, 0.0),
             overworld_day: None,
             level_clock: None,
+            overworld_partial: 0.0,
+            end_partial: 0.0,
+            clock_revision: 0,
+            clock_revision_told: 0,
             ticking: (20.0, false),
             stepping: 0,
             ops: Default::default(),
@@ -925,6 +952,8 @@ impl Hub {
             synced: Vec::new(),
             entity_out: Vec::new(),
             entity_gone: Vec::new(),
+            entity_placed_scratch: Vec::new(),
+            guest_entity_states_scratch: Vec::new(),
             mod_commands: (serde_json::Value::Null, None),
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
@@ -2651,10 +2680,13 @@ impl Hub {
             .sync
             .id("minecraft:world_clock", "minecraft:overworld")
             .unwrap_or(0);
-        let level_clock = self
-            .level_clock
-            .as_ref()
-            .and_then(|(name, rate)| Some((self.sync.id("minecraft:world_clock", name)?, *rate)));
+        let level_clock = self.level_clock.as_ref().and_then(|(name, rate, partial)| {
+            Some((
+                self.sync.id("minecraft:world_clock", name)?,
+                *rate,
+                *partial,
+            ))
+        });
         let mut clocks: Vec<_> = self
             .clock_ids
             .iter()
@@ -2663,22 +2695,23 @@ impl Hub {
                     play::ClockState {
                         clock: id,
                         total_ticks: self.overworld_day.unwrap_or(world.day_time),
-                        partial_tick: 0.0,
+                        partial_tick: self.overworld_partial,
                         rate,
                     }
-                } else if let Some((_, level_rate)) = level_clock.filter(|(clock, _)| *clock == id)
+                } else if let Some((_, level_rate, level_partial)) =
+                    level_clock.filter(|(clock, _, _)| *clock == id)
                 {
                     play::ClockState {
                         clock: id,
                         total_ticks: world.day_time,
-                        partial_tick: 0.0,
+                        partial_tick: level_partial,
                         rate: level_rate,
                     }
                 } else {
                     play::ClockState {
                         clock: id,
                         total_ticks: world.end_clock,
-                        partial_tick: 0.0,
+                        partial_tick: self.end_partial,
                         rate: if rate > 0.0 { 1.0 } else { 0.0 },
                     }
                 }
@@ -2686,7 +2719,7 @@ impl Hub {
             .collect();
         // `Player#setPlayerTime`: the clock this player's level follows is the mod's.
         if let Some((ticks, relative)) = time {
-            let visible = level_clock.map_or(overworld, |(clock, _)| clock);
+            let visible = level_clock.map_or(overworld, |(clock, _, _)| clock);
             if let Some(clock) = clocks.iter_mut().find(|c| c.clock == visible) {
                 if relative {
                     clock.total_ticks = clock.total_ticks.wrapping_add(ticks);
@@ -2779,6 +2812,28 @@ impl Hub {
                         .find_index_by_uuid(j.uuid, |g| !g.participates_online())
                     {
                         let guest = self.guests.remove(i);
+                        events.push(self.leave_event(guest));
+                    }
+                    // An older participating guest with this profile does not
+                    // survive the new login either (vanilla's duplicate-login
+                    // takeover): `try_admit`'s kick is only queued while the
+                    // profile holds its place, and the old connection's Left
+                    // can be lost with it, so without this the two rows would
+                    // load and save the same player as ghosts of each other.
+                    while let Some(i) = self
+                        .guests
+                        .find_index_by_uuid(j.uuid, |g| g.conn != j.conn && g.participates_online())
+                    {
+                        let conn = self.guests[i].conn;
+                        let reason = translatable("multiplayer.disconnect.duplicate_login", &[]);
+                        let text = self.english(&reason);
+                        let queued = self.pending_kicks.len();
+                        self.kick(conn, reason);
+                        // The kick is published before the leave that ends
+                        // the connection (its documented order), not at the
+                        // next poll's drain.
+                        events.extend(self.pending_kicks.drain(queued..));
+                        let guest = self.remove_guest(i, &text);
                         events.push(self.leave_event(guest));
                     }
                     let conn = self.admit(*j, ctx);
@@ -2936,6 +2991,9 @@ impl Hub {
             if self.viewed_pass(ctx) {
                 return events;
             }
+            // ChunkMap.addEntity pairs a joining entity with the players there are; with none,
+            // a later viewer pairs it from its state then, so nothing is kept for one.
+            self.fresh_joined.remove(&self.config.dimension);
             if !self
                 .guests
                 .iter()
@@ -3232,10 +3290,17 @@ impl Hub {
             }));
         }
         // ServerClockManager.modifyClock: a day that jumped (`time set`, `time
-        // add`) or a new rate updates the overworld clock.
+        // add`) or a new rate updates the overworld clock. A command mutation
+        // (a new `clock_revision` this level has not published) is told whole
+        // at once, partial reset included, even inside the step; the threshold
+        // blocks below then stand down.
         let (day, rate) = (self.overworld_day.unwrap_or(world.day_time), ctx.clock_rate);
         let step = i64::from(rate.ceil() as i32).max(1);
-        if self.last_clock != i64::MIN
+        let revision = self.clock_revision;
+        let dirty = revision != self.clock_revision_told;
+        if dirty {
+            self.broadcast_clock(world, rate, &self.time_packet(world, rate));
+        } else if self.last_clock != i64::MIN
             && ((day - self.last_clock).abs() > step || rate != self.last_rate)
         {
             let overworld = self
@@ -3250,7 +3315,7 @@ impl Hub {
                     clocks: vec![play::ClockState {
                         clock: overworld,
                         total_ticks: day,
-                        partial_tick: 0.0,
+                        partial_tick: self.overworld_partial,
                         rate,
                     }],
                 }),
@@ -3261,11 +3326,12 @@ impl Hub {
         // The same for the clock the level follows when it is not the Overworld's: a jump
         // (`time set` in the level) or a new rate reaches its players at once.
         match self.level_clock.clone() {
-            Some((name, level_rate)) => {
+            Some((name, level_rate, level_partial)) => {
                 let total = world.day_time;
                 let (last_total, last_rate) = self.last_level_clock;
                 let step = i64::from(level_rate.ceil() as i32).max(1);
-                if last_total != i64::MIN
+                if !dirty
+                    && last_total != i64::MIN
                     && ((total - last_total).abs() > step || level_rate != last_rate)
                     && let Some(clock) = self.sync.id("minecraft:world_clock", &name)
                 {
@@ -3277,7 +3343,7 @@ impl Hub {
                             clocks: vec![play::ClockState {
                                 clock,
                                 total_ticks: total,
-                                partial_tick: 0.0,
+                                partial_tick: level_partial,
                                 rate: level_rate,
                             }],
                         }),
@@ -3287,6 +3353,7 @@ impl Hub {
             }
             None => self.last_level_clock = (i64::MIN, 0.0),
         }
+        self.clock_revision_told = revision;
         self.sync_ticking(ctx.tick_rate, ctx.tick_frozen, ctx.tick_steps);
         let w = &world.weather;
         let (raining, rain, thunder) = self.weather;
@@ -3400,6 +3467,15 @@ impl Hub {
                                 &protos,
                                 true,
                             ) else {
+                                // The shared per-pass body budget filled after selection (it
+                                // caps every body that is not a static shared one). Keep the
+                                // nearest waiting column as the retry, but let the next scan
+                                // advance past it first so a rejected column cannot starve
+                                // the columns behind it.
+                                self.guests.update(i, |g| {
+                                    g.far_retry = Some(g.far_retry.map_or(idx, |old| old.min(idx)));
+                                    g.far_retry_deferred = true;
+                                });
                                 continue;
                             };
                             body
@@ -3469,6 +3545,7 @@ impl Hub {
                                 super::Body::FromMod(body) => {
                                     super::Body::FromMod(std::mem::take(body))
                                 }
+                                super::Body::Run(run) => super::Body::Run(run.clone()),
                             }
                         }
                         Body::Saved(body) => super::Body::Shared(body),
@@ -3586,6 +3663,7 @@ impl Hub {
             }
             g.far_cursor = 0;
             g.far_retry = None;
+            g.far_retry_deferred = false;
             requeue(&mut g.chunk_queue, &g.sent_chunks, (cx, cz), r);
             if reach > r {
                 requeue_ring(&mut g.far_queue, &g.sent_chunks, (cx, cz), r, reach);
@@ -3645,6 +3723,16 @@ impl Hub {
             include_far: self.far.is_some(),
         };
         let mut terrain = self.terrain.as_mut();
+        let mut terrain_ready = |c: &Chunk| {
+            rules.as_ref().is_none_or(|rules| {
+                terrain
+                    .as_deref_mut()
+                    .unwrap()
+                    .resident
+                    .get(&encode, rules, (c.x, c.z))
+                    .is_some()
+            })
+        };
         let near: Vec<_> = g
             .chunk_queue
             .iter()
@@ -3656,16 +3744,7 @@ impl Hub {
             } else {
                 usize::MAX
             })
-            .filter(|(_, c)| {
-                rules.as_ref().is_none_or(|rules| {
-                    terrain
-                        .as_deref_mut()
-                        .unwrap()
-                        .resident
-                        .get(&encode, rules, (c.x, c.z))
-                        .is_some()
-                })
-            })
+            .filter(|(_, c)| terrain_ready(c))
             .take(near_take)
             .collect();
         let mut far = Vec::new();
@@ -3680,7 +3759,15 @@ impl Hub {
             // Offsets from the retry point keep both ranges disjoint across a wrap.
             let start = g.far_retry.unwrap_or(g.far_cursor) % len.max(1);
             let forward = (g.far_cursor + len - start) % len.max(1);
-            let revisit = forward.min(super::far::LOOKS / 2);
+            // A column turned away at encode time sits behind the cursor; scanning from the
+            // cursor this pass (and retrying it next pass) keeps one slot from selecting it
+            // ahead of every later column on every pass. The skipped offsets below keep it
+            // as the retry.
+            let revisit = if g.far_retry_deferred {
+                0
+            } else {
+                forward.min(super::far::LOOKS / 2)
+            };
             let mut next = 0;
             for offset in (0..revisit).chain(forward..len).take(super::far::LOOKS) {
                 if left == 0 {
@@ -3698,8 +3785,15 @@ impl Hub {
                 let column = match world.chunks.get(&(x, z)) {
                     // Far columns carry all their own saved light layers. They need no
                     // neighbour views, including at the edge of the level's loading buffer.
-                    Some(c) if c.lit => Column::Level(c),
-                    Some(_) if rules.is_some() => continue,
+                    Some(c) if c.lit && terrain_ready(c) => Column::Level(c),
+                    // A protected resident column may still need light or a worker's
+                    // filtered body. Keep its place just like a pending disk read.
+                    Some(_) if rules.is_some() => {
+                        if len > super::far::LOOKS {
+                            retry.get_or_insert(idx);
+                        }
+                        continue;
+                    }
                     _ => match if let Some(rules) = &rules {
                         ring.saved_for_view(x, z, rules, world)
                     } else {
@@ -3730,6 +3824,9 @@ impl Hub {
         self.guests.update(i, |g| {
             g.far_cursor = cursor;
             g.far_retry = retry;
+            // This scan took the deferred turn, if any; an encode rejection in
+            // `update_chunks` sets it again for the next one.
+            g.far_retry_deferred = false;
             if burst {
                 g.batch_quota = g.batch_quota.max(near.len() as f32);
             }
@@ -4053,51 +4150,52 @@ impl Hub {
 
     /// All entities as one client sees them: the world's and the other players.
     pub(in crate::lan) fn track_entities(&mut self, ctx: &mut TickCtx) {
-        let mut all: Vec<EntityState> = Vec::with_capacity(ctx.entities.len() + self.guests.len());
         let modified_particles =
             mod_api::__private::listened(mod_api::HookId::EffectParticleModification);
-        let placed: Vec<usize> = (0..self.guests.len())
-            .filter(|&i| self.here(&self.guests[i]) && self.guests[i].body_present())
-            .collect();
-        let guest_states: Vec<_> = placed
-            .into_iter()
-            .map(|i| {
-                let equipment = self.guest_equipment(i);
-                let g = &self.guests[i];
-                let mut state = self.player_state(
-                    g.entity_id,
-                    g.uuid,
-                    g.position,
-                    (g.yaw, g.pitch, g.head_yaw),
-                    g.on_ground,
-                    (g.sneaking, g.sprinting, g.sleeping),
-                    guest_body(g),
-                    g.living_flags,
-                    g.bed,
-                    g.info.model_customisation,
-                    g.info.main_hand,
-                    g.health,
-                    equipment,
-                    g.motion
-                        .as_ref()
-                        .map(|m| super::attributes::syncable(&m.attributes))
-                        .unwrap_or_default(),
-                    self.player_effect_meta(g, modified_particles),
-                );
-                state.spectator = g.spectator();
-                state.watching = g.watching;
-                state.hidden = self.tracker_hidden(g.uuid);
-                stuck_meta(&mut state.meta, &mut state.defaults, g.stuck);
-                frozen_meta(&mut state, g.motion.as_ref().map_or(0, |m| m.ticks_frozen));
-                // Entity.getDeltaMovement: the server copy's, which a glide sends.
-                if let Some(v) = g.motion.as_ref().map(|m| m.velocity) {
-                    state.velocity = [v.x, v.y, v.z];
-                }
-                shoulder_meta(&mut state, g.shoulders);
-                state
-            })
-            .collect();
-        all.extend(guest_states);
+        let mut placed = std::mem::take(&mut self.entity_placed_scratch);
+        placed.clear();
+        placed.extend(
+            (0..self.guests.len())
+                .filter(|&i| self.here(&self.guests[i]) && self.guests[i].body_present()),
+        );
+        let mut all = std::mem::take(&mut self.guest_entity_states_scratch);
+        all.clear();
+        for &i in &placed {
+            let equipment = self.guest_equipment(i);
+            let g = &self.guests[i];
+            let mut state = self.player_state(
+                g.entity_id,
+                g.uuid,
+                g.position,
+                (g.yaw, g.pitch, g.head_yaw),
+                g.on_ground,
+                (g.sneaking, g.sprinting, g.sleeping),
+                guest_body(g),
+                g.living_flags,
+                g.bed,
+                g.info.model_customisation,
+                g.info.main_hand,
+                g.health,
+                equipment,
+                g.motion
+                    .as_ref()
+                    .map(|m| super::attributes::syncable(&m.attributes))
+                    .unwrap_or_default(),
+                self.player_effect_meta(g, modified_particles),
+            );
+            state.spectator = g.spectator();
+            state.watching = g.watching;
+            state.hidden = self.tracker_hidden(g.uuid);
+            stuck_meta(&mut state.meta, &mut state.defaults, g.stuck);
+            frozen_meta(&mut state, g.motion.as_ref().map_or(0, |m| m.ticks_frozen));
+            // Entity.getDeltaMovement: the server copy's, which a glide sends.
+            if let Some(v) = g.motion.as_ref().map(|m| m.velocity) {
+                state.velocity = [v.x, v.y, v.z];
+            }
+            shoulder_meta(&mut state, g.shoulders);
+            all.push(state);
+        }
+        self.entity_placed_scratch = placed;
         let mut entities: Vec<&EntityState> = all.iter().chain(ctx.entities).collect();
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
@@ -4163,15 +4261,16 @@ impl Hub {
         });
         self.entity_gone = gone;
         self.entity_out = outs;
+        self.guest_entity_states_scratch = all;
         self.send_view_entities(views);
         self.entities.insert(self.config.dimension.clone(), level);
     }
 
     /// ServerPlayer.stopSleepInBed: the wake-up animation goes to the player
-    /// and those around, the pose is standing again and the sleep counter
-    /// starts the wake-up fade (100).
+    /// and those tracking it, the pose is standing again and the sleep
+    /// counter starts the wake-up fade (100).
     pub fn wake(&mut self, i: usize, wake_immediately: bool) {
-        let Some((id, at)) = self.guests.update(i, |g| {
+        let Some(id) = self.guests.update(i, |g| {
             let head = g.bed.take();
             if head.is_none() && !g.sleeping {
                 return None;
@@ -4191,17 +4290,14 @@ impl Hub {
                     ],
                 }));
             }
-            Some((g.entity_id, g.position))
+            Some(g.entity_id)
         }) else {
             return;
         };
-        // ClientboundAnimatePacket.WAKE_UP.
-        self.broadcast_near(
-            at,
-            128.0,
-            &C::Animate(play::Animate { id, action: 0 }),
-            None,
-        );
+        // ClientboundAnimatePacket.WAKE_UP, via
+        // ServerChunkCache.sendToTrackingPlayersAndSelf: the trackers and
+        // the player itself, at whatever distance the tracking reaches.
+        self.send_to_tracking_and_self(id, &C::Animate(play::Animate { id, action: 0 }));
     }
 
     // ---- per-player state ------------------------------------------------
@@ -5456,12 +5552,10 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
-        // `[anticheat] lenient_floating` (off by default): the Season 3 server's wider supports.
-        let on_solid_entity = self
-            .anticheat
-            .as_ref()
-            .is_some_and(|ac| ac.config.lenient_floating)
-            && Self::stands_on_solid_entity(to, self.guests[i].dimensions().width, ctx.entities);
+        // Standing on a vanilla-collidable entity is support, not hovering (see
+        // `stands_on_solid_entity`), and `[anticheat] lenient_floating` (off by default)
+        // additionally spares the Season 3 server's wider supports. Both are asked last,
+        // after the blocks: a player the blocks already hold pays no entity scan.
         let hovers = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
             to[1] - g.position[1] >= -0.03125
@@ -5476,8 +5570,8 @@ impl Hub {
                     .motion
                     .as_ref()
                     .is_some_and(|m| m.auto_spin_attack_ticks > 0)
-                && !on_solid_entity
                 && self.no_blocks_around(i, to, ctx.world)
+                && !self.stands_on_solid_entity(i, to, ctx)
         };
         // Nor does one made where the client can't fall yet (`hover_excused`): it hovers until its
         // level loads or the chunk comes, and floats once the server's deadline passes.
@@ -5534,15 +5628,31 @@ impl Hub {
         no_blocks_in(world, lo, hi, &self.encoder)
     }
 
-    /// Whether any solid stand-on entity (`canBeCollidedWith`: adult happy ghast, shulker,
-    /// boat or raft) supports a player whose feet are at `at`, for `[anticheat] lenient_floating`.
-    /// Vanilla's `Entity.move` collides with `getEntityCollisions` before `clientIsFloating` is
-    /// evaluated; `Hub::collide` checks blocks only. The reach here is wider than those boxes,
-    /// which is why the option is off by default.
-    fn stands_on_solid_entity(at: [f64; 3], player_width: f32, entities: &[EntityState]) -> bool {
-        entities
-            .iter()
-            .any(|e| solid_entity_supports_feet(&e.kind, e.position, at, player_width))
+    /// Whether a solid stand-on entity supports a player whose feet are at `at`: vanilla's
+    /// own supports always (below), and `[anticheat] lenient_floating`'s wider reach too
+    /// when that option is on. Asked only for a move that would otherwise hover over air
+    /// (`position_change`), so the common case pays nothing.
+    ///
+    /// Vanilla's `Entity.move` collides with `getEntityCollisions` before `clientIsFloating`
+    /// is evaluated, and its server tick drops a standing player onto the entity again
+    /// (`verticalCollisionBelow` before the next move), so standing still on one never
+    /// floats. `Hub::collide`'s `stands` sees only a downward step of this move, which a
+    /// still player does not send; support at the destination is the same fact.
+    fn stands_on_solid_entity(&self, i: usize, at: [f64; 3], ctx: &TickCtx) -> bool {
+        let width = self.guests[i].dimensions().width;
+        !ctx.entities.is_empty()
+            && (ctx
+                .entities
+                .iter()
+                .any(|e| vanilla_solid_entity_supports_feet(e, at, width))
+                || (self
+                    .anticheat
+                    .as_ref()
+                    .is_some_and(|ac| ac.config.lenient_floating)
+                    && ctx
+                        .entities
+                        .iter()
+                        .any(|e| solid_entity_supports_feet(e, at, width))))
     }
 
     /// `ServerGamePacketListenerImpl.forceSendPlayerSupportBlocks`: the blocks just under the
@@ -5951,6 +6061,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.viewed.forget_views();
             g.entity_id
         });
@@ -5989,6 +6100,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.tracker.clear();
         });
         self.resend_teleport(i, None);
@@ -6044,6 +6156,7 @@ impl Hub {
             last_clock: self.last_clock,
             last_rate: self.last_rate,
             last_level_clock: self.last_level_clock,
+            clock_revision_told: self.clock_revision_told,
             weather: self.weather,
         };
         let entering = self.level_sync.remove(dimension).unwrap_or_default();
@@ -6053,11 +6166,13 @@ impl Hub {
             self.last_clock,
             self.last_rate,
             self.last_level_clock,
+            self.clock_revision_told,
             self.weather,
         ) = (
             entering.last_clock,
             entering.last_rate,
             entering.last_level_clock,
+            entering.clock_revision_told,
             entering.weather,
         );
         self.config.dimension = dimension.to_owned();
@@ -6495,104 +6610,232 @@ pub(crate) fn stonecutter_table(
 #[cfg(test)]
 mod tests;
 
-fn solid_entity_supports_feet(
-    kind: &str,
-    entity_pos: [f64; 3],
-    at: [f64; 3],
-    player_width: f32,
-) -> bool {
-    let (half, top_lo, top_hi) = if kind == "minecraft:happy_ghast" {
-        (2.0, 4.0, 4.0)
-    } else if kind == "minecraft:shulker" {
-        // A peeking shulker extends up to +0.5 blocks.
-        (0.5, 1.0, 1.5)
-    } else if kind.ends_with("boat") || kind.ends_with("raft") {
-        (0.6875, 0.5625, 0.5625)
-    } else {
-        return false;
+/// `AgeableMob.DATA_BABY_ID` in an entity state's meta (absent: grown up).
+fn entity_is_baby(e: &EntityState) -> bool {
+    e.meta
+        .iter()
+        .any(|(index, _, v)| *index == 16 && matches!(v, Value::Bool(true)))
+}
+
+/// `LivingEntity.isAlive` in an entity state's meta: `DATA_HEALTH_ID` (9) is
+/// absent at its default of 1, and a living entity at no health is not alive.
+fn living_entity_alive(e: &EntityState) -> bool {
+    !e.meta
+        .iter()
+        .any(|(index, _, v)| *index == 9 && matches!(v, Value::Float(h) if *h <= 0.0))
+}
+
+/// `HappyGhast.canBeCollidedWith` / `Shulker.canBeCollidedWith` /
+/// `AbstractBoat.canBeCollidedWith` — the only three overrides in vanilla 26.3
+/// (`Entity.canBeCollidedWith` is false) — as support for feet at `at`: the
+/// player's box overlaps the entity's box and its feet rest on the box's top.
+///
+/// A happy ghast's server-side answer for a player is its still timeout, which
+/// `HappyGhast.tick` renews whenever `scanPlayerAboveGhast` sees a
+/// non-spectator player in the box above its top; feet resting on the top and
+/// overlapping is inside that box, so this player is the one holding it still
+/// in vanilla. (Horizons mob tick renews the flag from its one selected
+/// player; the hub does not borrow that narrower answer.)
+fn vanilla_solid_entity_supports_feet(e: &EntityState, at: [f64; 3], player_width: f32) -> bool {
+    let (half, top_lo, top_hi) = match e.kind.as_str() {
+        "minecraft:happy_ghast" => {
+            if entity_is_baby(e) || !living_entity_alive(e) {
+                return false;
+            }
+            (2.0, 4.0, 4.0)
+        }
+        "minecraft:shulker" => {
+            if !living_entity_alive(e) {
+                return false;
+            }
+            // The lid's lift as it peeks: the state carries only the peek
+            // target, not the eased amount, so the top keeps the range of
+            // `solid_entity_supports_feet`.
+            (0.5, 1.0, 1.5)
+        }
+        kind if kind.ends_with("boat") || kind.ends_with("raft") => (0.6875, 0.5625, 0.5625),
+        _ => return false,
+    };
+    let reach = f64::from(player_width) / 2.0 + half;
+    (at[0] - e.position[0]).abs() <= reach
+        && (at[2] - e.position[2]).abs() <= reach
+        && at[1] >= e.position[1] + top_lo - 0.0625
+        && at[1] <= e.position[1] + top_hi + 0.0625
+}
+
+fn solid_entity_supports_feet(e: &EntityState, at: [f64; 3], player_width: f32) -> bool {
+    let (half, top_lo, top_hi) = match e.kind.as_str() {
+        "minecraft:happy_ghast" => {
+            // `HappyGhast.canBeCollidedWith`: a baby happy ghast (a ghastling)
+            // is never collidable, so lenient floating's wider reach must not
+            // spare a player standing where an adult's top would be.
+            if entity_is_baby(e) {
+                return false;
+            }
+            (2.0, 4.0, 4.0)
+        }
+        "minecraft:shulker" => {
+            // A peeking shulker extends up to +0.5 blocks.
+            (0.5, 1.0, 1.5)
+        }
+        kind if kind.ends_with("boat") || kind.ends_with("raft") => (0.6875, 0.5625, 0.5625),
+        _ => return false,
     };
     let reach = f64::from(player_width) / 2.0 + half + 0.0625;
-    (at[0] - entity_pos[0]).abs() <= reach
-        && (at[2] - entity_pos[2]).abs() <= reach
-        && at[1] >= entity_pos[1] + top_lo - 0.15
-        && at[1] <= entity_pos[1] + top_hi + 0.55
+    (at[0] - e.position[0]).abs() <= reach
+        && (at[2] - e.position[2]).abs() <= reach
+        && at[1] >= e.position[1] + top_lo - 0.15
+        && at[1] <= e.position[1] + top_hi + 0.55
 }
 
 #[cfg(test)]
 mod solid_entity_floating_tests {
-    use super::solid_entity_supports_feet;
+    use super::{EntityState, solid_entity_supports_feet, vanilla_solid_entity_supports_feet};
+    use horizon_protocol::entity_data::Value;
+
+    fn state(kind: &str, position: [f64; 3], meta: Vec<(u8, i32, Value)>) -> EntityState {
+        EntityState {
+            kind: kind.into(),
+            position,
+            meta,
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn solid_entity_supports_feet_covers_happy_ghast_shulker_boat_and_raft() {
-        assert!(solid_entity_supports_feet(
-            "minecraft:happy_ghast",
-            [10.0, 100.0, 20.0],
+    fn vanilla_solid_entity_supports_feet_matches_can_be_collided_with() {
+        let ghast = state("minecraft:happy_ghast", [10.0, 100.0, 20.0], vec![]);
+        // Feet on the four-block top, overlapping the box (half 2.0 + player half 0.3).
+        assert!(vanilla_solid_entity_supports_feet(
+            &ghast,
             [10.0, 104.0, 20.0],
             0.6
         ));
-        assert!(solid_entity_supports_feet(
-            "minecraft:happy_ghast",
-            [10.0, 100.0, 20.0],
+        assert!(vanilla_solid_entity_supports_feet(
+            &ghast,
             [12.2, 104.0, 22.2],
             0.6
         ));
-        assert!(!solid_entity_supports_feet(
+        // Hovering above the top, sunk below it, or clear of the box is no support.
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [10.0, 104.2, 20.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [10.0, 103.8, 20.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [12.4, 104.0, 20.0],
+            0.6
+        ));
+        // A baby happy ghast is never collidable, and a dead one neither
+        // (`HappyGhast.canBeCollidedWith`: `!isBaby() && isAlive()`).
+        let baby = state(
             "minecraft:happy_ghast",
             [10.0, 100.0, 20.0],
+            vec![(16, 0, Value::Bool(true))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &baby,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+        let dead_ghast = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &dead_ghast,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+
+        let shulker = state("minecraft:shulker", [0.0, 80.0, 0.0], vec![]);
+        assert!(vanilla_solid_entity_supports_feet(
+            &shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
+        assert!(vanilla_solid_entity_supports_feet(
+            &shulker,
+            [0.0, 81.5, 0.0],
+            0.6
+        ));
+        let dead_shulker = state(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &dead_shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
+
+        // A boat is collidable as it stands (`AbstractBoat.canBeCollidedWith`).
+        let boat = state("minecraft:oak_boat", [5.0, 70.0, 5.0], vec![]);
+        assert!(vanilla_solid_entity_supports_feet(
+            &boat,
+            [5.0, 70.5625, 5.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &boat,
+            [5.0, 70.7625, 5.0],
+            0.6
+        ));
+
+        // No other entity overrides `canBeCollidedWith`.
+        let zombie = state("minecraft:zombie", [0.0, 70.0, 0.0], vec![]);
+        assert!(!vanilla_solid_entity_supports_feet(
+            &zombie,
+            [0.0, 71.95, 0.0],
+            0.6
+        ));
+    }
+
+    #[test]
+    fn solid_entity_supports_feet_covers_happy_ghast_shulker_boat_and_raft() {
+        let ghast = state("minecraft:happy_ghast", [10.0, 100.0, 20.0], vec![]);
+        assert!(solid_entity_supports_feet(&ghast, [10.0, 104.0, 20.0], 0.6));
+        assert!(solid_entity_supports_feet(&ghast, [12.2, 104.0, 22.2], 0.6));
+        assert!(!solid_entity_supports_feet(
+            &ghast,
             [10.0, 106.0, 20.0],
             0.6
         ));
         assert!(!solid_entity_supports_feet(
-            "minecraft:happy_ghast",
-            [10.0, 100.0, 20.0],
+            &ghast,
             [15.0, 104.0, 20.0],
             0.6
         ));
+        // A baby happy ghast is never collidable (`HappyGhast.canBeCollidedWith`:
+        // `!isBaby()`), even at the adult's top under lenient floating's reach.
+        let baby = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(16, 0, Value::Bool(true))],
+        );
+        assert!(!solid_entity_supports_feet(&baby, [10.0, 104.0, 20.0], 0.6));
 
-        assert!(solid_entity_supports_feet(
-            "minecraft:shulker",
-            [0.0, 80.0, 0.0],
-            [0.0, 81.0, 0.0],
-            0.6
-        ));
-        assert!(solid_entity_supports_feet(
-            "minecraft:shulker",
-            [0.0, 80.0, 0.0],
-            [0.0, 81.5, 0.0],
-            0.6
-        ));
-        assert!(!solid_entity_supports_feet(
-            "minecraft:shulker",
-            [0.0, 80.0, 0.0],
-            [0.0, 83.0, 0.0],
-            0.6
-        ));
+        let shulker = state("minecraft:shulker", [0.0, 80.0, 0.0], vec![]);
+        assert!(solid_entity_supports_feet(&shulker, [0.0, 81.0, 0.0], 0.6));
+        assert!(solid_entity_supports_feet(&shulker, [0.0, 81.5, 0.0], 0.6));
+        assert!(!solid_entity_supports_feet(&shulker, [0.0, 83.0, 0.0], 0.6));
 
-        assert!(solid_entity_supports_feet(
-            "minecraft:oak_boat",
-            [5.0, 70.0, 5.0],
-            [5.0, 70.5625, 5.0],
-            0.6
-        ));
-        assert!(!solid_entity_supports_feet(
-            "minecraft:oak_boat",
-            [5.0, 70.0, 5.0],
-            [5.0, 73.0, 5.0],
-            0.6
-        ));
+        let boat = state("minecraft:oak_boat", [5.0, 70.0, 5.0], vec![]);
+        assert!(solid_entity_supports_feet(&boat, [5.0, 70.5625, 5.0], 0.6));
+        assert!(!solid_entity_supports_feet(&boat, [5.0, 73.0, 5.0], 0.6));
 
-        assert!(solid_entity_supports_feet(
-            "minecraft:bamboo_chest_raft",
-            [5.0, 70.0, 5.0],
-            [5.0, 70.5625, 5.0],
-            0.6
-        ));
-        assert!(!solid_entity_supports_feet(
-            "minecraft:zombie",
-            [0.0, 70.0, 0.0],
-            [0.0, 71.95, 0.0],
-            0.6
-        ));
+        let raft = state("minecraft:bamboo_chest_raft", [5.0, 70.0, 5.0], vec![]);
+        assert!(solid_entity_supports_feet(&raft, [5.0, 70.5625, 5.0], 0.6));
+        let zombie = state("minecraft:zombie", [0.0, 70.0, 0.0], vec![]);
+        assert!(!solid_entity_supports_feet(&zombie, [0.0, 71.95, 0.0], 0.6));
     }
 }
 
@@ -6784,6 +7027,204 @@ mod guest_lookup_and_sync_hidden_tests {
                 horizon_world::native_load_context::LoopSide::Server,
             ),
         )
+    }
+
+    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
+    /// and a test clock (2).
+    fn hub_with_clock_ids() -> Hub {
+        let mut sync = data::SyncData::empty();
+        sync.dynamic.registries.insert(
+            "minecraft:world_clock".to_string(),
+            vec![
+                ("minecraft:overworld".to_string(), None),
+                ("minecraft:the_end".to_string(), None),
+                ("minecraft:test_clock".to_string(), None),
+            ],
+        );
+        let sync = Arc::new(sync);
+        let net = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "PartialTest".into(), 4)
+        };
+        let lan = Lan::start_with(sync.clone(), net).unwrap();
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 4,
+            simulation_distance: 4,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 600,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        };
+        Hub::new(
+            lan,
+            sync,
+            encoder,
+            config,
+            crate::test_resources::loop_context(
+                horizon_world::native_load_context::LoopSide::Server,
+            ),
+        )
+    }
+
+    /// `ServerClockInstance.packNetworkState`: the full sync packet carries each
+    /// clock instance's partial tick (and rate), not a 0 partial.
+    #[test]
+    fn time_packet_carries_each_clocks_partial_tick() {
+        let mut hub = hub_with_clock_ids();
+        hub.overworld_partial = 0.37;
+        hub.end_partial = 0.61;
+        hub.level_clock = Some(("minecraft:test_clock".to_string(), 2.0, 0.53));
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let C::SetTime(packet) = hub.time_packet(&world, 1.0) else {
+            panic!("a SetTime packet");
+        };
+        let by_id: std::collections::HashMap<i32, (f32, f32)> = packet
+            .clocks
+            .iter()
+            .map(|c| (c.clock, (c.partial_tick, c.rate)))
+            .collect();
+        assert_eq!(by_id[&0], (0.37, 1.0), "the overworld clock");
+        assert_eq!(by_id[&1], (0.61, 1.0), "the end clock");
+        assert_eq!(by_id[&2], (0.53, 2.0), "the level clock");
+    }
+
+    /// `modifyClock`: a partial reset whose total moved within the tick's
+    /// step (a paused clock set +1) is still published at once, not
+    /// swallowed by the jump threshold in `sync_world`.
+    #[test]
+    fn a_clock_mutation_publishes_even_inside_the_jump_step() {
+        let mut hub = hub_with_clock_ids();
+        let (mut guest, rx) = make_guest(1, 42, "Paused");
+        guest.placed = true;
+        hub.guests.push(guest);
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 100;
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let mut ctx = TickCtx {
+            sea_level: 63,
+            world: &mut world,
+            entities: &[],
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 0.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        hub.overworld_partial = 0.5;
+        hub.sync_world(&ctx);
+        drain_packet_ids(&rx);
+        hub.ticks = 1;
+        // Paused: total +1 is inside the step (1) and the rate is unchanged,
+        // so without a mutation nothing is told.
+        ctx.world.day_time = 101;
+        hub.sync_world(&ctx);
+        assert!(drain_packet_ids(&rx).is_empty(), "inside the step, silence");
+        // The mutation (the partial reset to 0) is told whole at once; the
+        // revision this level has now published is recorded with its clocks.
+        hub.overworld_partial = 0.0;
+        hub.clock_revision = hub.clock_revision.wrapping_add(1);
+        hub.tick(&mut ctx);
+        assert_eq!(
+            drain_packet_ids(&rx)
+                .into_iter()
+                .filter(|packet| *packet == id::SET_TIME)
+                .count(),
+            1,
+            "the mutation is told once"
+        );
+        hub.sync_world(&ctx);
+        assert!(drain_packet_ids(&rx).is_empty(), "not told twice");
+    }
+
+    /// `modifyClock` across levels: a mutation is retained until each level's
+    /// pass has published it. The first level's publication and the dimension
+    /// switch must not swallow it for the next level (or tell it twice there).
+    #[test]
+    fn a_clock_mutation_is_retained_for_the_next_dimension_pass() {
+        let mut hub = hub_with_clock_ids();
+        let (mut usual, usual_rx) = make_guest(1, 42, "Usual");
+        usual.placed = true;
+        let (mut far, far_rx) = make_guest(2, 43, "Far");
+        far.placed = true;
+        far.dimension = "minecraft:the_nether".into();
+        hub.guests.push(usual);
+        hub.guests.push(far);
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 100;
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let ctx = TickCtx {
+            sea_level: 63,
+            world: &mut world,
+            entities: &[],
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 0.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        let set_times = |rx: &Receiver<Out>| {
+            drain_packet_ids(rx)
+                .into_iter()
+                .filter(|packet| *packet == id::SET_TIME)
+                .count()
+        };
+        hub.ticks = 1;
+        hub.last_clock = 100;
+        hub.last_rate = 0.0;
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 0, "settled");
+        assert_eq!(set_times(&far_rx), 0, "settled");
+        // Paused +1 inside the step, with the partial reset: the mutation.
+        ctx.world.day_time = 101;
+        hub.clock_revision = hub.clock_revision.wrapping_add(1);
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 1, "the level in place is told");
+        assert_eq!(set_times(&far_rx), 0, "the other level is not watching");
+        hub.set_dimension("minecraft:the_nether");
+        hub.sync_world(&ctx);
+        assert_eq!(
+            set_times(&far_rx),
+            1,
+            "the next dimension's pass is told as well"
+        );
+        assert_eq!(set_times(&usual_rx), 0);
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&far_rx), 0, "and only once there");
+        hub.set_dimension("minecraft:overworld");
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 0, "back in the first, already told");
     }
 
     fn make_guest(conn: u32, uuid: u128, name: &str) -> (Guest, Receiver<Out>) {

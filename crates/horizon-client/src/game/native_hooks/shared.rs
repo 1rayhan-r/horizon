@@ -887,9 +887,10 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
+        let held = self.toasts_held();
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            title.take_pending_toast()
+            (!held).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -2018,6 +2019,44 @@ impl GameLevel<'_> {
     /// authoritative server, for a position that is not loaded or outside the
     /// build height, an invalid state, or an unchanged state. Never loads a
     /// chunk.
+    /// `LevelWriteHost::update_neighbors`: the neighbour updates of a block change at `pos`
+    /// (`Level.updateNeighborsAt` and its kin), run inside this write. False, with nothing
+    /// done, off an authoritative level, unloaded, or for a `source` that is no block state.
+    pub(super) fn write_update_neighbors(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+        update: horizon_core::neighbour_update::NeighbourUpdate,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        true
+    }
+    /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
+    /// block beside it, inside this write. False as for `write_update_neighbors`.
+    pub(super) fn write_neighbor_changed(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        true
+    }
     pub(super) fn native_set_block(
         &mut self,
         ticks: &mut Ticks,
@@ -2290,7 +2329,7 @@ impl Game<'_> {
         let items = m.items.clone();
         let out = change(m);
         let moved = m.items != items;
-        self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+        self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
         if moved {
             self.container_changed(key);
         }
@@ -3376,7 +3415,7 @@ impl Game<'_> {
             **m = taken;
             // BlockEntity.setChanged: the next save writes its chunk, and
             // comparators read a container whose items changed.
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             if moved {
                 self.container_changed(pos);
             }
@@ -3555,6 +3594,12 @@ impl Game<'_> {
                     value,
                     category: mod_api::__private::setting_category(mod_id, &spec.key)
                         .map(str::to_owned),
+                    show_when: mod_api::__private::setting_visibility(mod_id, &spec.key).map(
+                        |(when_key, value)| NativeSettingVisibility {
+                            key: when_key.to_owned(),
+                            value,
+                        },
+                    ),
                 }
             })
             .collect()
@@ -4071,18 +4116,86 @@ mod tests {
         super::super::native_entity_refs::tests::with_game(|game| {
             let all = game.enchantments();
             let sharpness = all.iter().find(|e| e.id == "minecraft:sharpness").unwrap();
-            assert_eq!((sharpness.max_level, sharpness.curse), (5, false));
+            assert_eq!(
+                (
+                    sharpness.max_level,
+                    sharpness.weight,
+                    sharpness.anvil_cost,
+                    sharpness.curse,
+                ),
+                (5, 10, 1, false)
+            );
             let binding = all
                 .iter()
                 .find(|e| e.id == "minecraft:binding_curse")
                 .unwrap();
-            assert!(binding.curse);
+            assert_eq!(
+                (
+                    binding.max_level,
+                    binding.weight,
+                    binding.anvil_cost,
+                    binding.curse,
+                ),
+                (1, 1, 8, true)
+            );
+            let mending = all.iter().find(|e| e.id == "minecraft:mending").unwrap();
+            assert_eq!(
+                (
+                    mending.max_level,
+                    mending.weight,
+                    mending.anvil_cost,
+                    mending.curse,
+                ),
+                (1, 2, 4, false)
+            );
             assert!(
                 game.enchantment_min_cost("minecraft:sharpness", 1)
                     .is_some()
             );
             assert_eq!(game.enchantment_min_cost("missing:unknown", 1), None);
         });
+    }
+    #[test]
+    #[ignore = "daily"]
+    fn a_servers_synced_enchantment_reaches_the_registry_reads() {
+        use crate::game::{execution_role::ExecutionRole, game_tests::tests::server_game};
+        use horizon_protocol::connection::Pipe;
+        use std::sync::Arc;
+
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "EnchantReadTest").unwrap();
+        let definition = serde_json::json!({
+            "description": "Drill",
+            "supported_items": "minecraft:diamond_pickaxe",
+            "weight": 3,
+            "max_level": 3,
+            "min_cost": { "base": 11, "per_level_above_first": 7 },
+            "max_cost": { "base": 30, "per_level_above_first": 7 },
+            "anvil_cost": 4,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let synced = game
+            .stations()
+            .enchantments
+            .with_entries([("fixture:drill", &definition)])
+            .expect("fixture:drill is a valid enchantment")
+            .expect("the game's own table lacks fixture:drill");
+        game.remote.as_mut().unwrap().enchantments = Some(Arc::new(synced));
+
+        let all = game.enchantments();
+        let drill = all
+            .iter()
+            .find(|e| e.id == "fixture:drill")
+            .expect("synced enchantment must appear in enchantments()");
+        assert_eq!(
+            (drill.max_level, drill.weight, drill.anvil_cost, drill.curse),
+            (3, 3, 4, false)
+        );
+        assert_eq!(game.enchantment_min_cost("fixture:drill", 2), Some(18));
     }
     #[test]
     #[ignore = "daily"]

@@ -113,14 +113,8 @@ impl Game<'_> {
             tutorial::Step::FindTree | tutorial::Step::PunchTree | tutorial::Step::CraftPlanks
         )
         .then(|| stack.clone());
-        let max = if stack.has_provenance() {
-            stack.max_stack_size(self.res.items())
-        } else {
-            self.res
-                .items()
-                .get(&stack.item)
-                .map_or(64, |item| item.max_stack)
-        };
+        // `Inventory.add` stacks by `ItemStack.getMaxStackSize`.
+        let max = self.stack_max_size(&stack);
         // `ItemStack.isDamaged`: damageable from the stack's own
         // components, with wear on it.
         let damaged = stack.damage > 0 && crate::stations::is_damageable(self.res.items(), &stack);
