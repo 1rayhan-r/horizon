@@ -17,6 +17,9 @@ impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
     }
+    fn golem_heads(&self) -> Option<&horizon_world::level::data::BlockSet> {
+        self.world.golem_heads.as_deref()
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         if self.cake_probe {
             self.cake_requested.set(true);
@@ -917,6 +920,9 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
+    }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
     }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         // `Level.setBlock`: a server level of the Debug preset never changes.

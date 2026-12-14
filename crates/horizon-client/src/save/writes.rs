@@ -20,6 +20,8 @@ pub(super) struct Outstanding {
     portals: saved_portals::SavedPortals,
     /// And far terrain made from saved chunks (`far_lod`).
     pub(super) far: super::far_changes::FarChanges,
+    /// Far summaries of the chunks far terrain read (`far_summaries`).
+    pub(super) summaries: OnceLock<Arc<super::far_summaries::FarSummaries>>,
     /// Whether the drain of the writes queued so far already had its final
     /// save-palette-stats line, so polling [`SaveDir::writes_finished`] at no
     /// outstanding writes prints it once, not on every poll. Starts set:
@@ -36,6 +38,7 @@ impl Default for Outstanding {
             done: Condvar::new(),
             portals: saved_portals::SavedPortals::default(),
             far: Default::default(),
+            summaries: OnceLock::new(),
             final_reported: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -78,7 +81,43 @@ impl SaveDir {
         let mut batch = Vec::with_capacity(records.len());
         {
             let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+            // Registering the snapshot and updating its status must be atomic.
+            // A neighbouring streamer can still hold a proto from before this
+            // column finished, even after the writer removed the pending entry.
+            let mut finished = (folder == Folder::Region)
+                .then(|| self.finished_columns.lock())
+                .transpose()
+                .map_err(|_| "finished columns poisoned")?;
             for (key, record) in records {
+                if let Some(columns) = finished.as_mut() {
+                    let (x, z) = key;
+                    let region = (x >> 5, z >> 5);
+                    let index = ((z & 31) * 32 + (x & 31)) as usize;
+                    let mask = 1_u64 << (index % 64);
+                    let word = index / 64;
+                    match &record {
+                        Record::Proto(..) => {
+                            if columns
+                                .get(&region)
+                                .is_some_and(|bits| bits[word] & mask != 0)
+                            {
+                                continue;
+                            }
+                        }
+                        Record::Delete => {
+                            if let Some(bits) = columns.get_mut(&region) {
+                                bits[word] &= !mask;
+                            }
+                        }
+                        Record::Tag(root)
+                            if text(root.tag.get("Status"))
+                                .is_some_and(|s| s != "minecraft:full" && s != "full") => {}
+                        Record::Chunk(..) | Record::Tag(_) => {
+                            columns.entry(region).or_default()[word] |= mask;
+                        }
+                        Record::Poi(..) => unreachable!(),
+                    }
+                }
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
                 pending.insert((folder, key.0, key.1), (seq, record.clone()));
                 batch.push((key, record, seq));

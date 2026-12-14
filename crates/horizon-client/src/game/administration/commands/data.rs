@@ -29,6 +29,56 @@ fn set_key(tag: &mut Tag, key: &str, value: Tag) {
         c.insert(JavaString::from(key), value);
     }
 }
+
+/// `Entity.load` reads Tags with TAG_LIST_CODEC. NbtOps presents numeric arrays as lists too.
+fn tag_list_error(tags: &Tag) -> Option<String> {
+    let (len, invalid) = match tags {
+        Tag::List(items) => (
+            items.len(),
+            items
+                .iter()
+                .filter(|t| !matches!(t, Tag::String(_)))
+                .count(),
+        ),
+        Tag::ByteArray(a) => (a.len(), a.len()),
+        Tag::IntArray(a) => (a.len(), a.len()),
+        Tag::LongArray(a) => (a.len(), a.len()),
+        _ => return Some(horizon_client::command::codec::not_list(tags)),
+    };
+    if len > 1024 {
+        return Some(format!("List is too long: {len}, expected range [0-1024]"));
+    }
+    (invalid != 0).then(|| vec!["Not a string"; invalid].join("; "))
+}
+
+fn invalid_name_type(name: &Tag) -> bool {
+    !matches!(name, Tag::String(_) | Tag::Compound(_) | Tag::List(_))
+}
+
+/// `Entity.load` reads CustomName before Tags. Report the original value,
+/// including any strings that survive a partial Tags decode.
+fn entity_data_errors(tag: &Tag) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut report = |field: &str, value: &Tag, reason: String| {
+        errors.push(format!(
+            "Failed to decode value '{}' from field '{field}': {reason}",
+            snbt::to_snbt(value)
+        ));
+    };
+    if let Some(name) = tag.get("CustomName")
+        && invalid_name_type(name)
+        && let Err(reason) = horizon_client::command::component::decode(name)
+    {
+        report("CustomName", name, reason);
+    }
+    if let Some(tags) = tag.get("Tags")
+        && let Some(reason) = tag_list_error(tags)
+    {
+        report("Tags", tags, reason);
+    }
+    errors
+}
+
 /// `SummonCommand.spawnEntity`'s name for a kind no command target stands for:
 /// its entity type's. An item is the exception: `EntityType`'s factory leaves
 /// `ItemStack.EMPTY`, which `ItemEntity.readAdditionalSaveData` discards, and
@@ -417,7 +467,9 @@ impl Game<'_> {
             // LeashFenceKnotEntity saves nothing of its own: the common
             // entity fields, as an explicitly summoned knot's.
             Target::Knot(id) => {
-                let fence = self.natural_knot(id)?;
+                let knot_ref = self.natural_knot_ref(id)?;
+                let fence = knot_ref.fence;
+                let base = knot_ref.base;
                 let uuid = *self.persist.uuids.get(&id)?;
                 let knot = super::OtherEntity {
                     attachment_lifetime: Default::default(),
@@ -434,10 +486,30 @@ impl Game<'_> {
                     eye: None,
                 };
                 let mut tag = self.other_to_nbt(&knot, uuid);
-                // Entity.saveWithoutId writes `remainingFireTicks` always; the
-                // knot's never changes (BlockAttachedEntity.tick has no
-                // baseTick).
-                set_key(&mut tag, "Fire", Tag::Short(0));
+                // Entity.saveWithoutId writes `Fire`, `Invulnerable`, and optional flags.
+                let fire =
+                    base.fire_ticks
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                set_key(&mut tag, "Fire", Tag::Short(fire));
+                set_key(
+                    &mut tag,
+                    "Invulnerable",
+                    Tag::Byte(i8::from(base.invulnerable)),
+                );
+                if let Tag::Compound(map) = &mut tag {
+                    for (key, flag) in [
+                        ("Silent", base.silent),
+                        ("Glowing", base.glowing),
+                        ("NoGravity", base.no_gravity),
+                    ] {
+                        let key = key.into();
+                        if flag {
+                            map.insert(key, Tag::Byte(1));
+                        } else {
+                            map.remove(&key);
+                        }
+                    }
+                }
                 tag
             }
         })
@@ -459,29 +531,8 @@ impl Game<'_> {
         // passengers the load kept raw (none, when it kept none).
         if let Tag::Compound(c) = &mut tag {
             c.remove(&"Passengers".into());
-            // Tags is a list of strings: the elements that are not strings fail to
-            // decode, the others stay. CustomName is a text: another type drops it.
-            let kept_tags = match c.get(&"Tags".into()) {
-                Some(Tag::List(l)) => Some(
-                    l.iter()
-                        .filter(|e| matches!(e, Tag::String(_)))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                ),
-                Some(_) => Some(Vec::new()),
-                None => None,
-            };
-            if let Some(kept) = kept_tags {
-                if kept.is_empty() {
-                    c.remove(&"Tags".into());
-                } else {
-                    c.insert("Tags".into(), Tag::List(kept));
-                }
-            }
-            let bad_name = c
-                .get(&"CustomName".into())
-                .is_some_and(|t| !matches!(t, Tag::String(_) | Tag::Compound(_) | Tag::List(_)));
-            if bad_name {
+            // normalize_loaded_tags already kept the successfully decoded strings.
+            if c.get(&"CustomName".into()).is_some_and(invalid_name_type) {
                 c.remove(&"CustomName".into());
             }
         }
@@ -570,9 +621,9 @@ impl Game<'_> {
                     // loaded from the saved `invulnerable_time` key above.
                     slot.invulnerable = old.invulnerable;
                     slot.last_hurt = old.last_hurt;
-                    // Entity.isInPowderSnow isn't saved data either: a skeleton in
-                    // powder snow stays afflicted through a merge.
+                    // Entity.isInPowderSnow / wasInPowderSnow aren't saved data.
                     slot.in_powder_snow = old.in_powder_snow;
+                    slot.was_in_powder_snow = old.was_in_powder_snow;
                     // Entity.load updates saved data on the existing entity;
                     // lastTradedPlayer is transient and survives a live NoAI edit.
                     if slot.species() == horizon_client::mobs::Species::Villager {
@@ -1037,6 +1088,13 @@ impl Game<'_> {
                 }
                 set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
             }
+            Target::Cloud(id) => {
+                let uuid = self.uuid_for(id);
+                if !self.merge_potion_cloud_nbt(id, &tag) {
+                    return Err(stale());
+                }
+                set_key(&mut tag, "UUID", Tag::IntArray(uuid.to_vec()));
+            }
             _ => return Err(stale()),
         }
         if let Target::Mob(id)
@@ -1051,6 +1109,7 @@ impl Game<'_> {
         | Target::Cushion(id)
         | Target::Trident(id)
         | Target::Rocket(id)
+        | Target::Cloud(id)
         | Target::Other(id)
         | Target::Fangs(id)
         | Target::Projectile(id) = t
@@ -1453,9 +1512,30 @@ impl Game<'_> {
         Self::write_pending_loot(&self.world, key, &mut tag);
         Some(tag)
     }
+    /// `DataAccessor.setData` for both /data and /execute store.
     pub(in crate::game) fn set_data_of(&mut self, r: &DataRef, mut tag: Tag) -> R<()> {
         match r {
-            DataRef::Entity(t) => self.apply_entity_nbt(*t, tag),
+            DataRef::Entity(t) => {
+                // EntityDataAccessor.setData closes one ProblemReporter.ScopedCollector
+                // after the load. Rejected player writes never reach that collector.
+                let errors = if t.is_player() || !log::log_enabled!(log::Level::Warn) {
+                    Vec::new()
+                } else {
+                    entity_data_errors(&tag)
+                };
+                self.apply_entity_nbt(*t, tag)?;
+                if !errors.is_empty()
+                    && let Some(id) = super::targets::non_player_entity_id(*t)
+                {
+                    let separator = if errors.len() == 1 { " " } else { "\n  " };
+                    log::warn!(
+                        "Serialization errors:\n{}/{id}:{separator}{}",
+                        self.target_type(*t),
+                        errors.join("\n  ")
+                    );
+                }
+                Ok(())
+            }
             DataRef::Block(p) => {
                 self.normalize_command_block_components(*p, &mut tag);
                 // This view is read-only: never decode a live piston into a
@@ -2443,6 +2523,9 @@ mod spectral_merge_tests;
 
 #[cfg(test)]
 mod arrow_merge_tests;
+
+#[cfg(test)]
+mod cloud_merge_tests;
 
 #[cfg(test)]
 mod residency_tests;

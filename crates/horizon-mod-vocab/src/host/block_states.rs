@@ -100,6 +100,15 @@ pub trait BlockStatesBackend {
         name: &str,
     ) -> Result<Option<&str>, BlockStateError>;
     /// Side: both.
+    /// Visit each property name and serialized value of a state in name order through the
+    /// block metadata resource.
+    #[access(Metadata)]
+    fn block_metadata_visit_properties(
+        &self,
+        state: BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), BlockStateError>;
+    /// Side: both.
     /// Change a property through the block metadata resource.
     #[access(Metadata)]
     fn block_metadata_with(
@@ -156,6 +165,12 @@ pub trait BlockStatesBackend {
     /// by it (`MapItem.update`). None for an unknown state.
     #[access(Metadata)]
     fn block_state_map_color(&self, state: BlockState) -> Option<u8>;
+    /// Side: both.
+    /// `MapColor.getColorFromPackedId`: decode a packed map pixel (upper 6 bits palette ID,
+    /// lower 2 bits shade) to shaded RGBA bytes, matching vanilla map texture rendering.
+    /// Palette ID 0 (`MapColor.NONE`) and undefined IDs decode to `[0, 0, 0, 0]`.
+    #[access(Metadata)]
+    fn block_state_map_color_rgba(&self, packed: u8) -> Option<[u8; 4]>;
     /// Side: both.
     /// The states of `block` (`StateDefinition.getPossibleStates`) in immutable local ordinal
     /// order, independent of world numeric IDs. None for unavailable metadata or an unknown block.
@@ -229,6 +244,24 @@ pub trait BlockStatesBackend {
     /// yes; glass, leaves and single slabs no). None for an unknown state.
     #[access(Metadata)]
     fn block_state_solid_render(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.propagatesSkylightDown()`: whether skylight passes straight through this state
+    /// without attenuating (air, glass and leaves yes; stone no). Reads the engine's per-state
+    /// skylight flag, including block-specific overrides. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_propagates_skylight_down(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.isAir()`: the engine's exported per-state air flag (`minecraft:air`,
+    /// `minecraft:cave_air`, `minecraft:void_air`), not the `#minecraft:air` tag a data pack may
+    /// change. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_is_air(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `instanceof BonemealableBlock`: whether the state's block implements vanilla's
+    /// `BonemealableBlock` interface (wheat, oak saplings, grass blocks and rooted dirt yes;
+    /// stone and planks no). None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_is_bonemealable(&self, state: BlockState) -> Option<bool>;
     /// Side: both.
     /// `BlockTags.FIRE`: the state's block is `minecraft:fire` or `minecraft:soul_fire`, the two
     /// fire blocks of vanilla's tag. Air and other blocks answer false. None for an unknown state.

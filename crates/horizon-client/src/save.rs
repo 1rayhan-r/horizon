@@ -21,13 +21,14 @@ pub mod block_entity_encode;
 mod block_entity_order;
 pub mod far_changes;
 mod far_lod;
-use far_lod::SavedLodSampler;
+mod far_summaries;
+use far_lod::{SavedFar, SavedLodSampler};
 
-/// Saved chunks kept decoded for far terrain (`far_lod`). It stays here, at the path
+/// Saved chunks kept read for far terrain (`far_lod`). It stays here, at the path
 /// `internals.json` lists it under.
 #[derive(Default)]
 struct LodDecoded {
-    chunks: crate::fast_hash::FxHashMap<(i32, i32), (std::time::Instant, LodSurfaces)>,
+    chunks: crate::fast_hash::FxHashMap<(i32, i32), (std::time::Instant, SavedFar)>,
     order: std::collections::VecDeque<(i32, i32)>,
 }
 mod far_regions;
@@ -2600,6 +2601,9 @@ struct RegionFiles {
     clock: u64,
     /// Each region's write stamp (`far_regions::writing`).
     written: HashMap<(i32, i32), u64>,
+    /// The second a test has the writer stamp records with.
+    #[cfg(test)]
+    second: Option<u32>,
 }
 impl RegionFiles {
     #[cfg(test)]
@@ -2762,6 +2766,10 @@ fn write_region_records_kept(
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
+    #[cfg(test)]
+    let timestamp = (cache.lock().ok())
+        .and_then(|cache| cache.second)
+        .unwrap_or(timestamp);
     let compressed = compress_records(records, timestamp);
     let mut by_region: BTreeMap<(i32, i32), Vec<(ChunkPos, Option<ChunkRecord>)>> = BTreeMap::new();
     for (&((x, z), _), record) in records.iter().zip(compressed) {
@@ -3223,6 +3231,9 @@ pub struct SaveDir {
     entity_regions: Arc<RegionCache>,
     poi_regions: Arc<RegionCache>,
     pending: Arc<PendingWrites>,
+    /// Regions generate overlapping borders. Remember finished columns even
+    /// after their writes drain, one bit per column in a 32 by 32 region.
+    finished_columns: Mutex<HashMap<(i32, i32), [u64; 16]>>,
     sequence: AtomicU64,
     writer: Mutex<Option<Writer>>,
     outstanding: Arc<Outstanding>,
@@ -3410,6 +3421,7 @@ impl SaveDir {
             entity_regions: Default::default(),
             poi_regions: Default::default(),
             pending: Default::default(),
+            finished_columns: Default::default(),
             sequence: AtomicU64::new(0),
             writer: Mutex::new(None),
             outstanding: Default::default(),
@@ -4362,7 +4374,7 @@ pub enum DatIssue {
 /// `Data` compound's `version` (`asInt(0)` when absent or not a number —
 /// 19132 for the Region format, 19133 for Anvil), anything else throws
 /// `Unknown data version: <hex>` there.
-fn level_data_version(data: &Tag) -> Option<i32> {
+pub(crate) fn level_data_version(data: &Tag) -> Option<i32> {
     match number(data.get("version")).unwrap_or(0) as i32 {
         version @ (19132 | 19133) => Some(version),
         _ => None,
@@ -4373,18 +4385,22 @@ fn level_data_version(data: &Tag) -> Option<i32> {
 /// `collectIssues` calls `makeLevelSummary` and throws away the summary; its
 /// only effect here is that gate on `Data.version`.
 pub fn level_dat_issue(dir: &Path, old: bool) -> Option<DatIssue> {
+    level_dat_version(dir, old).err()
+}
+
+/// Read the storage version from the file being opened, including after a restore.
+pub(crate) fn level_dat_version(dir: &Path, old: bool) -> std::result::Result<i32, DatIssue> {
     let file = if old { "level.dat_old" } else { "level.dat" };
-    match try_read_dat(&dir.join(file)) {
-        Ok(root) => match root.get("Data") {
-            Some(data @ Tag::Compound(_)) if level_data_version(data).is_some() => None,
-            Some(data @ Tag::Compound(_)) => Some(DatIssue::Unreadable(format!(
-                "Unknown data version: {:x}",
-                number(data.get("version")).unwrap_or(0) as i32 as u32
-            ))),
-            _ => Some(DatIssue::Unreadable("Invalid root tag".into())),
-        },
-        Err(issue) => Some(issue),
-    }
+    let root = try_read_dat(&dir.join(file))?;
+    let Some(data @ Tag::Compound(_)) = root.get("Data") else {
+        return Err(DatIssue::Unreadable("Invalid root tag".into()));
+    };
+    level_data_version(data).ok_or_else(|| {
+        DatIssue::Unreadable(format!(
+            "Unknown data version: {:x}",
+            number(data.get("version")).unwrap_or(0) as i32 as u32
+        ))
+    })
 }
 /// `WorldOpenFlows.openWorldLoadLevelData`: what keeps `world`'s level data from reading, which
 /// opens RecoverWorldDataScreen instead of the world. A folder with neither level.dat nor
@@ -6320,6 +6336,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             || self.save.world_generation(),
             crate::lod_net::caches().disk,
         );
+        self.save.keep_far_summaries(&self.registry, &self.biomes);
         Box::new(SavedLodSampler {
             seen: self.save.far_changes().end(),
             generator: self,
