@@ -1,5 +1,7 @@
 //! Chat, the command registries and the per-world state behind commands
 //! (game rules, the world clock, difficulty), bound to the game.
+#[path = "chat/submit.rs"]
+mod submit;
 #[cfg(test)]
 #[path = "chat/suggestion_completion_tests.rs"]
 mod suggestion_completion_tests;
@@ -810,6 +812,19 @@ impl Game<'_> {
         ids.sort();
         self.ui.registries.loot_tables = ids;
     }
+    /// `ResourceArgument`'s damage types are the server's: the installed
+    /// catalog's, vanilla's with the content mods' and the world packs'. A world
+    /// opening installs its catalog after [`Self::build_registries`] ran, so
+    /// function admission syncs again before it compiles the pack's functions.
+    pub(in crate::game) fn sync_damage_type_registry(&mut self) {
+        self.ui.registries.damage_types = self
+            .health_resources
+            .damage
+            .entries()
+            .map(|(_, d)| d.name.clone())
+            .collect();
+        self.ui.registries.sync_damage_type_ids();
+    }
     /// Registry contents for argument parsing (built when a world opens).
     pub(super) fn build_registries(&mut self) {
         let permission = owner_permission(self.allow_commands());
@@ -817,12 +832,6 @@ impl Game<'_> {
         reg.permission = permission;
         let ids = resource_ids(&self.options.resources);
         self.ui.registries.recipes = ids.recipes.clone();
-        self.ui.registries.damage_types = self
-            .health_resources
-            .damage
-            .entries()
-            .map(|(_, d)| d.name.clone())
-            .collect();
         self.sync_loot_table_ids();
         // ResourceOrIdArgument decodes an inline feature while the command is
         // parsed, with the codec and blocks placement uses (the world's live features,
@@ -937,6 +946,8 @@ impl Game<'_> {
                 break;
             }
         }
+        // After the export: its damage type entry brings vanilla's tags, which the ids join.
+        self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
@@ -1246,6 +1257,13 @@ impl Game<'_> {
             capture.push(text);
             return;
         }
+        self.system_message_local(text);
+    }
+    /// `system_message` without the command capture: a line the window
+    /// shows itself even while a guest's command output is being captured
+    /// for that guest, so the line is not echoed back to them a second
+    /// time with the feedback.
+    pub(super) fn system_message_local(&mut self, text: Text) {
         // Connected to a server (single player's own included), the chat on
         // screen is the connection's: the game's own messages join it.
         if self.remote.is_some() {
@@ -1371,20 +1389,7 @@ impl Game<'_> {
                 self.close_chat(ChatExit::Intentional);
             }
             ChatAction::Submit(message) => {
-                // InBedChatScreen sends without closing (`closeOnSubmit` is
-                // false): the box empties and the screen stays.
-                if self.ui.in_bed_chat && self.sleeping.is_some() {
-                    screen.suggest_command(&m, &c, "");
-                    self.ui.chat.reset_scroll();
-                    self.ui.chat_screen = Some(screen);
-                } else {
-                    // The screen is taken here, so close_chat sees no text: a sent
-                    // message discards the draft (DONE).
-                    self.close_chat(ChatExit::Done);
-                }
-                if !message.is_empty() {
-                    self.handle_chat_input(&message);
-                }
+                self.submit_chat_line(screen, &message);
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
@@ -3287,10 +3292,13 @@ mod enchantment_snapshot_tests {
                 .unwrap()
                 .unwrap(),
         );
-        let stations = &mut game.world_tables.as_mut().unwrap().stations;
-        std::sync::Arc::make_mut(stations).enchantments = synced.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            synced;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = synced.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = synced;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")
@@ -3333,10 +3341,13 @@ mod enchantment_snapshot_tests {
             assert_eq!(reg.ids("minecraft:item"), item_ids);
             assert_eq!(reg.effects, effects);
         }
-        let stations = &mut game.world_tables.as_mut().unwrap().stations;
-        std::sync::Arc::make_mut(stations).enchantments = base.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            base;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = base.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = base;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")

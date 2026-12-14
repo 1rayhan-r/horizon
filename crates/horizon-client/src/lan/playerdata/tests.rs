@@ -133,6 +133,42 @@ fn a_stored_warden_tracker_replaces_the_loaded_one() {
     assert!(matches!(saved.get("unrelated_key"), Some(Tag::Int(9))));
 }
 
+/// A guest's own tracker (`Guest::warden`): `store` writes it over the loaded
+/// one and `apply` reads it back as theirs, instead of the file's older one.
+#[test]
+fn a_guests_own_warden_tracker_round_trips() {
+    let mut g = guest();
+    g.saved = Some(Tag::compound(vec![
+        (
+            "warden_spawn_tracker",
+            Tag::compound(vec![
+                ("warning_level", Tag::Int(2)),
+                ("cooldown_ticks", Tag::Int(77)),
+                ("ticks_since_last_warning", Tag::Int(5)),
+            ]),
+        ),
+        ("unrelated_key", Tag::Int(9)),
+    ]));
+    let tracker = crate::sculk::WardenSpawnTracker {
+        ticks_since_last_warning: 0,
+        warning_level: 3,
+        cooldown_ticks: 200,
+    };
+    g.warden = tracker;
+    let (tag, _) = round_trip(&g);
+    let mut back = guest();
+    let mut level = Level::default();
+    level.read_player(&tag);
+    level.player_extra = Some(tag);
+    apply(&mut back, &level, &Default::default());
+    assert_eq!(back.warden, tracker);
+    let saved = back.saved.as_ref().unwrap();
+    let read =
+        crate::sculk::WardenSpawnTracker::from_nbt(saved.get("warden_spawn_tracker").unwrap());
+    assert_eq!(read, tracker);
+    assert!(matches!(saved.get("unrelated_key"), Some(Tag::Int(9))));
+}
+
 #[test]
 fn a_new_player_faces_the_world_spawn_angle() {
     let mut g = guest();
@@ -1681,6 +1717,71 @@ fn a_downloaded_realms_world_finds_the_accounts_player_file() {
     assert!(load_owner(&mut g, &dir, Some(&read), &Default::default()));
     assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #20903 `PlayerDataStorage.load`: a guest's file saved by 1.20.2, in a world whose level.dat is
+/// current, is upgraded as it loads: its stacks keep their counts and damage instead of being
+/// read with 26.3's `count` and `components` rules.
+#[test]
+fn an_older_player_file_is_upgraded_as_it_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    // `Count` and `tag.Damage`, the format before item components.
+    let old = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+         {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+         {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}",
+    )
+    .unwrap()
+    .0;
+    write_dat(&path(&dir, 9), old).unwrap();
+    let mut g = guest();
+    g.uuid = 9;
+    assert!(load(&mut g, &dir, &Default::default()));
+    let slot = |i: usize| {
+        let s = g.inventory[i].as_ref().expect("a stack");
+        (s.item.to_string(), s.count, s.damage)
+    };
+    assert_eq!(slot(0), ("minecraft:diamond".to_owned(), 5, 0));
+    assert_eq!(slot(1), ("minecraft:diamond_sword".to_owned(), 1, 5));
+}
+
+/// #20903: migrating an offline owner's older player file upgrades it as it
+/// moves, so the account's file and the loaded player keep their counts and
+/// damage instead of the raw old format being written back.
+#[test]
+fn migrating_an_older_owner_file_upgrades_it_as_it_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let old_uuid = horizon_protocol::crypto::offline_uuid("Player46606");
+    let new_uuid = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
+    // `Count` and `tag.Damage`, the format before item components.
+    let old_file = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+         {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+         {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}",
+    )
+    .unwrap()
+    .0;
+    write_dat(&path(&dir, old_uuid), old_file).unwrap();
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(old_uuid)),
+        ..Level::default()
+    };
+    assert!(migrate_owner(&dir, &mut level, old_uuid, new_uuid));
+    assert_eq!(
+        level.inventory,
+        vec![
+            (0, "minecraft:diamond".to_owned(), 5, 0),
+            (1, "minecraft:diamond_sword".to_owned(), 1, 5),
+        ]
+    );
+    let moved = read_dat(&path(&dir, new_uuid)).expect("the account's player file");
+    assert_eq!(
+        moved.get("DataVersion"),
+        Some(&Tag::Int(horizon_world::DATA_VERSION))
+    );
+    assert_eq!(uuid_from_tag(moved.get("UUID")), Some(uuid_ints(new_uuid)));
 }
 
 /// #20845: LivingEntity's impulse context rides the player's file. A wind-charge

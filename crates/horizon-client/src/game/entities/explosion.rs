@@ -488,7 +488,7 @@ impl Game<'_> {
     /// crystal/cart cause, a primed TNT's owner, a projectile's living
     /// owner, the exploding mob itself, or none. Resolved here to a
     /// projectile's owner fields (who, UUID, guest); the causing entity
-    /// is always living or null, never a vehicle. A causing mob that is
+    /// is living, a projectile, or null, never a vehicle. A causing mob that is
     /// not (or no longer) in the level — the creeper its own blast
     /// removed, a dragon or stand a native blast names — keeps only its
     /// UUID, as an unresolved `EntityReference` does. No causing entity
@@ -519,6 +519,18 @@ impl Game<'_> {
                         .or_else(|| Some(self.uuid_for(id)));
                     (None, uuid, None)
                 }
+            }
+            Some(Target::Projectile(id)) => {
+                // An ownerless arrow as the causing entity is no living
+                // owner, but its reference resolves by UUID as a gone
+                // mob's does.
+                let uuid = self
+                    .persist
+                    .uuids
+                    .get(&id)
+                    .copied()
+                    .or_else(|| Some(self.uuid_for(id)));
+                (None, uuid, None)
             }
             Some(_) => (None, None, None),
         }
@@ -1580,6 +1592,7 @@ impl Game<'_> {
                         }
                     }
                     // `VehicleEntity.hurtServer`: damage * 10, broken past 40.
+                    // The damage event's source is the blast's cause.
                     EntityHandle::Boat(i) => {
                         let kind = self.boats[i].entity_type();
                         if !blocked_damage!(entity as i32, &kind) {
@@ -1664,8 +1677,14 @@ impl Game<'_> {
             return cause.as_ref().map(|cause| {
                 if cause.player {
                     cause.guest.map_or(Target::Player, Target::Guest)
-                } else {
+                } else if cause.species.is_some() {
                     Target::Mob(cause.entity.0)
+                } else {
+                    // A species-less cause is a projectile (an ownerless
+                    // arrow is its own causing entity): keep it one, not a
+                    // mob id no mob has, so a cart this blast primes
+                    // records the arrow as its ignition.
+                    Target::Projectile(cause.entity.0)
                 }
             });
         }
@@ -2210,7 +2229,10 @@ impl Game<'_> {
         // player (a primed TNT's owner, not a mob's): ores, sculk and spawners
         // sample their experience then, and pop it while blocks drop.
         if drops && self.combat.blast_owner_player {
-            let xp = horizon_world::level::removal::break_experience(&mut self.world.random, &name)
+            let xp = horizon_world::level::removal::break_experience(
+                &mut self.world.random,
+                self.res.core.facts.experience(&name),
+            )
                 .unwrap_or(0);
             if xp > 0
                 && self

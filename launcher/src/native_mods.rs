@@ -392,9 +392,9 @@ fn lease(progress: &dyn Fn(Step)) -> Result<Result<crate::native_cache::Cache, S
     }
 }
 
-/// The old-build cleanup after an attempt, inside its lease; what it freed and kept is logged.
+/// Stamps shared build caches after an attempt, inside its lease, without evicting.
 fn clean_up(cache: &crate::native_cache::Cache) {
-    crate::storage::eviction::after_build_logged(cache, append_log, log_warning)
+    crate::storage::eviction::after_build_logged(cache, log_warning)
 }
 
 /// [`logged`] with the `cache` [`lease`] gave, handing the result to `deliver` as soon as it is
@@ -1051,7 +1051,8 @@ pub fn version_for(
         hash.update([0]);
     }
     // bundles() reads folders in path order, which with their manifests decides trait dispatch
-    // order: hashed in that order, a different order is another build.
+    // order: hashed in that order, a different order is another build. The Cargo and mod manifests
+    // contain the feature definitions and requests, so changing either also changes the build.
     for b in bundles {
         hash.update(b.manifest.id.as_bytes());
         hash.update([0]);
@@ -2534,7 +2535,7 @@ fn pipeline(
         &requested,
     )?;
     let exists = target.directory(&version).join(".installed").is_file();
-    if let Some(reason) = prebuilt::refusal(&projects) {
+    if let Some(reason) = prebuilt::refusal(&projects, &declared) {
         return Err(reason.to_string().into());
     }
     // The steps around the mods' compile, timed like each command (`run_checked`), so the log
@@ -2979,7 +2980,7 @@ pub fn build_then<R>(
                 meta.version = Some(built.version.clone());
             }
         })?;
-        // logged_then() runs central eviction under the retained build lease.
+        // logged_then() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3070,7 +3071,7 @@ pub fn build_server(
         )
         .map_err(String::from)?;
         export(&Target::Server.directory(&built.version), &output)?;
-        // logged() runs central eviction under the retained build lease.
+        // logged() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3606,6 +3607,38 @@ mod tests {
 
     /// A reinstall that can neither move its new folder in nor put the old one back keeps the old
     /// version whole in its staging folder, and the error names it.
+    #[test]
+    fn a_reinstall_that_fails_to_publish_restores_the_old_version() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_that_fails_to_publish_restores_the_old_version",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.10";
+        install_release(tag, "first").unwrap();
+        on_step(|step| {
+            if step == "publish" {
+                return Err("publish failed".into());
+            }
+            Ok(())
+        });
+        let error = install_release(tag, "second").unwrap_err();
+        on_step(|_| Ok(()));
+        assert!(error.contains("publish failed"), "{error}");
+        assert!(
+            backend::is_installed(tag),
+            "the old version is installed again"
+        );
+        let target = backend::version_dir(tag);
+        for name in FILES {
+            assert_eq!(
+                fs::read_to_string(target.join(name)).unwrap(),
+                "first",
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_reinstall_that_cant_put_the_old_version_back_keeps_it() {
         if !in_own_home(
@@ -4918,6 +4951,39 @@ mod tests {
             assert!(!seen.contains(&now), "{file} is in the key");
             seen.push(now);
         }
+    }
+
+    #[test]
+    fn native_library_features_change_the_installed_version() {
+        let scratch = tempfile::tempdir().unwrap();
+        let physics = scratch.path().join("physics");
+        let consumer = scratch.path().join("consumer");
+        write_bundle(&physics, "physics", "");
+        write_bundle(&consumer, "consumer", "");
+        let library_cargo = physics.join("Cargo.toml");
+        let cargo = fs::read_to_string(&library_cargo).unwrap();
+        fs::write(&library_cargo, format!("{cargo}\n[features]\nsimd=[]\n")).unwrap();
+        let manifest = consumer.join(NATIVE_MANIFEST);
+        let base = fs::read_to_string(&manifest).unwrap();
+        let version = |spec| {
+            fs::write(
+                &manifest,
+                format!("{base}\n[dependencies]\nphysics={spec}\n"),
+            )
+            .unwrap();
+            version_for(
+                A,
+                B,
+                Profile::Optimized,
+                Target::Client,
+                None,
+                &bundles(scratch.path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let defaults = version("'*'");
+        assert_ne!(defaults, version("{version='*', features=['simd']}"));
+        assert_ne!(defaults, version("{version='*', default-features=false}"));
     }
 
     #[test]

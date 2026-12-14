@@ -103,7 +103,7 @@ pub(in crate::game) struct GuestPlay {
     /// This player entity's age and level-up sound cooldown.
     level_up_sound: horizon_client::entities::LevelUpSound,
     /// What last killed the guest outright (`/kill`): the death message's key.
-    death_cause: Option<String>,
+    pub(in crate::game) death_cause: Option<String>,
     /// The equipment modifiers on the guest's attributes (`apply_equipment`)
     /// and the armour and main hand they were put on for: the hub's player
     /// is a `ServerPlayer` too, whose worn armour counts
@@ -153,6 +153,8 @@ pub(super) struct GuestSwap {
         Option<horizon_world::living_fall::ImpulseContext>,
         Option<bool>,
     ),
+    /// Whether the game's own warden spawn tracker was loaded (`sculk.tracker_loaded`).
+    warden_loaded: bool,
     /// The guest's eye height and the game's.
     eye: (f32, f32),
     yaw: f32,
