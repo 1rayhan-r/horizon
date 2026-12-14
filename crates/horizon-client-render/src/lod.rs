@@ -5544,6 +5544,7 @@ mod tests {
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
+            experience: Default::default(),
         }
     }
     /// A queued summary shares sections, not the chunk map's outer `Chunk`:
