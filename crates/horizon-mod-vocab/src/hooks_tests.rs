@@ -708,13 +708,17 @@ fn camera_entity_takes_a_client_host(host: &mut dyn ClientHost, mob: EntityRef) 
     moved && own.is_some()
 }
 
-/// Compile-only: a client mod reads the open inventory screen's slot boxes through its menu handle.
+/// Compile-only: a client mod reads the open inventory screen's slot boxes and creative catalog
+/// cells through its menu handle.
 #[allow(dead_code)]
 fn menu_slot_boxes_take_a_client_host(
     host: &dyn ClientHost,
     menu: MenuRef,
-) -> Option<Vec<Option<[f32; 4]>>> {
-    menu.slot_boxes(host)
+) -> (
+    Option<Vec<Option<[f32; 4]>>>,
+    Option<Vec<([f32; 4], Option<ItemStack>)>>,
+) {
+    (menu.slot_boxes(host), menu.creative_catalog(host))
 }
 
 /// Compile-only: the world data, tick, sky and sight queries as a mod calls them, the reads on any
@@ -788,6 +792,7 @@ fn entity_queries_take_a_shared_host(read: &dyn Host, entity: EntityRef) {
     let _: Option<ClipHit> = entity.pick(read, 4.5);
     let _: Option<bool> = entity.is_multipart(read);
     let _: Option<Vec<EntityRef>> = entity.parts(read);
+    let _: Option<ItemStack> = entity.pick_result(read);
 }
 
 /// Compile-only: what a spawn-control mod's rules read, the entity type's class, the sky from

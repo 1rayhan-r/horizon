@@ -1,6 +1,9 @@
 //! Command execution (the `execute` side of each vanilla command class):
 //! entity selectors resolved against the game, vanilla feedback and errors.
 mod admin;
+mod clear;
+#[cfg(test)]
+mod clear_give_enchant_tests;
 mod clone_payload;
 mod command_host;
 pub(super) mod compute;
@@ -27,9 +30,12 @@ mod profiles;
 pub(in crate::game) use profiles::save_all_command_tests::{server_with_two_operators, world};
 pub(in crate::game) mod provenance;
 mod raid;
+mod say;
 mod selector_bounds;
 mod summon;
 mod targets;
+#[cfg(test)]
+mod team_chat_tests;
 mod terrain_cmds;
 mod test_locate;
 mod test_runs;
@@ -1340,17 +1346,19 @@ impl Game<'_> {
             item_key
         }
     }
-    /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
-    /// a written book's title, a potion's effect name, a lodestone compass, else the item's
-    /// translated name) in brackets, in the rarity colour and showing the
-    /// stack on hover unless it is empty.
-    pub(super) fn stack_display_name(&self, s: &ItemStack) -> Text {
+    /// `ItemStack.getHoverName` as `Text`: the custom name, a part's
+    /// `item_name`, else vanilla's hover name (potion contents, lodestone
+    /// compass, `item_name` component, written book title, shield color,
+    /// player head, ominous banner, or the item's translated name).
+    pub(in crate::game) fn stack_hover_name_text(&self, s: &ItemStack) -> Text {
         let item = &*s.item;
-        let empty = item == "minecraft:air" || s.count == 0;
-        let custom = s.data().and_then(|data| data.custom_name.as_ref());
-        let hover = if let Some(c) = custom {
-            horizon_client::component::name_text(c)
-        } else if let Some(key) = horizon_client::brewing::contents_name_key(s) {
+        if let Some(c) = s.data().and_then(|data| data.custom_name.as_ref()) {
+            return horizon_client::component::name_text(c);
+        }
+        if let Some(name) = self.part_item_name(s) {
+            return name;
+        }
+        if let Some(key) = horizon_client::brewing::contents_name_key(s) {
             // A potion's or tipped arrow's own name, over its `item_name`.
             Text::translate(&key, &[])
         } else if item == "minecraft:compass"
@@ -1365,6 +1373,11 @@ impl Game<'_> {
             // renaming shows here as it does on the tooltip's first line, and
             // a content mod's default name for its item as well.
             name
+        } else if s
+            .data()
+            .is_some_and(|d| d.other("!minecraft:item_name").is_some())
+        {
+            Text::empty()
         } else if let Some(title) = s
             .data()
             .and_then(|d| d.written.as_ref())
@@ -1381,7 +1394,17 @@ impl Game<'_> {
             head.text()
         } else {
             Text::translate(&self.item_description_key(item), &[])
-        };
+        }
+    }
+    /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
+    /// a part's `item_name`, a written book's title, a potion's effect name,
+    /// a lodestone compass, else the item's translated name) in brackets, in
+    /// the rarity colour and showing the stack on hover unless it is empty.
+    pub(super) fn stack_display_name(&self, s: &ItemStack) -> Text {
+        let item = &*s.item;
+        let empty = item == "minecraft:air" || s.count == 0;
+        let custom = s.data().and_then(|data| data.custom_name.as_ref());
+        let hover = self.stack_hover_name_text(s);
         // Component.empty().append(getHoverName()), italic for a custom name.
         let mut name = Text::empty().append(hover);
         if custom.is_some() {
@@ -1423,7 +1446,7 @@ impl Game<'_> {
         let id = input.id;
         let count = Self::int(ctx, "count").unwrap_or(1);
         let targets = self.entities(ctx, "targets", true)?;
-        let max_stack = self.items().get(&id).map_or(64, |i| i.max_stack) as i32;
+        let max_stack = self.stack_max_size_of(&id, extra.as_deref()) as i32;
         // A native mod's item can stack far past vanilla's 99: saturate rather
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);
@@ -3748,9 +3771,7 @@ impl Game<'_> {
         let mut removed = 0i32;
         let mut found = Vec::new();
         for &t in &targets {
-            let n = self
-                .for_player(t, |g| g.clear_matching(&predicate, max))
-                .unwrap_or(0);
+            let n = self.clear_player(t, &predicate, max, counting);
             removed += n;
             if n != 0 {
                 found.push(t);
@@ -3782,15 +3803,16 @@ impl Game<'_> {
     /// when 0). Returns how many matched.
     fn clear_matching(&mut self, predicate: &ItemInput, max: i32) -> i32 {
         let counting = max == 0;
-        // Inventory slots 0..40: main, armor feet to head, off hand;
-        // then clearOrCountMatchingItems visits the crafting grid and carried stack.
+        // Inventory slots 0..40: main, armor feet to head, off hand; then
+        // clearOrCountMatchingItems visits `inventoryMenu.getCraftSlots()` (the
+        // 2x2, never an open crafting table's 3x3) and the carried stack.
         let mut removed = 0i32;
         let mut budget = if max < 0 { i32::MAX } else { max };
         let all = |g: &Self| -> Vec<Option<ItemStack>> {
             let mut v: Vec<Option<ItemStack>> = g.inventory.clone();
             v.extend(g.armor.iter().rev().cloned());
             v.push(g.offhand.clone());
-            v.extend(g.craft_grid.iter().cloned());
+            v.extend(g.craft_grid[..4].iter().cloned());
             v.push(g.carried.clone());
             v
         };
@@ -3807,7 +3829,7 @@ impl Game<'_> {
         slots.extend(self.inventory.iter_mut());
         slots.extend(self.armor.iter_mut().rev());
         slots.push(&mut self.offhand);
-        slots.extend(self.craft_grid.iter_mut());
+        slots.extend(self.craft_grid[..4].iter_mut());
         slots.push(&mut self.carried);
         for (index, (slot, matches)) in slots.into_iter().zip(matching).enumerate() {
             if !matches {
@@ -4177,110 +4199,13 @@ impl Game<'_> {
         Ok(count as i32)
     }
     /// `SayCommand.register`: resolve the source name and broadcast unsigned announcements.
+    /// `/me` and `/msg` go through it too; `say.rs` has the lines they send.
     fn cmd_say(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let raw = match ctx.get(if id == "me" { "action" } else { "message" }) {
-            Some(Arg::Str(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let message = self.expand_selectors(&raw);
-        let name = self.source_display_name();
-        // A player's command whose output is captured (a function, `execute …
-        // run say`, the command harness) gets the announcement with that
-        // output, in order; everyone else gets the broadcast.
-        let captured_for = self.chat_capture.as_ref().and(self.lan_acting);
-        let line = match id {
-            "say" => {
-                // SayCommand broadcasts independently of the command source's feedback.
-                if let Some(host) = &self.lan {
-                    use horizon_client::lan::data::component_nbt;
-                    host.hub.broadcast_source_chat(
-                        "say_command",
-                        component_nbt(&name.component()),
-                        component_nbt(&message.component()),
-                        captured_for,
-                    );
-                }
-                Text::translate("chat.type.announcement", &[name, message])
-            }
-            "me" if self.lan.is_some()
-                && self.command_source.is_some_and(|s| s.entity.is_none()) =>
-            {
-                // EmoteCommands from a source that is no player (the console, a command block):
-                // every player gets it, an unsigned announcement like `say`'s, and the log keeps it.
-                let line = Text::translate("chat.type.emote", &[name.clone(), message.clone()]);
-                if let Some(host) = &self.lan {
-                    use horizon_client::lan::data::component_nbt;
-                    host.hub.broadcast_source_chat(
-                        "emote_command",
-                        component_nbt(&name.component()),
-                        component_nbt(&message.component()),
-                        None,
-                    );
-                }
-                if self.is_dedicated_server() {
-                    self.lan_log_event(horizon_client::lan::hub::HostEvent::Chat {
-                        line: line.plain(),
-                        secure: false,
-                    });
-                }
-                return Ok(1);
-            }
-            "me" => Text::translate("chat.type.emote", &[name, message]),
-            _ => {
-                let targets = self.entities(ctx, "targets", true)?;
-                if self.command_source.is_some_and(|s| s.entity.is_none()) {
-                    return Ok(self.whisper_from_source(&targets, &name, &message));
-                }
-                // Whispering to yourself: the incoming and outgoing lines.
-                let out = Text::translate(
-                    "commands.message.display.outgoing",
-                    &[self.player_display_name(), message.clone()],
-                )
-                .with_color(text::GRAY)
-                .italic();
-                self.system_message(out);
-                Text::translate(
-                    "commands.message.display.incoming",
-                    &[self.player_display_name(), message],
-                )
-                .with_color(text::GRAY)
-                .italic()
-            }
-        };
-        if id == "say" {
-            if self.lan.is_some() && self.is_dedicated_server() {
-                self.lan_log_event(horizon_client::lan::hub::HostEvent::Chat {
-                    line: line.plain(),
-                    secure: false,
-                });
-            }
-            if self.lan.is_some() && self.chat_capture.is_some() {
-                // The broadcast skipped the acting player: their copy goes with
-                // the captured output. Without one (the console), the broadcast
-                // reached everyone and the console logged it above.
-                if captured_for.is_some()
-                    && let Some(capture) = self.chat_capture.as_mut()
-                {
-                    capture.push(line);
-                }
-                return Ok(1);
-            }
-            self.player_message(line);
-            return Ok(1);
+        if id == "say" || id == "me" {
+            self.say_emote_lines(id, ctx)
+        } else {
+            self.whisper_lines(ctx)
         }
-        if let Some(capture) = self.chat_capture.as_mut() {
-            capture.push(line.clone());
-        }
-        let focused = self.screen == Screen::Chat;
-        self.ui.chat.add(
-            &self.gui.atlas,
-            line,
-            None,
-            horizon_client::chat::ChatSource::Player,
-            self.visual_ticks(),
-            focused,
-        );
-        Ok(1)
     }
     /// `MsgCommand.sendMessage` from a source that is no player (the console, a command block): the
     /// source is told the outgoing line of each target, and each player of the server gets the incoming
