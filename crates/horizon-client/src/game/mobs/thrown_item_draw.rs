@@ -44,11 +44,6 @@ impl Game<'_> {
                     // `Entity.extractRenderState` lerps `yRot` with `Mth.rotLerp`.
                     yaw: rot_lerp(partial, a.previous_yaw, a.yaw),
                     pitch: a.previous_pitch + partial * (a.pitch - a.previous_pitch),
-                    position: [a.position.x, a.position.y, a.position.z],
-                    previous_position: [a.previous.x, a.previous.y, a.previous.z],
-                    interpolated_position: at,
-                    rotation: [a.yaw, a.pitch],
-                    previous_rotation: [a.previous_yaw, a.previous_pitch],
                     living: None,
                     values: Default::default(),
                 }
@@ -62,9 +57,16 @@ impl Game<'_> {
                 );
             }
             let block = at.map(|x| x.floor() as i32);
+            let transform = mod_api::EntityTransform {
+                position: [a.position.x, a.position.y, a.position.z],
+                previous_position: [a.previous.x, a.previous.y, a.previous.z],
+                rotation: [a.yaw, a.pitch],
+                previous_rotation: Some([a.previous_yaw, a.previous_pitch]),
+            };
             if self.mod_entity_renderer_geometry(
                 &resolved,
                 &entity,
+                transform,
                 c.as_dvec3(),
                 block,
                 packed,

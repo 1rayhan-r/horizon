@@ -5,10 +5,10 @@ use horizon_client::entities::ExperienceOrb;
 use horizon_client::mesher::Vertex;
 
 /// One orb's frame: the orb, the pose the frame draws it at, the pose history
-/// `EntityRenderState::position_at` resamples, and the frame's partial tick.
+/// `EntityTransform::position_at` resamples, and the frame's partial tick.
 pub(crate) struct OrbFrame<'a> {
     pub orb: &'a ExperienceOrb,
-    /// `interpolated_position`: where the pose stack starts.
+    /// The interpolated position: where the pose stack starts.
     pub at: [f64; 3],
     /// `previous_position`: the pose `position_at` starts from.
     pub previous: [f64; 3],
@@ -95,7 +95,16 @@ impl Game<'_> {
                     );
                 }
                 let feet = glam::DVec3::new(at[0], at[1], at[2]) - camera;
-                if self.mod_entity_renderer_geometry(resolved, &entity, feet, block, packed, out) {
+                // An orb stores no previous rotation: its transform repeats the current one.
+                let transform = mod_api::EntityTransform {
+                    position,
+                    previous_position: previous,
+                    rotation: o.rotation,
+                    previous_rotation: None,
+                };
+                if self.mod_entity_renderer_geometry(
+                    resolved, &entity, transform, feet, block, packed, out,
+                ) {
                     if out.len() > start {
                         self.mark_entity_material(start, "minecraft:experience_orb", false);
                         self.lit_entity(start..out.len());

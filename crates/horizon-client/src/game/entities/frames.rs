@@ -1045,9 +1045,19 @@ impl Game<'_> {
                         &mut entity,
                     );
                 }
+                // A frame never moves or turns between ticks: its pose is its centre at
+                // every partial tick.
+                let rotation = [visual_rotation_y_degrees(f), pitch];
+                let transform = mod_api::EntityTransform {
+                    position: c,
+                    previous_position: c,
+                    rotation,
+                    previous_rotation: Some(rotation),
+                };
                 if self.mod_entity_renderer_geometry(
                     &resolved,
                     &entity,
+                    transform,
                     glam::DVec3::from(c) - camera,
                     f.pos,
                     frame_packed,

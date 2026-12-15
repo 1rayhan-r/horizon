@@ -453,7 +453,7 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
 
 #[test]
 #[ignore = "daily"]
-fn render_state_carries_the_transform_at_the_partial_tick() {
+fn entity_transform_carries_the_pose_at_the_partial_tick() {
     super::native_entity_refs::tests::with_client_game(|game| {
         let kind = game
             .res
@@ -472,17 +472,16 @@ fn render_state_carries_the_transform_at_the_partial_tick() {
         mob.head_pitch = 20.0;
         mob.previous_head_pitch = -10.0;
         let state = super::native_mob_draw::entity_render_state(&mob, 97, 0.5);
-        // The current and previous poses a renderer interpolates between,
-        // and the transform smoothed to the frame it draws at.
-        assert_eq!(state.position, [10.5, 64.0, 0.5]);
-        assert_eq!(state.previous_position, [8.5, 62.0, 0.5]);
-        assert_eq!(state.interpolated_position, [9.5, 63.0, 0.5]);
-        assert_eq!(state.position_at(0.5), state.interpolated_position);
-        assert_eq!(state.rotation, [10.0, 20.0]);
-        assert_eq!(state.previous_rotation, [350.0, -10.0]);
-        // Yaw takes the short way round the wrap; pitch goes straight.
-        assert_eq!((state.yaw, state.pitch), (360.0, 5.0));
-        assert_eq!(state.rotation_at(0.5), [state.yaw, state.pitch]);
+        // The transform a draw hands beside the state: the current and
+        // previous pose, and the pose smoothed to the frame at its partial tick.
+        let transform = horizon_client::mobs::render::entity_transform(&mob);
+        assert_eq!(transform.position, [10.5, 64.0, 0.5]);
+        assert_eq!(transform.previous_position, [8.5, 62.0, 0.5]);
+        assert_eq!(transform.position_at(0.5), [9.5, 63.0, 0.5]);
+        assert_eq!(transform.rotation, [10.0, 20.0]);
+        assert_eq!(transform.previous_rotation, Some([350.0, -10.0]));
+        // Yaw takes the short way round the wrap; pitch goes straight, as the state's.
+        assert_eq!(transform.rotation_at(0.5), [state.yaw, state.pitch]);
     });
 }
 

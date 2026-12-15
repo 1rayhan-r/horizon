@@ -1,2 +1,2 @@
-# The render-state transform (#18409): the mob frame carries its current, previous and interpolated pose.
-horizon-client game::native_living_renderers_tests::render_state_carries_the_transform_at_the_partial_tick lib daily resources
+# The entity transform beside the render state (#18409): the mob frame carries its current and previous pose.
+horizon-client game::native_living_renderers_tests::entity_transform_carries_the_pose_at_the_partial_tick lib daily resources

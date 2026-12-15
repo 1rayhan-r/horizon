@@ -242,9 +242,17 @@ impl Game<'_> {
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
         for layer in layers.iter() {
             let failed = &layer.failed;
-            self.guarded_entity_draw(failed, partial, block, pose, step, light, out, |draw| {
-                layer.inner.submit(&entity, parts, draw)
-            });
+            self.guarded_entity_draw(
+                failed,
+                partial,
+                Some(horizon_client::mobs::render::entity_transform(mob)),
+                block,
+                pose,
+                step,
+                light,
+                out,
+                |draw| layer.inner.submit(&entity, parts, draw),
+            );
         }
     }
 }
