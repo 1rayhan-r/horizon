@@ -401,6 +401,11 @@ pub struct NativeFrame {
     shadow_camera: Option<horizon_shaders::Shadow>,
     /// `[sky] sun_path_rotation`, degrees: the tilt of the sun's and moon's path.
     sun_path_rotation: f32,
+    /// This frame's `shadow_view_proj` (`write`), the Shadow Cache's key.
+    pub(super) shadow_view_proj: [[f32; 4]; 4],
+    /// The pack's terrain shadow can be kept (no `[vertex]` or `[displacement]`): with the
+    /// Shadow Cache on, its light moves in steps (`pack_uniforms::native_light`).
+    pub(super) shadow_keepable: bool,
     /// `[sky] moon_period`, days, while its option is on: the pack's moon keeps its own orbit.
     moon_period: Option<f32>,
     /// Whether the pack's material reads `reflection` (`NativePack::new`): else no mirror
@@ -681,6 +686,8 @@ impl NativeFrame {
             shadow_map,
             shadow_camera: shadow.map(super::native_shadow::camera),
             sun_path_rotation: 0.0,
+            shadow_view_proj: [[0.0; 4]; 4],
+            shadow_keepable: false,
             moon_period: None,
             reflects: false,
             reads_opaque: false,
@@ -726,7 +733,7 @@ impl NativeFrame {
     pub fn shadow_view(&self, frame: &Frame) -> Option<super::external::ShadowView> {
         let camera = self.shadow_camera.as_ref()?;
         let moon = moon_angle(frame, self.moon_period);
-        let light = super::pack_uniforms::moon_light(frame, camera, moon);
+        let light = super::pack_uniforms::native_light(frame, camera, moon, self.shadow_keepable);
         Some(super::external::ShadowView {
             cull: super::pack_uniforms::shadow_culling_at(light, frame.camera, camera),
             light,
@@ -1010,7 +1017,15 @@ impl NativeFrame {
         let shadow = self.shadow_camera.as_ref();
         let sky = (self.sun_path_rotation, self.moon_period);
         let mut inputs = frame_inputs(frame, size, self.lens, seconds, index, shadow, sky);
+        if let Some(s) = shadow.filter(|_| self.shadow_keepable && frame.shadow_cache) {
+            let moon = moon_angle(frame, self.moon_period);
+            let light = super::pack_uniforms::native_light(frame, s, moon, true);
+            inputs.light_direction = light.to_array();
+            inputs.shadow_view_proj =
+                super::pack_uniforms::shadow_culling_at(light, frame.camera, s).to_cols_array_2d();
+        }
         inputs.wetness = self.wetness.0;
+        self.shadow_view_proj = inputs.shadow_view_proj;
         inputs.full_lightmap = self.full_lightmap;
         inputs.jitter = self.jitter;
         if let Some(distance) = self.ray_distance {
@@ -1974,6 +1989,15 @@ pub fn frame_inputs(
             .map_or([0.0; 4], |(_, offset)| {
                 offset.as_vec3().extend(1.0).to_array()
             }),
+        dynamic_lights: {
+            let mut lights = [[0.0; 4]; crate::dynamic_light::MAX];
+            for (to, from) in lights.iter_mut().zip(frame.dynamic_lights) {
+                *to = *from;
+            }
+            lights
+        },
+        dynamic_light_count: frame.dynamic_lights.len().min(crate::dynamic_light::MAX) as u32,
+        dynamic_lights_padding: [0; 3],
         boss_battle: boss_battle(pack.boss_battle),
         boss_battle_padding: [0; 3],
     }
@@ -2293,6 +2317,27 @@ mod tests {
         frame.lightning.bolts = &[];
         let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
         assert_eq!(inputs.lightning, [0.0; 4]);
+    }
+
+    #[test]
+    fn dynamic_light_frame_inputs_copy_the_selected_lights_and_their_count() {
+        let lights = [
+            [1.5, -2.0, 0.25, 14.0],
+            [-3.0, 0.0, 4.0, 7.0],
+            [10.0, 5.0, -1.0, 15.0],
+        ];
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.dynamic_lights = &lights;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.dynamic_light_count, 3);
+        assert_eq!(&inputs.dynamic_lights[..3], &lights);
+        assert!(inputs.dynamic_lights[3..].iter().all(|l| *l == [0.0; 4]));
+
+        frame.dynamic_lights = &[];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.dynamic_light_count, 0);
+        assert_eq!(inputs.dynamic_lights, [[0.0; 4]; 16]);
     }
 
     #[test]

@@ -3,3 +3,4 @@ horizon-client game::commands::world_cmds::stand_effect_tests::a_failed_burning_
 horizon-client game::commands::world_cmds::stand_effect_tests::regeneration_and_instant_health_heal_a_stand_but_poison_does_not_hurt_it lib daily resources
 horizon-client game::commands::world_cmds::stand_effect_tests::an_effects_attribute_modifier_is_permanent_on_a_stand_until_it_goes lib daily resources
 horizon-client game::lan::owner_attachment_save_tests::a_stands_effects_reach_the_wire lib daily resources
+horizon-client game::commands::world_cmds::stand_effect_tests::burning_time_base_reset_registers_nothing_fresh_but_clears_an_override lib daily resources

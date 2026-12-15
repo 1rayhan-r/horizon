@@ -452,3 +452,93 @@ fn loot_replace_uses_live_world_pack_tables() {
         assert_slot(game);
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn block_container_takes_hotbar_and_inventory_slot_names() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        assert!(game.run_command(
+            "item replace block 4 200 4 inventory.9 with minecraft:warped_planks"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 18))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:warped_planks".into(), 1))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 hotbar.0 with minecraft:stone"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:stone".into(), 1))
+        );
+        assert!(game.run_command(
+            "loot replace block 4 200 4 hotbar.1 loot minecraft:entities/pig"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 1)).map(|s| s.item.to_string()),
+            Some("minecraft:porkchop".into())
+        );
+        // A counted `hotbar.8` continues by slot id into id 9, clearing the
+        // stone there (the pig table yields one stack).
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.9 with minecraft:stone"
+        ));
+        assert!(game.run_command(
+            "loot replace block 4 200 4 hotbar.8 2 loot minecraft:entities/pig"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 8)).map(|s| s.item.to_string()),
+            Some("minecraft:porkchop".into())
+        );
+        assert_ne!(
+            game.slot_get(&Slot::Block([4, 200, 4], 9))
+                .map(|s| s.item.to_string()),
+            Some("minecraft:stone".into())
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn decorated_pot_is_a_one_slot_container_for_commands() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 decorated_pot"));
+        assert!(game.run_command("execute if slots block 4 200 4 container.*"));
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.0 with minecraft:stone"
+        ));
+
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:stone".into(), 1))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_replace_into_a_stands_armor_star_reaches_the_head() {
+    with_game(|game| {
+        assert!(game.run_command(
+            r#"summon minecraft:armor_stand 8.5 200 8.5 {Tags:["stand_armor_star"],NoGravity:1b}"#
+        ));
+        assert!(game.run_command(
+            "item replace entity @e[type=minecraft:armor_stand,limit=1] armor.* with minecraft:stone_brick_wall[glider={}] 1"
+        ));
+        let stand = game
+            .armor_stands
+            .first()
+            .expect("the summoned stand");
+        assert_eq!(
+            stand
+                .equipment
+                .get(horizon_items::equipment::HEAD)
+                .map(|s| s.item.to_string()),
+            Some("minecraft:stone_brick_wall".into())
+        );
+    });
+}

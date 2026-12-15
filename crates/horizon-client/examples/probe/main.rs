@@ -119,6 +119,7 @@ mod sprint_probe;
 mod squid_client_probe;
 mod stack_foil_fixture;
 mod stack_mining_probe;
+mod stand_effects_fixture;
 mod storage_menu_fixture;
 mod subtitle_fixture;
 mod tab_list_fixture;
@@ -134,6 +135,7 @@ mod trident_probe;
 mod vehicle_container_fixture;
 mod weather_fixture;
 mod world_border_render_fixture;
+mod world_creation_lifecycle_fixture;
 mod world_options_fixture;
 mod zombie_cure_sound_probe;
 
@@ -156,6 +158,7 @@ probes! {
     squid_client_probe,
     creative_mining_probe,
     stack_mining_probe,
+    stand_effects_fixture,
     cushion_placement_probe,
     cauldron_fixture,
     lava_cauldron_item_fixture,
@@ -259,5 +262,6 @@ probes! {
     weather_fixture,
     level_raining_fixture,
     world_border_render_fixture,
+    world_creation_lifecycle_fixture,
     world_options_fixture,
 }
