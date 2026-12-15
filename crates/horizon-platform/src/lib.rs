@@ -41,12 +41,12 @@ pub mod world {
 #[cfg(feature = "protocol")]
 pub mod protocol {
     pub use horizon_protocol::crypto::offline_uuid;
-    pub use horizon_protocol::server_redirect;
     /// What a server that logs players in on behalf of another (`horizon-server`'s `[proxy]`) speaks: the
     /// codecs, packets, ids, connection framing, encryption and the account-service hash.
     pub use horizon_protocol::{
         Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, rsa,
     };
+    pub use horizon_protocol::{resolve_server_addresses, server_redirect};
 }
 
 /// The preparer: the game's files from the player's own Minecraft install.
@@ -104,6 +104,11 @@ pub mod lang {
 /// Drawing on the HUD (docs/layers.md, "Platform registries").
 pub mod hud {
     pub use horizon_hooks::hud::{Canvas, Corner, Layer, register};
+}
+
+/// Buttons a crate adds to the title screen (docs/layers.md, "Platform registries").
+pub mod title {
+    pub use horizon_hooks::title::{Button, Opens, Title, register};
 }
 
 /// The multiplayer server list as vanilla stores it (`servers.dat`): read, write, add, remove,

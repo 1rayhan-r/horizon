@@ -11,6 +11,7 @@ pub mod mansion;
 pub mod mineshaft;
 pub mod mod_types;
 pub mod monument;
+pub mod monument_floor;
 pub mod nether_fossil;
 pub mod ocean_ruin;
 pub mod piece_limited;
@@ -285,7 +286,7 @@ impl TemplateStore {
             flate2::read::GzDecoder::new(bytes.as_slice())
                 .read_to_end(&mut raw)
                 .ok()?;
-            StructureTemplate::from_bytes(
+            StructureTemplate::from_bytes_upgraded(
                 &raw,
                 Limits::templates(),
                 self.registry,

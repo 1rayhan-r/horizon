@@ -10,8 +10,8 @@ use super::{
     Game,
     commands::Target,
     native_hooks::{mod_sound_ok, sound_id},
+    native_level_effects::{PendingLevelEffect, SoundBinding},
 };
-use horizon_core::random::RandomSource;
 use mod_api::{EntityRef, PlayerRef, SoundSource};
 
 impl Game<'_> {
@@ -50,7 +50,11 @@ impl Game<'_> {
         if sound.is_some_and(|s| !sound_id(s)) {
             return false;
         }
-        self.stop_sound_for(&[target], sound, source.map(SoundSource::index));
+        self.emit_level_effect(PendingLevelEffect::PlayerStopSound {
+            target,
+            sound: sound.map(str::to_owned),
+            source: source.map(SoundSource::index),
+        });
         true
     }
     /// `PlaySoundCommand` for one player: plays sound event `sound` at the
@@ -76,8 +80,14 @@ impl Game<'_> {
         {
             return false;
         }
-        let seed = self.world.random.next_long();
-        self.play_sound_to(target, sound, at, volume, pitch, source.index(), seed);
+        self.emit_level_effect(PendingLevelEffect::PlayerSound {
+            target,
+            sound: sound.to_owned(),
+            at,
+            volume,
+            pitch,
+            source: source.index(),
+        });
         true
     }
     /// `Level.playSound(null, entity, sound, source, volume, pitch)`: plays
@@ -96,16 +106,23 @@ impl Game<'_> {
         let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        let (Some(level), Some(at), Ok(id)) = (
-            self.entity_level(entity),
-            self.target_position(target),
-            i32::try_from(entity.id()),
-        ) else {
+        let (Some(level), Some(at)) = (self.entity_level(entity), self.target_position(target))
+        else {
             return false;
         };
-        self.native_queue_sound(level, sound, at, source, volume, pitch, None)
-            .map(|queued| queued.entity = Some(id))
-            .is_some()
+        let id = super::entity_id_to_wire(entity.id());
+        self.native_queue_sound(
+            level,
+            sound,
+            at,
+            source,
+            volume,
+            pitch,
+            SoundBinding {
+                except: None,
+                entity: Some(id),
+            },
+        )
     }
 }
 
@@ -317,18 +334,15 @@ pub(super) mod tests {
             let before = game.lan.as_ref().unwrap().hub.next_sound_seed();
             let mut level_random = game.world.random.clone();
             for _ in 0..2 {
-                assert!(
-                    game.native_queue_sound(
-                        level,
-                        sound,
-                        [0.5, 64.0, 0.0],
-                        SoundSource::Neutral,
-                        1.0,
-                        1.0,
-                        None,
-                    )
-                    .is_some()
-                );
+                assert!(game.native_queue_sound(
+                    level,
+                    sound,
+                    [0.5, 64.0, 0.0],
+                    SoundSource::Neutral,
+                    1.0,
+                    1.0,
+                    super::SoundBinding::default(),
+                ));
             }
             // The gameplay random is exactly where it was: a mod's sound
             // moves no level draw.

@@ -255,7 +255,8 @@ fn inside_blocks(
                 return false;
             }
             iterations = iteration;
-            if !seen.contains(&p) {
+            // Most moves note nothing: an empty set is not hashed into.
+            if seen.is_empty() || !seen.contains(&p) {
                 let corner = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
                 let inside =
                     target.intersects_corners(corner, corner.add_vector(Vec3::new(1.0, 1.0, 1.0)));
@@ -272,7 +273,7 @@ fn inside_blocks(
     match original {
         Some(original) if delta.length_squared() > 0.0 => {
             let mut at = from;
-            for axis in Axis::step_order(original) {
+            for axis in original.step_order() {
                 let step = delta.component(axis);
                 if step != 0.0 {
                     let positive = match axis {
@@ -317,6 +318,9 @@ pub fn hurt_mobs_with_kind<'a>(
         attacker: None,
         from: Some([position.x, position.y, position.z]),
         attacker_species: None,
+        // The falling entity itself is the direct entity.
+        direct: true,
+        direct_on_fire: false,
     };
     for mob in mobs
         .into_iter()

@@ -62,6 +62,11 @@ pub trait ExternalPipeline: Send + std::any::Any {
     fn sun_path_rotation(&self) -> f32 {
         0.0
     }
+    /// Its moon's sky angle in degrees this frame: Minecraft's, or its own orbit (`[sky]
+    /// moon_period`).
+    fn moon_angle(&self, frame: &super::Frame) -> f32 {
+        frame.sky.moon_angle
+    }
     /// Every section is gone (a new world, a new dimension).
     fn world_cleared(&mut self) {}
     /// Forget what was kept from earlier frames: the next is drawn as a fresh pipeline's first.
@@ -98,6 +103,9 @@ pub trait ExternalPipeline: Send + std::any::Any {
     }
     /// Its shadow passes, from the lists of what the light sees.
     fn draw_shadow(&mut self, _draws: ShadowDraws<'_>) {}
+    /// A frame's commands never reached the GPU (#13624): what it kept from frame to frame
+    /// for its shadow is drawn again.
+    fn forget_kept_shadow(&mut self) {}
     /// Its passes before the world, after the shadow map.
     fn before_world(
         &mut self,
@@ -181,6 +189,8 @@ pub struct Capabilities {
     pub displacement: bool,
     /// Its terrain draws with layers of its own.
     pub material: bool,
+    /// Its material stage built direct mesh-shader solid pipelines for the renderer's mesh store.
+    pub mesh_terrain: bool,
     /// It draws its own sky in place of the engine's Overworld sky.
     pub replaces_sky: bool,
     /// Its sky leaves out vanilla's clouds, sun, moon or stars.
@@ -297,10 +307,27 @@ pub struct WorldTargets<'a> {
 
 /// What the renderer hands the shadow passes each frame.
 pub struct ShadowDraws<'a> {
+    pub device: &'a wgpu::Device,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub timing: Option<&'a mut PassTiming>,
     /// What the light sees, when the frame asked for a shadow view.
     pub lists: Option<ShadowLists<'a>>,
+}
+
+/// What a native pack's kept terrain shadow was drawn from (`ShadowLists::cache`), as the
+/// `shaders/` packs' cache keys theirs (`pack_post.rs` `ShadowCacheKey`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShadowScene {
+    /// The frame's `shadow_scene_revision`.
+    pub revision: (u64, u64),
+    /// The resident sections' insertions and removals: a mesh can land after the revision
+    /// that asked for it (`Resident::insertions`).
+    pub meshes: (u64, u64),
+    /// The camera, to the bit: the terrain is drawn camera-relative, and the light's view is
+    /// the same again 8 blocks on.
+    pub camera: [u64; 3],
+    /// The tick, which animated sprites (the shadow's cutouts and translucent colour) move on.
+    pub ticks: u64,
 }
 
 /// The renderer's lists of what the light sees, and what they draw from.
@@ -310,6 +337,9 @@ pub struct ShadowLists<'a> {
     pub sections: SectionLists<'a>,
     /// The frame draws its terrain flat (`sections.flat`'s shadow calls).
     pub flat_frame: bool,
+    /// What the light's terrain is drawn from, while the Shadow Cache is on (`shadowCache`):
+    /// the pack may keep its terrain's map while that and the light's view stay as they were.
+    pub cache: Option<ShadowScene>,
     pub instances: &'a wgpu::Buffer,
     pub indirect: &'a wgpu::Buffer,
     /// The light's first draw, its solid draws and its translucent draws after them.
@@ -345,6 +375,8 @@ pub struct TerrainLayers<'a> {
     pub translucent: &'a wgpu::RenderPipeline,
     /// The solid and translucent layers for the flat draws, where those run.
     pub flat: Option<&'a (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// The solid layer (and optional depth pre-pass) for direct mesh-shader draws, where built.
+    pub mesh: Option<MeshLayers<'a>>,
     /// The layer of its grid of the solid terrain near the camera, where it draws one
     /// (`ExternalPipeline::draw_displaced`).
     pub displaced: Option<&'a wgpu::RenderPipeline>,
@@ -361,6 +393,15 @@ pub struct TerrainLayers<'a> {
     pub reads_opaque: bool,
     /// What the layers read beside the terrain's groups (`bind`).
     pub frame: &'a wgpu::BindGroup,
+}
+
+/// `TerrainLayers::mesh`: a pack's direct mesh-shader solid terrain pipelines.
+#[derive(Clone, Copy)]
+pub struct MeshLayers<'a> {
+    pub solid: &'a wgpu::RenderPipeline,
+    /// Depth pre-pass pipeline, drawn before `solid` in each phase when `uses_prepass` is true.
+    pub depth: Option<&'a wgpu::RenderPipeline>,
+    pub uses_prepass: bool,
 }
 
 /// `TerrainLayers::depth`.
@@ -407,6 +448,8 @@ pub struct DisplacementPrepare<'a, I> {
 pub struct EntityLayers<'a> {
     pub entities: &'a wgpu::RenderPipeline,
     pub retained: &'a wgpu::RenderPipeline,
+    /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
+    pub colour: &'a wgpu::RenderPipeline,
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
@@ -416,6 +459,18 @@ pub struct EntityLayers<'a> {
     /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
     /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
     pub materials: bool,
+}
+
+impl EntityLayers<'_> {
+    /// As drawn after the entities, where the pass has the colour target alone: the
+    /// translucent items and particles.
+    pub fn colour_only(self) -> Self {
+        Self {
+            entities: self.colour,
+            surface: None,
+            ..self
+        }
+    }
 }
 
 /// A section the grid may draw from this frame: its arena page, the base vertex of its solid
@@ -546,7 +601,7 @@ pub(super) fn shadow_box(view: &ShadowView) -> Frustum {
         planes[4] = Vec4::W;
         planes[5] = Vec4::W;
     }
-    Frustum { planes }
+    Frustum { planes, warp: None }
 }
 
 /// Where a section comes in the shadow pass's draw order, nearest the light first: a key that

@@ -9,7 +9,7 @@
 use crate::{Error, Result, buf::Reader, crypto::Cfb8, frame};
 use std::{
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -185,10 +185,7 @@ fn configure_stream(stream: &TcpStream) -> Result<()> {
 
 impl Connection {
     pub fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self> {
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| Error::new(format!("Unknown host {host}: {e}")))?
-            .collect();
+        let addrs = crate::resolver::resolve_addresses(host, port)?;
         Self::connect_addresses(host, addrs, timeout)
     }
     /// Connect through Minecraft's SRV redirect. Status requests still use the
@@ -267,7 +264,7 @@ impl Connection {
         // fallbacks after it often fail only because the client has no IPv6 route.
         match errors.into_iter().flatten().next() {
             Some(e) => Err(Error::new(format!("Connection refused: {e}"))),
-            None => Err(Error::new(format!("Unknown host {host}"))),
+            None => Err(Error::unknown_host(host, None)),
         }
     }
     pub fn from_stream(stream: TcpStream) -> Result<Self> {
@@ -1138,6 +1135,16 @@ mod tests {
         let refused = error("test", (0..3).map(closed).collect());
         assert!(refused.starts_with("Connection refused"), "{refused}");
         assert_eq!(error("nowhere", Vec::new()), "Unknown host nowhere");
+    }
+
+    #[test]
+    fn an_address_list_with_no_host_is_an_unknown_host() {
+        let unknown = Connection::connect_addresses("nowhere", Vec::new(), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(unknown.is_unknown_host(), "{unknown}");
+        assert_eq!(unknown.to_string(), "Unknown host nowhere");
+        assert!(!Error::new("Connection refused: refused").is_unknown_host());
     }
 
     #[test]

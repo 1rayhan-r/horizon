@@ -1,6 +1,7 @@
 //! Particles a server sends its players and its clients draw:
 //! `ClientboundLevelParticlesPacket` (`ServerLevel.sendParticles`, which
 //! `/particle` uses) and `ClientboundExplodePacket` (`ServerLevel.explode`).
+use super::entity::finite_velocity_add;
 use super::{Game, explosion_settings::BlastEffects, lan::LanHost, level_sounds::LevelSound};
 use horizon_client::lan::containers::within_range;
 use horizon_client::lan::hub::Hub;
@@ -42,6 +43,9 @@ pub(super) struct QueuedParticle {
     pub count: i32,
     /// The packet's `RandomizationType` (0 DEFAULT, 1 ALTERNATIVE).
     pub randomization: i32,
+    /// `ServerLevel.sendParticles` with `force`: sent to the players within 512 blocks, not 32,
+    /// and drawn whatever their particle setting (the packet's `overrideLimiter`).
+    pub force: bool,
 }
 
 /// `PowderSnowBlock.entityInside`'s server roll. The branch and both float
@@ -388,6 +392,7 @@ impl Game<'_> {
             speed: velocity,
             count: 1,
             randomization: 1,
+            force: false,
         });
     }
 
@@ -520,7 +525,7 @@ impl Game<'_> {
                 f64::from(*z) + 0.5,
             ]),
             NetworkPositionSource::Entity { id, y_offset } => {
-                let id = u32::try_from(*id).ok()?;
+                let id = super::wire_entity_id_to_u32(*id);
                 self.mobs
                     .iter()
                     .find(|m| m.id == id && !m.removed)
@@ -624,13 +629,14 @@ impl Game<'_> {
             p.block_count.max(0) as usize,
             &block_particles,
         );
-        // Entity.pushFromExplosion.
-        if let (Some(push), Some(player)) = (p.knockback, self.player.as_mut()) {
-            player.velocity = Vec3::new(
-                player.velocity.x + push[0],
-                player.velocity.y + push[1],
-                player.velocity.z + push[2],
-            );
+        // Entity.pushFromExplosion. A knockback with a non-finite component,
+        // or one whose sum overflows, is ignored whole: the packet's other
+        // effects (sound, particles, feedback above) still stand.
+        if let (Some(push), Some(player)) = (p.knockback, self.player.as_mut())
+            && let Some(summed) =
+                finite_velocity_add(player.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            player.velocity = summed;
         }
     }
 
@@ -657,6 +663,7 @@ impl Game<'_> {
             speed,
             count,
             randomization,
+            force,
         } = request;
         let Some(particle) = self.network_particle(&options, state) else {
             return;
@@ -667,7 +674,7 @@ impl Game<'_> {
         let horizon_only = particle.horizon_only();
         let body = C::LevelParticles(play::LevelParticles {
             particle,
-            override_limiter: false,
+            override_limiter: force,
             always_show: false,
             pos: at,
             dist: spread.map(|d| d as f32),
@@ -676,13 +683,14 @@ impl Game<'_> {
             randomization,
         })
         .encode();
-        // BlockPos.closerToCenterThan(at, 32): from the centre of the
+        // BlockPos.closerToCenterThan(at, 32), or 512 with `force`: from the centre of the
         // player's block.
+        let reach = if force { 512.0 } else { 32.0 };
         send_native_nearby(host, dimension, body, horizon_only, None, |position| {
             let d: f64 = (0..3)
                 .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
                 .sum();
-            d < 32.0 * 32.0
+            d < reach * reach
         });
     }
 
@@ -696,7 +704,7 @@ impl Game<'_> {
             return;
         }
         for sound in std::mem::take(&mut self.creatures.lan_sounds) {
-            let emitter = sound.entity.and_then(|id| u32::try_from(id).ok());
+            let emitter = sound.entity.map(super::wire_entity_id_to_u32);
             let mut asked = LevelSound::new(&sound.sound, sound.at, sound.volume, sound.pitch)
                 .in_source(
                     SoundSource::ALL
@@ -743,7 +751,9 @@ impl Game<'_> {
             // Wrapped for the level's viewers too: one bound to an entity for those tracking it.
             let (dimension, at) = (sound.dimension, sound.at);
             host.hub
-                .send_viewed_sound(dimension, at, range, sound.entity, || packet.clone());
+                .send_viewed_sound(dimension, at, range, sound.entity, sound.except, || {
+                    packet.clone()
+                });
             send_native_nearby(
                 host,
                 sound.dimension,
@@ -779,6 +789,7 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 8,
             randomization: 1,
+            force: false,
         });
     }
 
@@ -880,11 +891,10 @@ impl Game<'_> {
         };
         let center = packet.center;
         let plain = C::Explode(packet.clone()).encode();
-        for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
-            let d: f64 = (0..3).map(|k| (g.position[k] - center[k]).powi(2)).sum();
-            if d >= 4096.0 {
-                continue;
-            }
+        for g in explosion_audience(host, center)
+            .into_iter()
+            .map(|i| &host.hub.guests[i])
+        {
             match pushed.iter().find(|(conn, _)| *conn == g.conn) {
                 Some((_, push)) => {
                     packet.knockback = Some(*push);
@@ -894,6 +904,41 @@ impl Game<'_> {
             }
         }
     }
+}
+
+/// The rows of the guests in the level within 64 blocks of `center` (their feet's squared distance not 4096 or more,
+/// as the packet's loop tested it), in row order: whom an explosion's packet reaches. The rows whose box meets the
+/// cube of 64 blocks (and a block more) around the centre come from the hub's box index, in row order: a guest's
+/// feet are inside its box, so every guest the distance test takes is among them.
+pub(super) fn explosion_audience(host: &LanHost, center: [f64; 3]) -> Vec<usize> {
+    let reach = 64.0 + 1.0;
+    let area = horizon_core::geometry::Aabb::new(
+        horizon_core::geometry::Vec3::new(center[0] - reach, center[1] - reach, center[2] - reach),
+        horizon_core::geometry::Vec3::new(center[0] + reach, center[1] + reach, center[2] + reach),
+    );
+    let mut rows = Vec::new();
+    host.hub.guests.each_meeting(area, |i, _| rows.push(i));
+    rows.sort_unstable();
+    rows.dedup();
+    rows.retain(|&i| explosion_near(host, &host.hub.guests[i], center));
+    rows
+}
+
+/// [`explosion_audience`] from a walk over every guest: the reference the box index is compared with.
+#[cfg(test)]
+pub(super) fn explosion_audience_walk(host: &LanHost, center: [f64; 3]) -> Vec<usize> {
+    host.hub
+        .guests
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| explosion_near(host, g, center))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn explosion_near(host: &LanHost, g: &horizon_client::lan::guest::Guest, center: [f64; 3]) -> bool {
+    let d: f64 = (0..3).map(|k| (g.position[k] - center[k]).powi(2)).sum();
+    host.hub.here(g) && d < 4096.0
 }
 
 /// `ClientboundExplodePacket` without a push, or None while not serving.
@@ -1308,6 +1353,30 @@ pub(in crate::game) mod tests {
                 y_offset: -0.25,
             },
         );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vibration_destination_resolves_high_bit_entity_id() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let high_bit_id: u32 = 0x8000_0015;
+            let wire_id = super::super::entity_id_to_wire(high_bit_id);
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs
+                .push(Mob::new(high_bit_id, pig, Vec3::new(3.0, 64.0, -2.0), 0.0));
+
+            let source = NetworkPositionSource::Entity {
+                id: wire_id,
+                y_offset: 0.75,
+            };
+            assert_eq!(
+                game.vibration_destination(&source),
+                Some([3.0, 64.75, -2.0])
+            );
+        });
     }
 
     /// `ParticleTypes.STREAM_CODEC` for `ColorParticleOption` (`flash`, with

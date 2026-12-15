@@ -106,7 +106,7 @@ impl Game<'_> {
     }
     /// The pot's saved tag at `pos` with its loot unpacked (a new one for a
     /// pot without), or None when no pot is there.
-    fn pot_tag(&mut self, pos: [i32; 3]) -> Option<Tag> {
+    pub(super) fn pot_tag(&mut self, pos: [i32; 3]) -> Option<Tag> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         if &*self.res.facts().get(state).name != "minecraft:decorated_pot" {
             return None;
@@ -227,6 +227,7 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 7,
             randomization: 0,
+            force: false,
         });
         // `DecoratedPotBlockEntity.setChanged()`: a comparator beside the pot re-reads it.
         self.container_changed((pos[0], pos[1], pos[2]));

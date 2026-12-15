@@ -9,6 +9,12 @@ use horizon_client::{
     particles::ELDER_GUARDIAN_LIFETIME,
 };
 
+/// The mob's open draw span and any item transforms made alongside its body.
+type HeldSkin<'a> = (
+    &'a mut super::creatures::Skinned,
+    &'a render::HeldTransforms,
+);
+
 // `FishingRodCast`: the main hand takes precedence when both hold rods.
 fn fishing_cast_item(
     player_id: u32,
@@ -152,7 +158,7 @@ impl Game<'_> {
         let Some(kind) = self.res.mob_types().get("minecraft:elder_guardian") else {
             return;
         };
-        let Some(r) = self.gui.atlas.sprites.get("entity/guardian_elder").copied() else {
+        let Some(r) = self.gui.atlas.sprites.get(&kind.texture).copied() else {
             return;
         };
         let age = (ELDER_GUARDIAN_LIFETIME - left) as f32 + alpha as f32;
@@ -179,7 +185,8 @@ impl Game<'_> {
             * glam::Mat4::from_rotation_x((60.0 - 150.0 * t).to_radians())
             * glam::Mat4::from_scale(glam::Vec3::new(k, -k, -k))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.56, 3.5));
-        let poses = horizon_client::mobs::anim::Poses::new(&kind.model);
+        let mut poses = horizon_client::mobs::anim::Poses::pooled();
+        poses.reset(&kind.model);
         render::draw(
             &kind.model,
             m,
@@ -227,12 +234,14 @@ impl Game<'_> {
         // BannerRenderer: the flag sways with a per-banner phase.
         let phase =
             (((u64::from(mob.id) * 7 + u64::from(mob.age)) % 100) as f32 + alpha as f32) / 100.0;
-        let mut flag_poses = Poses::new(flag);
+        let mut flag_poses = Poses::pooled();
+        flag_poses.reset(flag);
         flag_poses.xrot(
             "flag",
             (-0.0125 + 0.01 * (2.0 * std::f32::consts::PI * phase).cos()) * std::f32::consts::PI,
         );
-        let still = Poses::new(pole);
+        let mut still = Poses::pooled();
+        still.reset(pole);
         let white = 0xFFFF_FFFF;
         let start = out.len();
         if let Some(r) = uv("entity/banner/banner_base") {
@@ -280,7 +289,7 @@ impl Game<'_> {
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
-        skin: Option<&mut super::creatures::Skinned>,
+        skin: Option<HeldSkin<'_>>,
         out: &mut Vec<Vertex>,
     ) {
         self.captain_banner_geometry(mob, camera, alpha, light, out);
@@ -429,29 +438,30 @@ impl Game<'_> {
         let flip = Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0));
         let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
         let spin = |degrees: f32| Mat4::from_rotation_y(degrees.to_radians());
-        let transforms = if species == Species::SnowGolem {
-            vec![
-                head * at(0.0, -0.34375, 0.0)
-                    * spin(180.0)
-                    * Mat4::from_scale(Vec3::new(0.625, -0.625, -0.625))
-                    * unit,
-            ]
+        let mut transforms = [Mat4::IDENTITY; 3];
+        let count = if species == Species::SnowGolem {
+            transforms[0] = head
+                * at(0.0, -0.34375, 0.0)
+                * spin(180.0)
+                * Mat4::from_scale(Vec3::new(0.625, -0.625, -0.625))
+                * unit;
+            1
         } else {
             let base = render::base_transform(mob, alpha, camera);
-            vec![
-                base * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit,
-                base * at(0.2, -0.35, 0.5)
-                    * spin(42.0)
-                    * at(0.1, 0.0, -0.6)
-                    * spin(-48.0)
-                    * flip
-                    * unit,
-                head * at(0.0, -0.7, -0.2) * spin(-78.0) * flip * unit,
-            ]
+            transforms[0] = base * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit;
+            transforms[1] = base
+                * at(0.2, -0.35, 0.5)
+                * spin(42.0)
+                * at(0.1, 0.0, -0.6)
+                * spin(-48.0)
+                * flip
+                * unit;
+            transforms[2] = head * at(0.0, -0.7, -0.2) * spin(-78.0) * flip * unit;
+            3
         };
         // The hurt tint reaches these blocks as it does the body.
         let overlay = horizon_client::overlay::living(0.0, mob.hurt_time > 0 || mob.death_time > 0);
-        for t in transforms {
+        for &t in &transforms[..count] {
             let start = out.len();
             self.block_layer_vertices(state, 0, t, light, out);
             for vertex in &mut out[start..] {
@@ -470,7 +480,7 @@ impl Game<'_> {
         alpha: f64,
         light: u32,
         lit: bool,
-        mut skin: Option<&mut super::creatures::Skinned>,
+        mut skin: Option<HeldSkin<'_>>,
         out: &mut Vec<Vertex>,
     ) {
         // The entity drawn now, as a mod's `render_worn_equipment` lets its hands be drawn.
@@ -503,7 +513,17 @@ impl Game<'_> {
             let t = if spyglass_to_eye {
                 render::held_to_eye_matrix(mob, alpha as f32, camera, self.res.mob_data(), left)
             } else {
-                render::held_item_transform(mob, alpha as f32, camera, self.res.mob_data(), left)
+                skin.as_ref()
+                    .and_then(|(_, hands)| hands.get(left))
+                    .or_else(|| {
+                        render::held_item_transform(
+                            mob,
+                            alpha as f32,
+                            camera,
+                            self.res.mob_data(),
+                            left,
+                        )
+                    })
             };
             let Some(t) = t else {
                 continue;
@@ -600,7 +620,7 @@ impl Game<'_> {
             let tint = shown.tint_color(worn_hand);
             if lit
                 && tint == 0xFF_FFFF
-                && let Some(skinned) = skin.as_deref_mut()
+                && let Some((skinned, _)) = skin.as_mut()
                 && self.skin_item_into(&state, t, light, skinned)
             {
                 continue;

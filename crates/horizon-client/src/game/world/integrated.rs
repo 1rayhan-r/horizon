@@ -72,7 +72,7 @@ pub(super) fn take_server_core() -> Option<horizon_threads::server_core::ServerC
 /// The server thread's stack size: [`SERVER_THREAD_STACK`], or what `RUST_MIN_STACK` asks for
 /// when that is larger. std reads the variable only for a thread spawned without a size, and
 /// harnesses raise it for this thread (`tools/test_wind_burst_hook.py`, the parity tools).
-fn server_thread_stack() -> usize {
+pub(in crate::game) fn server_thread_stack() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| stack_for(std::env::var("RUST_MIN_STACK").ok().as_deref()))
 }
@@ -134,6 +134,10 @@ struct Flags {
     /// dimension and feet), and the lines of the last tick there.
     debug_at: Mutex<Option<(Dim, [i32; 3])>>,
     debug: Mutex<super::debug_lines::ServerDebug>,
+    /// The world's station tables, its packs' stonecutter and smithing recipes
+    /// included: the window lists its station menus by them, as the server
+    /// takes the owner's buttons by them (`stonecutter_table`).
+    stations: Mutex<Option<Arc<horizon_client::stations::StationData>>>,
 }
 
 impl Flags {
@@ -217,6 +221,11 @@ impl Integrated {
         dimension: &str,
     ) -> Option<Arc<horizon_client::vanillagen::VanillaTerrain>> {
         self.flags.terrain.lock().ok()?.get(dimension).cloned()
+    }
+    /// The world's station tables as the server installed them
+    /// ([`Game::publish_world_stations`]), once it has.
+    pub fn stations(&self) -> Option<Arc<horizon_client::stations::StationData>> {
+        self.flags.stations.lock().ok()?.clone()
     }
     /// The server's load progress and chunk status map.
     pub fn load_view(&self) -> &Arc<horizon_client::level_loading::ServerLoadView> {
@@ -495,7 +504,7 @@ impl Game<'_> {
         let Some(server) = &self.integrated else {
             return;
         };
-        let enabled = self.options.pregen || self.settings.extras.pregen;
+        let enabled = self.options.pregen || horizon_hooks::engine::pregen_command();
         // Check on the server, after earlier updates have run, so a later toggle
         // wins. Do not block the window when an unrelated setting changes.
         server.queue_pregen_option(enabled);
@@ -538,7 +547,7 @@ impl Game<'_> {
     ) -> Result<()> {
         self.client_logging_out();
         horizon_client::command::vanilla::set_horizon_commands(
-            self.options.pregen || self.settings.extras.pregen,
+            self.options.pregen || horizon_hooks::engine::pregen_command(),
         );
         let auth = horizon_client::auth::current();
         let player = auth
@@ -1030,6 +1039,9 @@ impl Game<'_> {
         // The mods' server configs, read before the server starts.
         if let Ok(dir) = std::env::current_dir() {
             self.native_configs_server_start(&dir.join("saves").join(&launch.folder), false);
+            // Services.create(gameDirectory): the integrated server's and
+            // its LAN guests' nameToIdCache, which their joins fill.
+            super::dedicated::load_integrated_user_cache(&dir);
         }
         let prepared = self.prepare_early_game_rules(opening.world?)?;
         self.native_server_about_to_start(false);
@@ -1148,6 +1160,11 @@ impl Game<'_> {
             pending: None,
             load: LoadPhase::default(),
         });
+        self.publish_world_stations();
+        // PlayerList.placeNewPlayer caches the owner's profile before any
+        // chunk loads, so a legacy owner name of theirs converts to their
+        // UUID (`convertMobOwnerIfNecessary` checks the cache first).
+        horizon_client::save::note_known_player(&launch.player, owner);
         // MinecraftServer.prepareLevels: the saved tickets' chunks load; the
         // player's chunks come after.
         let view = &flags.load;
@@ -1170,30 +1187,21 @@ impl Game<'_> {
     /// `MinecraftServer.stopServer`: the players are saved and sent away,
     /// then the world is saved.
     pub(super) fn stop_integrated(&mut self, crashed: bool) -> Result<()> {
+        self.land_residents();
+        // The integrated server's nameToIdCache goes with the server.
+        super::dedicated::clear_user_cache();
         // Abort background terrain generation/decoration on shutdown, matching vanilla behavior.
         self.streaming.abort_generation();
         // The close request: lifecycle observation stops.
         self.native_lifecycle.begin_close();
         self.native_configs_server_stop();
         self.native_players_leaving();
-        // IntegratedServer.stopServer: teardownPublishedState.
-        self.stop_serving();
-        // PlayerList.removeAll: the owner and every guest leave the game, after a crash too,
-        // before the world's save (see `stop_dedicated`).
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        if let Some(host) = self.lan.as_mut() {
-            let conns: Vec<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
-            for conn in conns {
-                host.hub.kick(
-                    conn,
-                    translatable("multiplayer.disconnect.server_shutdown", &[]),
-                );
-            }
-            let has_remote_guests = host.hub.guests.iter().any(|g| g.conn != 0);
-            if has_remote_guests {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        // teardownPublishedState, PlayerList.removeAll (owner and guests, after a crash
+        // too) and the shutdown kick, shared with the dedicated stop; the players are
+        // saved before the world, and no player's file after it.
+        let has_remote_guests = self.remove_all_players(true);
+        if has_remote_guests {
+            std::thread::sleep(Duration::from_millis(50));
         }
         self.finish_server_save(crashed)
     }
@@ -1216,6 +1224,16 @@ pub(super) struct ServerOptions {
 
 /// The server thread's side.
 impl Game<'_> {
+    /// Hands the window this server's station tables, as the world's packs
+    /// made them: the window runs the server and lists its own recipes, but
+    /// it never loads the world's packs itself.
+    pub(in crate::game) fn publish_world_stations(&self) {
+        if let Some(serving) = &self.serving
+            && let Ok(mut stations) = serving.flags.stations.lock()
+        {
+            *stations = self.world_tables.as_ref().map(|t| t.stations.clone());
+        }
+    }
     /// IntegratedServer.teardownPublishedState, also reached when a shutdown
     /// callback unwinds before the normal stop path can retire the server.
     pub(in crate::game) fn stop_serving(&mut self) {
@@ -1249,7 +1267,7 @@ impl Game<'_> {
                     .guests
                     .iter()
                     .find(|g| Some(g.uuid) == owner)
-                    .map(|g| g.dimension.clone())
+                    .map(|g| g.dimension)
             });
             let Some(owner_dim) = owner_dim else {
                 return vec!["digest-sync: the owner is not in the world yet".to_owned()];
@@ -1277,7 +1295,7 @@ impl Game<'_> {
         if let Some(g) = host.hub.guests.iter().find(|g| g.uuid == owner && g.placed) {
             let conn = g.conn;
             // Commands.performCommand runs in the player's level.
-            let (back, theirs) = (self.dim, super::Dim::from_id(&g.dimension));
+            let (back, theirs) = (self.dim, super::Dim::from_name(g.dimension));
             let entered = theirs == back || self.enter_level(theirs).is_ok();
             if entered && let Some(swap) = self.enter_guest_in_dimension(conn, back) {
                 let command = command.strip_prefix('/').unwrap_or(command).to_owned();
@@ -1333,7 +1351,7 @@ impl Game<'_> {
         let owner = self.serving.as_ref().map(|s| s.owner);
         let dim = self.lan.as_ref().and_then(|h| {
             let g = h.hub.guests.iter().find(|g| Some(g.uuid) == owner)?;
-            Some(super::Dim::from_id(&g.dimension))
+            Some(super::Dim::from_name(g.dimension))
         });
         let back = dim.and_then(|d| self.enter_command_level(d));
         let out = f(self);
@@ -1422,6 +1440,7 @@ impl Game<'_> {
             log::info!("Changing view distance to {view}, from {old}");
             host.hub.set_view_distance(view);
             self.settings.render_distance = view;
+            self.streaming.radius = view;
             // The server's own view shrank: once it settles, give the peak's
             // memory back as the window does (`update_world`, #19332).
             if view < old {
@@ -1655,7 +1674,7 @@ impl Game<'_> {
     }
 }
 
-fn server_game(
+pub(super) fn server_game(
     res: &Arc<Resources>,
     pack: PackResources,
     options: Options,
@@ -1710,6 +1729,30 @@ impl Game<'_> {
             }
         }
         std::process::exit(101);
+    }
+}
+
+/// A window's handle on a server that is `game` itself, with no thread: for a
+/// test of what the server publishes to its window.
+#[cfg(test)]
+pub(super) fn serve_in_place(game: &mut Game<'_>) -> Integrated {
+    let flags = Arc::new(Flags::default());
+    let (tasks, receiver) = channel::<Task>();
+    game.serving = Some(Serving {
+        flags: flags.clone(),
+        tasks: receiver,
+        owner: 0,
+        pending: None,
+        load: LoadPhase::default(),
+    });
+    Integrated {
+        flags,
+        thread: None,
+        emergency_save: None,
+        tasks,
+        world_name: String::new(),
+        save_folder: String::new(),
+        rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
     }
 }
 
@@ -1806,6 +1849,25 @@ pub(super) mod tests {
                 game.owner_allow_commands(false);
                 assert_eq!(last_tree_offers_jail(&rx), Some(false), "commands off");
             })
+        });
+    }
+
+    /// RD-0037: lowering the window's view distance in an integrated server
+    /// shrinks the server's streaming radius at once, and the per-tick
+    /// streaming update keeps it there (raising it again restores it).
+    #[test]
+    #[ignore = "daily"]
+    fn integrated_server_streaming_radius_follows_the_windows_view_distance() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let flags = Flags::default();
+            for radius in [32, 8, 16] {
+                flags.render_distance.store(radius, Ordering::Relaxed);
+                game.follow_distances(&flags);
+                assert_eq!(game.streaming.radius, radius, "follow_distances {radius}");
+                game.update_dedicated_streaming();
+                assert_eq!(game.streaming.radius, radius, "tick update {radius}");
+                assert_eq!(game.settings.render_distance, radius);
+            }
         });
     }
 

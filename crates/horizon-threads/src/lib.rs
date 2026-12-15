@@ -64,114 +64,14 @@ pub fn available_parallelism() -> std::io::Result<std::num::NonZeroUsize> {
     server_core::whole_set().map_or_else(std::thread::available_parallelism, Ok)
 }
 
-/// `HORIZON_SERIAL_TICK=all`: every [`par_chunks_mut`] keeps its chunks on the
-/// calling thread, in order — the serial reference a parallel phase of the
+/// `HORIZON_SERIAL_TICK=all`: a parallel phase of the tick keeps its chunks on
+/// the calling thread, in order — the serial reference a parallel phase of the
 /// tick is checked against, tick by tick (#8158).
 pub fn serial_tick_all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     *ALL.get_or_init(|| {
         std::env::var("HORIZON_SERIAL_TICK").is_ok_and(|v| v.eq_ignore_ascii_case("all"))
     })
-}
-
-/// Runs `f` over `items` in chunks of `chunk`, in place. Helper threads take
-/// the next chunk as they finish one under a scope, the calling thread working
-/// too; a helper the system refuses to start leaves its chunks to the others,
-/// and the calling thread does all of it at worst (the region writer's
-/// `share_out` shape). A chunk runs on whatever thread takes it, so `f` must
-/// not depend on the order; nothing is shared out while one chunk is the
-/// whole slice, or while [`serial_tick_all`] holds the tick serial. The
-/// thread-locals the tick relies on do not follow a helper: set them in `f`,
-/// as `block_contact::in_level` wraps a level's own.
-pub fn par_chunks_mut<T: Send>(items: &mut [T], chunk: usize, f: impl Fn(&mut [T]) + Send + Sync) {
-    par_chunks_mut_with(items, chunk, f, !serial_tick_all());
-}
-
-/// [`par_chunks_mut`] with whether the work is shared out (its test).
-pub fn par_chunks_mut_with<T: Send>(
-    items: &mut [T],
-    chunk: usize,
-    f: impl Fn(&mut [T]) + Send + Sync,
-    parallel: bool,
-) {
-    let chunk = chunk.max(1);
-    let count = items.len().div_ceil(chunk);
-    if !parallel || count < 2 {
-        for slice in items.chunks_mut(chunk) {
-            f(slice);
-        }
-        return;
-    }
-    // A helper takes a chunk whole, so no thread sees another's half of one;
-    // the lock is only held while a chunk is taken, never while it runs.
-    let pending: std::sync::Mutex<Vec<&mut [T]>> =
-        std::sync::Mutex::new(items.chunks_mut(chunk).collect());
-    let work = || {
-        while let Some(slice) = pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            f(slice);
-        }
-    };
-    std::thread::scope(|scope| {
-        let helpers = worker_count().saturating_sub(1).clamp(1, count - 1);
-        let threads: Vec<_> = (0..helpers)
-            .filter_map(|_| {
-                horizon_guest_stack::builder()
-                    .spawn_scoped(scope, || {
-                        server_core::leave_reserved();
-                        work()
-                    })
-                    .ok()
-            })
-            .collect();
-        work();
-        for t in threads {
-            t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-        }
-    });
-}
-
-#[cfg(test)]
-mod par_chunks_tests {
-    use super::par_chunks_mut_with;
-
-    /// Every item is visited exactly once, in parallel and on the caller
-    /// alone: each adds one to itself, whatever thread its chunk ran on.
-    #[test]
-    fn every_item_runs_once_shared_out_or_not() {
-        for parallel in [true, false] {
-            let mut items: Vec<usize> = (0..10_000).collect();
-            par_chunks_mut_with(
-                &mut items,
-                16,
-                |chunk| {
-                    for i in chunk {
-                        *i += 1;
-                    }
-                },
-                parallel,
-            );
-            assert_eq!(items, (1..=10_000).collect::<Vec<_>>(), "{parallel}");
-        }
-    }
-
-    /// A slice one chunk long never starts a helper, whichever way it is
-    /// asked for.
-    #[test]
-    fn one_chunk_stays_whole() {
-        let mut items = vec![0usize; 3];
-        par_chunks_mut_with(
-            &mut items,
-            16,
-            |chunk| {
-                assert_eq!(chunk.len(), 3);
-                for i in chunk {
-                    *i = 7;
-                }
-            },
-            true,
-        );
-        assert_eq!(items, vec![7, 7, 7]);
-    }
 }
 
 /// The chunk worker pool's automatic size (`jobs::default_threads`, Graphics > Worker
@@ -265,7 +165,80 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(windows)]
+fn performance_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+
+    let mut length = 0u32;
+    // SAFETY: probing the required buffer size with a null pointer is documented.
+    unsafe {
+        GetSystemCpuSetInformation(
+            std::ptr::null_mut(),
+            0,
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if length == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; length as usize];
+    // SAFETY: `buf` has `length` bytes; `length` receives the bytes written.
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buf.as_mut_ptr().cast(),
+            length,
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut classes = Vec::new();
+    let mut offset = 0usize;
+    let total_len = length as usize;
+    while offset + 8 <= total_len {
+        // SAFETY: `offset + 8 <= total_len`, reading header Size and Type fields.
+        let size = unsafe { buf.as_ptr().add(offset).cast::<u32>().read_unaligned() } as usize;
+        if size < 8 || offset + size > total_len {
+            break;
+        }
+        // SAFETY: `offset + 8 <= total_len`.
+        let kind = unsafe { buf.as_ptr().add(offset + 4).cast::<i32>().read_unaligned() };
+        if kind == CpuSetInformation && size >= std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() {
+            // SAFETY: size is checked to cover `SYSTEM_CPU_SET_INFORMATION`.
+            let info = unsafe {
+                buf.as_ptr()
+                    .add(offset)
+                    .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                    .read_unaligned()
+            };
+            // SAFETY: `kind == CpuSetInformation` selects the `CpuSet` union variant.
+            let eff = unsafe { info.Anonymous.CpuSet.EfficiencyClass };
+            classes.push(eff);
+        }
+        offset += size;
+    }
+
+    let min_eff = *classes.iter().min()?;
+    let max_eff = *classes.iter().max()?;
+    if min_eff < max_eff {
+        let p_threads = classes.iter().filter(|&&e| e == max_eff).count();
+        if p_threads > 0 && p_threads < classes.len() {
+            return Some(p_threads);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn performance_cores() -> Option<usize> {
     None
 }
@@ -411,12 +384,14 @@ pub fn put_helpers_behind() {
 
 /// Called by a helper thread as it starts (world generation, lighting and
 /// meshing, a connection's packet writer): work no tick or frame waits for.
-/// Once `put_helpers_behind` was called, on Linux and Android, where the server and
-/// render threads can't be raised (`favour_current`), the helper lowers
-/// itself instead, which an unprivileged thread may: 10 nice levels below
+/// Once `put_helpers_behind` was called, the helper lowers itself instead,
+/// which an unprivileged thread may: on Linux and Android, where the server and
+/// render threads can't be raised (`favour_current`), 10 nice levels below
 /// the process, or, where nice runs out (a game started under nice 10 or
 /// more), the idle class, which runs the thread only when no ordinary thread
-/// wants its core. A tick or a frame then gets a core when it starts instead
+/// wants its core; on macOS and Windows the same one-step lowering as
+/// [`far_terrain_current`] (utility quality of service, below-normal priority).
+/// A tick or a frame then gets a core when it starts instead
 /// of waiting behind them. Nothing elsewhere. Whether the OS took it.
 pub fn behind_server() -> bool {
     // Avoid the server core when this thread's existing selection permits it.
@@ -448,16 +423,171 @@ fn behind() -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(any(target_vendor = "apple", windows))]
+fn behind() -> bool {
+    far()
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 fn behind() -> bool {
     false
+}
+
+/// Sleeps for `duration` using a high-resolution waitable timer on Windows
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) so frame pacing does not suffer
+/// from the default 15.6 ms system timer tick. Falls back to `std::thread::sleep`
+/// on non-Windows platforms or if the timer API is unavailable.
+pub fn sleep_high_res(duration: std::time::Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if windows_high_res_sleep(duration) {
+            return;
+        }
+    }
+    std::thread::sleep(duration);
+}
+
+#[cfg(windows)]
+fn windows_high_res_sleep(duration: std::time::Duration) -> bool {
+    use std::cell::Cell;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct TimerHandle(Cell<HANDLE>);
+    impl Drop for TimerHandle {
+        fn drop(&mut self) {
+            let h = self.0.get();
+            if !h.is_null() {
+                // SAFETY: `h` was created by `CreateWaitableTimerExW` and is valid.
+                unsafe { CloseHandle(h) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: TimerHandle = const { TimerHandle(Cell::new(std::ptr::null_mut())) };
+    }
+
+    TIMER.with(|cell| {
+        let mut handle = cell.0.get();
+        if handle.is_null() {
+            // SAFETY: creating an unnamed, auto-reset high-resolution waitable timer.
+            handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() {
+                return false;
+            }
+            cell.0.set(handle);
+        }
+
+        // 100-ns intervals, negative = relative due time.
+        let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        // SAFETY: `handle` is a valid waitable timer and `due_time` points to a local i64.
+        let ok = unsafe { SetWaitableTimer(handle, &due_time, 0, None, std::ptr::null(), 0) };
+        if ok == 0 {
+            return false;
+        }
+        // SAFETY: waiting on our own thread-local timer handle.
+        unsafe { WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 }
+    })
+}
+
+/// Physical RAM size in bytes via Win32 (`GlobalMemoryStatusEx`), avoiding process spawns.
+#[cfg(windows)]
+pub fn physical_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: `MEMORYSTATUSEX` is a plain Win32 struct; `dwLength` is initialized below.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is properly initialized with `dwLength`.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+        Some(status.ullTotalPhys)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn physical_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Physical CPU core count via Win32 (`GetLogicalProcessorInformationEx`), avoiding process spawns.
+#[cfg(windows)]
+pub fn physical_core_count() -> Option<u16> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    let mut length = 0u32;
+    // SAFETY: probing required buffer size with null pointer is documented.
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut length)
+    };
+    if length == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; length as usize];
+    // SAFETY: `buf` has `length` bytes; `length` receives the bytes written.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            buf.as_mut_ptr()
+                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            &mut length,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut count = 0u16;
+    let mut offset = 0usize;
+    let total_len = length as usize;
+    while offset + 8 <= total_len {
+        // SAFETY: `offset + 8 <= total_len`; `Size` is the second u32 in the header.
+        let size = unsafe { buf.as_ptr().add(offset + 4).cast::<u32>().read_unaligned() } as usize;
+        if size < 8 || offset + size > total_len {
+            break;
+        }
+        count = count.saturating_add(1);
+        offset += size;
+    }
+    (count > 0).then_some(count)
+}
+
+#[cfg(not(windows))]
+pub fn physical_core_count() -> Option<u16> {
+    None
 }
 
 /// Called by a far terrain thread as it starts (sampling, meshing and decorating
 /// distant tiles): work the near chunks, the ticks and the frames must never
 /// wait behind. On Linux and Android that is `behind_server`. On macOS and
-/// Windows, where `behind_server` changes nothing, the thread lowers itself one
-/// step: utility quality of service on macOS (background would throttle it to a
+/// Windows the thread lowers itself one step, unconditionally (whereas
+/// `behind_server` does the same only once `put_helpers_behind` was called):
+/// utility quality of service on macOS (background would throttle it to a
 /// crawl on battery) and below-normal priority on Windows, so the helpers that
 /// mesh and light the chunks around the player go first. Whether the OS took it.
 pub fn far_terrain_current() -> bool {
@@ -1148,11 +1278,12 @@ mod tests {
         assert_eq!(workers_for(2, || Some(1)), 1);
     }
 
-    /// Platforms without asymmetric core detection (Windows, etc.) are unchanged: the count is the one the pool always had.
+    /// Platforms without asymmetric core detection are unchanged: the count is the one the pool always had.
+    /// Windows has detection too (hybrid CPUs report `Some`), so it goes with Apple/Linux above.
     #[test]
     fn default_workers_are_unchanged_on_uniform_systems() {
         let before = super::worker_count().saturating_sub(1).max(1);
-        if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+        if cfg!(any(target_vendor = "apple", target_os = "linux", windows)) {
             assert!((1..=before).contains(&super::default_workers()));
         } else {
             assert_eq!(super::performance_cores(), None);
@@ -1350,7 +1481,14 @@ mod tests {
         })
         .join()
         .unwrap();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(any(target_vendor = "apple", windows))]
+        assert!(std::thread::spawn(super::behind_server).join().unwrap());
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            windows
+        )))]
         assert!(!std::thread::spawn(super::behind_server).join().unwrap());
     }
 
@@ -1428,5 +1566,31 @@ mod junction_tests {
         assert!(super::mount_point_buffer(&name).is_err());
         assert!(super::mount_point_buffer(&vec![0; 32_768]).is_err());
         assert!(super::mount_point_buffer(&[0; 100]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod low_end_platform_tests {
+    #[test]
+    fn sleep_high_res_zero_and_short_complete() {
+        super::sleep_high_res(std::time::Duration::ZERO);
+        let start = std::time::Instant::now();
+        super::sleep_high_res(std::time::Duration::from_millis(2));
+        // Should not stall for 15.6 ms+ on modern Windows, and must always return cleanly.
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn behind_server_does_not_panic() {
+        let _ = super::behind_server();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ram_and_physical_cores_are_non_zero() {
+        assert!(super::physical_ram_bytes().is_some_and(|b| b > 0));
+        assert!(super::physical_core_count().is_some_and(|c| c > 0));
+        // `performance_cores()` returns `Some` on hybrid CPUs and `None` on homogeneous CPUs; either must not panic.
+        let _ = super::performance_cores();
     }
 }
