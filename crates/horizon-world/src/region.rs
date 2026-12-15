@@ -6,7 +6,7 @@ use horizon_core::position::ChunkPos;
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -113,6 +113,32 @@ impl Write for Disk {
             Self::File(file) => file.flush(),
             #[cfg(test)]
             Self::Sim(_) => Ok(()),
+        }
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write_vectored(bufs),
+            #[cfg(test)]
+            Self::Sim(sim) => {
+                // Buffer by buffer, as separate writes: the simulated
+                // drive faults and tears writes one at a time.
+                let mut total = 0;
+                for buf in bufs {
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    match sim.write(buf) {
+                        Ok(n) => {
+                            total += n;
+                            if n < buf.len() {
+                                break;
+                            }
+                        }
+                        Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+                    }
+                }
+                Ok(total)
+            }
         }
     }
 }
@@ -679,7 +705,6 @@ impl RegionFile {
         let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
         let external_file = external_path(&directory, chunk);
         let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
-        let mut data = Vec::with_capacity(sectors * SECTOR);
         if external {
             // A link at the temporary's name is replaced, never written through; the rename
             // then replaces a link at the `.mcc`'s own name.
@@ -690,28 +715,84 @@ impl RegionFile {
                 self.free(start, sectors);
                 return Err(e);
             }
-            data.extend_from_slice(&1u32.to_be_bytes());
-            data.push(record.compression as u8 | 128);
-        } else {
-            data.extend_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
-            data.push(record.compression as u8);
-            data.extend_from_slice(&record.compressed);
         }
-        data.resize(sectors * SECTOR, 0);
+        // The record in its sectors, written in place: the five-byte header,
+        // the compressed bytes straight from the record, then zero padding
+        // to the sector boundary — the same bytes a padded copy held, with
+        // no per-chunk allocation or copy of the payload. The padding is
+        // under one sector, so one static zero buffer covers it.
+        static ZEROS: [u8; SECTOR] = [0; SECTOR];
+        let mut header = [0u8; 5];
+        let record_len = if external {
+            1
+        } else {
+            record.compressed.len() as u32 + 1
+        };
+        header[..4].copy_from_slice(&record_len.to_be_bytes());
+        header[4] = record.compression as u8 | if external { 128 } else { 0 };
+        let padding = sectors * SECTOR - (5 + if external { 0 } else { record.compressed.len() });
         // The sectors first, then the `.mcc`: until the rename the chunk's
         // stub in memory still names the `.mcc` it had, so a step that fails
         // leaves the two matched.
-        let written = self
-            .file
-            .seek(SeekFrom::Start((start * SECTOR) as u64))
-            .and_then(|_| self.file.write_all(&data))
-            .and_then(|_| {
+        let written = (|| -> io::Result<()> {
+            self.file.seek(SeekFrom::Start((start * SECTOR) as u64))?;
+            // One vectored write for the record where the file allows it,
+            // looping over any short write the way `write_all` would.
+            let parts: [&[u8]; 3] = [
+                &header,
                 if external {
-                    fs::rename(&temporary, &external_file)
+                    &[]
                 } else {
-                    Ok(())
+                    &record.compressed
+                },
+                &ZEROS[..padding],
+            ];
+            let (mut part, mut skipped) = (0, 0);
+            while part < parts.len() {
+                while part < parts.len() && parts[part].len() == skipped {
+                    part += 1;
+                    skipped = 0;
                 }
-            });
+                if part == parts.len() {
+                    break;
+                }
+                let mut bufs = [IoSlice::new(&[][..]); 3];
+                for (i, slice) in bufs.iter_mut().enumerate().skip(part) {
+                    *slice = IoSlice::new(if i == part {
+                        &parts[i][skipped..]
+                    } else {
+                        parts[i]
+                    });
+                }
+                match self.file.write_vectored(&bufs) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write whole record",
+                        ));
+                    }
+                    Ok(mut written) => {
+                        while written > 0 {
+                            let left = parts[part].len() - skipped;
+                            if written < left {
+                                skipped += written;
+                                written = 0;
+                            } else {
+                                written -= left;
+                                part += 1;
+                                skipped = 0;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if external {
+                fs::rename(&temporary, &external_file)?;
+            }
+            Ok(())
+        })();
         if let Err(e) = written {
             if external {
                 let _ = fs::remove_file(&temporary);
