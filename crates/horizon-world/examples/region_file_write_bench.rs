@@ -78,7 +78,7 @@ fn main() -> io::Result<()> {
     let mut chunks: usize = 1024;
     let mut rounds: usize = 6;
     let mut dir: Option<PathBuf> = None;
-    let mut args = env::args().skip(1).peekable();
+    let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => {}

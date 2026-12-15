@@ -772,11 +772,7 @@ impl RegionFile {
         // no per-chunk allocation or copy of the payload. The padding is
         // under one sector, so the shared zero buffer covers it.
         let mut header = [0u8; 5];
-        let record_len = if external {
-            1
-        } else {
-            record.compressed.len() as u32 + 1
-        };
+        let record_len = if external { 1 } else { record.compressed.len() as u32 + 1 };
         header[..4].copy_from_slice(&record_len.to_be_bytes());
         header[4] = record.compression as u8 | if external { 128 } else { 0 };
         let padding = sectors * SECTOR - (5 + if external { 0 } else { record.compressed.len() });
