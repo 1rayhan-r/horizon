@@ -7012,6 +7012,105 @@ mod owner_attachment_save_tests {
             .flatten()
     }
 
+    /// `LivingEntity.updateSynchronizedMobEffectParticles` and
+    /// `updateDataBeforeSync` for an armor stand: its effects' swirls
+    /// (DATA_EFFECT_PARTICLES), the invisibility flag following its
+    /// invisibility effect, and its speed effect's attribute modifier all
+    /// reach the wire under the stand's id — and the swirls' and flag's
+    /// defaults go out when the effects are cleared.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stands_effects_reach_the_wire() {
+        use horizon_protocol::entity_data::Value;
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.level.health = 20.0;
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(14.5, 200.0, 14.5),
+            )
+            .unwrap(),
+        );
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+            .unwrap();
+        // Above the guest's fixed entity id.
+        game.next_entity = 100;
+        let _rx = crate::game::lan::world_spawn_sync_tests::host_for(&mut game);
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command(
+            "summon armor_stand 2.5 200.0 3.5 {UUID:[I;111,0,0,7],Tags:[\"sfx\"],NoGravity:1b}"
+        ));
+        let stand_uuid = "0000006f-0000-0000-0000-000000000007";
+        assert!(game.run_command(&format!(
+            "effect give {stand_uuid} minecraft:speed 30"
+        )));
+        assert!(game.run_command(&format!(
+            "effect give {stand_uuid} minecraft:invisibility infinite"
+        )));
+        let stand_id = game.armor_stands[0].id;
+        let mut states = States::default();
+        game.lan_entities(&mut states, false, 0, None);
+        {
+            let state = game
+                .stand_states
+                .get(&stand_id)
+                .expect("the stand's state is built");
+            assert!(
+                state.meta.iter().any(|(index, _, value)| *index == 10
+                    && matches!(value, Value::Particles(p) if !p.is_empty())),
+                "the effects' swirls are sent: {:?}",
+                state.meta
+            );
+            assert!(
+                state.meta.iter().any(|(index, _, value)| {
+                    *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+                }),
+                "the invisibility effect sets the shared flag: {:?}",
+                state.meta
+            );
+            assert!(
+                state
+                    .attributes
+                    .iter()
+                    .flat_map(|s| &s.modifiers)
+                    .any(|m| m.id == "minecraft:effect.speed"
+                        && m.amount == f64::from(0.2f32)
+                        && m.operation == 2),
+                "the speed effect's modifier syncs: {:?}",
+                state.attributes
+            );
+        }
+        assert!(game.run_command(&format!("effect clear {stand_uuid}")));
+        game.lan_entities(&mut states, false, 0, None);
+        let state = game
+            .stand_states
+            .get(&stand_id)
+            .expect("the stand's state is rebuilt");
+        assert!(
+            !state.meta.iter().any(|(index, _, value)| *index == 10
+                && matches!(value, Value::Particles(p) if !p.is_empty())),
+            "no swirls after the clear: {:?}",
+            state.meta
+        );
+        assert!(
+            state.defaults.iter().any(|(index, _, _)| *index == 10),
+            "their default goes out with the clear: {:?}",
+            state.defaults
+        );
+        assert!(
+            !state.meta.iter().any(|(index, _, value)| {
+                *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+            }),
+            "the shared flag drops with the effect: {:?}",
+            state.meta
+        );
+    }
+
     #[test]
     #[ignore = "daily"]
     fn an_autosave_writes_the_owners_live_attachments_to_the_file_it_loads() {

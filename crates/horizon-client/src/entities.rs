@@ -1952,6 +1952,10 @@ pub struct ArmorStand {
     /// `LivingEntity.fallFlyTicks`: ticks spent fall-flying, counted after
     /// `aiStep`; not saved, so a loaded stand starts at 0.
     pub fall_fly_ticks: i32,
+    /// `Entity.tickCount` as `MobEffectInstance.tickServer` reads it for an
+    /// infinite effect's tick (`count % interval`): a stand has no other tick
+    /// counter, so this counts the ticks its effects ticked. Not saved.
+    pub age: i32,
     pub id: u32,
     pub position: Vec3,
     /// `Entity.xo`, `yo`, `zo`: the position at the start of the tick, which
@@ -2326,16 +2330,60 @@ impl ArmorStand {
         }
         changed
     }
-    /// `LivingEntity.tickEffects`' counting for a stand: each finite effect
-    /// counts down with its hidden chain, a spent one promotes its hidden
-    /// instance or drops. Only the counting runs here; the periodic
-    /// `applyEffectTick` applications are not modelled for a stand.
-    pub fn tick_effects(&mut self) {
+    /// `LivingEntity.tickEffects` for a stand, as `mobs::ai::tick_effects`
+    /// runs it for a mob: each effect's periodic application first (with the
+    /// duration it entered the tick with as the count, `age` for an infinite
+    /// one), then the counting down with its hidden chain, a spent one
+    /// promoting its hidden instance or dropping. `max_health` is the
+    /// stand's `getMaxHealth()` for this tick (its live map's max health).
+    ///
+    /// Of the damaging periodic effects only the healing ones land on a
+    /// stand: regeneration heals 1 and instant health heals `4 << amplifier`
+    /// (a stand is not undead, so `HealOrHarmMobEffect` heals it). Poison,
+    /// wither and instant damage ask `hurtServer` with magic or wither
+    /// damage, which `ArmorStand.hurtServer` refuses — neither type is in
+    /// `CAN_BREAK_ARMOR_STAND` or `ALWAYS_KILLS_ARMOR_STANDS` (nor the
+    /// explosion, ignites or burns tags) — so they tick no damage here.
+    pub fn tick_effects(&mut self, max_health: f32) {
+        let max_health = max_health.max(0.0);
+        self.age = self.age.wrapping_add(1);
         for slot in 0..self.effects.len() {
             let effect = self.effects[slot].id;
+            let amplifier = self.effects[slot].amplifier;
             // tickServer: no remaining duration ticks nothing (not even the
             // hidden chain); the retain below drops it.
             if self.effects[slot].duration == 0 {
+                continue;
+            }
+            let infinite = self.effects[slot].duration == -1;
+            let count = if infinite {
+                self.age
+            } else {
+                self.effects[slot].duration
+            };
+            let interval = |base: i32| base.wrapping_shr(amplifier as u32).max(1);
+            // AbsorptionMobEffect.applyEffectTick (asked on every tick):
+            // false once the absorption is used up, so tickServer drops the
+            // effect before it counts down (its hidden chain goes with it).
+            let mut expired = false;
+            match effect {
+                // RegenerationMobEffect.applyEffectTick: heals 1.
+                "minecraft:regeneration" if count % interval(50) == 0 && self.health > 0.0 => {
+                    self.health = (self.health + 1.0).clamp(0.0, max_health);
+                }
+                // InstantenousMobEffect: a healing instant applies on every
+                // tick it has time left, as the mob tick applies it.
+                "minecraft:instant_health" if count >= 1 && self.health > 0.0 => {
+                    let heal = 4i32.wrapping_shl(amplifier as u32).max(0) as f32;
+                    self.health = (self.health + heal).clamp(0.0, max_health);
+                }
+                "minecraft:absorption" if self.absorption_amount <= 0.0 => {
+                    expired = true;
+                }
+                _ => {}
+            }
+            if expired {
+                self.effects[slot].duration = 0;
                 continue;
             }
             if let Some(hidden) = self.effect_chains.iter_mut().find(|e| e.id == effect) {
@@ -2403,6 +2451,7 @@ impl ArmorStand {
             air_supply: 300,
             fall_flying: false,
             fall_fly_ticks: 0,
+            age: 0,
             id,
             position,
             previous: position,
@@ -5533,7 +5582,7 @@ mod stand_effect_tests {
         assert!(stand.add_effect_with("minecraft:speed", 200, 0, true, false));
         assert!(stand.add_effect_with("minecraft:unluck", -1, 0, false, true));
         assert_eq!(stand.effect_chains.len(), 1);
-        stand.tick_effects();
+        stand.tick_effects(20.0);
         assert_eq!(
             stand
                 .effects
@@ -5542,7 +5591,7 @@ mod stand_effect_tests {
                 .map(|e| e.duration),
             Some(1)
         );
-        stand.tick_effects();
+        stand.tick_effects(20.0);
         // The spent strong instance is replaced by its hidden weaker one,
         // which itself counted down with it (200 -> 198).
         let speed = stand
@@ -5562,6 +5611,96 @@ mod stand_effect_tests {
                 .map(|e| e.duration),
             Some(-1),
             "an infinite effect never counts down"
+        );
+    }
+
+    /// `RegenerationMobEffect` on a stand: heals 1 when the entering
+    /// duration is a multiple of `50 >> amplifier`, clamped to the max
+    /// health; an infinite regeneration heals on the stand's tick count.
+    #[test]
+    fn regeneration_heals_a_stand_on_its_interval_and_clamps() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:regeneration", 51, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 10.0, "51 is no multiple of 50");
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0, "healed at duration 50");
+        stand.health = 19.5;
+        stand.effects[0].duration = 100;
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 20.0, "the heal stops at the max health");
+        // Amplifier 1 halves the interval to 25 ticks.
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:regeneration", 25, 1, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0);
+
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:regeneration", -1, 0, false, true);
+        for _ in 0..49 {
+            stand.tick_effects(20.0);
+        }
+        assert_eq!(stand.health, 10.0, "no heal before the stand's 50th tick");
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0, "healed on the 50th tick");
+    }
+
+    /// `HealOrHarmMobEffect` on a stand: instant health heals `4 << amplifier`
+    /// on every tick the effect has time left; instant damage's magic hurt is
+    /// refused by `ArmorStand.hurtServer`, as poison's and wither's are.
+    #[test]
+    fn instant_health_heals_a_stand_but_the_harmful_periodics_do_not_hurt_it() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:instant_health", 3, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 14.0);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 18.0);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 20.0, "clamped at the max health");
+        assert!(stand.effects.is_empty(), "spent after its 3 ticks");
+
+        for (effect, duration) in [
+            ("minecraft:poison", 25),
+            ("minecraft:wither", 40),
+            ("minecraft:instant_damage", 5),
+        ] {
+            let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+            stand.health = 10.0;
+            stand.add_effect_with(effect, duration, 0, false, true);
+            stand.tick_effects(20.0);
+            assert_eq!(
+                stand.health, 10.0,
+                "{effect} at its hurting tick leaves the stand's health alone"
+            );
+        }
+    }
+
+    /// `AbsorptionMobEffect` on a stand: with no absorption amount left its
+    /// tickServer drops the effect before it counts down; with some left it
+    /// counts down like any other effect.
+    #[test]
+    fn an_absorption_effect_without_absorption_left_drops() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.add_effect_with("minecraft:absorption", 10, 0, false, true);
+        stand.tick_effects(20.0);
+        assert!(stand.effects.is_empty(), "dropped on its first tick");
+
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.absorption_amount = 4.0;
+        stand.add_effect_with("minecraft:absorption", 10, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(
+            stand
+                .effects
+                .iter()
+                .find(|e| e.id == "minecraft:absorption")
+                .map(|e| e.duration),
+            Some(9)
         );
     }
 }

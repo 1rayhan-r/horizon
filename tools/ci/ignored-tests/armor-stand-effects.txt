@@ -1,2 +1,5 @@
 horizon-client game::commands::world_cmds::stand_effect_tests::effect_give_applies_to_a_stand_and_counts_it_beside_a_mob lib daily resources
 horizon-client game::commands::world_cmds::stand_effect_tests::a_failed_burning_time_modifier_remove_registers_it_on_a_stand lib daily resources
+horizon-client game::commands::world_cmds::stand_effect_tests::regeneration_and_instant_health_heal_a_stand_but_poison_does_not_hurt_it lib daily resources
+horizon-client game::commands::world_cmds::stand_effect_tests::an_effects_attribute_modifier_is_permanent_on_a_stand_until_it_goes lib daily resources
+horizon-client game::lan::owner_attachment_save_tests::a_stands_effects_reach_the_wire lib daily resources

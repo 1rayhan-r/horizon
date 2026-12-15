@@ -24,6 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use horizon_world::attributes::{Modifier, Operation};
 pub(super) const TYPE_ID: &str = "minecraft:armor_stand";
 /// `ArmorStand.handleEntityEvent` 32: a first hit, which wobbles the stand and
 /// plays its hit sound on each client.
@@ -1376,6 +1377,7 @@ impl Game<'_> {
         // taken only when a counter will change: an unconditional one
         // touches the stand every tick, and a resting stand whose network
         // state was already sent would be marked dirty again and again.
+        let mut effect_sync_id: Option<u32> = None;
         {
             let a = &self.armor_stands[i];
             if (a.health > 0.0 && a.air_supply < 300)
@@ -1383,6 +1385,25 @@ impl Game<'_> {
                 || a.health <= 0.0
                 || !a.effects.is_empty()
             {
+                // The max health a healing effect clamps to this tick:
+                // `LivingEntity.getMaxHealth()` off the stand's live map
+                // (a health boost's permanent modifier included), the type's
+                // 20 while the map has no max health instance.
+                let max_health = if a.effects.is_empty() {
+                    20.0
+                } else {
+                    a.live
+                        .read(
+                            &self.motion.attributes,
+                            "minecraft:armor_stand",
+                            "minecraft:max_health",
+                            horizon_world::attribute_map::ValueKind::Computed,
+                            Vec::new,
+                        )
+                        .map(|v| v as f32)
+                        .unwrap_or(20.0)
+                };
+                let had_effects = !a.effects.is_empty();
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
                 // water too: a stand is in `#can_breathe_under_water`, so it never
@@ -1396,10 +1417,12 @@ impl Game<'_> {
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
                 }
-                // `LivingEntity.tickEffects` counts the stand's active
-                // effects down (and drops the spent ones).
+                // `LivingEntity.tickEffects` applies the stands' periodic
+                // effects (regeneration and instant health heal it; the
+                // hurting periodics are refused by its hurtServer) and
+                // counts them down (and drops the spent ones).
                 if !a.effects.is_empty() {
-                    a.tick_effects();
+                    a.tick_effects(max_health);
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1412,7 +1435,16 @@ impl Game<'_> {
                         return Ok(());
                     }
                 }
+                if had_effects {
+                    effect_sync_id = Some(a.id);
+                }
             }
+        }
+        // `LivingEntity.onEffectsRemoved` / `onEffectUpdated` for what the
+        // tick spent or promoted: the stand's effect attribute modifiers
+        // follow its effects (the tick may have dropped or replaced one).
+        if let Some(id) = effect_sync_id {
+            self.sync_stand_effect_modifiers(id);
         }
         // ArmorStand.travel: a marker or a NoGravity stand does not move.
         // The pass's grid holds the boxes that stop a stand's move (a
@@ -2016,6 +2048,205 @@ impl Game<'_> {
     /// `#can_break_armor_stand` or `#always_kills_armor_stands` hurts the
     /// stand as a player's hit does and returns true; every other source is
     /// refused (false), as `/damage` fails for it in vanilla.
+    /// `LivingEntity.onEffectAdded` / `onEffectUpdated` / `onEffectsRemoved`
+    /// for the stand `id`: a mob's effects carry their attribute modifiers
+    /// derived (`finalize::effect_modifiers`), but a stand's are permanent
+    /// modifiers on its live map (`MobEffect.addAttributeModifier`'s, scaled
+    /// by the amplifier plus one), so attribute reads, the attribute sync and
+    /// the save's `attributes` list see them while the effect is active and
+    /// stop seeing them once it is spent, cleared or replaced at another
+    /// amplifier. Only the effect modifiers are reconciled: the transient
+    /// modifiers a worn item put on the same attribute stay. The instances
+    /// stay made after the last effect modifier goes (vanilla's
+    /// `getAttributeInstance` made them), so the save keeps packing their
+    /// bases.
+    pub(in crate::game) fn sync_stand_effect_modifiers(&mut self, id: u32) {
+        const KIND: &str = "minecraft:armor_stand";
+        // The effects `effects::effect_modifier` knows a modifier for: their
+        // attributes are the ones a spent effect can leave a modifier on.
+        const MODIFIER_EFFECTS: [&str; 12] = [
+            "speed",
+            "slowness",
+            "haste",
+            "mining_fatigue",
+            "strength",
+            "weakness",
+            "jump_boost",
+            "health_boost",
+            "absorption",
+            "luck",
+            "unluck",
+            "invisibility",
+        ];
+        let catalog = self.motion.attributes.clone();
+        let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        let mut desired: Vec<(&'static str, Modifier)> = Vec::new();
+        for e in &a.effects {
+            let scale = f64::from(e.amplifier + 1);
+            for (attribute, modifier_id, amount, operation) in
+                horizon_client::effects::effect_modifiers(e.id)
+            {
+                let operation = match operation {
+                    "add_multiplied_base" => Operation::AddMultipliedBase,
+                    "add_multiplied_total" => Operation::AddMultipliedTotal,
+                    _ => Operation::AddValue,
+                };
+                if let Ok(modifier) = Modifier::new(modifier_id, amount * scale, operation) {
+                    desired.push((attribute, modifier));
+                }
+            }
+        }
+        let mut attributes: Vec<&'static str> =
+            desired.iter().map(|(attribute, _)| *attribute).collect();
+        for name in MODIFIER_EFFECTS {
+            if let Some((attribute, _, _, _)) = horizon_client::effects::effect_modifier(name)
+                && !attributes.contains(&attribute)
+            {
+                attributes.push(attribute);
+            }
+        }
+        let mut health_touched = false;
+        let mut absorption_touched = false;
+        for attribute in attributes {
+            // The modifier ids an effect can hold on this attribute: the
+            // vanilla ones from the table, and any a mod effect declares.
+            let mut candidate_ids: Vec<String> = MODIFIER_EFFECTS
+                .iter()
+                .filter_map(|name| horizon_client::effects::effect_modifier(name))
+                .filter(|(a, _, _, _)| *a == attribute)
+                .map(|(_, modifier_id, _, _)| modifier_id.to_owned())
+                .collect();
+            let want: Vec<Modifier> = desired
+                .iter()
+                .filter(|(a, _)| *a == attribute)
+                .map(|(_, modifier)| modifier.clone())
+                .collect();
+            for modifier in &want {
+                if !candidate_ids.iter().any(|c| c == modifier.id()) {
+                    candidate_ids.push(modifier.id().to_owned());
+                }
+            }
+            // An attribute no active effect touches and no instance holds
+            // yet is skipped without a read: reading it would make the
+            // instance (`getAttributeInstance` does, a cached read does
+            // not), and the save would pack an entry vanilla never made.
+            if want.is_empty()
+                && !a.live.unbuilt_names(attribute)
+                && !a.live.built().is_some_and(|map| {
+                    map.key(attribute)
+                        .is_some_and(|key| map.lookup(Some(&key)).is_some())
+                })
+            {
+                continue;
+            }
+            // None: the type has no such attribute (`getAttributeInstance`
+            // is null), so vanilla adds no modifier there.
+            let Some(current) = a.live.modifiers(&catalog, KIND, attribute, Vec::new) else {
+                continue;
+            };
+            let held: Vec<&Modifier> = current
+                .iter()
+                .filter(|m| candidate_ids.iter().any(|c| c == m.id()))
+                .collect();
+            if attribute == "minecraft:max_health"
+                && (held
+                    .iter()
+                    .any(|m| m.id() == "minecraft:effect.health_boost")
+                    || !want.is_empty())
+            {
+                health_touched = true;
+            }
+            if attribute == "minecraft:max_absorption"
+                && (held
+                    .iter()
+                    .any(|m| m.id() == "minecraft:effect.absorption")
+                    || !want.is_empty())
+            {
+                absorption_touched = true;
+            }
+            let same = held.len() == want.len()
+                && want.iter().all(|w| {
+                    held.iter().any(|h| {
+                        h.id() == w.id()
+                            && h.amount() == w.amount()
+                            && h.operation() == w.operation()
+                    })
+                });
+            if same {
+                continue;
+            }
+            let edits = want.clone();
+            let removals: Vec<String> = candidate_ids
+                .iter()
+                .filter(|cid| !edits.iter().any(|m| m.id() == cid.as_str()))
+                .cloned()
+                .collect();
+            a.live.edit(
+                &catalog,
+                KIND,
+                attribute,
+                true,
+                Vec::new,
+                |instance, observer| {
+                    for modifier in &edits {
+                        instance.add_or_replace_permanent(modifier.clone(), observer)?;
+                    }
+                    for modifier_id in &removals {
+                        instance.remove(modifier_id, observer)?;
+                    }
+                    Ok(())
+                },
+            );
+            if attribute == "minecraft:movement_speed" {
+                a.speed_instance = true;
+            }
+        }
+        // `LivingEntity.onAttributeUpdated(MAX_HEALTH)` after a Health Boost
+        // change: a lowered maximum lowers the health (nothing is healed).
+        if health_touched
+            && let Some(max) = a.live.read(
+                &catalog,
+                KIND,
+                "minecraft:max_health",
+                horizon_world::attribute_map::ValueKind::Computed,
+                Vec::new,
+            )
+        {
+            let max = max as f32;
+            if a.health > max {
+                a.health = max;
+            }
+        }
+        // The absorption amount: an added or stronger Absorption effect tops
+        // it up (`onEffectAdded`), and `onAttributeUpdated` clamps it to the
+        // remaining maximum once the effect goes.
+        if absorption_touched {
+            let max_absorption = a
+                .live
+                .read(
+                    &catalog,
+                    KIND,
+                    "minecraft:max_absorption",
+                    horizon_world::attribute_map::ValueKind::Computed,
+                    Vec::new,
+                )
+                .map(|v| v as f32)
+                .unwrap_or(0.0)
+                .max(0.0);
+            if let Some(effect) = a.effects.iter().find(|e| e.id == "minecraft:absorption") {
+                let grant = 4.0 * (effect.amplifier + 1) as f32;
+                a.absorption_amount = a
+                    .absorption_amount
+                    .max(grant)
+                    .clamp(0.0, max_absorption);
+            } else {
+                a.absorption_amount = a.absorption_amount.clamp(0.0, max_absorption);
+            }
+        }
+    }
+
     pub(super) fn command_damage_stand(
         &mut self,
         id: u32,

@@ -150,3 +150,179 @@ fn a_failed_burning_time_modifier_remove_registers_it_on_a_stand() {
         "at the supplier's base: {entry:?}"
     );
 }
+
+/// The saved `attributes` entry of `attribute` on stand 0, as the save packs it.
+fn saved_entry(game: &Game<'_>, attribute: &str) -> Option<horizon_core::nbt::Tag> {
+    let stand = &game.armor_stands[0];
+    let tag = horizon_client::entity_nbt::armor_stand_to_nbt(
+        stand,
+        [0; 4],
+        game.persist.raw.get(&stand.id),
+    );
+    tag.get("attributes")
+        .and_then(|attrs| match attrs {
+            horizon_core::nbt::Tag::List(list) => list.iter().find(|a| {
+                horizon_client::save::text(a.get("id")).as_deref() == Some(attribute)
+            }),
+            _ => None,
+        })
+        .cloned()
+}
+
+/// The amount of the permanent modifier `id` packed on `entry`, if any.
+fn packed_modifier(entry: &horizon_core::nbt::Tag, id: &str) -> Option<f64> {
+    let horizon_core::nbt::Tag::List(modifiers) = entry.get("modifiers")? else {
+        return None;
+    };
+    let modifier = modifiers
+        .iter()
+        .find(|m| horizon_client::save::text(m.get("id")).as_deref() == Some(id))?;
+    match modifier.get("amount")? {
+        horizon_core::nbt::Tag::Double(bits) => Some(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+/// `RegenerationMobEffect` and `HealOrHarmMobEffect` on a stand: regeneration
+/// and instant health heal it (clamped at its max health), while poison —
+/// whose entering duration is a hurting multiple — leaves it alone, because
+/// `ArmorStand.hurtServer` refuses magic damage.
+#[test]
+#[ignore = "daily"]
+fn regeneration_and_instant_health_heal_a_stand_but_poison_does_not_hurt_it() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let (ok, said) = run(
+        &mut game,
+        "summon armor_stand 0.5 100 0.5 {UUID:[I;111,0,0,1],Tags:[\"sfx\"],NoGravity:1b,Health:5f}",
+    );
+    assert!(ok, "summon stand: {said}");
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    let health = |game: &Game<'_>| game.armor_stands[0].health;
+    assert_eq!(health(&game), 5.0);
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:regeneration 10"),
+    );
+    assert!(ok, "{said}");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(health(&game), 6.0, "regeneration healed 1 at duration 200");
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:instant_health 1"),
+    );
+    assert!(ok, "{said}");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(
+        health(&game),
+        10.0,
+        "instant health healed 4 (regeneration's 199 ticks no heal)"
+    );
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:poison 25"),
+    );
+    assert!(ok, "{said}");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(health(&game), 10.0, "poison's magic hurt is refused");
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:instant_damage 1"),
+    );
+    assert!(ok, "{said}");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(health(&game), 10.0, "instant damage's magic hurt is refused");
+}
+
+/// `LivingEntity.onEffectAdded` on a stand: its speed effect's modifier is a
+/// permanent one on its attribute map — packed by the save while the effect
+/// lasts, kept by a save round-trip, and gone (the instance's entry staying,
+/// at its base) once the effect is cleared or spent.
+#[test]
+#[ignore = "daily"]
+fn an_effects_attribute_modifier_is_permanent_on_a_stand_until_it_goes() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    let speed_amount = f64::from(0.2f32);
+    assert!(
+        saved_entry(&game, "minecraft:movement_speed").is_none(),
+        "a fresh stand has packed no movement_speed instance"
+    );
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:speed infinite"),
+    );
+    assert!(ok, "{said}");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance registered");
+    assert_eq!(
+        packed_modifier(&entry, "minecraft:effect.speed"),
+        Some(speed_amount),
+        "the effect's permanent modifier, packed: {entry:?}"
+    );
+
+    // The save round-trip keeps both the effect and its packed modifier.
+    let stand = &game.armor_stands[0];
+    let tag = horizon_client::entity_nbt::armor_stand_to_nbt(
+        stand,
+        [0; 4],
+        game.persist.raw.get(&stand.id),
+    );
+    let loaded = horizon_client::entity_nbt::armor_stand_from_nbt(&tag, stand.id)
+        .expect("the saved stand loads");
+    assert!(loaded.has_effect("minecraft:speed"), "the effect itself loads");
+    let tag = horizon_client::entity_nbt::armor_stand_to_nbt(&loaded, [0; 4], None);
+    let reloaded_entry = tag
+        .get("attributes")
+        .and_then(|attrs| match attrs {
+            horizon_core::nbt::Tag::List(list) => list.iter().find(|a| {
+                horizon_client::save::text(a.get("id")).as_deref()
+                    == Some("minecraft:movement_speed")
+            }),
+            _ => None,
+        })
+        .expect("the movement_speed entry reloads");
+    assert_eq!(
+        packed_modifier(reloaded_entry, "minecraft:effect.speed"),
+        Some(speed_amount),
+        "and its packed modifier with it: {reloaded_entry:?}"
+    );
+
+    // Clearing the effect takes its modifier with it (the instance stays).
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect clear {stand_uuid} minecraft:speed"),
+    );
+    assert!(ok, "{said}");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays made");
+    assert_eq!(
+        packed_modifier(&entry, "minecraft:effect.speed"),
+        None,
+        "the modifier left with the effect: {entry:?}"
+    );
+
+    // So does spending it: 1 second of speed is gone after its 20 ticks.
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:speed 1"),
+    );
+    assert!(ok, "{said}");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance made again");
+    assert_eq!(packed_modifier(&entry, "minecraft:effect.speed"), Some(speed_amount));
+    for _ in 0..25 {
+        game.tick_armor_stands().unwrap();
+    }
+    assert!(!game.armor_stands[0].has_effect("minecraft:speed"), "spent");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays");
+    assert_eq!(
+        packed_modifier(&entry, "minecraft:effect.speed"),
+        None,
+        "the modifier left when the effect spent: {entry:?}"
+    );
+}

@@ -156,16 +156,28 @@ impl Game<'_> {
                         tracker.track(t, false);
                         continue;
                     }
-                    match self.armor_stands.iter_mut().find(|a| a.id == id) {
+                    let outcome = match self.armor_stands.iter_mut().find(|a| a.id == id) {
                         Some(a) => {
                             let new = !a.has_effect(name);
                             let changed =
                                 a.add_effect_with(name, duration, amplifier, false, particles);
+                            let at = [a.position.x, a.position.y, a.position.z];
+                            Some((new, changed, at))
+                        }
+                        None => None,
+                    };
+                    match outcome {
+                        Some((new, changed, at)) => {
+                            // `LivingEntity.onEffectAdded` / `onEffectUpdated`:
+                            // the stand's effect attribute modifiers follow
+                            // the add (a hidden-only update changes none).
+                            if changed {
+                                self.sync_stand_effect_modifiers(id);
+                            }
                             if new
                                 && changed
                                 && let Some(sound) = super::super::potions::sound_on_added(name)
                             {
-                                let at = [a.position.x, a.position.y, a.position.z];
                                 self.audio.play(sound, Some(at), 1.0, 1.0);
                             }
                             self.mod_effect_added(name, Some(id as i32), amplifier, new);
@@ -229,12 +241,18 @@ impl Game<'_> {
                     None => false,
                 },
                 (Target::Stand(id), e) => {
-                    match self.armor_stands.iter_mut().find(|a| a.id == id) {
+                    let changed = match self.armor_stands.iter_mut().find(|a| a.id == id) {
                         Some(a) => {
                             a.retain_effects(|x| e.is_some_and(|e| x.id != namespaced(e.id)))
                         }
                         None => false,
+                    };
+                    // `LivingEntity.onEffectsRemoved`: the removed effects'
+                    // attribute modifiers leave the stand's map with them.
+                    if changed {
+                        self.sync_stand_effect_modifiers(id);
                     }
+                    changed
                 }
                 _ => continue,
             };
