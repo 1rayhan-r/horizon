@@ -1051,8 +1051,9 @@ pub fn hostile_species(s: Species) -> bool {
 pub(super) fn drop_invalid_player_target(m: &mut Mob, w: &MobWorld) {
     let phantom = m.species() == Species::Phantom;
     if m.ai.target == Some(Who::Player)
-        && w.selected_player()
-            .is_some_and(|p| p.spectator || w.difficulty.base == 0 || (p.creative && !phantom))
+        && w.selected_player().is_some_and(|p| {
+            p.spectator || p.hidden || w.difficulty.base == 0 || (p.creative && !phantom)
+        })
     {
         m.set_ai_target(w, None);
         if matches!(m.species(), Species::ZombifiedPiglin | Species::IronGolem) {
@@ -1282,8 +1283,7 @@ fn ai_and_finish_tick(
         }
         walk_and_freeze(m, w, level, events);
         push_entities(m, w, level, events);
-        ageable_step(m, w, level, events);
-        animal_step(m, events);
+        ageable_animal_step(m, w, level, events);
         if m.species() == Species::Chicken {
             // Chicken.aiStep runs without AI too: the wings, the slowed fall
             // (a chicken summoned falling stops by 0.6 a tick) and the eggs.
@@ -1682,7 +1682,10 @@ pub(crate) fn effects_from_blocks(
                 });
                 // The start box at a standstill: inside only where the shape
                 // says so (a cauldron's filled shape, not its whole cell), as
-                // the sweep below decides for the move itself.
+                // the sweep below decides for the move itself. A start in the
+                // gap above a cauldron's lava stays unvisited, so the sweep
+                // can still hit the filled shape when the mob moves down
+                // into it (#21770).
                 let inside_start = solid
                     && match crate::block_contact::InsideWalk::inside_shape(&mut inside, state, at)
                     {
@@ -1780,7 +1783,7 @@ fn apply_entity_write(
                     id,
                     duration,
                     amplifier: i32::from(amplifier),
-                    registry_index: None,
+                    registry_index: mod_api::__private::effect_index(effect),
                     show_icon: true,
                     pass_slot: None,
                 });
@@ -2643,43 +2646,24 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
 fn turtle_ambient_silent(m: &Mob) -> bool {
     m.fluids.in_water || !m.on_ground || m.is_baby()
 }
-/// `Animal.aiStep`: age-based love clearing and countdown, following the age step.
-/// Both the normal and NoAI paths run it after the age step.
-fn animal_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.alive() {
-        if m.extra.age != 0 {
-            m.extra.in_love = 0;
-        }
-        if m.extra.in_love > 0 {
-            m.extra.in_love -= 1;
-            if m.extra.in_love % 10 == 0 {
-                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
-                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
-                let r = &mut m.random;
-                let velocity = [
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                ];
-                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
-                let y = m.position.y + h * r.next_double() + 0.5;
-                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
-                events.push(MobEvent::ParticleAt {
-                    kind: "heart",
-                    at: [x, y, z],
-                    velocity,
-                });
-            }
-        }
-    }
-}
-/// `AgeableMob.aiStep` runs even when `Mob.serverAiStep` is disabled.
-fn ageable_step(
+/// `AgeableMob.aiStep` then `Animal.aiStep`, in that order on both the normal
+/// and NoAI paths. The common adult case (age 0, no love, no particle timer)
+/// is a no-op in both halves whatever the species or liveness -- `canAgeUp`
+/// needs a baby and the breeding pause needs a positive age -- so it returns
+/// before either species test; everything else runs the steps unchanged.
+fn ageable_animal_step(
     m: &mut Mob,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) {
+    if m.extra.forced_age_timer == 0
+        && m.extra.age == 0
+        && m.extra.in_love == 0
+        && m.extra.age_lock_particle_timer == 0
+    {
+        return;
+    }
     // AgeableMob.aiStep: a forced age-up's particles (`sendParticles`, so the
     // players are sent them), then the age.
     if m.extra.forced_age_timer > 0 {
@@ -2703,7 +2687,8 @@ fn ageable_step(
     // AgeableMob.aiStep: an age counts only for its subclasses (a tadpole
     // counts its own age up, a zombie's baby age never moves). `canAgeUp`:
     // a baby grows unless an age lock holds it; a breeding pause counts down.
-    if m.alive() && super::finalize::ageable(m.species()) {
+    let ageable = super::finalize::ageable(m.species());
+    if m.alive() && ageable {
         if can_age_up(m) {
             let (bw, bh, _) = m.dims();
             // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
@@ -2730,8 +2715,35 @@ fn ageable_step(
             m.extra.age -= 1;
         }
     }
-    if super::finalize::ageable(m.species()) {
+    if ageable {
         make_age_locked_particle(m, events);
+    }
+    // Animal.aiStep: age-based love clearing and countdown, after the age step.
+    if m.alive() {
+        if m.extra.age != 0 {
+            m.extra.in_love = 0;
+        }
+        if m.extra.in_love > 0 {
+            m.extra.in_love -= 1;
+            if m.extra.in_love % 10 == 0 {
+                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
+                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
+                let r = &mut m.random;
+                let velocity = [
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                ];
+                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
+                let y = m.position.y + h * r.next_double() + 0.5;
+                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
+                events.push(MobEvent::ParticleAt {
+                    kind: "heart",
+                    at: [x, y, z],
+                    velocity,
+                });
+            }
+        }
     }
 }
 
@@ -2830,11 +2842,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
-    if matches!(
-        m.species(),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin
-    ) && m.alive()
-    {
+    if m.species() == Species::PiglinBrute && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
     // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
@@ -2877,8 +2885,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     if m.kind.flags.climber {
         m.climbing = m.horizontal_collision;
     }
-    ageable_step(m, w, level, events);
-    animal_step(m, events);
+    ageable_animal_step(m, w, level, events);
     burn_undead(m, w, events);
     species_ai_step(m, w, level, events);
 }
@@ -3352,6 +3359,11 @@ pub(super) fn server_ai_step(
         super::equine::ridden_step(m, w.loop_context);
         return;
     }
+    // React to hits and dead targets before the selectors can replace them,
+    // but only on the turns that will actually run the brain.
+    if matches!(m.species(), Species::Piglin | Species::Hoglin) {
+        super::piglin::before_goals(m, w, level.random(), events);
+    }
     super::riders::drive(m, w);
     let tick_count = super::dab::selector_tick(m);
     let id_based = tick_count + i64::from(m.id);
@@ -3474,7 +3486,7 @@ fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         Species::Bat => super::bat::server_ai_step(m, cx.w, cx.events),
         Species::Bee => super::bee::server_ai_step(m, cx),
         Species::Frog => super::frog::server_ai_step(m, cx.w),
-        // Hoglin and Piglin.customServerAiStep: the brain, then updateActivity.
+        // Hoglin and Piglin.customServerAiStep: brain, activity, conversion.
         Species::Piglin | Species::Hoglin => super::piglin::brain_step(m, cx),
         Species::Zoglin => super::piglin::zoglin_step(m, cx),
         _ => {}
@@ -3497,10 +3509,14 @@ fn species_ai_step(
         Species::Wolf => super::tame::ai_step(m, w, events),
         Species::Cat => super::tame::cat_ai_step(m, events),
         Species::IronGolem => super::golem::iron_ai_step(m, w),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin => {
-            super::piglin::ai_step(m, w, level.random(), events)
+        Species::Piglin | Species::PiglinBrute | Species::Hoglin | Species::Zoglin => {
+            if m.extra.anim_ticks > 0 {
+                m.extra.anim_ticks -= 1;
+            }
+            if m.species() == Species::PiglinBrute && m.alive() {
+                super::piglin::brute_step(m, w, level.random(), events);
+            }
         }
-        Species::Zoglin if m.extra.anim_ticks > 0 => m.extra.anim_ticks -= 1,
         s if super::equine::is_equine(s) => super::equine::ai_step(m, w, events),
         Species::Phantom => super::phantom::flap_sound(m, events),
         Species::Warden => super::warden::ai_step(m, events),
@@ -3573,25 +3589,23 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
         || m.species() == Species::SulfurCube
             && (super::sulfur_cube::has_body(m) || m.extra.scratch[3] != 0)
 }
-/// Mob.checkDespawn, before the tick (players are the only despawn
-/// reference). Returns false when the mob is discarded.
+/// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
-    check_despawn_at(m, w.difficulty.effective, w.nearest_player)
+    check_despawn_at(m, w.difficulty.effective == 0.0, w.nearest_player)
 }
-fn check_despawn_at(m: &mut Mob, difficulty: f32, nearest_player: Option<Vec3>) -> bool {
+pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Option<Vec3>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
     }
-    // `MobDespawnEvent` comes first in NeoForge's `Mob.checkDespawn`, so an answer
-    // other than `Default` skips vanilla's checks and their `nextInt(800)` draw.
+    // `MobDespawnEvent` runs first; non-`Default` skips vanilla checks and `nextInt(800)`.
     match std::mem::take(&mut m.despawn) {
         mod_api::Despawn::Allow => return false,
         mod_api::Despawn::Deny => return true,
         _ => {}
     }
     // Mob.checkDespawn discards disallowed types even when persistent or NoAI.
-    if difficulty == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
+    if peaceful && !m.kind.allowed_in_peaceful() {
         return false;
     }
     let Some(p) = nearest_player else {
@@ -4127,7 +4141,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage, attack: &crate::health::Attack) 
     }
 }
 /// Mob.doHurtTarget: attack damage (+ species extras) to the target.
-pub use super::combat::do_hurt_target;
+pub use super::combat::{do_hurt_target, do_hurt_target_any};
 /// Mob.ate: `gameEvent(GameEvent.EAT)`, then (Sheep.ate) the wool grows back and a baby
 /// grows.
 pub fn ate(m: &mut Mob, events: &mut Vec<MobEvent>) {
@@ -4623,68 +4637,68 @@ mod despawn_tests {
 
         // Unpersisted zombie at 85 blocks stays under vanilla (128), despawns immediately under hard = 80.
         let mut zombie = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
-        assert!(check_despawn_at(&mut zombie, 2.0, player_at(85.0)));
+        assert!(check_despawn_at(&mut zombie, false, player_at(85.0)));
         with_despawn_ranges(Some(28), Some(80), || {
             let mut z_far = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             assert!(
-                !check_despawn_at(&mut z_far, 2.0, player_at(85.0)),
+                !check_despawn_at(&mut z_far, false, player_at(85.0)),
                 "85 blocks > hard 80 despawns immediately"
             );
             let mut z_edge = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             assert!(
-                check_despawn_at(&mut z_edge, 2.0, player_at(80.0)),
+                check_despawn_at(&mut z_edge, false, player_at(80.0)),
                 "exact hard boundary stays (strict >)"
             );
 
             // Persistent, leashed, riding, boss, and named aquatic mobs still never despawn.
             let mut persistent = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             persistent.persistent = true;
-            assert!(check_despawn_at(&mut persistent, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut persistent, false, player_at(85.0)));
 
             let mut leashed = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             leashed.extra.leash = Some(crate::mobs::leash::Holder::Knot([0, 64, 0]));
-            assert!(check_despawn_at(&mut leashed, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut leashed, false, player_at(85.0)));
 
             let mut riding = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             riding.extra.mount = Some(99);
-            assert!(check_despawn_at(&mut riding, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut riding, false, player_at(85.0)));
 
             let mut wither = mob_of("minecraft:wither", Species::Wither, "monster", false);
-            assert!(check_despawn_at(&mut wither, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut wither, false, player_at(85.0)));
 
             let mut named_cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
             named_cod.custom_name = Some("Bubbles".into());
-            assert!(check_despawn_at(&mut named_cod, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut named_cod, false, player_at(85.0)));
 
             // Unnamed water_ambient keeps vanilla's 64-block hard cap when hard = 80 (never expanded).
             let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
-            assert!(!check_despawn_at(&mut cod, 2.0, player_at(70.0)));
+            assert!(!check_despawn_at(&mut cod, false, player_at(70.0)));
         });
 
         // Setting hard < 64 shrinks water_ambient too.
         with_despawn_ranges(Some(20), Some(48), || {
             let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
-            assert!(!check_despawn_at(&mut cod, 2.0, player_at(50.0)));
+            assert!(!check_despawn_at(&mut cod, false, player_at(50.0)));
         });
 
         // Soft range: at 30 blocks with no_action_time > 600, vanilla (32) resets no_action_time to 0,
         // while soft = 28 leaves no_action_time > 600 and rolls the random despawn check.
         let mut vanilla_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
         vanilla_soft.ai.no_action_time = 601;
-        assert!(check_despawn_at(&mut vanilla_soft, 2.0, player_at(30.0)));
+        assert!(check_despawn_at(&mut vanilla_soft, false, player_at(30.0)));
         assert_eq!(vanilla_soft.ai.no_action_time, 0);
 
         with_despawn_ranges(Some(28), Some(80), || {
             let mut inside_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             inside_soft.ai.no_action_time = 601;
-            assert!(check_despawn_at(&mut inside_soft, 2.0, player_at(25.0)));
+            assert!(check_despawn_at(&mut inside_soft, false, player_at(25.0)));
             assert_eq!(inside_soft.ai.no_action_time, 0);
 
             let mut between = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             between.ai.no_action_time = 601;
             let mut despawned = false;
             for _ in 0..8000 {
-                if !check_despawn_at(&mut between, 2.0, player_at(30.0)) {
+                if !check_despawn_at(&mut between, false, player_at(30.0)) {
                     despawned = true;
                     break;
                 }
@@ -4698,7 +4712,7 @@ mod despawn_tests {
         with_despawn_ranges(Some(40), None, || {
             let mut widened = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             widened.ai.no_action_time = 601;
-            assert!(check_despawn_at(&mut widened, 2.0, player_at(36.0)));
+            assert!(check_despawn_at(&mut widened, false, player_at(36.0)));
             assert_eq!(widened.ai.no_action_time, 0);
         });
     }
@@ -7338,6 +7352,52 @@ mod burn_and_rose_tests {
             effects_from_blocks(&mut m, w, level, &mut events);
             assert_eq!(m.health, start - 4.0, "one lava hit");
             assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// `LavaCauldronBlock.entityInside` on the move itself (#21770): a
+    /// chicken that falls into the cauldron this tick is ignited and hurt
+    /// by the inside walk, while one standing on top of it is not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chicken_falling_into_a_lava_cauldron_burns() {
+        let build = build_with("minecraft:lava_cauldron");
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let chicken = |at: Vec3| {
+                let kind = Arc::new(types.types["minecraft:chicken"].clone());
+                let mut m = Mob::new(1, kind, at, 0.0);
+                register(&mut m);
+                m
+            };
+            // Falling in: the tick's move ends standing in the lava.
+            let mut falling = chicken(Vec3::new(0.5, 66.0, 0.5));
+            falling.position = Vec3::new(0.5, 64.25, 0.5);
+            let mut events = Vec::new();
+            let start = falling.health;
+            effects_from_blocks(&mut falling, w, level, &mut events);
+            assert_eq!(falling.health, start - 4.0, "one lava hit on landing in");
+            assert_eq!(falling.fire_ticks, 300, "ignited to the full time");
+            // Starting in the gap above the lava must not count as a hit
+            // or mask the contact when the chicken moves down.
+            let mut at_rim = chicken(Vec3::new(0.5, 64.97, 0.5));
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start);
+            assert_eq!(at_rim.fire_ticks, 0);
+            at_rim.position = Vec3::new(0.5, 64.25, 0.5);
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start - 4.0);
+            assert_eq!(at_rim.fire_ticks, 300);
+
+            // Standing on top is outside the filled shape.
+            let mut on_top = chicken(Vec3::new(0.5, 65.0, 0.5));
+            let top_start = on_top.health;
+            let mut events = Vec::new();
+            effects_from_blocks(&mut on_top, w, level, &mut events);
+            assert_eq!(on_top.health, top_start, "unhurt on top");
+            assert_eq!(on_top.fire_ticks, 0, "not ignited on top");
         });
         assert!(ran, "the vanilla test resources must be available");
     }

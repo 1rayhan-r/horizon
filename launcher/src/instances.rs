@@ -1370,6 +1370,15 @@ fn create_checked_in(
     meta.name = (name != slug).then(|| name.to_string());
     meta.icon = from.and_then(|f| f.icon.clone());
     meta.group = from.and_then(|f| f.group.clone());
+    // The copy is the same instance for its worlds: the build it plays, the
+    // profile, and what runs around it come along, or it would open them in
+    // another build.
+    meta.version = from.and_then(|f| f.version.clone());
+    meta.channel = from.map(|f| f.channel);
+    meta.native_profile = from.map(|f| f.native_profile);
+    if let Some(f) = from {
+        meta.launch = f.launch.clone();
+    }
     meta.java = from.and_then(|f| f.java.clone()).or_else(|| {
         minecraft.map(|v| JavaGame {
             minecraft: v.to_string(),
@@ -1431,9 +1440,51 @@ fn copy_home(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            copy_dir(&path, &to.join(&name))?;
+            if name == "saves" {
+                copy_saves(&path, &to.join(&name))?;
+            } else {
+                copy_dir(&path, &to.join(&name))?;
+            }
         } else {
             fs::copy(&path, to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies each world, holding its `session.lock` while it is read: a game
+/// playing this instance writes the world it has open, so the copy would
+/// otherwise catch a half-written `level.dat` or region. The lock file itself
+/// stays out of the copy.
+fn copy_saves(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if !entry.file_type()?.is_dir() {
+            fs::copy(entry.path(), target)?;
+            continue;
+        }
+        let path = entry.path();
+        let _lock = crate::worlds::lock_world(&path)
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+        copy_dir_without_lock(&path, &target)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_without_lock(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name() == "session.lock" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
         }
     }
     Ok(())

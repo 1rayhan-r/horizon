@@ -75,6 +75,10 @@ impl Game<'_> {
     /// Consumes metadata before callbacks, so reentrant access cannot roll twice.
     /// A player context is captured from the admitted actor, also during as_guest.
     pub(super) fn unpack_loot(&mut self, target: LootTarget, player: Option<mod_api::PlayerRef>) {
+        // Without loot data nothing can roll: the metadata stays for a later access.
+        if self.server_loot.get().is_none() {
+            return;
+        }
         let (pending, pos, occupied) = match target {
             LootTarget::Block(key) => {
                 let Some(pending) = take_block_pending(&mut self.world, key) else {
@@ -282,6 +286,8 @@ pub(super) fn take_block_pending(
     world: &mut horizon_client::world::World,
     key: (i32, i32, i32),
 ) -> Option<PendingContainerLoot> {
+    // Pending loot is kept at the stored position: a chest opened at any alias rolls it once.
+    let key = world.block_entities.stored(key);
     if !world.block_entities.contains_key(&key)
         || !world
             .chunks
@@ -388,7 +394,7 @@ impl super::GameLevel<'_> {
         // command storage this level lends snapshot likewise, for
         // `entity_scores` and a `storage` provider.
         let clocks: Vec<(String, i64)> =
-            self.clock_times.iter().map(|(n, t)| (n.clone(), *t)).collect();
+            self.clock_times.iter().map(|(n, t)| ((*n).to_owned(), *t)).collect();
         // `Level.environmentAttributes().getValue` at the origin, as
         // `Game::loot_place_with_block` samples it for a player's roll.
         let weather = self.world.weather.levels(1.0);
@@ -398,7 +404,13 @@ impl super::GameLevel<'_> {
             .get(&(at.0 >> 4, at.2 >> 4))
             .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)))
             .map(|info| self.environment.biome(&info.name).unwrap_or(&info.attributes));
-        let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
         let environment_attributes = horizon_world::environment_attributes::ATTRIBUTES
             .iter()
             .filter_map(|attribute| {
@@ -512,10 +524,11 @@ impl super::GameLevel<'_> {
         let LootTarget::Block(key) = target else {
             unreachable!("level inventory access")
         };
-        let Some(pending) = take_block_pending(self.world, key) else {
+        // Without loot data nothing can roll: the metadata stays for a later access.
+        let Some(loot) = self.loot.as_ref() else {
             return;
         };
-        let Some(loot) = self.loot.as_ref() else {
+        let Some(pending) = take_block_pending(self.world, key) else {
             return;
         };
         let biome = self.world.chunks.get(&(key.0 >> 4, key.2 >> 4)).map(|c| {
