@@ -64,7 +64,7 @@ fn build_entities(seed: u64, count: usize) -> Vec<Entity> {
         };
         let base = Vec3::new(
             rng.f32_range(lo, hi),
-            rng.f32_range(-8.0, 48.0),
+            rng.f32_range(-160.0, 160.0),
             rng.f32_range(lo, hi),
         );
         let vel = Vec3::new(
