@@ -7080,15 +7080,15 @@ mod owner_attachment_save_tests {
             .flatten()
     }
 
-    /// `LivingEntity.updateSynchronizedMobEffectParticles` and
-    /// `updateDataBeforeSync` for an armor stand: its effects' swirls
-    /// (DATA_EFFECT_PARTICLES), the invisibility flag following its
-    /// invisibility effect, and its speed effect's attribute modifier all
-    /// reach the wire under the stand's id — and the swirls' and flag's
-    /// defaults go out when the effects are cleared.
+    /// Vanilla stand sync (`ArmorStand.updateInvisibilityStatus` overridden
+    /// to `setInvisible(this.invisible)`): a stand's synched data never
+    /// carries DATA_EFFECT_PARTICLES/DATA_EFFECT_AMBIENCE_ID and the
+    /// invisibility effect never sets its shared invisible flag — only its
+    /// own `Invisible` field does. The glowing flag does follow the glowing
+    /// effect, and a speed effect's attribute modifier still syncs.
     #[test]
     #[ignore = "daily"]
-    fn a_stands_effects_reach_the_wire() {
+    fn a_stands_sync_no_effect_particles_but_their_attribute_modifiers() {
         use horizon_protocol::entity_data::Value;
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
@@ -7120,6 +7120,9 @@ mod owner_attachment_save_tests {
         assert!(game.run_command(&format!(
             "effect give {stand_uuid} minecraft:invisibility infinite"
         )));
+        assert!(game.run_command(&format!(
+            "effect give {stand_uuid} minecraft:glowing infinite"
+        )));
         let stand_id = game.armor_stands[0].id;
         let mut states = States::default();
         game.lan_entities(&mut states, false, 0, None);
@@ -7129,16 +7132,27 @@ mod owner_attachment_save_tests {
                 .get(&stand_id)
                 .expect("the stand's state is built");
             assert!(
-                state.meta.iter().any(|(index, _, value)| *index == 10
-                    && matches!(value, Value::Particles(p) if !p.is_empty())),
-                "the effects' swirls are sent: {:?}",
+                !state.meta.iter().any(|(index, _, _)| *index == 10 || *index == 11),
+                "no effect particles or ambience for a stand: {:?}",
+                state.meta
+            );
+            assert!(
+                !state.defaults.iter().any(|(index, _, _)| *index == 10 || *index == 11),
+                "and no such defaults either: {:?}",
+                state.defaults
+            );
+            assert!(
+                !state.meta.iter().any(|(index, _, value)| {
+                    *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+                }),
+                "the invisibility effect does not set the shared flag: {:?}",
                 state.meta
             );
             assert!(
                 state.meta.iter().any(|(index, _, value)| {
-                    *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+                    *index == 0 && matches!(value, Value::Byte(b) if b & 0x40 != 0)
                 }),
-                "the invisibility effect sets the shared flag: {:?}",
+                "the glowing effect sets its flag: {:?}",
                 state.meta
             );
             assert!(
@@ -7153,28 +7167,37 @@ mod owner_attachment_save_tests {
                 state.attributes
             );
         }
-        assert!(game.run_command(&format!("effect clear {stand_uuid}")));
+        // The stand's own Invisible field is what sets the shared flag.
+        assert!(game.run_command(&format!(
+            "data merge entity {stand_uuid} {{Invisible:1b}}"
+        )));
+        game.lan_entities(&mut states, false, 0, None);
+        {
+            let state = game
+                .stand_states
+                .get(&stand_id)
+                .expect("the stand's state is rebuilt");
+            assert!(
+                state.meta.iter().any(|(index, _, value)| {
+                    *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+                }),
+                "the stand's own invisible field sets the flag: {:?}",
+                state.meta
+            );
+        }
+        assert!(game.run_command(&format!(
+            "effect clear {stand_uuid} minecraft:glowing"
+        )));
         game.lan_entities(&mut states, false, 0, None);
         let state = game
             .stand_states
             .get(&stand_id)
-            .expect("the stand's state is rebuilt");
+            .expect("the stand's state is rebuilt again");
         assert!(
-            !state.meta.iter().any(|(index, _, value)| *index == 10
-                && matches!(value, Value::Particles(p) if !p.is_empty())),
-            "no swirls after the clear: {:?}",
-            state.meta
-        );
-        assert!(
-            state.defaults.iter().any(|(index, _, _)| *index == 10),
-            "their default goes out with the clear: {:?}",
-            state.defaults
-        );
-        assert!(
-            !state.meta.iter().any(|(index, _, value)| {
-                *index == 0 && matches!(value, Value::Byte(b) if b & 0x20 != 0)
+            state.meta.iter().all(|(index, _, value)| {
+                *index != 0 || !matches!(value, Value::Byte(b) if b & 0x40 != 0)
             }),
-            "the shared flag drops with the effect: {:?}",
+            "the glowing flag drops with its effect: {:?}",
             state.meta
         );
     }

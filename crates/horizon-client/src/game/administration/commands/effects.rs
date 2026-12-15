@@ -205,9 +205,14 @@ impl Game<'_> {
                         Some((new, changed, at)) => {
                             // `LivingEntity.onEffectAdded` / `onEffectUpdated`:
                             // the stand's effect attribute modifiers follow
-                            // the add (a hidden-only update changes none).
+                            // the add (a hidden-only update changes none),
+                            // and a just-(re)added absorption tops its
+                            // amount up as no other give does.
                             if changed {
-                                self.sync_stand_effect_modifiers(id);
+                                self.sync_stand_effect_modifiers(
+                                    id,
+                                    name == "minecraft:absorption",
+                                );
                             }
                             if new
                                 && changed
@@ -285,7 +290,7 @@ impl Game<'_> {
                     // `LivingEntity.onEffectsRemoved`: the removed effects'
                     // attribute modifiers leave the stand's map with them.
                     if changed {
-                        self.sync_stand_effect_modifiers(id);
+                        self.sync_stand_effect_modifiers(id, false);
                     }
                     changed
                 }

@@ -1954,10 +1954,18 @@ pub struct ArmorStand {
     /// `LivingEntity.fallFlyTicks`: ticks spent fall-flying, counted after
     /// `aiStep`; not saved, so a loaded stand starts at 0.
     pub fall_fly_ticks: i32,
-    /// `Entity.tickCount` as `MobEffectInstance.tickServer` reads it for an
-    /// infinite effect's tick (`count % interval`): a stand has no other tick
-    /// counter, so this counts the ticks its effects ticked. Not saved.
+    /// `Entity.tickCount`: advanced once per tick the stand ticks (in a
+    /// ticking chunk), before its effects tick, so an infinite effect's
+    /// `MobEffectInstance.tickServer` reads the same count vanilla's does
+    /// (`count % interval` phase). Not saved; a loaded stand starts at 0.
     pub age: i32,
+    /// The attribute modifiers its active effects hold on its live map, as
+    /// (attribute, modifier id) pairs: a mod effect's declared ids are not
+    /// in the vanilla table the modifier reconcile removes by, so the
+    /// reconcile records what it applied here and removes by it when the
+    /// effect goes. Rebuilt by the reconcile from the active effects;
+    /// not saved (the packed modifiers themselves are, in `attributes`).
+    pub effect_modifiers: Vec<(&'static str, String)>,
     pub id: u32,
     pub position: Vec3,
     /// `Entity.xo`, `yo`, `zo`: the position at the start of the tick, which
@@ -2456,6 +2464,7 @@ impl ArmorStand {
             fall_flying: false,
             fall_fly_ticks: 0,
             age: 0,
+            effect_modifiers: Vec::new(),
             id,
             position,
             previous: position,
@@ -5641,15 +5650,18 @@ mod stand_effect_tests {
         stand.tick_effects(20.0);
         assert_eq!(stand.health, 11.0);
 
+        // An infinite effect times by the stand's tick count (`age`), which
+        // the game tick advances whether or not an effect is active: at
+        // tick count 49 there is no heal, at 50 there is.
         let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
         stand.health = 10.0;
+        stand.age = 49;
         stand.add_effect_with("minecraft:regeneration", -1, 0, false, true);
-        for _ in 0..49 {
-            stand.tick_effects(20.0);
-        }
-        assert_eq!(stand.health, 10.0, "no heal before the stand's 50th tick");
         stand.tick_effects(20.0);
-        assert_eq!(stand.health, 11.0, "healed on the 50th tick");
+        assert_eq!(stand.health, 10.0, "no heal at tick count 49");
+        stand.age = 50;
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0, "healed at tick count 50");
     }
 
     /// `HealOrHarmMobEffect` on a stand: instant health heals `4 << amplifier`
@@ -5705,6 +5717,32 @@ mod stand_effect_tests {
                 .find(|e| e.id == "minecraft:absorption")
                 .map(|e| e.duration),
             Some(9)
+        );
+    }
+
+    /// `hasRemainingDuration` on a stand: a loaded non-positive finite
+    /// duration (here `i32::MIN`) ticks nothing — no decrement (which would
+    /// wrap to MAX), no hidden-chain countdown — and the retain drops the
+    /// effect with its chain, as vanilla's tickServer returning false does.
+    #[test]
+    fn a_spent_duration_ticks_out_instead_of_wrapping() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.effects.push(crate::mobs::StoredEffect::new(
+            "minecraft:speed",
+            i32::MIN,
+            0,
+        ));
+        stand
+            .effect_chains
+            .push(crate::effects::EffectInstance::new(
+                "minecraft:speed",
+                100,
+                0,
+            ));
+        stand.tick_effects(20.0);
+        assert!(
+            stand.effects.is_empty() && stand.effect_chains.is_empty(),
+            "the spent effect and its hidden chain drop together"
         );
     }
 }

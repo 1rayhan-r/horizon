@@ -370,10 +370,15 @@ impl Game<'_> {
             if a.fire_ticks > 0 {
                 flags |= 1;
             }
-            // `LivingEntity.updateDataBeforeSync`'s dirty-effect flags: the
-            // shared invisible flag follows the invisibility effect and the
-            // glowing flag the glowing effect, as a mob's does.
-            if a.invisible || a.has_effect("minecraft:invisibility") {
+            // `ArmorStand.updateInvisibilityStatus` is overridden to
+            // `setInvisible(this.invisible)`: the stand's own flag, never
+            // the invisibility effect's — and because that override bypasses
+            // the only caller of `updateSynchronizedMobEffectParticles`, a
+            // stand's synched data never carries DATA_EFFECT_PARTICLES or
+            // DATA_EFFECT_AMBIENCE_ID either. The glowing flag is the
+            // exception that does follow an effect, through
+            // `updateDirtyEffects` -> `updateGlowingStatus`, as a mob's does.
+            if a.invisible {
                 flags |= 0x20;
             }
             if a.has_effect("minecraft:glowing") {
@@ -384,23 +389,6 @@ impl Game<'_> {
             }
             // LivingEntity.DATA_HEALTH_ID: 1 until the stand's max health is set.
             e.meta.push((9, serializer::FLOAT, Value::Float(a.health)));
-            // LivingEntity.DATA_EFFECT_PARTICLES and DATA_EFFECT_AMBIENCE_ID:
-            // the swirls of the stand's effects, or nothing while it has
-            // none; the defaults send the end of them when the last goes.
-            if let Some(host) = self.lan.as_mut() {
-                e.meta.extend(host.hub.effect_meta(a.effects.iter().map(|effect| {
-                    horizon_client::effects::ShownEffect {
-                        effect: effect.id,
-                        amplifier: effect.amplifier,
-                        visible: !a.hidden_effects.contains(&effect.id),
-                        ambient: a.ambient_effects.contains(&effect.id),
-                    }
-                })));
-            }
-            e.defaults
-                .push((10, serializer::PARTICLES, Value::Particles(Vec::new())));
-            e.defaults
-                .push((11, serializer::BOOLEAN, Value::Bool(false)));
             // ArmorStand.DATA_CLIENT_FLAGS: small 1, arms 4, no base plate 8, marker 16.
             let flags = i8::from(a.small)
                 | i8::from(a.show_arms) << 2

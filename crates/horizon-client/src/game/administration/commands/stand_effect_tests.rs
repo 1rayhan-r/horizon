@@ -374,3 +374,190 @@ fn an_effects_attribute_modifier_is_permanent_on_a_stand_until_it_goes() {
         "the modifier left when the effect spent: {entry:?}"
     );
 }
+
+/// An infinite effect times by the stand's tick count, which advances
+/// whether or not an effect is active (`MobEffectInstance.tickServer` on
+/// `entity.tickCount`): a stand ticked 48 times before the give heals on
+/// its second tick after it (tick count 50), not fifty ticks after it.
+#[test]
+#[ignore = "daily"]
+fn an_infinite_regeneration_heals_on_the_stands_tick_count() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let (ok, said) = run(
+        &mut game,
+        "summon armor_stand 0.5 100 0.5 {UUID:[I;111,0,0,1],Tags:[\"sfx\"],NoGravity:1b,Health:5f}",
+    );
+    assert!(ok, "summon stand: {said}");
+    for _ in 0..48 {
+        game.tick_armor_stands().unwrap();
+    }
+    assert_eq!(game.armor_stands[0].age, 48, "the stand ticked effect or not");
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:regeneration infinite"),
+    );
+    assert!(ok, "{said}");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(game.armor_stands[0].health, 5.0, "tick count 49: no heal yet");
+    game.tick_armor_stands().unwrap();
+    assert_eq!(game.armor_stands[0].health, 6.0, "tick count 50: healed");
+}
+
+/// `AbsorptionMobEffect.onEffectStarted` tops the amount up only when the
+/// effect is (re)added: ticks never refill it (consumed stays consumed),
+/// and a stronger re-give tops it up to the new grant.
+#[test]
+#[ignore = "daily"]
+fn an_absorption_is_topped_up_only_when_given() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:absorption infinite"),
+    );
+    assert!(ok, "{said}");
+    assert_eq!(game.armor_stands[0].absorption_amount, 4.0, "topped up at the give");
+    // As if partly consumed (a load or merge lowered it).
+    game.armor_stands[0].absorption_amount = 1.0;
+    for _ in 0..5 {
+        game.tick_armor_stands().unwrap();
+    }
+    assert_eq!(
+        game.armor_stands[0].absorption_amount, 1.0,
+        "ticks do not refill it"
+    );
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:absorption 10 1"),
+    );
+    assert!(ok, "{said}");
+    assert_eq!(
+        game.armor_stands[0].absorption_amount, 8.0,
+        "the stronger re-give tops up to its grant"
+    );
+}
+
+/// A content-mod effect's declared modifier is applied to a stand like a
+/// vanilla effect's — and removed by the same reconcile when the effect
+/// is cleared or spends, so nothing leaks into the save's attributes.
+#[test]
+#[ignore = "daily"]
+fn a_mod_effects_modifier_leaves_a_stand_with_the_effect() {
+    if horizon_client::brewing::effect("testfx:slow_bind").is_none() {
+        horizon_client::brewing::register_mod_effects_full([horizon_client::brewing::ModEffectRegistration {
+            owner: Some("testfx".to_owned()),
+            id: "testfx:slow_bind".to_owned(),
+            color: 2,
+            category: horizon_client::brewing::Category::Harmful,
+            sort_order: None,
+            attribute_modifiers: vec![horizon_client::brewing::ModEffectModifier {
+                attribute: "minecraft:movement_speed".to_owned(),
+                id: "testfx:effect.slow_bind".to_owned(),
+                amount: -0.2,
+                operation: "add_multiplied_total".to_owned(),
+            }],
+        }]);
+    }
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    // The command's registry has no testfx entries (no content mod is
+    // loaded), so the effect is applied and cleared exactly as the
+    // command's stand arms do it, through the same reconcile.
+    let stand_id = game.armor_stands[0].id;
+    assert!(game.armor_stands[0].add_effect_with("testfx:slow_bind", -1, 0, false, true));
+    game.sync_stand_effect_modifiers(stand_id, false);
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance registered");
+    assert_eq!(
+        packed_modifier(&entry, "testfx:effect.slow_bind"),
+        Some(-0.2),
+        "the mod effect's permanent modifier, packed: {entry:?}"
+    );
+    assert!(game.armor_stands[0].retain_effects(|e| e.id != "testfx:slow_bind"));
+    game.sync_stand_effect_modifiers(stand_id, false);
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays made");
+    assert_eq!(
+        packed_modifier(&entry, "testfx:effect.slow_bind"),
+        None,
+        "cleared with the effect, nothing leaked into the save: {entry:?}"
+    );
+    // And on expiry: given for a second, spent after its 20 ticks.
+    assert!(game.armor_stands[0].add_effect_with("testfx:slow_bind", 20, 0, false, true));
+    game.sync_stand_effect_modifiers(stand_id, false);
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance made again");
+    assert_eq!(
+        packed_modifier(&entry, "testfx:effect.slow_bind"),
+        Some(-0.2)
+    );
+    for _ in 0..25 {
+        game.tick_armor_stands().unwrap();
+    }
+    assert!(!game.armor_stands[0].has_effect("testfx:slow_bind"), "spent");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays");
+    assert_eq!(
+        packed_modifier(&entry, "testfx:effect.slow_bind"),
+        None,
+        "gone with the spent effect: {entry:?}"
+    );
+}
+
+/// When a strong effect spends and its hidden weaker instance promotes,
+/// the permanent modifier swaps to the weaker amplifier's amount; and
+/// clearing a health boost whose lowered maximum is below the stand's
+/// health cuts the health to the maximum (`onAttributeUpdated`).
+#[test]
+#[ignore = "daily"]
+fn an_effects_modifier_swaps_on_promotion_and_health_boost_clamps_on_clear() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    let speed_amount = f64::from(0.2f32);
+    // The weaker instance first (a stronger give on top of it hides it;
+    // the reverse order is a hidden-only update the command refuses).
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:speed 30 0"),
+    );
+    assert!(ok, "{said}");
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:speed 1 1"),
+    );
+    assert!(ok, "{said}");
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance registered");
+    assert_eq!(
+        packed_modifier(&entry, "minecraft:effect.speed"),
+        Some(speed_amount * 2.0),
+        "amplifier 1 while it lasts: {entry:?}"
+    );
+    for _ in 0..25 {
+        game.tick_armor_stands().unwrap();
+    }
+    let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays");
+    assert_eq!(
+        packed_modifier(&entry, "minecraft:effect.speed"),
+        Some(speed_amount),
+        "the promoted weaker instance's amount: {entry:?}"
+    );
+
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:health_boost infinite"),
+    );
+    assert!(ok, "{said}");
+    game.armor_stands[0].health = 22.0;
+    let (ok, said) = run(
+        &mut game,
+        &format!("effect clear {stand_uuid} minecraft:health_boost"),
+    );
+    assert!(ok, "{said}");
+    assert_eq!(
+        game.armor_stands[0].health, 20.0,
+        "the lowered maximum cuts the health"
+    );
+}
