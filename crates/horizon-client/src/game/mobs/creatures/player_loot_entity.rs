@@ -62,6 +62,53 @@ fn without_id(mut tag: horizon_core::nbt::Tag) -> horizon_core::nbt::Tag {
     tag
 }
 
+/// `NbtPredicate.getEntityTagToCompare`'s player branch: a non-empty
+/// selected item is stored as `SelectedItem` (`ItemStack.CODEC`, the disk
+/// template form) over the player's save; an empty hand stores nothing.
+fn with_selected_item(
+    mut tag: horizon_core::nbt::Tag,
+    selected: Option<&crate::items::ItemStack>,
+) -> horizon_core::nbt::Tag {
+    if let Some(stack) = selected.filter(|s| s.count > 0 && &*s.item != "minecraft:air")
+        && let horizon_core::nbt::Tag::Compound(map) = &mut tag
+    {
+        map.insert(
+            "SelectedItem".into(),
+            horizon_items::item_data::template_tag(stack, true),
+        );
+    }
+    tag
+}
+
+/// A boat vehicle's `Entity.saveWithoutId` (`Boat.to_nbt` over its recorded
+/// UUID and loaded compound), for a `copy_custom_data` that reads the
+/// vehicle. Without a recorded UUID there is no save to carry.
+fn boat_loot_nbt(
+    b: &crate::game::boats::Boat,
+    uuid: Option<[i32; 4]>,
+    raw: Option<&horizon_core::nbt::Tag>,
+) -> Option<horizon_core::nbt::Tag> {
+    uuid.map(|uuid| without_id(b.to_nbt(uuid, raw)))
+}
+
+/// A minecart vehicle's `Entity.saveWithoutId` (`Minecart.to_nbt`), as
+/// [`boat_loot_nbt`].
+fn cart_loot_nbt(
+    c: &crate::game::minecarts::Minecart,
+    uuid: Option<[i32; 4]>,
+    raw: Option<&horizon_core::nbt::Tag>,
+) -> Option<horizon_core::nbt::Tag> {
+    uuid.map(|uuid| without_id(c.to_nbt(uuid, raw)))
+}
+
+/// A LAN guest's selected hotbar stack, from their hub record.
+fn guest_selected(guest: &horizon_client::lan::guest::Guest) -> Option<&crate::items::ItemStack> {
+    guest
+        .inventory
+        .get(guest.selected)
+        .and_then(|s| s.as_ref())
+}
+
 impl Game<'_> {
     /// `Entity.saveWithoutId` of a live mob (`NbtPredicate.getEntityTagToCompare`):
     /// the copy-operations source a `copy_custom_data` function reads for an
@@ -172,7 +219,10 @@ impl Game<'_> {
                     )
                 });
                 let nbt = record.map(|guest| {
-                    without_id(horizon_client::lan::playerdata::player_tag(guest))
+                    with_selected_item(
+                        without_id(horizon_client::lan::playerdata::player_tag(guest)),
+                        guest_selected(guest),
+                    )
                 });
                 return own(self, profile, nbt);
             }
@@ -180,7 +230,12 @@ impl Game<'_> {
                 && let Some(entity) = self.as_guest(conn, |g| {
                     let name = g.options.player_name();
                     let properties = g.own_profile_properties(&name);
-                    let nbt = g.player.is_some().then(|| without_id(g.level.player_tag()));
+                    let nbt = g.player.is_some().then(|| {
+                        with_selected_item(
+                            without_id(g.level.player_tag()),
+                            g.stack_in(g.selected),
+                        )
+                    });
                     own(
                         g,
                         Some((name, g.player_uuid_of(None), properties)),
@@ -202,13 +257,21 @@ impl Game<'_> {
                 )
             });
             let nbt = record.map(|guest| {
-                without_id(horizon_client::lan::playerdata::player_tag(guest))
+                with_selected_item(
+                    without_id(horizon_client::lan::playerdata::player_tag(guest)),
+                    guest_selected(guest),
+                )
             });
             return own(self, profile, nbt);
         }
         let name = self.options.player_name();
         let properties = self.own_profile_properties(&name);
-        let nbt = self.player.is_some().then(|| without_id(self.level.player_tag()));
+        let nbt = self.player.is_some().then(|| {
+            with_selected_item(
+                without_id(self.level.player_tag()),
+                self.stack_in(self.selected),
+            )
+        });
         own(
             self,
             Some((name, self.player_uuid_of(None), properties)),
@@ -240,6 +303,18 @@ impl Game<'_> {
             // A mob vehicle's save, for a `copy_custom_data` that reads it.
             if let Some(o) = self.mobs.iter().find(|o| o.id == id) {
                 e.nbt = self.mob_loot_nbt(o);
+            } else if let Some(b) = self.boats.iter().find(|b| b.id == id) {
+                e.nbt = boat_loot_nbt(
+                    b,
+                    self.persist.uuids.get(&id).copied(),
+                    self.persist.raw.get(&id),
+                );
+            } else if let Some(c) = self.carts.iter().find(|c| c.id == id) {
+                e.nbt = cart_loot_nbt(
+                    c,
+                    self.persist.uuids.get(&id).copied(),
+                    self.persist.raw.get(&id),
+                );
             }
         }
         e
@@ -285,9 +360,37 @@ fn resolve_vehicle_loot_entity(
 
 #[cfg(test)]
 mod profile_tag_tests {
-    use super::loot_profile_tag;
+    use super::{loot_profile_tag, with_selected_item};
+    use crate::items::ItemStack;
     use horizon_core::nbt::Tag;
     use horizon_protocol::packets::login::Property;
+
+    /// `NbtPredicate.getEntityTagToCompare`'s player branch: the held
+    /// selected stack rides the save as `SelectedItem` in item-codec form;
+    /// an empty hand (or no stack) stores nothing.
+    #[test]
+    fn selected_item_rides_the_player_save_only_when_held() {
+        let base = || Tag::compound([("name", Tag::String("Steve".into()))]);
+        let held = ItemStack::new("minecraft:iron_sword", 2);
+        let tag = with_selected_item(base(), Some(&held));
+        assert_eq!(
+            tag.get("SelectedItem"),
+            Some(&Tag::compound([
+                ("id", Tag::String("minecraft:iron_sword".into())),
+                ("count", Tag::Int(2)),
+            ])),
+            "{tag:?}"
+        );
+        for empty in [
+            ItemStack::new("minecraft:air", 1),
+            ItemStack::new("minecraft:iron_sword", 0),
+        ] {
+            let tag = with_selected_item(base(), Some(&empty));
+            assert!(tag.get("SelectedItem").is_none(), "empty hand: {tag:?}");
+        }
+        let tag = with_selected_item(base(), None);
+        assert!(tag.get("SelectedItem").is_none(), "{tag:?}");
+    }
 
     /// The captured player-head profile: offline (no properties) it is
     /// name and id alone, exactly as saved before; online the account's
@@ -522,5 +625,87 @@ mod vehicle_loot_tests {
         assert!(vehicle.on_fire);
 
         assert!(resolve_vehicle_loot_entity(None, &mobs, &[], &[], |_| false, |_| false).is_none());
+    }
+
+    /// Boat and cart vehicles carry their saves (`to_nbt` minus `id`) as
+    /// the vehicle a `copy_custom_data` copies from: a loaded field on the
+    /// boat/cart rides its raw compound into the copy.
+    #[test]
+    fn boat_and_cart_vehicles_carry_their_saves() {
+        use super::{boat_loot_nbt, cart_loot_nbt};
+        use horizon_core::random::LegacyRandom;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("data/minecraft/loot_table/test");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::write(dir.path().join("items.json"), "{}").unwrap();
+        std::fs::write(
+            tables.join("vehicle_copy.json"),
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":{"type":"minecraft:copy_custom_data",
+                 "source":{"type":"minecraft:context","target":"vehicle"},
+                 "ops":[{"source":"marker","target":"copied","op":"replace"}]}}]}]}"#,
+        )
+        .unwrap();
+        let defaults = horizon_world::item_defaults::read(dir.path()).unwrap();
+        let data = LootData::load(
+            dir.path(),
+            &horizon_world::loot::PackOverlay::NONE,
+            &defaults,
+        )
+        .unwrap();
+
+        let (raw, _) = horizon_core::nbt::parse_snbt("{marker:{x:1}}").unwrap();
+        let copies = |vehicle: horizon_world::loot::LootEntity| {
+            let rider = Mob::new(
+                1,
+                test_mob_type("minecraft:zombie", Species::Zombie, false),
+                Vec3::new(1.0, 64.0, 2.0),
+                0.0,
+            );
+            let entity = drops::loot_entity(&rider, Some(vehicle));
+            let params = horizon_world::loot::EntityLootParams {
+                this: entity,
+                ..Default::default()
+            };
+            let items =
+                data.roll_entity("minecraft:test/vehicle_copy", &mut LegacyRandom::new(1), &params);
+            let tag = items[0]
+                .components
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "minecraft:custom_data")
+                .and_then(|(_, v)| v.clone())
+                .expect("custom_data copied from the vehicle");
+            horizon_core::json_nbt::tag_to_json(&tag).unwrap()
+        };
+
+        let boat = Boat::new(10, "oak".into(), Vec3::new(1.0, 64.0, 2.0), 0.0);
+        let nbt = boat_loot_nbt(&boat, Some([1, 2, 3, 4]), Some(&raw)).expect("boat save");
+        assert!(nbt.get("id").is_none(), "saveWithoutId: {nbt:?}");
+        assert_eq!(copies(horizon_world::loot::LootEntity {
+            kind: boat.entity_type(),
+            living: false,
+            nbt: Some(nbt),
+            ..Default::default()
+        }), serde_json::json!({"copied": {"x": 1}}));
+        assert!(
+            boat_loot_nbt(&boat, None, Some(&raw)).is_none(),
+            "no recorded UUID, no save"
+        );
+
+        let cart = Minecart::new(20, CartKind::Rideable, Vec3::new(5.0, 64.0, -3.0));
+        let nbt = cart_loot_nbt(&cart, Some([5, 6, 7, 8]), Some(&raw)).expect("cart save");
+        assert!(nbt.get("id").is_none(), "saveWithoutId: {nbt:?}");
+        assert_eq!(copies(horizon_world::loot::LootEntity {
+            kind: cart.kind.id().to_owned(),
+            living: false,
+            nbt: Some(nbt),
+            ..Default::default()
+        }), serde_json::json!({"copied": {"x": 1}}));
+        assert!(
+            cart_loot_nbt(&cart, None, Some(&raw)).is_none(),
+            "no recorded UUID, no save"
+        );
     }
 }

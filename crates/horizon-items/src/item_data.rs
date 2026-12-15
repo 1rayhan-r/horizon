@@ -1551,7 +1551,7 @@ fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
     }
 }
 /// An `ItemStackTemplate`: `{id, count?, components?}`.
-fn template_tag(stack: &ItemStack, disk: bool) -> Tag {
+pub fn template_tag(stack: &ItemStack, disk: bool) -> Tag {
     let mut entries = vec![("id", Tag::String((&*stack.item).into()))];
     if stack.count != 1 {
         entries.push(("count", Tag::Int(stack.count as i32)));

@@ -28,6 +28,22 @@ pub(super) const TYPE_ID: &str = "minecraft:armor_stand";
 /// `ArmorStand.handleEntityEvent` 32: a first hit, which wobbles the stand and
 /// plays its hit sound on each client.
 pub(super) const ARMOR_STAND_HIT_EVENT: i8 = 32;
+/// The stand's `Entity.saveWithoutId` (`armor_stand_to_nbt` over its
+/// recorded UUID and loaded compound, minus `id`): the save a
+/// `copy_custom_data` on the death roll's `this` copies from. Without a
+/// recorded UUID there is no save to carry.
+fn armor_stand_loot_nbt(
+    stand: &ArmorStand,
+    uuid: Option<[i32; 4]>,
+    raw: Option<&horizon_core::nbt::Tag>,
+) -> Option<horizon_core::nbt::Tag> {
+    let mut tag = crate::entity_nbt::armor_stand_to_nbt(stand, uuid?, raw);
+    if let horizon_core::nbt::Tag::Compound(map) = &mut tag {
+        map.remove(&horizon_core::nbt::JavaString::from("id"));
+    }
+    Some(tag)
+}
+
 /// Build the living-drops input at the loot-source boundary, before equipment pops.
 fn armor_stand_dying_drops<'a>(
     stand: &ArmorStand,
@@ -103,6 +119,66 @@ mod death_loot_tests {
                 assert!(stacks.is_empty());
             }
         }
+    }
+
+    /// A stand's death roll carries its save (`armor_stand_to_nbt` minus
+    /// `id`) as `this`, so a `copy_custom_data` from `this` copies a field
+    /// the stand was loaded with.
+    #[test]
+    fn a_stand_death_roll_copies_the_stands_save() {
+        use horizon_core::random::LegacyRandom;
+
+        let stand = ArmorStand::new(42, Vec3::new(1.5, 64.0, -2.5), 0.0);
+        let (raw, _) = horizon_core::nbt::parse_snbt("{marker:{x:1}}").unwrap();
+        let nbt = armor_stand_loot_nbt(&stand, Some([1, 2, 3, 4]), Some(&raw))
+            .expect("the stand save");
+        assert!(nbt.get("id").is_none(), "saveWithoutId: {nbt:?}");
+        assert!(
+            armor_stand_loot_nbt(&stand, None, Some(&raw)).is_none(),
+            "no recorded UUID, no save"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("data/minecraft/loot_table/entities");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::write(dir.path().join("items.json"), "{}").unwrap();
+        std::fs::write(
+            tables.join("armor_stand.json"),
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":{"type":"minecraft:copy_custom_data",
+                 "source":{"type":"minecraft:context","target":"this"},
+                 "ops":[{"source":"marker","target":"copied","op":"replace"}]}}]}]}"#,
+        )
+        .unwrap();
+        let defaults = horizon_world::item_defaults::read(dir.path()).unwrap();
+        let loot = horizon_world::loot::LootData::load(
+            dir.path(),
+            &horizon_world::loot::PackOverlay::NONE,
+            &defaults,
+        )
+        .unwrap();
+        let mut this = horizon_world::loot::LootEntity::new("minecraft:armor_stand");
+        this.nbt = Some(nbt);
+        let params = horizon_world::loot::EntityLootParams {
+            this,
+            ..Default::default()
+        };
+        let items = loot.roll_entity(
+            "minecraft:entities/armor_stand",
+            &mut LegacyRandom::new(1),
+            &params,
+        );
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:custom_data")
+            .and_then(|(_, v)| v.clone())
+            .expect("custom_data copied from the stand save");
+        assert_eq!(
+            horizon_core::json_nbt::tag_to_json(&tag).unwrap(),
+            serde_json::json!({"copied": {"x": 1}})
+        );
     }
 }
 
@@ -1962,6 +2038,11 @@ impl Game<'_> {
                         on_fire: stand.fire_ticks > 0,
                         baby: false,
                         position: Some([stand.position.x, stand.position.y, stand.position.z]),
+                        nbt: armor_stand_loot_nbt(
+                            stand,
+                            self.persist.uuids.get(&stand.id).copied(),
+                            self.persist.raw.get(&stand.id),
+                        ),
                         // `Entity.getScoreHolder`: a stand's holder is its UUID text.
                         score_holder: self
                             .persist

@@ -2938,6 +2938,9 @@ impl<R: RandomSource> LootContext<'_, R> {
             "this" => self.target.map(|(e, _)| e),
             "target_entity" => self.interact_target.map(|(e, _)| e),
             "interacting_entity" => self.interact_actor.map(|(e, _)| e),
+            // The carried vehicle's save, as in the world engine's
+            // `target`: `this`'s vehicle, captured with it.
+            "vehicle" => self.target.and_then(|(e, _)| e.vehicle.as_deref()),
             _ => None,
         }
     }
