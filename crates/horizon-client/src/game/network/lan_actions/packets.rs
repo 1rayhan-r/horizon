@@ -627,11 +627,18 @@ impl Game<'_> {
                     return;
                 };
                 host.hub.ack(conn, p.sequence);
+                // Judged by the teleport state when the packet was read, not after the acceptance behind it.
+                host.hub
+                    .guests
+                    .update(gi, |g| g.use_on_waiting = g.use_on_waits.pop_front());
                 let hit = Hit::from_use_item_on(&p);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
                 // An item put in a decorated pot: the ledger sees the hand and the pot.
                 let observation = self.provenance_pot_before(conn, hit.pos);
                 let _ = self.guest_use_item_on(conn, gi, hit, hand);
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.guests.update(gi, |g| g.use_on_waiting = None);
+                }
                 if let Some(observation) = observation {
                     self.provenance_player_after(observation, Cause::Place, None);
                 }
@@ -1000,7 +1007,13 @@ impl Game<'_> {
                         difficulty: self.ui.difficulty,
                     });
                     if self.ui.difficulty == 0 {
-                        self.mobs.retain(|m| !m.hostile());
+                        self.mobs.retain(|m| {
+                            let keep = !m.hostile();
+                            if !keep {
+                                self.last_hurt_by_player.remove(&m.id);
+                            }
+                            keep
+                        });
                     }
                     let Some(host) = self.lan.as_mut() else {
                         return;
@@ -1265,18 +1278,11 @@ impl Game<'_> {
                 .menu
                 .as_ref()
                 .map(|m| m.window)
-                .or_else(|| {
-                    menus
-                        .and_then(|m| m.crafting.table.as_ref())
-                        .map(|t| t.0)
-                })
+                .or_else(|| menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0))
                 .or_else(|| menus.and_then(|m| m.station.as_ref()).map(|s| s.window))
                 .or_else(|| play.and_then(|p| p.merchant.as_ref()).map(|m| m.window))
                 .or_else(|| play.and_then(|p| p.lectern.as_ref()).map(|l| l.window))
-                .or_else(|| {
-                    play.and_then(|p| p.mount_window.as_ref())
-                        .map(|m| m.window)
-                })
+                .or_else(|| play.and_then(|p| p.mount_window.as_ref()).map(|m| m.window))
                 .unwrap_or(0)
         };
         if container == current {
@@ -1390,10 +1396,8 @@ impl Game<'_> {
     /// A native mod can raise an item's stack size past 99, and the bound follows it: an ordinary
     /// item's 64 is still bounded to the wire's 99.
     ///
-    /// handleSetCreativeModeSlot's `validData` is the second condition: a stack beyond its own stack
-    /// size is ignored there, not kicked. Neither condition reads the slot or the game mode, so both
-    /// are answered before the callers' filters — where vanilla's decoder stands, ahead of the
-    /// handler's `validSlot` and creative-mode checks.
+    /// `ServerGamePacketListenerImpl.handleSetCreativeModeSlot`: after the codec check,
+    /// ignore disabled items and stacks beyond their own size for both edits and drops.
     pub(super) fn creative_stack_valid(&mut self, gi: usize, s: &ItemStack) -> bool {
         let item_max = self.stack_max_size(s);
         let max = creative_stack_limit(item_max);
@@ -1409,7 +1413,7 @@ impl Game<'_> {
                 .kick(conn, horizon_protocol::text::literal(&reason));
             return false;
         }
-        s.count <= item_max
+        self.item_enabled(&s.item) && s.count <= item_max
     }
 
     pub(super) fn item_from_network(
