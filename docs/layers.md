@@ -631,8 +631,12 @@ fails when:
 An additive API change may correct existing generated prose if `tools/mod_api_hook_notes_updates.txt` names the
 exact revision: `OLD_SHA256 NEW_SHA256 #ISSUE ## Heading`. Hash each section's UTF-8 text as returned by the
 checker's `note_sections` (include its heading but not trailing newline characters). The preamble, heading and
-order still have to match; new sections still require a new hook. The list does not exempt any catalog or guest
-dispatch changes.
+order still have to match; new sections still require a new hook. The change paired with a revision is an added
+catalog hook or host call, or — with neither — internals-only additions or changes (`internals.json` entries
+added or changed, none removed), which the checker accepts with `--allow-added`: then the revision alone
+explains the `hook-notes.md` difference. A revision with no such addition explains nothing, and the list never
+exempts any catalog, guest dispatch, loops or other generated-file change, or an internals removal or ambiguity
+the checks above already fail.
 
 The removal list is the only way an internal may go: one line per path, as `internals.json` writes it, then the issue
 (`horizon_mod_package::manifest::inject::Inject  #19576`). To retire some of a path's entries, name their kind, their

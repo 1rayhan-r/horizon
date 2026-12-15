@@ -12,7 +12,10 @@ the hook catalog (catalog.json, hook-notes.md) and the guest's generated hook di
 - a path a native mod could declare without a kind that gains a second kind (E_INTERNAL_AMBIGUOUS), always;
 - any other difference in the generated files, except an added hook's own catalog, note sections and dispatch,
   or an added host call's guest forwarder and generated numbering, with --allow-added. An additive change
-  may also make an exact prose revision listed in tools/mod_api_hook_notes_updates.txt.
+  may also make an exact prose revision listed in tools/mod_api_hook_notes_updates.txt: the addition of a
+  catalog hook or a host call, or internals-only additions or changes with neither (the revision then
+  explains the hook-notes.md difference on its own; it never explains a catalog, guest-wire, loops or other
+  generated-file difference, or an internals removal or ambiguity).
 The injection points' outputs (points.json, points_generated.rs) are never compared: `[[inject]]` and its points are
 removed (#19576), and a base that still writes them compares without them. The mod API's types and calls are the surface report's
 (tools/ci/surface_report.py), which runs beside this check.
@@ -395,16 +398,19 @@ def first_difference(head, base):
     return head.splitlines()[len(base.splitlines())] if len(head.splitlines()) > len(base.splitlines()) else "(end)"
 
 
-def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
+def explained_additions(base_dir, head_dir, diffs, base_root, head_root, additive_internals=False):
     """The catalog hooks and the host calls the head adds, when they explain every generated difference; two empty
-    sets when they don't."""
-    nothing = set(), set()
+    sets and False when they don't. The third value is whether a listed hook-notes revision explains the notes
+    difference on its own, which it may only do for an internals-only change (`additive_internals`: internals.json
+    entries added or changed and none removed) with no added hook or host call."""
+    nothing = set(), set(), False
     changed = {name for name, _ in diffs}
     if not changed or changed - HOOK_FILES:
         return nothing
     hooks = added_catalog_hooks(base_dir, head_dir) if HOOK_CATALOG in changed else set()
     if HOOK_CATALOG in changed and not hooks:
         return nothing
+    revised_notes = False
     if "hook-notes.md" in changed:
         revisions = load_note_updates(Path(head_root or ROOT) / NOTE_UPDATES)
         if not notes_only_add_sections(
@@ -412,6 +418,9 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
                 read_text(head_dir / "hook-notes.md", [head_root] if head_root else []),
                 allow_new=bool(hooks), revisions=revisions):
             return nothing
+        # Without an added hook no new section is allowed, so a notes difference that still passes
+        # changed only by listed revisions.
+        revised_notes = not hooks
     calls = set()
     if GUEST_WIRE in changed:
         base = read_text(base_dir / GUEST_WIRE, [base_root] if base_root else [])
@@ -439,7 +448,7 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root):
                 print(f"{GUEST_WIRE} differs after the added hooks and host calls, first at: "
                       + first_difference(explained, base)[:300])
             return nothing
-    return hooks, calls
+    return hooks, calls, revised_notes and additive_internals and not hooks and not calls
 
 
 def internal_entries(text):
@@ -601,8 +610,9 @@ def summary(files_added, files_removed, diffs, max_lines=MAX_DIFF_LINES, max_lis
 
 
 def verdict(files_added, files_removed, diffs, explained, allow_added=False, internals=None, failing=(), stale=()):
-    """0 when the generated API is as it was, or differs only in ways accepted: catalog hooks added (`explained`, with
-    allow_added), internals added or changed (with allow_added) and internals removed that the removal file lists. An
+    """0 when the generated API is as it was, or differs only in ways accepted: catalog hooks or host calls added,
+    or a reviewed hook-notes revision paired with internals-only additions (`explained`, with allow_added),
+    internals added or changed (with allow_added) and internals removed that the removal file lists. An
     unlisted removal or a stale listing always fails, and so does a loops.json difference."""
     if failing or stale:
         return 1
@@ -658,14 +668,19 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
     accepted, failing, stale = removed_internals(internals, listed,
                                                  head_internal_keys(head_dir, head_root) if listed else set())
     explained = False
-    # A new named hook or host call changes its generated files; nothing else may.
+    # A new named hook or host call changes its generated files; nothing else may. A listed hook-notes
+    # revision may instead pair with internals-only additions or changes (none removed), and nothing else.
     if allow_added and not files_added and not files_removed:
-        hook_additions, call_additions = explained_additions(base_dir, head_dir, diffs, base_root, head_root)
+        hook_additions, call_additions, internals_revision = explained_additions(
+            base_dir, head_dir, diffs, base_root, head_root,
+            additive_internals=internals is not None and bool(internals[0] or internals[2]) and not internals[1])
         if hook_additions:
             print("Catalog hooks added (accepted): " + ", ".join(sorted(hook_additions)))
         if call_additions:
             print("Host calls added (accepted): " + ", ".join(sorted(call_additions)))
-        explained = bool(hook_additions or call_additions)
+        if internals_revision:
+            print("Reviewed hook-notes revisions accepted with internals-only changes.")
+        explained = bool(hook_additions or call_additions or internals_revision)
     status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing + ambiguous, stale)
     lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale,
                     ambiguous=ambiguous)
@@ -688,7 +703,8 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if any(name in STRICT_FILES for name, _ in diffs) or any(name in STRICT_FILES for name in files_removed):
             print("loops.json has to match the base exactly, and the head has to write it and internals.json.")
         if (diffs or files_added or files_removed) and not explained:
-            print("The generated API differs from the base with no added catalog hook or host call to explain it.")
+            print("The generated API differs from the base with no added catalog hook, host call, or reviewed "
+                  "hook-notes revision paired with internals-only additions to explain it.")
     return status
 
 

@@ -552,6 +552,51 @@ class CompareTests(unittest.TestCase):
                 )
                 self.assertEqual(status, allowed, text)
 
+    def test_reviewed_note_revision_explains_internals_only_changes(self):
+        root = Snapshots(self)
+        admitted = Path(root.tmp.name, gate.NOTE_UPDATES)
+        admitted.parent.mkdir()
+        revised = NOTES.replace("Old.", "Corrected.")
+        before, after = (page[page.index("## Existing"):].rstrip("\n") for page in (NOTES, revised))
+        admitted.write_text(
+            f"{sha256(before.encode()).hexdigest()} {sha256(after.encode()).hexdigest()} #18648 ## Existing\n"
+        )
+        base_wire = self.forwarders(self.BASE_CALLS)
+        broken_wire = base_wire.replace("receiver.existing", "receiver.other")
+        one_internal, two_internals = internals(A_FN), internals(A_FN, B_STRUCT)
+        cases = [
+            # name, base internals, head internals, head notes, head wire, allow_added, status
+            ("revision with an added internal", one_internal, two_internals, revised, base_wire, True, 0),
+            ("revision with a changed internal", one_internal, internals(("game::a", "fn", "02", {})),
+             revised, base_wire, True, 0),
+            ("no notes change with an added internal", one_internal, two_internals, NOTES, base_wire, True, 0),
+            ("revision with an added internal without the flag", one_internal, two_internals, revised,
+             base_wire, False, 1),
+            ("revision with no internals change", one_internal, one_internal, revised, base_wire, True, 1),
+            ("unlisted revision text with an added internal", one_internal, two_internals,
+             revised.replace("Corrected.", "Different."), base_wire, True, 1),
+            ("revision with an added internal and a new section", one_internal, two_internals,
+             revised + "\n## Other\n\nNew.\n", base_wire, True, 1),
+            ("revision with an added internal and a broken dispatch", one_internal, two_internals, revised,
+             broken_wire, True, 1),
+            ("revision with an added internal and an unlisted removal", two_internals,
+             internals(A_FN, ("game::C", "struct", "03", {})), revised, base_wire, True, 1),
+            ("revision with an internal that makes a path ambiguous", internals(("game::x", "field", "01", {})),
+             internals(("game::x", "field", "01", {}), ("game::x", "fn", "02", {})), revised, base_wire, True, 1),
+        ]
+        for index, (name, base_int, head_int, notes, wire, allowed_flag, allowed_status) in enumerate(cases):
+            with self.subTest(name):
+                status, text = root.run(
+                    {"internals.json": base_int, "hook-notes.md": NOTES,
+                     "wire_guest_generated.rs": base_wire},
+                    {"internals.json": head_int, "hook-notes.md": notes,
+                     "wire_guest_generated.rs": wire},
+                    head_root=Path(root.tmp.name), allow_added=allowed_flag,
+                )
+                self.assertEqual(status, allowed_status, text)
+                if index == 0:
+                    self.assertIn("Reviewed hook-notes revisions accepted with internals-only changes.", text)
+
     def test_an_added_native_only_unsupported_stub_passes_with_the_flag(self):
         stub = ('#[cfg(not(target_arch = "wasm32"))]\n'
                 'fn tool_break_block(&mut self, p0: u32) -> bool '
