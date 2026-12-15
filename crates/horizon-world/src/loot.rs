@@ -1007,8 +1007,8 @@ pub fn explosion_from_json(v: &Value) -> ExplosionParts {
         shape: v["shape"].as_str().unwrap_or("small_ball").to_owned(),
         colors: ints("colors"),
         fade_colors: ints("fade_colors"),
-        trail: v["trail"].as_bool().unwrap_or(false),
-        twinkle: v["twinkle"].as_bool().unwrap_or(false),
+        trail: v["has_trail"].as_bool().unwrap_or(false),
+        twinkle: v["has_twinkle"].as_bool().unwrap_or(false),
     }
 }
 /// The parts of a saved `firework_explosion` tag (or of one entry of a
@@ -1041,15 +1041,17 @@ pub fn explosion_parts(tag: &Tag) -> ExplosionParts {
 }
 
 /// One element of an `NbtPathArgument.NbtPath`: a compound key, a list
-/// index (negative counts from the end), or a compound filter over list
-/// elements (an element matches when it matches any of the patterns).
+/// index (negative counts from the end), the all-elements selector (`[]`),
+/// or a compound filter over list elements (an element matches when it
+/// matches any of the patterns).
 enum PathSeg {
     Key(String),
     Index(i32),
+    AllElements,
     Filter(Vec<Tag>),
 }
 /// `NbtPathArgument`'s path syntax, as far as copy operations read and
-/// write it: dotted keys (`"quoted"` keys included), `[index]` and
+/// write it: dotted keys (`"quoted"` keys included), `[index]`, `[]` and
 /// `[{compound}]` filters. An unparseable path reads as the root itself.
 fn parse_nbt_path(path: &str) -> Vec<PathSeg> {
     let chars: Vec<char> = path.chars().collect();
@@ -1089,7 +1091,9 @@ fn parse_nbt_path(path: &str) -> Vec<PathSeg> {
                 }
                 let inner: String = chars[i + 1..j.min(chars.len())].iter().collect();
                 let inner = inner.trim();
-                if let Ok(index) = inner.parse::<i32>() {
+                if inner.is_empty() {
+                    segs.push(PathSeg::AllElements);
+                } else if let Ok(index) = inner.parse::<i32>() {
                     segs.push(PathSeg::Index(index));
                 } else if inner.starts_with('{') {
                     // One or more `{...}` patterns, comma separated at depth 0.
@@ -1165,6 +1169,13 @@ fn nbt_path_get(root: &Tag, segs: &[PathSeg]) -> Vec<Tag> {
             }
             _ => Vec::new(),
         },
+        Some(PathSeg::AllElements) => match root {
+            Tag::List(values) => values
+                .iter()
+                .flat_map(|e| nbt_path_get(e, &segs[1..]))
+                .collect(),
+            _ => Vec::new(),
+        },
         Some(PathSeg::Filter(patterns)) => match root {
             Tag::List(values) => values
                 .iter()
@@ -1182,25 +1193,34 @@ fn nbt_path_get(root: &Tag, segs: &[PathSeg]) -> Vec<Tag> {
 /// `NbtPath.getOrCreate`/`set` walking: intermediate compounds and lists
 /// are created as the segments demand, a filter with no match gains an
 /// empty compound element, and `leaf` runs at every selected location.
-fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag)) {
+/// Returns whether the leaf applied at any selected location. An existing
+/// value of the wrong type is never coerced here (a freshly created
+/// `End` placeholder may become the compound or list the next segment
+/// needs); a segment that cannot be reached makes the walk fail without
+/// having committed the leaf, and the caller restores its snapshot.
+fn nbt_path_edit(
+    node: &mut Tag,
+    segs: &[PathSeg],
+    leaf: &mut dyn FnMut(&mut Tag) -> bool,
+) -> bool {
     match segs.first() {
         None => leaf(node),
         Some(PathSeg::Key(key)) => {
-            if !matches!(node, Tag::Compound(_)) {
+            if matches!(node, Tag::End) {
                 *node = Tag::Compound(Default::default());
             }
             let Tag::Compound(map) = node else {
-                unreachable!()
+                return false;
             };
             let child = map.entry(key.as_str().into()).or_insert(Tag::End);
-            nbt_path_edit(child, &segs[1..], leaf);
+            nbt_path_edit(child, &segs[1..], leaf)
         }
         Some(PathSeg::Index(index)) => {
-            if !matches!(node, Tag::List(_)) {
+            if matches!(node, Tag::End) {
                 *node = Tag::List(Vec::new());
             }
             let Tag::List(values) = node else {
-                unreachable!()
+                return false;
             };
             let at = if *index < 0 {
                 values.len() as i32 + index
@@ -1208,22 +1228,32 @@ fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag
                 *index
             };
             if at < 0 {
-                return;
+                return false;
             }
             let at = at as usize;
             if at == values.len() {
                 values.push(Tag::End);
             } else if at > values.len() {
-                return;
+                return false;
             }
-            nbt_path_edit(&mut values[at], &segs[1..], leaf);
+            nbt_path_edit(&mut values[at], &segs[1..], leaf)
+        }
+        Some(PathSeg::AllElements) => {
+            let Tag::List(values) = node else {
+                return false;
+            };
+            let mut applied = false;
+            for value in values.iter_mut() {
+                applied |= nbt_path_edit(value, &segs[1..], leaf);
+            }
+            applied
         }
         Some(PathSeg::Filter(patterns)) => {
-            if !matches!(node, Tag::List(_)) {
+            if matches!(node, Tag::End) {
                 *node = Tag::List(Vec::new());
             }
             let Tag::List(values) = node else {
-                unreachable!()
+                return false;
             };
             let mut matched: Vec<usize> = values
                 .iter()
@@ -1239,9 +1269,11 @@ fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag
                 values.push(Tag::compound(Vec::<(&str, Tag)>::new()));
                 matched.push(values.len() - 1);
             }
+            let mut applied = false;
             for at in matched {
-                nbt_path_edit(&mut values[at], &segs[1..], leaf);
+                applied |= nbt_path_edit(&mut values[at], &segs[1..], leaf);
             }
+            applied
         }
     }
 }
@@ -1274,43 +1306,56 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
             continue;
         }
         let segs = parse_nbt_path(op["target"].as_str().unwrap_or(""));
-        match op["op"].as_str().unwrap_or("") {
+        // One operation commits whole or not at all: a target that cannot
+        // be reached, or that exists with a type the operation cannot use,
+        // leaves the destination as it was.
+        let before = root.clone();
+        let applied = match op["op"].as_str().unwrap_or("") {
             "replace" => {
                 let value = found.last().cloned().unwrap_or(Tag::End);
-                nbt_path_edit(&mut root, &segs, &mut |node| *node = value.clone());
-                touched = true;
-            }
-            "append" => {
                 nbt_path_edit(&mut root, &segs, &mut |node| {
-                    if !matches!(node, Tag::List(_)) {
-                        *node = Tag::List(Vec::new());
-                    }
-                    if let Tag::List(values) = node {
-                        for tag in &found {
-                            if let Tag::List(elements) = tag {
-                                values.extend(elements.iter().cloned());
-                            }
-                        }
-                    }
-                });
-                touched = true;
+                    *node = value.clone();
+                    true
+                })
             }
-            "merge" => {
-                nbt_path_edit(&mut root, &segs, &mut |node| {
-                    if !matches!(node, Tag::Compound(_)) {
-                        *node = Tag::Compound(Default::default());
+            "append" => nbt_path_edit(&mut root, &segs, &mut |node| {
+                let created = matches!(node, Tag::End)
+                    && found.iter().any(|tag| matches!(tag, Tag::List(_)));
+                if created {
+                    *node = Tag::List(Vec::new());
+                }
+                let Tag::List(values) = node else {
+                    return false;
+                };
+                for tag in &found {
+                    if let Tag::List(elements) = tag {
+                        values.extend(elements.iter().cloned());
                     }
-                    if let Tag::Compound(dst) = node {
-                        for tag in &found {
-                            if let Tag::Compound(src) = tag {
-                                tag_merge_into(dst, src);
-                            }
-                        }
+                }
+                true
+            }),
+            "merge" => nbt_path_edit(&mut root, &segs, &mut |node| {
+                let created = matches!(node, Tag::End)
+                    && found.iter().any(|tag| matches!(tag, Tag::Compound(_)));
+                if created {
+                    *node = Tag::Compound(Default::default());
+                }
+                let Tag::Compound(dst) = node else {
+                    return false;
+                };
+                for tag in &found {
+                    if let Tag::Compound(src) = tag {
+                        tag_merge_into(dst, src);
                     }
-                });
-                touched = true;
-            }
-            _ => {}
+                }
+                true
+            }),
+            _ => false,
+        };
+        if applied {
+            touched = true;
+        } else {
+            root = before;
         }
     }
     if touched && let Tag::Compound(map) = root {
@@ -1387,10 +1432,20 @@ fn loot_stack_template(stack: &LootStack) -> Tag {
     }
     for (id, value) in &stack.components {
         match value {
-            Some(tag) => put(&mut components, id, tag.clone()),
+            Some(tag) => {
+                let removed: horizon_core::nbt::JavaString = format!("!{id}").as_str().into();
+                components.remove(&removed);
+                put(&mut components, id, tag.clone());
+            }
             None => {
+                // A removal is a `!`-prefixed empty-compound patch entry,
+                // as the item layer reads them, so a template keeps the
+                // removal instead of merely dropping the modelled entry:
+                // a plain absence would read back as the item's default.
                 let key: horizon_core::nbt::JavaString = id.as_str().into();
                 components.remove(&key);
+                let removed: horizon_core::nbt::JavaString = format!("!{id}").as_str().into();
+                components.insert(removed, Tag::Compound(Default::default()));
             }
         }
     }
@@ -1406,8 +1461,10 @@ fn loot_stack_template(stack: &LootStack) -> Tag {
 
 /// An `ItemStackTemplate` tag back as a generated stack, for
 /// `modify_contents`: the modelled components come back as the stack's
-/// fields (a `potion_contents`' custom fields ride along only in the
-/// items engine's typed stacks, not here), the rest stay as its patch.
+/// fields, a `potion_contents`' custom fields ride along in its patch
+/// entry (the template writer lays the patch back over the modelled
+/// potion), `!`-prefixed removals come back as patch removals, and the
+/// rest stay as its patch.
 fn loot_stack_from_template(tag: &Tag) -> Option<LootStack> {
     let item = match tag.get("id") {
         Some(Tag::String(id)) => id.to_string_lossy(),
@@ -1440,6 +1497,10 @@ fn loot_stack_from_template(tag: &Tag) -> Option<LootStack> {
     };
     for (id, value) in components {
         let id = id.to_string_lossy();
+        if let Some(removed) = id.strip_prefix('!') {
+            stack.components.push((removed.to_owned(), None));
+            continue;
+        }
         match id.as_str() {
             "minecraft:enchantments" | "minecraft:stored_enchantments" => {
                 levels_of(value, &mut stack)
@@ -1448,6 +1509,13 @@ fn loot_stack_from_template(tag: &Tag) -> Option<LootStack> {
                 if let Some(Tag::String(potion)) = value.get("potion") {
                     stack.potion = Some(potion.to_string_lossy());
                 }
+                // The full component (custom effects, colour, ...) rides
+                // along as a patch entry, so a count-only edit through
+                // `modify_contents` round-trips it intact; the writer
+                // lays patch entries back over the modelled potion.
+                stack
+                    .components
+                    .push(("minecraft:potion_contents".to_owned(), Some(value.clone())));
             }
             "minecraft:damage" => stack.damage = int_of(Some(value)).unwrap_or(0),
             "minecraft:ominous_bottle_amplifier" => stack.ominous_amplifier = int_of(Some(value)),
@@ -3052,6 +3120,10 @@ impl<R: RandomSource> Context<'_, R> {
                 let target = f["target"].as_str().unwrap_or("custom_name");
                 let id = format!("minecraft:{target}");
                 stack.names.retain(|(k, _)| *k != id);
+                // A name written now beats an older copied or patched one:
+                // the adapters apply `names` before `components`, so an
+                // older patch left in place would win over this set_name.
+                stack.components.retain(|(k, _)| *k != id);
                 stack.names.push((id, f["name"].clone()));
             }
             // SetCustomModelDataFunction: the model data's four lists, each
@@ -3596,10 +3668,10 @@ impl<R: RandomSource> Context<'_, R> {
                 if let Some(fade) = ints("fade_colors") {
                     parts.fade_colors = fade;
                 }
-                if let Some(trail) = f["trail"].as_bool() {
+                if let Some(trail) = f["has_trail"].as_bool() {
                     parts.trail = trail;
                 }
-                if let Some(twinkle) = f["twinkle"].as_bool() {
+                if let Some(twinkle) = f["has_twinkle"].as_bool() {
                     parts.twinkle = twinkle;
                 }
                 set_loot_component(
@@ -3651,7 +3723,7 @@ impl<R: RandomSource> Context<'_, R> {
                     let included = include.as_ref().is_none_or(|l| l.contains(&id));
                     let excluded = exclude.as_ref().is_some_and(|l| l.contains(&id));
                     if included && !excluded {
-                        if id == "minecraft:custom_name" {
+                        if id == "minecraft:custom_name" || id == "minecraft:item_name" {
                             stack.names.retain(|(k, _)| *k != id);
                         }
                         set_loot_component(&mut stack, &id, Some(tag));
@@ -3704,7 +3776,20 @@ impl<R: RandomSource> Context<'_, R> {
                     }
                 };
                 if let Some(id) = pick {
-                    stack.potion = Some(id);
+                    stack.potion = Some(id.clone());
+                    // The effective `potion_contents` patch (when the stack
+                    // carries one) is laid over the modelled potion by the
+                    // adapters and the template writer, so its potion id
+                    // follows the pick; its other fields are kept. Without
+                    // such a patch the modelled potion above is the word.
+                    if let Some((_, Some(Tag::Compound(contents)))) = stack
+                        .components
+                        .iter_mut()
+                        .rev()
+                        .find(|entry| entry.0 == "minecraft:potion_contents")
+                    {
+                        contents.insert("potion".into(), Tag::String(id.as_str().into()));
+                    }
                 }
             }
             // SetComponentsFunction: the patch's components, applied when the
@@ -3726,6 +3811,12 @@ impl<R: RandomSource> Context<'_, R> {
                         };
                         Some(tag)
                     };
+                    // A patched name (set or removed here) is the later
+                    // word, so it clears an earlier set_name for it, as
+                    // copy_name/copy_components clear the modelled name.
+                    if id == "minecraft:custom_name" || id == "minecraft:item_name" {
+                        stack.names.retain(|(k, _)| k != id);
+                    }
                     stack.components.push((id.clone(), tag));
                 }
             }
@@ -3942,6 +4033,10 @@ impl<R: RandomSource> Context<'_, R> {
                 }
                 true
             }
+            // An empty entry expands successfully and emits nothing, as
+            // it does for a pool: expansion success is not stack count,
+            // so `alternatives` stops here rather than falling through.
+            "minecraft:empty" => true,
             _ => false,
         }
     }
@@ -5625,7 +5720,7 @@ mod native_kinds_tests {
                 "modifier":[
                     {"type":"minecraft:set_components","components":{"minecraft:fireworks":{"flight_duration":1,"explosions":[{"shape":"star","colors":[16711680]}]}}},
                     {"type":"minecraft:set_fireworks","flight_duration":2,
-                     "explosions":{"mode":"append","values":[{"shape":"burst","colors":[255],"trail":true}]}}
+                     "explosions":{"mode":"append","values":[{"shape":"burst","colors":[255],"has_trail":true}]}}
                 ]}]}]}"#,
         );
         let mut random = LegacyRandom::new(1);
@@ -5651,7 +5746,7 @@ mod native_kinds_tests {
         let data = table(
             "explosion",
             r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:firework_star",
-                "modifier":{"type":"minecraft:set_firework_explosion","shape":"creeper","colors":[1,2],"twinkle":true}}]}]}"#,
+                "modifier":{"type":"minecraft:set_firework_explosion","shape":"creeper","colors":[1,2],"has_twinkle":true}}]}]}"#,
         );
         let mut random = LegacyRandom::new(1);
         let items = data.roll("minecraft:test", &mut random, 0.0, None, None);

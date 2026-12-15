@@ -907,9 +907,9 @@ fn declared_fluid_ids() -> Vec<String> {
 /// The ids of the built-in registry `kind`'s tags name, which a tag's
 /// elements are checked against (`ElementLookup.fromFrozenRegistry`): the
 /// blocks, items and fluids of `command-registries.json`, which content mods'
-/// join, and the entity types of `entity-types.json`, which holds the mods'
-/// too. None for a data-driven registry, or a root without the export: then
-/// every element is taken.
+/// join, the entity types of `entity-types.json`, which holds the mods'
+/// too, and the bootstrap potions. None for a data-driven registry, or a
+/// root without the export: then every element is taken.
 fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
     let qualify = |id: &str| {
         if id.contains(':') {
@@ -918,6 +918,19 @@ fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
             format!("minecraft:{id}")
         }
     };
+    if kind == "potion" {
+        // The potion registry is frozen at bootstrap (`Potions.bootstrap`):
+        // a tag entry naming no registered potion is omitted when optional
+        // and fails its tag when required, as for the other frozen kinds.
+        // An explicit `options` id or list in a loot function is not a tag
+        // entry and is unaffected.
+        return Some(
+            horizon_world::loot::VANILLA_POTIONS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+        );
+    }
     if kind == "entity_type"
         && let Ok(bytes) = fs::read(root.join("entity-types.json"))
     {
@@ -2773,47 +2786,77 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// `LootPoolEntryContainer.expand` expands it for that function: each
     /// entry produces its stacks (weighted pools are not picked from),
     /// `alternatives` stops at the first producing child, an expanded tag
-    /// picks one item at random, and produced stacks split at their max
-    /// size (`LootTable.createStackSplitter`). Returns whether the entry
-    /// produced. `dynamic` and `slots` entries produce nothing here.
+    /// picks one item at random at any depth, a failed sequence child
+    /// fails the sequence, an empty entry expands successfully and emits
+    /// nothing, and produced stacks split at their max size
+    /// (`LootTable.createStackSplitter`). Returns whether the entry
+    /// expanded. `dynamic` and `slots` entries produce nothing here.
+    /// This walks entries itself rather than reusing the pool `expand`
+    /// above, whose expanded tag instead contributes one weighted
+    /// candidate per member for a pool pick.
     fn contents_entry(&self, e: &Value, random: &mut R, out: &mut Vec<ItemStack>) -> bool {
-        if e["type"].as_str() == Some("minecraft:tag") && e["expand"].as_bool() == Some(true) {
-            if !self.conditions(e, random) {
-                return false;
-            }
-            let items = self.tag_items(&e["items"]);
-            if items.is_empty() {
-                return false;
-            }
-            let pick = random.next_int_bound(items.len() as i32).unwrap_or(0) as usize;
-            let mut stack = ItemStack::new(&items[pick], 1);
-            self.modifiers(&e["modifier"], &mut stack, random);
-            split_stack(self.items, stack, out);
-            return true;
-        }
-        let mut candidates = Vec::new();
-        if !self.expand(e, random, &mut candidates) {
+        if !self.conditions(e, random) {
             return false;
         }
-        for (_, mut stack, modifiers, emitted) in candidates {
-            if &*stack.item == NESTED {
+        match e["type"].as_str().unwrap_or("") {
+            "minecraft:item" => {
+                let Some(name) = e["name"].as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let mut stack = ItemStack::new(name, 1);
+                self.modifiers(&e["modifier"], &mut stack, random);
+                split_stack(self.items, stack, out);
+                true
+            }
+            "minecraft:tag" => {
+                let items = self.tag_items(&e["items"]);
+                if e["expand"].as_bool() == Some(true) {
+                    if items.is_empty() {
+                        return false;
+                    }
+                    let pick = random.next_int_bound(items.len() as i32).unwrap_or(0) as usize;
+                    let mut stack = ItemStack::new(&items[pick], 1);
+                    self.modifiers(&e["modifier"], &mut stack, random);
+                    split_stack(self.items, stack, out);
+                } else {
+                    for item in &items {
+                        let mut stack = ItemStack::new(item, 1);
+                        self.modifiers(&e["modifier"], &mut stack, random);
+                        split_stack(self.items, stack, out);
+                    }
+                }
+                true
+            }
+            "minecraft:loot_table" => {
                 let mut produced = Vec::new();
-                self.nested(&modifiers, random, &mut produced);
+                self.nested(e, random, &mut produced);
                 for (stack, _) in produced {
                     split_stack(self.items, stack, out);
                 }
-            } else if &*stack.item == TAG {
-                for item in self.tag_items(&modifiers["items"]) {
-                    let mut stack = ItemStack::new(&item, 1);
-                    self.modifiers(&modifiers["modifier"], &mut stack, random);
-                    split_stack(self.items, stack, out);
-                }
-            } else if emitted {
-                self.modifiers(&modifiers, &mut stack, random);
-                split_stack(self.items, stack, out);
+                true
             }
+            "minecraft:alternatives" => e["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| self.contents_entry(c, random, out)),
+            "minecraft:group" => {
+                for c in e["children"].as_array().into_iter().flatten() {
+                    self.contents_entry(c, random, out);
+                }
+                true
+            }
+            "minecraft:sequence" => {
+                for c in e["children"].as_array().into_iter().flatten() {
+                    if !self.contents_entry(c, random, out) {
+                        return false;
+                    }
+                }
+                true
+            }
+            "minecraft:empty" => true,
+            _ => false,
         }
-        true
     }
     /// Expand entries; returns whether an entry succeeded (for alternatives).
     /// The last candidate field distinguishes emitted items from empty/deferred
@@ -2863,7 +2906,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             "minecraft:sequence" => {
                 for child in e["children"].as_array().into_iter().flatten() {
                     if !self.expand(child, random, out) {
-                        break;
+                        return false;
                     }
                 }
                 true
@@ -3600,10 +3643,10 @@ impl<R: RandomSource> LootContext<'_, R> {
                     if let Some(fade) = ints("fade_colors") {
                         explosion.fade = fade;
                     }
-                    if let Some(trail) = f["trail"].as_bool() {
+                    if let Some(trail) = f["has_trail"].as_bool() {
                         explosion.trail = trail;
                     }
-                    if let Some(twinkle) = f["twinkle"].as_bool() {
+                    if let Some(twinkle) = f["has_twinkle"].as_bool() {
                         explosion.twinkle = twinkle;
                     }
                 }
@@ -6710,8 +6753,8 @@ mod tests {
         "modifier":[
             {"type":"minecraft:set_loot_table","loot_table_id":"minecraft:chests/simple_dungeon","seed":42},
             {"type":"minecraft:set_fireworks","flight_duration":2,
-             "explosions":{"mode":"append","values":[{"shape":"burst","colors":[255],"trail":true}]}},
-            {"type":"minecraft:set_firework_explosion","shape":"creeper","colors":[1,2],"twinkle":true}
+             "explosions":{"mode":"append","values":[{"shape":"burst","colors":[255],"has_trail":true}]}},
+            {"type":"minecraft:set_firework_explosion","shape":"creeper","colors":[1,2],"has_twinkle":true}
         ]}]}]});
         let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
         let data = drops[0].data().expect("components");

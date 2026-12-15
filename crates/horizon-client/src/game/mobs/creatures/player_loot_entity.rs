@@ -9,17 +9,19 @@ impl Game<'_> {
         &mut self,
         guest: Option<u32>,
     ) -> horizon_world::loot::LootEntity {
-        let own = |g: &Self| {
+        // `FillPlayerHeadFunction`'s source is the acting player's profile
+        // in its saved form (name and uuid; no authlib properties are
+        // carried for the acting player). The pair is resolved from one
+        // player record and handed to `own`, never assembled from the
+        // host's name and a guest's uuid.
+        let own = |g: &Self, profile: Option<(String, Option<[i32; 4]>)>| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
-            // `FillPlayerHeadFunction`'s source: the player's profile in
-            // its saved form (name and uuid; no authlib properties are
-            // carried for the acting player).
-            {
+            if let Some((name, uuid)) = profile {
                 let mut fields = vec![(
                     "name",
-                    horizon_core::nbt::Tag::String(g.options.player_name().as_str().into()),
+                    horizon_core::nbt::Tag::String(name.as_str().into()),
                 )];
-                if let Some(uuid) = g.player_uuid_of(guest) {
+                if let Some(uuid) = uuid {
                     fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
                 }
                 e.profile = Some(horizon_core::nbt::Tag::compound(fields));
@@ -45,12 +47,41 @@ impl Game<'_> {
             }
             e
         };
-        if let Some(conn) = guest.filter(|_| self.lan_acting.is_none())
-            && let Some(entity) = self.as_guest(conn, |g| own(g))
-        {
-            return entity;
+        if let Some(conn) = guest {
+            if self.lan_acting == Some(conn) {
+                // The guest's own turn records their name and uuid together.
+                let profile = self.lan_acting_name.clone().map(|name| {
+                    (
+                        name,
+                        self.lan_acting_uuid
+                            .map(horizon_client::lan::playerdata::uuid_ints),
+                    )
+                });
+                return own(self, profile);
+            }
+            if self.lan_acting.is_none()
+                && let Some(entity) = self.as_guest(conn, |g| {
+                    own(g, Some((g.options.player_name(), g.player_uuid_of(None))))
+                })
+            {
+                return entity;
+            }
+            // The guest's game is unavailable: the profile, if any, comes
+            // from that guest's hub record alone (equipment still falls
+            // back to this game, as before).
+            let profile = self
+                .lan
+                .as_ref()
+                .and_then(|lan| lan.hub.guest(conn))
+                .map(|guest| {
+                    (
+                        guest.name.clone(),
+                        Some(horizon_client::lan::playerdata::uuid_ints(guest.uuid)),
+                    )
+                });
+            return own(self, profile);
         }
-        own(self)
+        own(self, Some((self.options.player_name(), self.player_uuid_of(None))))
     }
 
     /// The loot facts of a rider's vehicle (`Entity.getVehicle`): a mob, boat,
