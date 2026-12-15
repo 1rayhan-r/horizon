@@ -1445,13 +1445,8 @@ fn serve_connection(
     // the intention's host query must carry a listed `_id`. Status closes without a
     // reply, as with enable-status off; login and transfer get a disconnect.
     if !shared.config.allowed_connection_ids.is_empty() {
-        let allowed = handshake::connection_id(&intention.host).is_some_and(|id| {
-            shared
-                .config
-                .allowed_connection_ids
-                .iter()
-                .any(|listed| *listed == id)
-        });
+        let allowed = handshake::connection_id(&intention.host)
+            .is_some_and(|id| shared.config.allowed_connection_ids.contains(&id));
         if !allowed {
             if matches!(intention.intent, handshake::LOGIN | handshake::TRANSFER) {
                 login_disconnect(&mut c, &translatable("multiplayer.disconnect.generic", &[]));

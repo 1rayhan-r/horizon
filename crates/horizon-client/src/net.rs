@@ -2834,7 +2834,7 @@ mod tests {
             let (id, payload) = c.recv().unwrap();
             handshake::Serverbound::decode(id, &payload).unwrap()
         });
-        let _ = ping(&format!("panel@127.0.0.1:{port}"), Duration::from_secs(2));
+        let _ = super::ping(&format!("panel@127.0.0.1:{port}"), Duration::from_secs(2));
         let handshake::Serverbound::Intention(intention) = probe.join().unwrap();
         assert_eq!(intention.host, "127.0.0.1?_id=panel");
         assert_eq!(intention.port, port);
