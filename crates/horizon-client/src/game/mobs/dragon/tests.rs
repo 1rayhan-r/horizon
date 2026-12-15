@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn strafe_fireball_uses_the_float_dot_at_the_edge_of_its_arc() {
+    // At 9.5 degrees the biased angle rounds to 9.99999F, not 10.
+    assert!(within_strafe_angle(0.0, 0.16734260908141957, -1.0));
+    assert!(!within_strafe_angle(0.0, 0.1673427885018913, -1.0));
+}
+
 /// Vanilla 26.3's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
 /// float angle to `Mth.cos`/`Mth.sin`, which index a 65,536-entry table of
 /// f32 sines rather than calling `cosf`. Each pair is the `x`/`z` vanilla
@@ -1258,7 +1265,11 @@ fn a_hit_names_the_player_behind_it() {
     };
     let melee = source(DamageKind::PlayerAttack, Some(12), None);
     assert_eq!(melee, ("minecraft:player_attack", 12, 12));
-    let mut arrow = Projectile::new(ProjectileKind::Trident { critical: false }, Vec3::ZERO, None);
+    let mut arrow = Projectile::new(
+        ProjectileKind::Trident { critical: false },
+        Vec3::ZERO,
+        None,
+    );
     arrow.id = 37;
     let shot = source(DamageKind::Arrow, Some(12), Some(arrow.id as i32));
     assert_eq!(shot, ("minecraft:arrow", 12, 37));
@@ -1271,6 +1282,60 @@ fn a_hit_names_the_player_behind_it() {
     assert_eq!(blast, ("minecraft:player_explosion", 12, 0));
     let blast = source(DamageKind::Explosion, None, None);
     assert_eq!(blast, ("minecraft:explosion", 0, 0));
+}
+
+#[test]
+fn deferred_killing_blow_clamps_health_until_handle_killing_blow() {
+    let mut test_level = horizon_client::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    // Flying dragon: deferred killing blow leaves health at 0 without entering Dying,
+    // then handle_killing_blow starts the dying flight at health 1.
+    let mut d = dragon(flying());
+    d.health = 5.0;
+    assert_eq!(
+        d.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            None,
+            true,
+            false
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, 0.0);
+    d.settle_phases();
+    assert!(!matches!(d.phase, Phase::Dying { .. }));
+    d.handle_killing_blow();
+    d.settle_phases();
+    assert_eq!(d.health, 1.0);
+    assert!(matches!(d.phase, Phase::Dying { .. }));
+
+    // Sitting dragon: handle_killing_blow keeps health at 0 and does not enter Dying.
+    let mut sitting = dragon(Phase::Flaming { ticks: 0 });
+    sitting.health = 5.0;
+    assert_eq!(
+        sitting.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            None,
+            true,
+            false,
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(sitting.health, 0.0);
+    sitting.handle_killing_blow();
+    sitting.settle_phases();
+    assert_eq!(sitting.health, 0.0);
+    assert!(!matches!(sitting.phase, Phase::Dying { .. }));
 }
 
 #[test]
@@ -1703,6 +1768,42 @@ fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
         assert_eq!(left, vec![(9001, beam), (9002, beam), (9003, beam)]);
     });
 }
+/// #11334: a crystal the player destroys carries them into its blast:
+/// `EndCrystal.hurtServer` builds the explosion source from the hit's
+/// causing entity, so a bystander's hurt reads `player_explosion` from
+/// the player, not a bare explosion.
+#[test]
+#[ignore = "daily"]
+fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
+    use horizon_client::motion::PlayerMotion;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.options.dedicated = None;
+        game.creative = false;
+        game.ui.difficulty = 2;
+        game.build_registries();
+        game.player = Some(
+            PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap(),
+        );
+        game.crystals.clear();
+        game.crystals
+            .push(Crystal::new(9000, Vec3::new(8.5, 64.0, 8.5), false, 0));
+        let own = game.own_entity_id() as u32;
+        game.destroy_crystal(0, Some(FightWho::Host), CrystalDamage::Direct);
+        assert!(game.crystals.is_empty(), "the crystal is destroyed");
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+        assert_eq!(
+            game.combat
+                .last_blow()
+                .map(|(kind, id)| (kind.to_owned(), id)),
+            Some(("minecraft:player_explosion".to_owned(), own))
+        );
+    });
+}
 
 /// `DragonDeathPhase.doClientTick` on the integrated (single-player) dragon:
 /// an explosion puff on the first dying tick and then every 10 ticks through
@@ -1743,4 +1844,21 @@ fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
         assert_eq!(d.health, 1.0, "still in the dying flight");
         assert!(matches!(d.phase, Phase::Dying { time: 21, .. }));
     });
+}
+
+/// `EntityHitboxDebugRenderer.showHitboxes` draws each `EnderDragonPart` at
+/// `getPosition(partialTick)`, the lerp from where the part stood last tick
+/// to where it stands now: a quarter of the way from (10, 64, -4) to
+/// (14, 66, -2) puts the 5-by-3 body around (11, 64.5, -3.5), not at its
+/// tick position.
+#[test]
+fn a_dragon_parts_debug_box_follows_the_partial_tick() {
+    let mut d = Dragon::new(Vec3::new(0.0, 64.0, 0.0), 0.0, 0);
+    d.parts[2].1 = Vec3::new(10.0, 64.0, -4.0);
+    d.parts[2].0 = Vec3::new(14.0, 66.0, -2.0);
+    let body = d.part_boxes_at(0.25)[2];
+    assert_eq!(
+        (body.min_position(), body.max_position()),
+        (Vec3::new(8.5, 64.5, -6.0), Vec3::new(13.5, 67.5, -1.0))
+    );
 }

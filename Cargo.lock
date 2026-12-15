@@ -2393,8 +2393,25 @@ dependencies = [
  "horizon-core",
  "horizon-world",
  "lz4_flex",
+ "tempfile",
  "xxhash-rust",
  "zrip",
+]
+
+[[package]]
+name = "horizon-chunk-native"
+version = "0.1.0"
+dependencies = [
+ "horizon-assets",
+ "horizon-chunk-codec",
+ "horizon-chunk-store",
+ "horizon-client-lib",
+ "horizon-client-render",
+ "horizon-core",
+ "horizon-threads",
+ "horizon-world",
+ "rayon",
+ "tempfile",
 ]
 
 [[package]]
@@ -2403,6 +2420,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2576,7 +2594,6 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "mio",
  "naga",
- "nix 0.31.4",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2717,6 +2734,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "hidapi",
+ "libloading",
  "log",
  "windows 0.62.2",
 ]
@@ -2756,6 +2774,7 @@ dependencies = [
  "horizon-mod-package",
  "horizon-protocol",
  "horizon-theme",
+ "horizon-world",
  "serde_json",
  "tempfile",
  "winresource",
@@ -2805,6 +2824,7 @@ name = "horizon-hdr"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "log",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -2961,9 +2981,11 @@ name = "horizon-mod-host"
 version = "0.1.0"
 dependencies = [
  "horizon-antidupe",
+ "horizon-chunk-native",
  "horizon-client",
  "horizon-engine-slots",
  "horizon-guest-stack",
+ "horizon-hooks",
  "horizon-mod-api",
  "horizon-mod-package",
  "horizon-mod-points",
@@ -3054,6 +3076,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3313,6 +3336,7 @@ dependencies = [
  "idna_adapter",
  "ipconfig",
  "log",
+ "nix 0.31.4",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -3373,11 +3397,13 @@ name = "horizon-server-files"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.3.4",
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
  "horizon-world",
+ "iana-time-zone",
  "log",
  "serde",
  "toml",
@@ -3488,6 +3514,7 @@ dependencies = [
  "libm",
  "log",
  "lz4_flex",
+ "nix 0.31.4",
  "postcard",
  "rustix 1.1.6",
  "serde",
@@ -4229,6 +4256,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4545,6 +4581,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

@@ -83,6 +83,7 @@ horizon-world level::tests::extracting_a_composter_reports_the_emptied_state lib
 horizon-world level::tests::fences_connect_and_disconnect lib daily resources
 horizon-world level::tests::flowers_and_saplings_can_be_placed_in_flower_pots lib daily resources
 horizon-world level::tests::fluid_tick::a_suppressed_fluid_tick_still_asks_its_hook lib daily resources
+horizon-world level::tests::fluid_tick::suppressed_due_tick_is_deferred_until_woken_and_suppressed_neighbor_resends lib daily resources
 horizon-world level::tests::fluid_tick::refused_fluid_tick_leaves_the_water_alone lib daily resources
 horizon-world level::tests::fluid_tick::refused_non_source_tick_keeps_exact_state_and_schedules_nothing lib daily resources
 horizon-world level::tests::fluid_tick::water_spreads_on_a_floor lib daily resources
@@ -92,6 +93,7 @@ horizon-world level::tests::interact::a_cactus_flower_follows_a_shulker_boxs_liv
 horizon-world level::tests::interact::a_dragon_egg_teleports_only_inside_the_world_border lib daily resources
 horizon-world level::tests::interact::a_statue_turns_for_anything_but_an_axe lib daily resources
 horizon-world level::tests::interact::bed_border::a_bed_whose_head_is_outside_the_world_border_is_refused lib daily resources
+horizon-world level::tests::interact::honeycomb_passes_an_unwaxed_statue_but_turns_a_waxed_one lib daily resources
 horizon-world level::tests::lava_meets_water lib daily resources
 horizon-world level::tests::lever_on_piston_back_survives_extend_and_retract lib daily resources
 horizon-world level::tests::levers_power_wire_through_interaction lib daily resources

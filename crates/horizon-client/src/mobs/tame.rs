@@ -558,7 +558,11 @@ fn owner_target_alive(m: &Mob, w: &MobWorld, record: Option<(HurtWho, i64)>) -> 
                 && w.difficulty.base != 0
                 && owner_view(m, w).is_some_and(|owner| {
                     w.player_by_uuid(uuid).is_some_and(|p| {
-                        p.alive && !p.creative && !p.spectator && !allied(&owner.team, &p.team)
+                        p.alive
+                            && !p.creative
+                            && !p.spectator
+                            && !p.hidden
+                            && !allied(&owner.team, &p.team)
                     })
                 })
         }
@@ -714,6 +718,7 @@ fn player_victim_accepted(
         && victim.alive
         && !victim.creative
         && !victim.spectator
+        && !victim.hidden
         && can_harm_player(pvp, owner, victim)
 }
 /// Whether two players are on the same scoreboard team.
@@ -814,7 +819,7 @@ impl Goal for Beg {
 /// peaceful.
 fn valid_player_target(w: &MobWorld) -> bool {
     w.selected_player()
-        .is_some_and(|p| !p.creative && !p.spectator)
+        .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
         && w.difficulty.id != 0
 }
 /// `NeutralMob.stopBeingAngry`.
@@ -861,7 +866,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let target = m.ai.target.filter(|t| {
         *t != Who::Player
             || w.selected_player()
-                .is_some_and(|p| !p.creative && !p.spectator)
+                .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
     });
     if let Some(target) = target {
         m.extra.angry_at = Some(target);
@@ -882,7 +887,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     // joins) keeps the anger.
     if angry_at == Some(Who::Player)
         && w.selected_player()
-            .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
+            .is_some_and(|p| p.creative || p.spectator || p.hidden || w.difficulty.id == 0)
     {
         stop_being_angry_with_world(m, Some(w));
     }
@@ -1417,15 +1422,14 @@ impl Goal for CatTempt {
         self.0.every_tick()
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        // Cat.tick: a wild cat being tempted begs every 100 ticks.
+        // Cat.tick: a wild cat being tempted begs every 100 ticks, through
+        // `playSound`: nothing from a silent cat.
         if m.age.is_multiple_of(100) {
-            cx.events.push(MobEvent::Sound(
-                super::finalize::variant_sound(m, "beg_for_food")
-                    .unwrap_or("entity.cat.beg_for_food"),
-                m.center(),
-                1.0,
-                1.0,
-            ));
+            let sound = super::finalize::variant_sound(m, "beg_for_food")
+                .unwrap_or("entity.cat.beg_for_food");
+            if !m.silent {
+                cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+            }
         }
         self.0.tick(m, cx);
         // CatTemptGoal.tick: pick the tempting player with a 1 in 600 chance a
@@ -1822,7 +1826,11 @@ pub fn cat_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if (m.extra.flag || m.extra.relax_one) && m.age.is_multiple_of(5) {
         let volume = 0.6 + 0.4 * (m.random.next_float() - m.random.next_float());
         let sound = super::finalize::variant_sound(m, "purr").unwrap_or("entity.cat.purr");
-        events.push(MobEvent::Sound(sound, m.center(), volume, 1.0));
+        // `Cat.handleLieDown`: `playSound(purr, volume, 1)`, drawn volume and
+        // all, but nothing from a silent cat.
+        if !m.silent {
+            events.push(MobEvent::Sound(sound, m.center(), volume, 1.0));
+        }
     }
 }
 /// The lying and relaxing amounts of `Cat.tick` (also a client's, from the
@@ -3587,5 +3595,33 @@ mod owner_hurt_player_tests {
              to the victim, and the owner is never the target",
             cases.iter().map(|c| c.0).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod silent_sound_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `Cat.handleLieDown` plays the purr through `playSound` (#20950): a
+    /// silent lying cat purrs silently, a non-silent one audibly.
+    #[test]
+    fn a_silent_cat_lies_without_the_purr_sound() {
+        for silent in [false, true] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.id = "minecraft:cat".into();
+            ty.species = Species::Cat;
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.silent = silent;
+            m.extra.flag = true;
+            let mut events = Vec::new();
+            cat_ai_step(&mut m, &mut events);
+            let purrs = events
+                .iter()
+                .filter(|e| matches!(e, MobEvent::Sound(s, ..) if s.contains("purr")))
+                .count();
+            assert_eq!(purrs, usize::from(!silent), "silent: {silent}");
+        }
     }
 }

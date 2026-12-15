@@ -35,6 +35,7 @@ fn ender_menu(window: i32) -> Menu {
         craft: None,
         links: Vec::new(),
         asks_still_valid: false,
+        block_entity_generation: None,
     }
 }
 
@@ -348,6 +349,7 @@ fn an_explicit_mod_type_settles_a_colliding_menu_kind() {
         slots: 9,
         data_slots: 2,
         results: Vec::new(),
+        inputs: Vec::new(),
         crafting: None,
         links: None,
     }));
@@ -405,7 +407,8 @@ fn an_explicit_none_ignores_the_registered_type_for_its_kind() {
     use crate::containers::{BlockEntity, register_mod_menu_types};
     use horizon_core::nbt::Tag;
     const KIND: &str = "test:explicit_none_collision";
-    let registered = register_mod_menu_types([(KIND.into(), 9, 2, Vec::new(), None, None)]);
+    let registered =
+        register_mod_menu_types([(KIND.into(), 9, 2, Vec::new(), Vec::new(), None, None)]);
     assert!(
         registered || crate::containers::mod_menu_type(KIND).is_some(),
         "the colliding type must be registered (here or by an earlier call in this process)"
@@ -443,4 +446,147 @@ fn an_explicit_none_ignores_the_registered_type_for_its_kind() {
         "the explicit None, not the registered type for this kind"
     );
     assert!(!menu.asks_still_valid, "a stock menu never asks its parts");
+}
+
+/// `handleContainerClick` acts on the player's current menu only: with the
+/// ender chest open (window 3), a click naming the inventory (window 0)
+/// changes nothing; with no menu open, the same click picks the stack up.
+#[test]
+fn an_inventory_click_behind_an_open_container_changes_nothing() {
+    struct NoCatalog(crate::items::Items);
+    impl crate::lan::menu::Rules for NoCatalog {
+        fn items(&self) -> &crate::items::Items {
+            &self.0
+        }
+        fn enchantments(&self) -> &crate::enchant::Enchantments {
+            static ENCHANTMENTS: std::sync::LazyLock<crate::enchant::Enchantments> =
+                std::sync::LazyLock::new(crate::enchant::tests::sample);
+            &ENCHANTMENTS
+        }
+        fn max_stack(&self, _: &str) -> u32 {
+            64
+        }
+    }
+    let rules = NoCatalog(crate::items::Items::empty());
+    let (mut hub, _rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let stone = ItemStack::new("minecraft:stone", 5);
+    // Every slot the click could land on holds a stack, so any pickup shows.
+    hub.guests.update(0, |g| {
+        g.inventory
+            .iter_mut()
+            .for_each(|s| *s = Some(stone.clone()));
+        g.ender_items
+            .iter_mut()
+            .for_each(|s| *s = Some(ItemStack::new("minecraft:dirt", 3)));
+        g.menu = Some(ender_menu(3));
+    });
+    let (inventory, ender) = (
+        hub.guests[0].inventory.clone(),
+        hub.guests[0].ender_items.clone(),
+    );
+    // A pickup of the first hotbar slot (inventory menu slot 36).
+    let click = play::ContainerClick {
+        container: 0,
+        state: 0,
+        slot: 36,
+        button: 0,
+        input: 0,
+        changed: Vec::new(),
+        carried: None,
+    };
+    hub.container_click(1, &click, &mut world, &rules);
+    assert_eq!(hub.guests[0].carried, None);
+    assert_eq!(hub.guests[0].inventory, inventory);
+    assert_eq!(hub.guests[0].ender_items, ender);
+    hub.guests.update(0, |g| g.menu = None);
+    hub.container_click(1, &click, &mut world, &rules);
+    assert_eq!(hub.guests[0].inventory[0], None);
+    assert_eq!(hub.guests[0].carried, Some(stone));
+}
+
+#[test]
+fn open_container_rejects_clicks_after_ender_chest_block_entity_is_replaced() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:menu".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:generic_9x3".into()]),
+    );
+    let (mut hub, _rx) = hub_with_sync(sync);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let pos = (0, 64, 2);
+    world
+        .block_entities
+        .insert(pos, crate::containers::BlockEntity::Chest(vec![None; 27]));
+    let generation = world.block_entities.generation(&pos);
+    assert!(generation.is_some());
+
+    let conn = hub.guests[0].conn;
+    hub.guests.update(0, |g| {
+        g.position = [0.0, 64.0, 0.0];
+    });
+    hub.open_container(
+        conn,
+        "minecraft:generic_9x3",
+        None,
+        horizon_core::nbt::Tag::String("Ender Chest".into()),
+        pos,
+        Slots::Ender,
+        vec![None; 27],
+        None,
+    );
+    hub.set_menu_block_entity_generation(conn, generation);
+    let menu = hub.guests[0].menu.as_ref().expect("opened ender menu");
+    assert_eq!(menu.block_entity_generation, generation);
+    assert!(
+        menu.still_valid(&hub.loop_context, &world, &hub.guests[0]),
+        "untouched physical ender chest stays valid"
+    );
+    let click = play::ContainerClick {
+        container: menu.window,
+        state: menu.state,
+        slot: 0,
+        button: 0,
+        input: 0,
+        changed: Vec::new(),
+        carried: None,
+    };
+    assert!(
+        hub.prepare_click(conn, &click, &world).is_some(),
+        "untouched physical ender chest accepts clicks"
+    );
+
+    // Removing the block entity invalidates the menu.
+    world.block_entities.remove(&pos);
+    assert!(
+        !hub.guests[0].menu.as_ref().unwrap().still_valid(
+            &hub.loop_context,
+            &world,
+            &hub.guests[0]
+        ),
+        "broken physical ender chest closes the menu"
+    );
+
+    // Placing a new ender chest block entity at the same position has a new
+    // generation, so the menu opened against the old instance stays invalid.
+    world
+        .block_entities
+        .insert(pos, crate::containers::BlockEntity::Chest(vec![None; 27]));
+    assert_ne!(world.block_entities.generation(&pos), generation);
+    assert!(
+        !hub.guests[0].menu.as_ref().unwrap().still_valid(
+            &hub.loop_context,
+            &world,
+            &hub.guests[0]
+        ),
+        "replaced physical ender chest closes the menu"
+    );
+    assert!(
+        hub.prepare_click(conn, &click, &world).is_none(),
+        "replaced physical ender chest rejects clicks"
+    );
+
+    // A non-physical ender chest menu (no position) stays valid.
+    let virtual_menu = ender_menu(4);
+    assert!(virtual_menu.still_valid(&hub.loop_context, &world, &hub.guests[0]));
 }

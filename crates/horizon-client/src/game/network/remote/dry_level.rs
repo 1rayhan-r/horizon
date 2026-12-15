@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct DryLevel<'w> {
     base: &'w dyn horizon_world::level::LevelAccess,
     pub(super) changed: HashMap<horizon_core::position::BlockPos, BlockStateId>,
+    order: Vec<horizon_core::position::BlockPos>,
     random: horizon_core::random::LegacyRandom,
     /// The sounds the use plays (a door's creak).
     pub(super) sounds: Vec<DrySound>,
@@ -15,9 +16,17 @@ impl<'w> DryLevel<'w> {
         Self {
             base,
             changed: HashMap::new(),
+            order: Vec::new(),
             random: horizon_core::random::LegacyRandom::new(0),
             sounds: Vec::new(),
         }
+    }
+
+    pub(super) fn into_changes(self) -> DryChanges {
+        self.order
+            .into_iter()
+            .filter_map(|pos| self.changed.get(&pos).map(|&state| (pos, state)))
+            .collect()
     }
 }
 
@@ -54,6 +63,9 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
         state: BlockStateId,
     ) -> Option<BlockStateId> {
         let previous = self.block_state(pos);
+        if !self.changed.contains_key(&pos) {
+            self.order.push(pos);
+        }
         self.changed.insert(pos, state);
         Some(previous)
     }
@@ -98,6 +110,29 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
         &mut self.random
+    }
+    /// A mod's placement-state answer is read-only: the preview asks the live
+    /// level it stands in for so dry `BlockItem` placement matches the server.
+    #[allow(clippy::option_option)]
+    fn before_state_for_placement(
+        &self,
+        state: BlockStateId,
+        context: &horizon_world::level::PlacementContext,
+        fluid: horizon_world::fluid::FluidState,
+        answer: &mut Option<Option<BlockStateId>>,
+    ) {
+        self.base
+            .before_state_for_placement(state, context, fluid, answer);
+    }
+    /// A mod's survival rule is read-only: the preview asks the live level it
+    /// stands in for so dry `BlockItem` placement respects survival refusals.
+    fn before_can_survive(
+        &self,
+        pos: horizon_core::position::BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
+        self.base.before_can_survive(pos, state, survives);
     }
     /// A mod's bone meal answer is read, never grown here: the preview asks
     /// the level it stands in for, as `isValidBonemealTarget` is read on both

@@ -76,6 +76,14 @@ impl Game<'_> {
         for passenger in passengers {
             self.entity_stop_riding(passenger);
         }
+        // Only general rows ride general rows, and `entity_passengers`
+        // lists none of them, so they get off here by their mount link, as
+        // `entity_stop_riding` does, and walk and save as roots: vanilla's
+        // `setRemoved` stops every passenger riding at the discard, not at
+        // the sweep that takes the row out of its list.
+        if let Target::General(id) = t {
+            self.dismount_general_riders(id);
+        }
         if let Some(y) = vehicle_y {
             // Notify actual Mob edges here, including rejected objects.
             // A reentrant physical sweep must not notify them again.
@@ -83,6 +91,21 @@ impl Game<'_> {
             self.score_destroyed_vehicle_once(entity.id());
         }
         self.native_entity_left(entity.id());
+    }
+    /// Every general row riding `vehicle` gets off by its mount link, as
+    /// `entity_stop_riding` does, and walks and saves as a root.
+    fn dismount_general_riders(&mut self, vehicle: u32) {
+        let general = &mut self.resident_entities.general;
+        let mut dismounted = false;
+        for row in general.rows.iter_mut() {
+            if row.mount == Some(vehicle) {
+                row.mount = None;
+                dismounted = true;
+            }
+        }
+        if dismounted {
+            general.mount_writes += 1;
+        }
     }
     /// Drops `stack` at the entity's feet, `y_offset` above
     /// (`Entity.spawnAtLocation`), or 0.15 out along a frame or painting's
@@ -250,26 +273,26 @@ impl Game<'_> {
                 // it out of its list and drops its UUID and saved compound so a
                 // later row with that UUID starts clean.
                 Target::General(id) => {
+                    if self.riding == Some(id) {
+                        self.stop_riding();
+                        if self.riding == Some(id) {
+                            // A mount hook canceled the dismount: keep the row
+                            // and its state queued until the player can get
+                            // off, instead of deleting the vehicle out from
+                            // under them. The next sweep tries again.
+                            self.persist.removals.push(t);
+                            continue;
+                        }
+                    }
                     let rows = &self.resident_entities.general.rows;
                     if let Some(i) = rows.iter().position(|row| row.id == id) {
                         self.discard_entity(super::entity::EntityHandle::General(i));
                         self.forget_entity(id);
                     }
-                    // Only general rows ride general rows, and `entity_passengers`
-                    // lists none of them, so the discard left them on: they get off
-                    // here by their mount link, as `entity_stop_riding` does, and
-                    // walk and save as roots.
-                    let general = &mut self.resident_entities.general;
-                    let mut dismounted = false;
-                    for row in general.rows.iter_mut() {
-                        if row.mount == Some(id) {
-                            row.mount = None;
-                            dismounted = true;
-                        }
-                    }
-                    if dismounted {
-                        general.mount_writes += 1;
-                    }
+                    // The discard already took its riders off
+                    // (`remove_target_now`); a row queued without that path
+                    // still leaves its riders as roots here.
+                    self.dismount_general_riders(id);
                 }
                 Target::Player | Target::Guest(_) | Target::Mob(_) => {}
                 // The remaining kinds `/kill` already removes with no death.
@@ -578,6 +601,7 @@ mod tests {
                     random: horizon_core::random::EntityRandom::own(
                         horizon_core::random::LegacyRandom::new(0),
                     ),
+                    size_answer: None,
                 });
             }
             game.paintings.push(Painting {
@@ -590,6 +614,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 check_interval: 0,
+                size_answer: None,
             });
             // East frame, west glow frame, north painting. Expected origins
             // are the hanging center plus 0.15 facing out and the 0.5 Y offset.

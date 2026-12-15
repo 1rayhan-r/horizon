@@ -4,7 +4,7 @@
 //! goes as its persistent Codec's NBT, `ByteBufCodecs.fromCodecWithRegistries`).
 //! Item data has no length prefix, so a component read short or long makes
 //! everything after it unreadable.
-use super::{Component, Nested, Template, component};
+use super::{Nested, Template, component};
 use crate::{
     Error, Result,
     buf::{Codec, Reader, Writer},
@@ -275,7 +275,7 @@ fn holder_set(r: &mut Reader) -> Result<()> {
     }
 }
 /// SoundEvent.STREAM_CODEC: a holder of a location and an optional fixed range.
-fn sound(r: &mut Reader) -> Result<()> {
+pub(super) fn sound(r: &mut Reader) -> Result<()> {
     holder(r, |r| {
         ident(r)?;
         optional(r, f32)
@@ -355,9 +355,15 @@ pub(super) fn block_properties_and_nbt(r: &mut Reader) -> Result<()> {
 pub(super) fn component_matchers(r: &mut Reader) -> Result<()> {
     // DataComponentExactPredicate: TypedDataComponents, a component type id and its value.
     list(r, |r| {
+        // Both guards stay: `read_added`'s frame alone overflows the network
+        // stack before the depth limit on deeply nested matchers (CI
+        // overflowed at one level per matcher; two levels refuse cleanly).
         let _nested = Nested::enter()?;
-        let kind = r.varint()?;
-        Component::read(kind, r).map(drop)
+        // As a stack's added components are (`read_added`): the kind is
+        // the sender's numbering, renumbered for the pinned codecs (and
+        // skipped whole when the pinned version dropped the type).
+        let raw = r.varint()?;
+        super::read_added(raw, r).map(drop)
     })?;
     // DataComponentPredicate.STREAM_CODEC: an Either of a predicate type id or a component
     // type id, then the predicate as NBT (fromCodecWithRegistries).

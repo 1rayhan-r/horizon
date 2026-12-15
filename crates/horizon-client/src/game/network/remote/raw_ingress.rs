@@ -104,12 +104,30 @@ impl Game<'_> {
         self.reset_book_view();
         const KEY: &str = "disconnect.packetError";
         let reason = Text::translate(KEY, &[]);
-        let retry = self.reconnect_after(&reason.plain(), Some(KEY), false);
+        let plan = self.last_server.ended(&reason.plain(), Some(KEY), false);
         self.leave_server(Some(reason))?;
-        self.offer_reconnect(retry);
+        horizon_client::last_server::offer(self.title.as_mut(), plan);
         Ok(())
     }
-    pub(super) fn poll_remote_events(&mut self) -> Result<()> {
+    /// `PacketProcessor.ListenerAndPacket.handle`: dispatch each event to
+    /// the current connection, disconnecting on a handler error. Take one
+    /// receiving turn so releasing credit or waiting for a decode cannot
+    /// extend this batch with new arrivals.
+    pub(super) fn poll_remote_events(&mut self, phase: Ingress) -> Result<()> {
+        // The chunk budget stops a poll mid-batch and the frame limiter
+        // waits between polls; that wait is not batch time (see
+        // ChunkBatchSizeCalculator), so the polls bracket the work here.
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_start();
+        }
+        let result = self.poll_remote_events_body(phase);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_end();
+        }
+        result
+    }
+
+    fn poll_remote_events_body(&mut self, phase: Ingress) -> Result<()> {
         let gate = self.export_ingress();
         let Some(r) = self.remote.as_mut() else {
             return Ok(());
@@ -144,7 +162,7 @@ impl Game<'_> {
                     let ready = self
                         .remote
                         .as_ref()
-                        .map_or(0, |r| r.decoder.ready_run(chunk_count));
+                        .map_or(0, |r| r.decoder.ready_run(chunk_count, phase));
                     if ready < chunk_count {
                         events.push_front((Received::Bundle(parts, credit), queued_at));
                         break;
@@ -180,8 +198,8 @@ impl Game<'_> {
                 self.forget_remote_columns(&mut forgotten, true)
             });
             forgotten_credits.clear();
-            let chunk = matches!(item, Received::Chunk(_, _));
-            if chunk
+            let budgeted = phase == Ingress::Frame && matches!(item, Received::Chunk(_, _));
+            if budgeted
                 && !in_bundle
                 && chunks >= CHUNK_PACKETS_PER_FRAME
                 && !backlog_item_overdue(queued_at, Instant::now())
@@ -196,21 +214,19 @@ impl Game<'_> {
                 }
                 continue;
             }
-            let started = chunk.then(Instant::now);
+            let started = budgeted.then(Instant::now);
             let (event, _credit) = match item {
                 Received::Event(event, credit) => (event, credit),
                 Received::Chunk(format, credit) => {
-                    // A column still decoding waits for the next frame, with
-                    // what came after it, overdue or not.
-                    let Some(next) = self.remote.as_ref().map(|r| r.decoder.next()) else {
+                    let Some(next) = self.remote.as_ref().map(|r| r.decoder.next(phase)) else {
                         break;
                     };
                     let (packet, column) = match next {
                         Next::Ready(decoded) => decoded,
                         Next::Decoding => {
                             debug_assert!(
-                                !in_bundle,
-                                "a bundle was released before all its chunks could decode"
+                                phase == Ingress::Frame && !in_bundle,
+                                "a tick or bundle cannot pass an unfinished column"
                             );
                             events.push_front((Received::Chunk(format, credit), queued_at));
                             break;
@@ -245,7 +261,7 @@ impl Game<'_> {
                     uuid,
                 } => {
                     self.set_registries(registries);
-                    self.extras_joined();
+                    self.last_server.joined();
                     self.close_dialogs();
                     if let Some(r) = self.remote.as_mut() {
                         r.joined = true;
@@ -279,6 +295,11 @@ impl Game<'_> {
                         remote.custom_books = true;
                     }
                 }
+                Event::DataMaps(bytes) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.initial_data_maps = Some(bytes);
+                    }
+                }
                 Event::FarTerrain(offer) => {
                     if let Some(remote) = &mut self.remote {
                         remote.far_terrain = Some(offer);
@@ -297,6 +318,9 @@ impl Game<'_> {
                     if let Some(remote) = &mut self.remote {
                         remote.viewed.clear();
                         remote.far_terrain = None;
+                        remote.initial_data_maps = None;
+                        remote.data_map_transfer = Default::default();
+                        remote.data_maps = None;
                         remote.quiet_commands = false;
                         remote.custom_books = false;
                     }
@@ -334,6 +358,11 @@ impl Game<'_> {
                     // no waypoints (its own ClientWaypointManager: a proxy's next
                     // server never untracks the last one's), and its new
                     // ClientSuggestionProvider with no custom chat completions.
+                    // Its nextChatIndex starts at 0 (a proxy's next server, or the
+                    // same one restarted, counts its chat from 0 again), and its
+                    // new PlayerInfos have new message validators and no chat
+                    // session from the last server (a later INITIALIZE_CHAT
+                    // installs the new server's).
                     // clearClientLevel clears the narrator.
                     self.clear_narrator();
                     self.hud_disconnected();
@@ -345,6 +374,9 @@ impl Game<'_> {
                         r.tab_players.clear();
                         r.listed.clear();
                         r.signatures = Default::default();
+                        r.next_chat_index = 0;
+                        r.chat_validators.clear();
+                        r.chat_sessions.clear();
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();
@@ -410,9 +442,9 @@ impl Game<'_> {
                     if let Some(exception) = &exception {
                         self.store_disconnection_report(exception);
                     }
-                    let retry = self.reconnect_after(&reason, key.as_deref(), from_server);
+                    let plan = self.last_server.ended(&reason, key.as_deref(), from_server);
                     self.leave_server(Some(Text::literal(reason)))?;
-                    self.offer_reconnect(retry);
+                    horizon_client::last_server::offer(self.title.as_mut(), plan);
                     return Ok(());
                 }
                 Event::RawPayload(mut incoming) => {
@@ -441,7 +473,6 @@ impl Game<'_> {
                     unreachable!("bundles are not transported inside bundles")
                 }
             }
-            chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
             if self.remote.is_none() {
                 break;
             }

@@ -65,6 +65,14 @@ impl Game<'_> {
             self.resident_entities.general.mount_writes,
         );
         self.resident_entities.general.walking = true;
+        // The rows this pass has processed, by place: a rider whose vehicle
+        // is discarded mid-pass gets off at the discard, and one already
+        // processed as a rider must not meet the root walk again and tick
+        // twice; one not yet processed still ticks once, as a root, when
+        // the walk reaches it.
+        let walked = &mut self.resident_entities.general.walked;
+        walked.clear();
+        walked.resize(total, false);
         for index in 0..total {
             let (id, slot, join, mount, at) = {
                 let row = &self.resident_entities.general.rows[index];
@@ -72,8 +80,10 @@ impl Game<'_> {
             };
             // A rider ticks inside its vehicle's tick (`tickNonPassenger`
             // never takes one as a root); a row of this tick's join waits
-            // for the next pass.
-            if mount.is_some() || join >= born {
+            // for the next pass. A row already processed this pass, as a
+            // rider whose vehicle was then discarded, does not tick again
+            // as the root it now is.
+            if mount.is_some() || join >= born || self.resident_entities.general.walked[index] {
                 continue;
             }
             // ServerLevel.tick: only entities in entity-ticking chunks tick.
@@ -89,6 +99,7 @@ impl Game<'_> {
             if !general_row_live(self, index, mount) {
                 continue;
             }
+            self.resident_entities.general.walked[index] = true;
             let kind = catalog.key(slot);
             let ticks = !round.listening() || self.native_tick_pre_one(&mut round, id, kind);
             // A row that rides nothing and whose Pre was canceled skips its
@@ -98,12 +109,14 @@ impl Game<'_> {
             // does not (the round's own `not_ticked`).
             if ticks {
                 if general_row_live(self, index, mount) {
-                    // `Entity.commonTick`'s setOldPosAndRot: the row's
-                    // previous position is its current one. The rest of the
-                    // common tick (tick counting, invulnerable time) has no
-                    // row field yet.
-                    self.resident_entities.general.rows[index].previous =
-                        self.resident_entities.general.rows[index].position;
+                    // `Entity.commonTick`'s setOldPosAndRot and tickCount.
+                    let row = &mut self.resident_entities.general.rows[index];
+                    row.previous = row.position;
+                    row.previous_rotation = row.rotation;
+                    row.age = row.age.wrapping_add(1);
+                    if row.base.fire_ticks > 0 {
+                        row.base.fire_ticks -= 1;
+                    }
                     if subscribed.get(slot).copied().unwrap_or(false)
                         && let Some(epoch) = epoch
                     {
@@ -156,6 +169,11 @@ impl Game<'_> {
             if join >= born {
                 continue;
             }
+            // A row already processed this pass does not tick again here,
+            // however its mount was rewritten since.
+            if self.resident_entities.general.walked[index] {
+                continue;
+            }
             // `tickPassenger`'s own gate: the rider still rides this
             // vehicle, and no callback has queued its removal.
             if mount != Some(self.resident_entities.general.rows[vehicle].id)
@@ -163,6 +181,7 @@ impl Game<'_> {
             {
                 continue;
             }
+            self.resident_entities.general.walked[index] = true;
             let kind = catalog.key(slot);
             let ticks = !round.listening() || self.native_tick_pre_one(round, id, kind);
             // Liveness is re-checked after the Pre whether it was canceled
@@ -177,8 +196,15 @@ impl Game<'_> {
             }
             // The bookkeeping runs even for a canceled rider: it still
             // follows its vehicle (the ruling).
-            self.resident_entities.general.rows[index].previous =
-                self.resident_entities.general.rows[index].position;
+            {
+                let row = &mut self.resident_entities.general.rows[index];
+                row.previous = row.position;
+                row.previous_rotation = row.rotation;
+                row.age = row.age.wrapping_add(1);
+                if row.base.fire_ticks > 0 {
+                    row.base.fire_ticks -= 1;
+                }
+            }
             if ticks {
                 if subscribed.get(slot).copied().unwrap_or(false)
                     && let Some(epoch) = epoch

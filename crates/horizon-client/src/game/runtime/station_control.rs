@@ -137,7 +137,7 @@ impl Game<'_> {
                         .block_entities
                         .insert((pos[0], pos[1], pos[2]), entity);
                 }
-                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
                 ok()
             }
             "use" => {
@@ -307,6 +307,36 @@ mod close_tests {
                 "close on the death screen must refuse and point at respawn"
             );
             assert_eq!(game.screen, Screen::Dead);
+        });
+    }
+
+    /// Escaping a grindstone station (the survival disenchant flow, #21433)
+    /// returns to play: the station is cleared, the screen is Playing, and
+    /// a movement key still physically held is held again, as KeyMapping.setAll
+    /// on vanilla's grab does, so movement and jump work without re-pressing.
+    /// macOS skips that restore in vanilla (InputQuirks), so the held-key
+    /// assertion is gated the same way.
+    #[test]
+    #[ignore = "daily"]
+    fn escaping_a_grindstone_station_restores_play_and_held_movement() {
+        use crate::game::stations::{Kind, Station};
+        use winit::keyboard::KeyCode;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.station = Some(Station::new_kind(Kind::Grindstone, [0, 64, 0]));
+            game.set_screen(Screen::Inventory);
+            game.physical_keys.insert(KeyCode::KeyW);
+            let _ = game.key_pressed(KeyCode::Escape, KeyCode::Escape);
+            assert_eq!(
+                game.screen,
+                Screen::Playing,
+                "escape closed the station screen"
+            );
+            assert!(game.station.is_none(), "escape cleared the station");
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                game.keys.raw(&KeyCode::KeyW),
+                "the held forward key is restored on close"
+            );
         });
     }
 }

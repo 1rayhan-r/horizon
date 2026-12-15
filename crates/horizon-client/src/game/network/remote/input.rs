@@ -44,12 +44,20 @@ impl Game<'_> {
         // chosen since the last tick (the wheel, the last tick's number keys, the
         // server's SetHeldSlot) goes out before anything else of this tick.
         self.remote_send_carried();
+        // ClientPacketListener.tick runs right after ensureHasSentCarriedItem
+        // inside MultiPlayerGameMode.tick, so a newly ready profile key pair
+        // sends ChatSessionUpdate before handleKeybinds and player movement.
+        self.tick_chat_session();
         if stop || !ready {
             self.stop_remote_mining();
         }
         if !ready {
             // A screen's opening released the keys (`KeyMapping.releaseAll`).
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
             return;
         }
         // The remote client's handleKeybinds path (integrated and dedicated
@@ -404,19 +412,31 @@ impl Game<'_> {
         self.send_action(6);
         // a mod's Stop may skip the item's release, and a mod's own release follows.
         let hand = self.used_hand();
-        if let Some((slot, ticks)) = self.using.take()
-            && let Some(hand) = hand
-            && let Some(stack) = self.stack_in(slot).cloned()
-        {
-            self.with_hand(hand, |g| {
-                if !g.use_item_stopped(&stack, ticks) {
-                    return;
-                }
-                if &*stack.item == "minecraft:trident" {
-                    g.release_trident(g.ticks_held(&stack, ticks));
-                }
-                g.mod_release_using(&stack, ticks);
-            });
+        if let Some((slot, ticks)) = self.using.take() {
+            // The stack the use began with: a slot update may already have
+            // replaced it, and the replacement must not take the release or
+            // the stop notification (as on the player's own server).
+            let started = self.remote.as_mut().and_then(|r| r.use_item.take());
+            if let Some(hand) = hand
+                && let Some(stack) = self.stack_in(slot).cloned()
+            {
+                let replaced = started
+                    .as_ref()
+                    .is_some_and(|started| started.item != stack.item);
+                let notify = started
+                    .filter(|_| replaced)
+                    .unwrap_or_else(|| stack.clone());
+                self.with_hand(hand, |g| {
+                    let time_left = super::super::item_use::ticks_left(g.use_duration, ticks);
+                    if !replaced && g.use_item_stopped(&stack, ticks) {
+                        if &*stack.item == "minecraft:trident" {
+                            g.release_trident(g.ticks_held(&stack, ticks));
+                        }
+                        g.mod_release_using(&stack, ticks);
+                    }
+                    g.stopped_using(&notify, None, hand, time_left);
+                });
+            }
         }
     }
     /// ClientPacketListener.sendChat / sendCommand, signed with a chat

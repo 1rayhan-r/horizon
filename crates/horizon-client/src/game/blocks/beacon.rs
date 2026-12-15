@@ -532,7 +532,7 @@ impl Game<'_> {
         if select_sound {
             self.beacon_sound(pos, "minecraft:block.beacon.power_select");
         }
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `BeaconScreen`: background, labels, payment icons, power buttons.
     pub(super) fn draw_beacon(&mut self, batch: &mut HudBatch) {
@@ -647,7 +647,10 @@ impl Game<'_> {
             false,
             "gui/sprites/container/beacon/cancel",
         );
-        let slots: Vec<usize> = (0..36).chain([INPUT]).collect();
+        let slots: Vec<usize> = (0..36)
+            .chain([INPUT])
+            .filter(|&i| !self.screen_slot_hidden(i))
+            .collect();
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         for i in slots {
             let (sx, sy) = self.slot_position(i);

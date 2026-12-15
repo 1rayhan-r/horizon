@@ -30,7 +30,9 @@ pub struct MovingPiston {
     /// `PistonMovingBlockEntity.deathTicks`: on a client the entity waits
     /// five ticks past progress 1.0 before placing the block itself.
     pub death_ticks: i32,
-    /// Identity of this block entity (a replaced entity is a new ticker).
+    /// Identity of this block entity (a replaced entity is a new ticker),
+    /// from [`horizon_core::ticker_seq`]: it also says when its ticker joined
+    /// the list, against the other block entities' tickers.
     pub id: u64,
 }
 impl MovingPiston {
@@ -208,7 +210,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             } else {
                 self.update_from_neighbour_shapes(piston.moved_state, pos)
             };
-            self.land_carried(pos, piston.moved_state, !b.is_air(new), true);
+            self.land_carried(
+                pos,
+                piston.moved_state,
+                !b.is_air(new),
+                !self.level.is_client_side(),
+            );
             self.set_block_and_update(pos, new);
             let block = b.block(new);
             let orientation = self.initial_orientation(Some(piston.movement_direction()), None);
@@ -610,6 +617,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             if sticky { "sticky" } else { "normal" },
         )
     }
+    fn cancel_broken_moving_piston(&mut self, dst: BlockPos) {
+        let b = self.b;
+        if b.is_block(self.state(dst), b.named.moving_piston) {
+            self.remove_moving_piston(dst);
+            self.level.discard_carried_block_entity(dst);
+            self.set_block(dst, b.air(), 82);
+        }
+    }
+    fn cancel_if_source_broke(
+        &mut self,
+        moved_guarded: &mut Vec<(BlockPos, BlockPos, BlockId)>,
+        overwritten: BlockPos,
+    ) {
+        if let Some(index) = moved_guarded
+            .iter()
+            .position(|(src, _, _)| *src == overwritten)
+        {
+            let (src, dst, expected) = moved_guarded.swap_remove(index);
+            if self.b.block(self.state(src)) != expected {
+                self.cancel_broken_moving_piston(dst);
+            }
+        }
+    }
     /// `PistonBaseBlock.moveBlocks`: whether the blocks moved, or None when
     /// the level refused the move (`LevelAccess::allow_piston_move`).
     fn piston_move_blocks(
@@ -722,9 +752,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.game_event_state(*pos, "minecraft:block_destroy", state);
             to_update.push(state);
         }
+        let guard_rails = !self.level.is_client_side() && !self.level.allow_rail_duplication();
+        let guard_carpets = !self.level.is_client_side() && !self.level.allow_carpet_duplication();
+        let is_guarded = |state: BlockStateId| -> bool {
+            (guard_rails && b.instance_of(state, super::classes::Class::BaseRail))
+                || (guard_carpets
+                    && (b.instance_of(state, super::classes::Class::Carpet)
+                        || b.instance_of(state, super::classes::Class::MossyCarpet)))
+        };
+        let mut moved_guarded: Vec<(BlockPos, BlockPos, BlockId)> = Vec::new();
         for (i, pos) in to_push.iter().enumerate().rev() {
             let state = self.state(*pos);
             let target = rel(*pos, move_direction);
+            if !moved_guarded.is_empty() {
+                self.cancel_if_source_broke(&mut moved_guarded, target);
+            }
+            let guarded = is_guarded(shapes[i]);
+            if guarded && b.block(state) != b.block(shapes[i]) {
+                // Already broken and dropped by an earlier update in this piston move;
+                // do not also materialize a duplicate moving copy at `target`.
+                self.level.discard_carried_block_entity(target);
+                to_update.push(state);
+                continue;
+            }
             delete_after.remove(&PosKey(target));
             let moving = b.table.set_dir(
                 b.default_of(b.named.moving_piston),
@@ -732,6 +782,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 direction,
             );
             self.set_block(target, moving, 324);
+            if guarded && b.block(self.state(*pos)) != b.block(shapes[i]) {
+                self.level.discard_carried_block_entity(target);
+                self.set_block(target, b.air(), 82);
+                to_update.push(state);
+                continue;
+            }
             self.set_moving_piston(
                 target,
                 MovingPiston {
@@ -746,9 +802,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     id: 0,
                 },
             );
+            if guarded {
+                moved_guarded.push((*pos, target, b.block(shapes[i])));
+            }
             to_update.push(state);
         }
         if extending {
+            if !moved_guarded.is_empty() {
+                self.cancel_if_source_broke(&mut moved_guarded, arm);
+            }
             let head = b.table.set_text(
                 b.table
                     .set_dir(b.default_of(b.named.piston_head), b.props.facing, direction),
@@ -772,6 +834,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     id: 0,
                 },
             );
+        }
+        for (src, dst, expected) in moved_guarded {
+            if b.block(self.state(src)) != expected {
+                self.cancel_broken_moving_piston(dst);
+            }
         }
         let air = b.air();
         let entries: Vec<(BlockPos, BlockStateId)> =
@@ -1017,14 +1084,26 @@ impl Behaviours {
             .map(|(p, m)| (*p, m.id))
             .collect();
         for (pos, id) in tickers {
-            if !level.is_ticking_chunk(pos.chunk()) || !ticks.moving_piston_has(pos, id) {
-                continue;
-            }
-            super::change_cause::scope(
-                || super::change_cause::ChangeCause::Piston,
-                || self.sim(level, ticks).moving_piston_tick(pos),
-            );
+            self.tick_moving_piston(level, ticks, pos, id);
         }
+    }
+    /// One ticker of [`Self::tick_block_entities`]: the moving piston at `pos`
+    /// whose block entity is `id`, unless an earlier ticker replaced or
+    /// removed it, or its chunk does not tick.
+    pub fn tick_moving_piston<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        id: u64,
+    ) {
+        if !level.is_ticking_chunk(pos.chunk()) || !ticks.moving_piston_has(pos, id) {
+            return;
+        }
+        super::change_cause::scope(
+            || super::change_cause::ChangeCause::Piston,
+            || self.sim(level, ticks).moving_piston_tick(pos),
+        );
     }
     /// `ClientLevel.blockEvent`: the client re-runs the block's
     /// `triggerEvent` on its own level (a piston's `moveBlocks` builds the

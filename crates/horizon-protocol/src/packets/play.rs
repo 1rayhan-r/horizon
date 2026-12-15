@@ -2,9 +2,9 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid, VarInt,
-        VarLong, VarVec3i, Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, ListN, Long, LpVec3,
+        Nbt, Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid,
+        VarInt, VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -1034,9 +1034,41 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        r.collect(r.remaining(), |r| {
+        let raw: Vec<(i32, i32, i32)> = r.collect(r.remaining(), |r| {
             Ok((r.varint()?, r.varint()?, r.varint()?))
-        })
+        })?;
+        // While an older server's packet is decoded, its stat type and
+        // value ids are its own numbering: renumber them to the pinned
+        // version's, as the 26.2 down-conversion in `layout_26_2` does in
+        // the other direction. A stat with no pinned counterpart is
+        // dropped, as there. The value's registry follows the stat type:
+        // mined blocks are blocks, kills are entity types, custom stats
+        // are custom stats, and the rest are items.
+        if !matches!(
+            crate::adapter::ids::active(),
+            Some((_, crate::adapter::ids::Way::Up))
+        ) {
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (kind, value, count) in raw {
+            let kind = crate::adapter::ids::stat_type(kind);
+            if kind < 0 {
+                continue;
+            }
+            let value = match kind {
+                crate::adapter::ids::STAT_MINED => crate::adapter::ids::block(value),
+                crate::adapter::ids::STAT_KILLED | crate::adapter::ids::STAT_KILLED_BY => {
+                    crate::adapter::ids::entity_type(value)
+                }
+                crate::adapter::ids::STAT_CUSTOM => crate::adapter::ids::custom_stat(value),
+                _ => crate::adapter::ids::item(value),
+            };
+            if value >= 0 {
+                out.push((kind, value, count));
+            }
+        }
+        Ok(out)
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1265,7 +1297,11 @@ packet!(ChangeDifficultyRequest { difficulty: i32 => VarInt });
 packet!(LockDifficulty { locked: bool => Bool });
 // ServerboundPlayerAbilitiesPacket: only whether the player flies (2).
 packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
-packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
+/// Maximum entries accepted in a serverbound `SetGameRule` packet.
+/// Vanilla 26.3 defines ~55 game rules; 512 leaves ample headroom for custom or
+/// modded rules while bounding decode allocation.
+pub const MAX_SET_GAME_RULE_ENTRIES: usize = 512;
+packet!(SetGameRule { entries: Vec<GameRuleEntry> => ListN<GameRuleEntry, MAX_SET_GAME_RULE_ENTRIES> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
     /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.

@@ -159,6 +159,21 @@ pub trait EntitiesBackend {
     /// 386.
     #[access(WorldOnly)]
     fn entity_name(&self, entity: EntityRef) -> Option<String>;
+    /// Side: both.
+    /// The entity's custom display name as stored (`Entity.getCustomName`),
+    /// keeping style and click/hover events, or `None` when the entity has
+    /// none (`Entity.hasCustomName` is `custom_name(..)?.is_some()`), is a
+    /// player, or the handle is stale. Unlike `entity_name`, this never falls
+    /// back to a player's or entity type's name. On a client, reads the
+    /// server-synced `Entity.DATA_CUSTOM_NAME` for a mob, armor stand, or
+    /// display (`text_display`, `item_display`, `block_display`). Refuses
+    /// text deeper than 512 component nodes. Inside a mob goal's
+    /// snapshot-only view, another mob seen only from the tick's snapshot
+    /// reads `None` even when named, so `custom_name(..)?.is_some()` does
+    /// not establish `hasCustomName` there; the ticking mob and live mobs
+    /// read normally.
+    #[access(WorldOnly)]
+    fn entity_custom_name(&self, entity: EntityRef) -> Result<Option<Text>, TextFormError>;
     /// Side: server.
     /// Whether the entity's name shows over it at any distance
     /// (`Entity.isCustomNameVisible`); false for the kinds that keep no name.
@@ -182,8 +197,9 @@ pub trait EntitiesBackend {
     /// Whether the entity is in its level: from when `entity_join_level` let
     /// it in (false while that hook runs for it and before) until it
     /// leaves or a mod removes it. Players, and the kinds that hook doesn't
-    /// tell (displays, markers, interactions, evoker fangs, area effect
-    /// clouds, ominous item spawners), are in it while the handle names them.
+    /// tell (evoker fangs, area effect clouds, ominous item spawners, and
+    /// unsimulated kinds outside displays, markers and interactions), are in
+    /// it while the handle names them.
     /// False for a stale handle or on a client.
     #[access(WorldOnly)]
     fn entity_added_to_level(&self, entity: EntityRef) -> bool;
@@ -199,6 +215,13 @@ pub trait EntitiesBackend {
     /// current interpolation tick's position.
     #[access(WorldOnly)]
     fn entity_position(&self, entity: EntityRef) -> Option<[f64; 3]>;
+    /// Side: both.
+    /// The entity's position at the start of the current tick (`Entity.xo`,
+    /// `yo`, `zo`). For stationary kinds that never move on their own, equals
+    /// the current position; on a client, tracked entities without a local
+    /// body answer the same position as `position`.
+    #[access(WorldOnly)]
+    fn entity_previous_position(&self, entity: EntityRef) -> Option<[f64; 3]>;
     /// Side: server.
     /// The block the entity's position is in (`Entity.blockPosition`). API
     /// 373.
@@ -210,6 +233,18 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_rotation(&self, entity: EntityRef) -> Option<[f32; 2]>;
     /// Side: both.
+    /// The entity's yaw and pitch in degrees at the start of the current tick
+    /// (`Entity.yRotO`, `xRotO`, in `rotation`'s order). `None` for a stale
+    /// handle or a kind that does not store a previous rotation.
+    #[access(WorldOnly)]
+    fn entity_previous_rotation(&self, entity: EntityRef) -> Option<[f32; 2]>;
+    /// Side: both.
+    /// Whether the entity is alive (`Entity.isAlive` / `LivingEntity.isAlive`):
+    /// not removed, and for living entities with health above zero. `None` for
+    /// a stale handle or an entity whose body the client does not keep.
+    #[access(WorldOnly)]
+    fn entity_is_alive(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: both.
     /// The entity's resolved type key (`Entity.getType`). Compare keys directly;
     /// request `key.id(host)` explicitly when its canonical name is needed.
     /// On the client, reads the local player or a tracked entity's type. API 373.
@@ -220,8 +255,9 @@ pub trait EntitiesBackend {
     /// saved entity has, or the one a writable host gave it (`entity_uuid`
     /// gives one to an entity that has none). None for a mob that has none
     /// yet, and for a stale handle. Reads without a writable host, as a goal
-    /// does. Inside a goal a mob reads None (#21548); players and non-mob
-    /// entities still in the game read through the game host. API 410.
+    /// does. Inside a goal a mob answers from the game's UUID table by
+    /// entity id, the ticking mob and the snapshot's mobs alike; players and
+    /// non-mob entities still in the game read through the game host. API 410.
     #[access(WorldOnly)]
     fn entity_known_uuid(&self, entity: EntityRef) -> Option<u128>;
     /// Side: server.
@@ -239,18 +275,20 @@ pub trait EntitiesBackend {
     /// already refuses by.
     #[access(WorldOnly)]
     fn entity_permanently_invulnerable(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
+    /// Side: both.
     /// `Entity.invulnerableTime`: the entity-level invulnerability
     /// window, its own field on a mob and a player — never the living damage
     /// cooldown — and the saved `invulnerable_time` tag for the other kinds.
     /// Counted down by the base tick; `isTemporarilyInvulnerable` is it above
-    /// zero. None for a stale handle or a kind that keeps none.
+    /// zero. On a client, reads the local player or a tracked mob; None for a
+    /// stale, untracked, or unsupported handle.
     #[access(WorldOnly)]
     fn entity_invulnerable_time(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// `LivingEntity.damageCooldownTime`: 20 after a hit, counting down;
     /// while it is above 10 a hit does only what it deals beyond the last
-    /// one. Mobs and players.
+    /// one. Mobs and players; on a client, reads the local player or a tracked
+    /// mob, and returns None for a stale, untracked, or unsupported handle.
     #[access(WorldOnly)]
     fn entity_damage_cooldown_time(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -362,6 +400,16 @@ pub trait EntitiesBackend {
     /// multipart, None for a stale handle.
     #[access(WorldOnly)]
     fn entity_parts(&self, entity: EntityRef) -> Option<Vec<EntityRef>>;
+    /// Side: both.
+    /// The item stack middle-clicking the entity produces (`Entity.getPickResult`):
+    /// a mob's spawn egg, a boat's, minecart's or cushion's item, an item frame's
+    /// framed item (or the frame itself with its data when empty), a painting, an
+    /// armor stand, an end crystal, a leash knot's lead, or an ender dragon part's
+    /// parent dragon stack. None for players, kinds without a pick result
+    /// (projectiles, dropped items, primed TNT, falling blocks, etc.), or a stale
+    /// handle.
+    #[access(WorldOnly)]
+    fn entity_pick_result(&self, entity: EntityRef) -> Option<ItemStack>;
     /// Side: server.
     /// The square of the distance from the entity's feet to `pos`
     /// (`Entity.distanceToSqr`). API 379.
@@ -402,34 +450,42 @@ pub trait EntitiesBackend {
     /// Side: both.
     /// What the entity rides (`Entity.getVehicle`): `None` when it rides
     /// nothing, its actual vehicle is retained off-level and has no resident handle,
-    /// or the supplied handle is stale. On a client, reads the server's latest
-    /// passenger relationships (or the local player's ride), and returns `None`
+    /// or the supplied handle is stale. On a client, reads the applied
+    /// `SetPassengers` relationships (or the local player's ride), returning `None`
     /// when the vehicle is not tracked in the current client level.
-    /// `is_passenger` remains server-only.
     #[access(WorldOnly)]
     fn entity_vehicle(&self, entity: EntityRef) -> Option<EntityRef>;
-    /// Side: server.
+    /// Side: both.
     /// Whether the entity rides another (`Entity.isPassenger`), including a retained
-    /// off-level vehicle that cannot be returned by `vehicle`. Stale handles return `None`.
+    /// off-level vehicle on the server that cannot be returned by `vehicle`. On a
+    /// client, reads the applied `SetPassengers` relationships for entities in the
+    /// current client level. Stale or untracked handles return `None`.
     #[access(WorldOnly)]
     fn entity_is_passenger(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
+    /// Side: both.
     /// The lowest vehicle under the entity (`Entity.getRootVehicle`): the
-    /// entity itself when it rides nothing. Traverses retained off-level intermediaries,
-    /// but returns `None` if the actual root has no resident handle, the supplied handle
-    /// is stale, or the relationship contains a cycle. Never substitutes a descendant.
+    /// entity itself when it rides nothing. On the server, traverses retained off-level
+    /// intermediaries, returning `None` if the actual root has no resident handle. On
+    /// a client, walks applied `SetPassengers` parent links in the current client level,
+    /// ignoring stale links. Returns `None` for a stale or untracked handle, or when
+    /// the relationship contains a cycle. Never substitutes a descendant.
     #[access(WorldOnly)]
     fn entity_root_vehicle(&self, entity: EntityRef) -> Option<EntityRef>;
-    /// Side: server.
-    /// The entities riding this one (`Entity.getPassengers`), in `addPassenger`'s order: each
-    /// behind those aboard, except that a player goes first when the first is no player.
-    /// Only resident handles are returned; retained off-level passengers are omitted.
-    /// Dying passengers stay aboard until removed.
+    /// Side: both.
+    /// The entities riding this one (`Entity.getPassengers`): on the server, in
+    /// `addPassenger`'s order (each behind those aboard, except that a player goes
+    /// first when the first is no player; retained off-level passengers are omitted
+    /// and dying passengers stay aboard until removed). On a client, returns applied
+    /// passenger handles in packet order for entities tracked in the current client
+    /// level, ignoring stale links. `None` for a stale or untracked handle.
     #[access(WorldOnly)]
     fn entity_passengers(&self, entity: EntityRef) -> Option<Vec<EntityRef>>;
-    /// Side: server.
-    /// Whether anything rides the entity (`Entity.isVehicle`), including retained
-    /// off-level passengers omitted from `passengers`. Dying is not removal.
+    /// Side: both.
+    /// Whether anything rides the entity (`Entity.isVehicle`): on the server,
+    /// includes retained off-level passengers omitted from `passengers` (dying is not
+    /// removal). On a client, whether any tracked entity in the current client level
+    /// currently rides it from applied `SetPassengers` packets. `None` for a stale or
+    /// untracked handle.
     #[access(WorldOnly)]
     fn entity_is_vehicle(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
@@ -507,6 +563,16 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
+    /// Whether the entity sits, by its own vanilla test: `Panda.isSitting`
+    /// (`DATA_ID_FLAGS`), `Camel.isCamelSitting` (camel and camel husk),
+    /// `Fox.isSitting` (`DATA_FLAGS_ID`), and `TamableAnimal.isInSittingPose`
+    /// (wolf, cat, parrot, nautilus, zombie nautilus). Mod entities answer by
+    /// their template's test. On a client, answers from the flags the server
+    /// synced. `None` for any other kind (players included) and for a stale
+    /// handle.
+    #[access(WorldOnly)]
+    fn entity_is_sitting(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: both.
     /// Whether the entity sprints (`Entity.isSprinting`): a player, or a
     /// cat or ocelot dashing after its target (their shared sprinting flag);
     /// false for the other kinds.
@@ -543,10 +609,11 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_is_under_water(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
-    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune and either
-    /// burning (`fire_ticks > 0`) or carrying the client shared on-fire flag. Players, mobs,
-    /// armor stands and dropped items on a server; on a client, the local player's own fire
-    /// state, and None for any other entity there. None for other kinds and stale handles.
+    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune, not
+    /// overridden false (`WitherSkull`, `ShulkerBullet`), and either burning
+    /// (`fire_ticks > 0`) or carrying the client shared on-fire flag. Every
+    /// entity kind answers on a server; on a client, the local player's own
+    /// fire state, and None for any other entity there. None for stale handles.
     #[access(WorldOnly)]
     fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
@@ -556,12 +623,12 @@ pub trait EntitiesBackend {
     fn entity_is_in_lava(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// Whether the entity's type never burns (`EntityType.fireImmune`):
-    /// players and mobs.
+    /// answers for every entity kind.
     #[access(WorldOnly)]
     fn entity_fire_immune(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// The ticks the entity burns for (`Entity.getRemainingFireTicks`):
-    /// players, mobs, armor stands and items.
+    /// answers for every entity kind.
     #[access(WorldOnly)]
     fn entity_fire_ticks(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -570,18 +637,19 @@ pub trait EntitiesBackend {
     /// kinds its portal walk carries (zero when it keeps no state for one).
     #[access(WorldOnly)]
     fn entity_portal_cooldown(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// The entity's air (`Entity.getAirSupply`): players and mobs.
+    /// On a client, the local player's synced air, or None for any other entity.
     #[access(WorldOnly)]
     fn entity_air_supply(&self, entity: EntityRef) -> Option<i32>;
-    /// Side: server.
+    /// Side: both.
     /// The most air the entity holds (`Entity.getMaxAirSupply`): 300, a
     /// dolphin's 4800, an axolotl's 6000.
+    /// On a client, the local player's maximum, or None for any other entity.
     #[access(WorldOnly)]
     fn entity_max_air_supply(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
-    /// Whether the mob makes no sounds (`Entity.isSilent`, its `Silent`
-    /// tag); false for a player.
+    /// Whether the entity makes no sounds (`Entity.isSilent`, its `Silent` tag).
     #[access(WorldOnly)]
     fn entity_is_silent(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
@@ -607,26 +675,32 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_activation_range(&self, entity: EntityRef) -> Option<f64>;
     /// Side: server.
-    /// Returns the mob's persistent glowing tag (`Entity.hasGlowingTag`).
+    /// Returns the entity's persistent glowing tag (`Entity.hasGlowingTag`).
     #[access(WorldOnly)]
     fn entity_glowing(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
-    /// Returns the mob's no-gravity flag (`Entity.isNoGravity`).
+    /// Returns the entity's no-gravity flag (`Entity.isNoGravity`).
+    /// Dropped items (`ItemEntity.noGravity`) answer too, from the stored flag.
+    /// None for a stale handle.
     #[access(WorldOnly)]
     fn entity_no_gravity(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Side: both.
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value (the local player and tracked mobs, as synced and, for the local player,
+    /// locally ticked between packets), so the answer can lag or differ from the
+    /// server's authoritative count.
     #[access(WorldOnly)]
     fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): players, mobs, item
+    /// entities, experience orbs and minecarts. Wraps as vanilla's `int` does.
     #[access(WorldOnly)]
     fn entity_tick_count(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
     /// Whether the entity's model is hidden (`Entity.isInvisible`): the
-    /// invisibility effect on a player or a mob, a mob's or an armor stand's
-    /// flag.
+    /// invisibility effect on a player or a mob, a mob's, armor stand's,
+    /// item frame's or glow item frame's flag.
     #[access(WorldOnly)]
     fn entity_is_invisible(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
@@ -636,12 +710,35 @@ pub trait EntitiesBackend {
     /// On a client, the local player's own (`LocalPlayer`'s); None for any other entity there.
     #[access(WorldOnly)]
     fn entity_pose(&self, entity: EntityRef) -> Option<&'static str>;
+    /// Side: both.
+    /// The living entity's main arm (`LivingEntity.getMainArm`): a player's
+    /// chosen main hand, a mob's left-handed flag (or a mannequin's own main
+    /// hand), and the right arm for an armor stand or ender dragon.
+    /// On a client, reads the local player's Main Hand option, and for every
+    /// other tracked entity reads what the server last synced
+    /// (`DATA_MOB_FLAGS_ID` / `DATA_PLAYER_MAIN_HAND`).
+    /// None for non-living entities and stale handles.
+    #[access(WorldOnly)]
+    fn entity_main_arm(&self, entity: EntityRef) -> Option<MainHand>;
     /// Side: server.
     /// The way a painting, item frame or glow item frame faces (`HangingEntity.getDirection`),
     /// the value `entity_set_hanging_direction` sets. A painting answers only a horizontal
     /// direction, as it keeps one. None for another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_hanging_direction(&self, entity: EntityRef) -> Option<Direction>;
+    /// Side: both.
+    /// An armor stand's six limb rotations (`ArmorStand.getHeadPose` through
+    /// `getRightLegPose`), in degrees. On a client, reads the rotations last synced by
+    /// the server (`DATA_HEAD_POSE` through `DATA_RIGHT_LEG_POSE`). None for another
+    /// entity kind or a stale handle.
+    #[access(WorldOnly)]
+    fn entity_armor_stand_pose(&self, entity: EntityRef) -> Option<ArmorStandPose>;
+    /// Side: both.
+    /// An armor stand's synced display flags (`ArmorStand.DATA_CLIENT_FLAGS`: `isSmall`,
+    /// `showArms`, `showBasePlate`, `isMarker`). On a client, reads the flags last synced
+    /// by the server. None for another entity kind or a stale handle.
+    #[access(WorldOnly)]
+    fn entity_armor_stand_flags(&self, entity: EntityRef) -> Option<ArmorStandFlags>;
 }
 /// The handles' writes of the `entities` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -689,11 +786,12 @@ pub trait EntitiesBackendMut {
     fn entity_remove_tag(&mut self, entity: EntityRef, tag: &str) -> bool;
     /// Side: server.
     /// Names the entity (`Entity.setCustomName`), or takes its name away
-    /// with `None`: its name, its saved `CustomName` and, for a mob or an
-    /// armor stand, what the players tracking it are sent. False for a
-    /// player, a kind whose name Horizon does not retain (projectiles, the
-    /// dragon and crystals, primed TNT, falling blocks, experience orbs,
-    /// ominous item spawners), a stale handle or on a client.
+    /// with `None`: its name, its saved `CustomName` and, for a mob, an
+    /// armor stand or a general entity, what the players tracking it are
+    /// sent. False for a player, a kind whose name Horizon does not retain
+    /// (projectiles, the dragon and crystals, primed TNT, falling blocks,
+    /// experience orbs, ominous item spawners), a stale handle or on a
+    /// client.
     #[access(WorldOnly)]
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn entity_set_custom_name(
@@ -704,7 +802,8 @@ pub trait EntitiesBackendMut {
     /// Side: server.
     /// Shows the entity's name at any distance, or only when looked at
     /// (`Entity.setCustomNameVisible`): saved, and sent to the players
-    /// tracking a mob or an armor stand. False where `set_custom_name` is.
+    /// tracking a mob, an armor stand or a general entity. False where
+    /// `set_custom_name` is.
     #[access(WorldOnly)]
     fn entity_set_custom_name_visible(&mut self, entity: EntityRef, visible: bool) -> bool;
     /// Side: server.
@@ -737,6 +836,26 @@ pub trait EntitiesBackendMut {
         entity: EntityRef,
         viewer: PlayerRef,
     ) -> Result<bool, EntityVisibilityRefusal>;
+    /// Side: server.
+    /// Shows every client the entity as `kind` (`None` shows it as itself again), as a
+    /// disguise plugin does: the spawn packet names `kind` and the entity's data is cut to the
+    /// entries every type shares (flags, air, custom name and its visibility, silent, no gravity,
+    /// pose, frozen ticks); the type's own entries, the attributes and the equipment are not
+    /// sent. The server's entity is untouched: its type, hitbox, AI, saved data and every
+    /// `entity_*` read stay the real ones. A client that tracks the entity is sent it again at
+    /// once (removed, then added as `kind`), so mods hear its tracking stop and start. A
+    /// disguised entity is shown the same way to every client, including ones that start
+    /// tracking it later, until a mod clears the disguise, so a mod that removes the entity
+    /// clears it first. A `kind` that needs entries of its own (an item
+    /// stack, a block state, a display's content) shows with their defaults. Refuses with
+    /// `EntityDisguiseRefusal`: `Client`, `StaleEntity` and `Unsupported` (`minecraft:player`
+    /// and a mod's type).
+    #[access(WorldOnly)]
+    fn entity_set_disguise(
+        &mut self,
+        entity: EntityRef,
+        kind: Option<EntityTypeKey>,
+    ) -> Result<(), EntityDisguiseRefusal>;
     /// Side: server.
     /// Shows one viewer an entity that exists on that client alone (what a Paper plugin does
     /// with ProtocolLib's spawn packets): `ClientboundAddEntityPacket` plus the spec's data
@@ -836,6 +955,19 @@ pub trait EntitiesBackendMut {
     /// refuses here. False for a mob, another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_set_swimming(&mut self, entity: EntityRef, swimming: bool) -> bool;
+    /// Side: server.
+    /// Sets whether the entity sprints (`Entity.setSprinting`), pairing with
+    /// `entity_is_sprinting`. For a player, updates the flag and the
+    /// `minecraft:sprinting` movement speed modifier, and writes a guest's own
+    /// sprinting flag so it survives turn boundaries (whether parked or acting).
+    /// For a mob, updates the shared sprinting flag (which mob movement speed
+    /// reads as the same modifier) and marks it for sync; a cat or ocelot's own
+    /// AI may overwrite the flag on its next step as in vanilla. False on a
+    /// client, for a stale handle, for kinds with no sprinting flag, and for a
+    /// guest with no body yet. This does not change a player's sprint key; the
+    /// player's client updates its own flag from its input.
+    #[access(WorldOnly)]
+    fn entity_set_sprinting(&mut self, entity: EntityRef, sprinting: bool) -> bool;
     /// Sets the blocks the entity has fallen (`Entity.fallDistance`), as Paper's
     /// `Entity#setFallDistance` does: the next landing hurts by what it reads. Server players,
     /// guests and mobs. False for another kind, a client, a stale handle or a value that is
@@ -991,6 +1123,23 @@ pub trait EntitiesBackendMut {
         line: &str,
         level: PermissionLevel,
     ) -> CommandResult;
+    /// Side: server.
+    /// Runs the command `line` (a leading slash allowed) as `EntityRef::run_command`
+    /// does, at the supplied `level`, with its source silenced
+    /// (`CommandSourceStack.withSuppressedOutput`). A player's command still runs
+    /// from their position and rotation with `@s` selecting them and mod-registered
+    /// commands still hear `CommandSource::Player` at `level`, but neither the player
+    /// nor operators receive command feedback or failures. Explicit command effects
+    /// (such as `/say` broadcasts) are not suppressed. Non-player entities already
+    /// use a silent source. Returns whether the command ran; false for a line that
+    /// fails to parse or to run, a stale, removed or unavailable entity, or on a client.
+    #[access(WorldOnly)]
+    fn entity_run_command_silent(
+        &mut self,
+        entity: EntityRef,
+        line: &str,
+        level: PermissionLevel,
+    ) -> bool;
     /// Side: server.
     /// Turns the entity to `yaw` and `pitch` in degrees (`Entity.setYRot`,
     /// `setXRot`): the pitch wraps and is clamped to -90..90. False for kinds
@@ -1245,7 +1394,30 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_set_item_frame_rotation(&mut self, entity: EntityRef, rotation: u8) -> bool;
     /// Side: server.
-    /// Sets the mob's no-gravity flag (`Entity.setNoGravity`). Returns false for players and guests.
+    /// Sets a declared general entity's bounding box dimensions (`width` and `height`, in blocks)
+    /// centered horizontally on its feet, overriding its declared type dimensions. Non-finite or
+    /// negative values are refused. Overrides are session-only: they are not saved and revert to
+    /// the declared dimensions on reload. False for any other entity kind, a stale handle, or on
+    /// a client.
+    #[access(WorldOnly)]
+    fn entity_set_dimensions(&mut self, entity: EntityRef, width: f64, height: f64) -> bool;
+    /// Side: server.
+    /// Sets a declared general entity's render culling box (`min` and `max` corners, in blocks
+    /// relative to its position, as `block_entity_render_bounding_box` widens a block entity's
+    /// render box). Non-finite corners (except infinite bounds for never-culled entities) or
+    /// inverted axes (`min > max`) are refused. Pass `None` to return to the entity's bounding box.
+    /// Overrides are session-only: they are not saved and revert to the bounding box on reload.
+    /// False for any other entity kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_set_render_bounding_box(
+        &mut self,
+        entity: EntityRef,
+        bounds: Option<[[f64; 3]; 2]>,
+    ) -> bool;
+    /// Side: server.
+    /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
+    /// Dropped items answer too, and mark themselves for syncing so clients
+    /// receive both the set and the clear. False for a stale handle.
     #[access(WorldOnly)]
     fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool;
     /// Side: server.
@@ -1285,7 +1457,9 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_set_portal_cooldown(&mut self, entity: EntityRef, ticks: i32) -> bool;
     /// Side: server.
-    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`). Returns false for players and guests.
+    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`) for
+    /// mobs, armor stands, item frames and glow item frames. Returns false for
+    /// players, guests and other kinds.
     #[access(WorldOnly)]
     fn entity_set_invisible(&mut self, entity: EntityRef, invisible: bool) -> bool;
     /// Side: server.
@@ -1303,6 +1477,60 @@ pub trait EntitiesBackendMut {
         volume: f32,
         pitch: f32,
     ) -> bool;
+    /// Side: server.
+    /// `ServerLevel.playSeededSound(except, entity, sound, source, volume, pitch, seed)`:
+    /// plays sound event `sound` bound to the entity with an explicit `seed`,
+    /// so that it follows the entity for the players within range (16 blocks,
+    /// times the volume above 1) of where it is now, leaving out `except` if
+    /// given. Unlike [`EntityRef::play_bound_sound`], this sends `seed`
+    /// directly and does not advance the sound-seed stream. True means queued,
+    /// not heard; false on a client, for a stale entity or `except` player
+    /// handle, an entity outside the level in place, an unknown `minecraft:`
+    /// event, or arguments the network cannot carry.
+    #[access(WorldOnly)]
+    fn entity_play_seeded_bound_sound(
+        &mut self,
+        entity: EntityRef,
+        sound: &str,
+        source: SoundSource,
+        volume: f32,
+        pitch: f32,
+        except: Option<PlayerRef>,
+        seed: i64,
+    ) -> bool;
+    /// Side: server.
+    /// Rolls the entity's death loot table (or `table` when given) with the
+    /// `LootContextParamSets.ENTITY` context (`LivingEntity.dropFromLootTable`),
+    /// returning the generated stacks without hurting the entity, spawning drops
+    /// or experience, or taking equipment.
+    ///
+    /// `damage_type` names the `DamageSource` type (`minecraft:player_attack`),
+    /// `direct` the entity that dealt the blow, `causing` the one responsible
+    /// for it, and `player` the credited `LAST_DAMAGE_PLAYER` (supplying
+    /// `killed_by_player` and `Player.getLuck`).
+    ///
+    /// When `seed` is `Some(s)` with `s != 0`, the roll uses a `LegacyRandom`
+    /// seeded with `s` for table draws. Listeners can still advance world randomness.
+    /// Otherwise it uses the entity's saved `DeathLootTableSeed` when nonzero,
+    /// then the table's random sequence, then the level random.
+    ///
+    /// Asks `enchanted_entity_loot` listeners when a table reads an attacker
+    /// enchantment level. A listener that calls `roll_death_loot` from inside
+    /// `enchanted_entity_loot` is responsible for stopping its own recursion.
+    ///
+    /// Refuses clients, stale target/source/player handles, non-living targets,
+    /// unknown damage types, and unknown explicit tables before making any draw.
+    #[access(WorldOnly)]
+    fn entity_roll_death_loot(
+        &mut self,
+        entity: EntityRef,
+        damage_type: &str,
+        direct: Option<EntityRef>,
+        causing: Option<EntityRef>,
+        player: Option<PlayerRef>,
+        table: Option<&str>,
+        seed: Option<i64>,
+    ) -> Result<Vec<ItemStack>, DeathLootRefusal>;
 }
 /// The handles' client writes of the `entities` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

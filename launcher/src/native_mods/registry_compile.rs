@@ -5,7 +5,7 @@ use crate::{
     rust_toolchain::Toolchain,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -24,6 +24,45 @@ fn sibling_link_args() -> Vec<String> {
         Vec::new()
     }
 }
+
+/// Cargo sees every mod as a direct dependency of the wrapper so it builds all of their dylibs.
+/// A synthetic wrapper edge must not enable defaults another mod explicitly disabled. Cargo
+/// still enables them if any real consumer requests them.
+fn library_default_opt_outs(declared: &[Vec<dependencies::Dependency>]) -> BTreeSet<&str> {
+    declared
+        .iter()
+        .flatten()
+        .filter(|dep| !dep.default_features)
+        .map(|dep| dep.id.as_str())
+        .collect()
+}
+
+fn wrapper_edge(
+    relative: &str,
+    package: &str,
+    enabled: Vec<String>,
+    default_features: bool,
+) -> toml::Table {
+    let mut edge = toml::toml! { path = (relative) package = (package) };
+    if !enabled.is_empty() {
+        edge.insert(
+            "features".into(),
+            enabled
+                .into_iter()
+                .map(toml::Value::String)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    if !default_features {
+        edge.insert("default-features".into(), false.into());
+    }
+    edge
+}
+
+// Each mod's wrapper or dependency edge controls its feature selection. Workspace roots
+// must not implicitly enable defaults, including for libraries whose consumers opted out.
+const WORKSPACE_SELECTION: [&str; 2] = ["--workspace", "--no-default-features"];
 
 /// Keep mod registration in the individual DLLs, but let rustc load one copy of the
 /// registry crates they share. The provider has no hooks or function replacements.
@@ -147,6 +186,40 @@ fn stage_shared_libraries(
 pub(super) struct Options<'a> {
     pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
     pub adapter: &'a Path,
+    pub diagnostics: super::Diagnostics,
+    pub on_timings: &'a dyn Fn(Option<PathBuf>),
+}
+
+fn configure_cargo_timings(command: &mut std::process::Command, timings: bool) {
+    // Cargo's per-crate timings (`target/cargo-timings/`), enabled by `--timings` or the
+    // environment variable; a default player build doesn't collect them.
+    if timings || std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
+        command.arg("--timings");
+    }
+}
+
+fn timing_report_file(target_dir: &Path) -> PathBuf {
+    target_dir.join("cargo-timings").join("cargo-timing.html")
+}
+
+fn timing_report_path(target_dir: &Path) -> Option<PathBuf> {
+    let report = timing_report_file(target_dir);
+    report.is_file().then_some(report)
+}
+
+/// The retained target folder keeps a previous build's report, and a `--timings` run that
+/// fails before Cargo writes a fresh one must not report the stale file as this build's.
+fn clear_stale_timing_report(target_dir: &Path) {
+    let _ = fs::remove_file(timing_report_file(target_dir));
+}
+
+/// A streamed-message failure stays the headline, but a failed Cargo run keeps its own
+/// error alongside it instead of being replaced by the stream error.
+fn streamed_failure(error: String, result: &Result<(), super::Ran>) -> String {
+    match result {
+        Err(failure) => format!("{error}\n{}", failure.error),
+        Ok(()) => error,
+    }
 }
 
 fn compiler_plan(
@@ -230,6 +303,7 @@ pub(super) fn compile(
     let mut bindings = BTreeMap::new();
     let mut members = Vec::new();
     let mut wrapper_deps = toml::Table::new();
+    let opt_outs = library_default_opt_outs(declared);
     let deps = game.join("deps");
     let packages: BTreeMap<_, _> = projects
         .iter()
@@ -299,18 +373,12 @@ pub(super) fn compile(
                     .collect();
                 let enabled = dependencies::rewrite(id, &mut manifest, &targets)
                     .map_err(|e| e.to_string())?;
-                let mut dependency =
-                    toml::toml! { path = (relative.clone()) package = (project.package.clone()) };
-                if !enabled.is_empty() {
-                    dependency.insert(
-                        "features".into(),
-                        enabled
-                            .into_iter()
-                            .map(toml::Value::String)
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                }
+                let dependency = wrapper_edge(
+                    &relative,
+                    &project.package,
+                    enabled,
+                    !opt_outs.contains(id.as_str()),
+                );
                 wrapper_deps.insert(format!("mod_{position}"), dependency.into());
                 let lib = manifest
                     .entry("lib")
@@ -419,7 +487,14 @@ pub(super) fn compile(
     }
     // `[[native.mixin]]` rows: the patched crates join the workspace beside the mods, whose
     // crates their helpers call, and compile against the SDK like a mod.
-    let patch = super::patch::prepare(rust, game, &out.join("fnr"), projects, &sdk)?;
+    let patch = super::patch::prepare(
+        rust,
+        game,
+        &out.join("fnr"),
+        projects,
+        &sdk,
+        options.diagnostics.verbose,
+    )?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -525,7 +600,7 @@ pub(super) fn compile(
         plan.mods.seed("version=4\npackage=[]\n")?,
     )
     .map_err(|e| e.to_string())?;
-    plan.fetch_with_patches(rust, out, &patches)?;
+    plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
     let lock = super::read_lock(out)?;
@@ -596,8 +671,8 @@ pub(super) fn compile(
     }
     let mut command = super::cargo(rust, out, "build");
     command
+        .args(WORKSPACE_SELECTION)
         .args([
-            "--workspace",
             "--lib",
             "--offline",
             "--locked",
@@ -608,21 +683,42 @@ pub(super) fn compile(
         .arg("--target-dir")
         .arg(target_dir)
         .arg("--message-format=json-render-diagnostics");
-    // Cargo's per-crate timings (`target/cargo-timings/`), for the check that measures where a
-    // registry build's time goes; a player's kept build folder doesn't collect them.
-    if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
-        command.arg("--timings");
+    configure_cargo_timings(&mut command, options.diagnostics.timings);
+    if options.diagnostics.timings {
+        clear_stale_timing_report(target_dir);
     }
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
-    let result = super::run_checked(
+    let mut messages_file = fs::File::create(&messages).map_err(|e| e.to_string())?;
+    let verbose = options.diagnostics.verbose;
+    let mut streamed: Option<Result<super::registry_runtime::Outputs, String>> = None;
+    let result = super::run_checked_streaming(
         command,
         tr("Compiling registry mod libraries"),
+        verbose,
         |_| {},
-        Some(fs::File::create(&messages).map_err(|e| e.to_string())?),
+        |stdout| {
+            streamed = Some(super::registry_runtime::Outputs::stream(
+                std::io::BufReader::new(stdout),
+                &mut messages_file,
+                |rendered| {
+                    if verbose {
+                        super::write_verbose_block(rendered);
+                    }
+                },
+            ));
+        },
     );
-    let outputs = super::registry_runtime::Outputs::read(&messages)?;
+    if options.diagnostics.timings {
+        (options.on_timings)(timing_report_path(target_dir));
+    }
+    let outputs = match (streamed.transpose(), &result) {
+        (Ok(Some(outputs)), _) => outputs,
+        (Ok(None), Err(failure)) => return Err(failure.error.clone()),
+        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".to_string()),
+        (Err(error), _) => return Err(streamed_failure(error, &result)),
+    };
     if let Some(patch) = &patch {
         patch.log()?;
     }
@@ -808,6 +904,107 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn native_library_features_resolve_cargo_edges_with_unified_defaults() {
+        use horizon_platform::mod_package::manifest::{Manifest, Side};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let write_package = |id: &str, cargo: &toml::Table| {
+            let dir = root.join(id);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(dir.join("Cargo.toml"), cargo.to_string()).unwrap();
+        };
+        write_package(
+            "physics",
+            &toml::toml! {
+                [package] name = "physics" version = "1.0.0" edition = "2024"
+                [features] default = ["std"] std = [] simd = ["math"] math = [] parallel = []
+            },
+        );
+        for (second_consumer, expected) in [
+            (false, &["math", "simd"][..]),
+            (true, &["default", "math", "parallel", "simd", "std"][..]),
+        ] {
+            let mut declared = Vec::new();
+            let mut edges = toml::Table::new();
+            for (id, fields) in [
+                ("consumer", "features=['simd'], default-features=false"),
+                ("another", "features=['parallel']"),
+            ]
+            .into_iter()
+            .take(if second_consumer { 2 } else { 1 })
+            {
+                let source = format!(
+                    "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n[dependencies]\nphysics={{version='^1', {fields}}}\n[native]\ngame='26.3'\nhorizon='{}'\nmixins='{}'\n",
+                    "a".repeat(40),
+                    "b".repeat(40),
+                );
+                let manifest = Manifest::parse(&source).unwrap();
+                let deps = dependencies::from_manifest(&manifest.dependencies, Side::Client);
+                let mut cargo = toml::toml! {
+                    [package] name = (id) version = "1.0.0" edition = "2024"
+                };
+                dependencies::rewrite(
+                    id,
+                    &mut cargo,
+                    &[dependencies::Package {
+                        dependency: &deps[0],
+                        package: Some("physics"),
+                    }],
+                )
+                .unwrap();
+                write_package(id, &cargo);
+                edges.insert(id.into(), wrapper_edge(id, id, Vec::new(), true).into());
+                declared.push(deps);
+            }
+            let defaults = library_default_opt_outs(&declared);
+            edges.insert(
+                "physics".into(),
+                wrapper_edge(
+                    "physics",
+                    "physics",
+                    Vec::new(),
+                    !defaults.contains("physics"),
+                )
+                .into(),
+            );
+            let mut cargo = toml::toml! {
+                [package] name = "wrapper" version = "1.0.0" edition = "2024"
+                [workspace] resolver = "2"
+            };
+            cargo.insert("dependencies".into(), edges.into());
+            write_package("", &cargo);
+
+            let output = std::process::Command::new(env!("CARGO"))
+                .args(["tree", "--offline"])
+                .args(WORKSPACE_SELECTION)
+                .args([
+                    "--edges",
+                    "normal",
+                    "--prefix",
+                    "none",
+                    "--format",
+                    "{lib}|{f}",
+                ])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let tree = String::from_utf8(output.stdout).unwrap();
+            let features = tree
+                .lines()
+                .find_map(|line| line.strip_prefix("physics|"))
+                .unwrap();
+            assert_eq!(features.split(',').collect::<Vec<_>>(), expected, "{tree}");
+        }
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -1076,6 +1273,8 @@ mod tests {
                     approve
                 }),
                 adapter: &adapter,
+                diagnostics: super::super::Diagnostics::default(),
+                on_timings: &|_| {},
             },
         );
         if approve {
@@ -1090,5 +1289,51 @@ mod tests {
                 "detailed consent declined before target compilation or Cargo build messages"
             );
         }
+    }
+
+    #[test]
+    fn timings_flag_adds_cargo_timings_arg_and_finds_retained_report() {
+        let mut without = std::process::Command::new("cargo");
+        without.arg("build");
+        configure_cargo_timings(&mut without, false);
+        let without_args: Vec<_> = without.get_args().collect();
+        if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_none() {
+            assert!(!without_args.iter().any(|arg| *arg == "--timings"));
+        }
+
+        let mut with = std::process::Command::new("cargo");
+        with.arg("build");
+        configure_cargo_timings(&mut with, true);
+        let with_args: Vec<_> = with.get_args().collect();
+        assert!(with_args.iter().any(|arg| *arg == "--timings"));
+
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(timing_report_path(temp.path()), None);
+        let timings_dir = temp.path().join("cargo-timings");
+        fs::create_dir_all(&timings_dir).unwrap();
+        let report = timings_dir.join("cargo-timing.html");
+        fs::write(&report, "<html></html>").unwrap();
+        assert_eq!(timing_report_path(temp.path()), Some(report.clone()));
+
+        // A retained report from a previous build is cleared before the next `--timings`
+        // run, so a run that fails before Cargo writes one reports nothing stale.
+        clear_stale_timing_report(temp.path());
+        assert_eq!(timing_report_path(temp.path()), None);
+        assert!(!report.exists());
+    }
+
+    #[test]
+    fn streamed_failure_keeps_the_cargo_error_when_both_fail() {
+        let failure = Err(crate::native_mods::Ran {
+            error: "cargo exited 101".to_string(),
+        });
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &failure),
+            "messages file is full\ncargo exited 101"
+        );
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &Ok(())),
+            "messages file is full"
+        );
     }
 }

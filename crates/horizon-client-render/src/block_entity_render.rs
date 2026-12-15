@@ -154,7 +154,18 @@ fn pack_color(rgb: u32, alpha: u32, brightness: f32) -> u32 {
 /// carry no normals of their own (vanilla computes each face's from its
 /// polygon, then `minecraft_mix_light` uses it in the shader).
 fn pack_normal(normal: Vec3) -> [i8; 4] {
-    let c = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
+    // `(v.clamp(-1.0, 1.0) * 127.0).round() as i8` per component, without the
+    // libm `round` call this runs on every polygon: for `|x| <= 127` the
+    // truncating cast is exact and `a - i` is exact (Sterbenz), so testing
+    // the fraction against 0.5 reproduces `round` (half away from zero,
+    // NaN to 0) with plain SSE2 conversions.
+    let c = |v: f32| -> i8 {
+        let x = v.clamp(-1.0, 1.0) * 127.0;
+        let a = x.abs();
+        let i = a as i32;
+        let rounded = i + i32::from(a - i as f32 >= 0.5);
+        (if x < 0.0 { -rounded } else { rounded }) as i8
+    };
     [c(normal.x), c(normal.y), c(normal.z), 127]
 }
 
@@ -1784,6 +1795,13 @@ const MODELS: [(&str, &str); 27] = [
 /// `BlockEntityRenderer.getViewDistance` default.
 const VIEW_DISTANCE: f64 = 64.0;
 
+/// Sentinel position used by [`BlockEntityRenderer::render_state`] when drawing a block state's
+/// special model without a block entity in the world.
+const STANDALONE_POS: [i32; 3] = [i32::MAX; 3];
+
+#[path = "decorated_pot_patterns.rs"]
+mod pot_patterns;
+
 impl BlockEntityRenderer {
     pub fn load(
         root: &ResourceRoot,
@@ -1829,23 +1847,7 @@ impl BlockEntityRenderer {
         // The packs' custom entity models (`.jem` files), before anything draws.
         renderer.set_shapes(renderer.shapes_for(root.source()));
         // Sherd items: provides_pottery_pattern -> decorated_pot_pattern asset id.
-        for (item, components) in defaults.entries() {
-            let Some(pattern) = components["minecraft:provides_pottery_pattern"].as_str() else {
-                continue;
-            };
-            let name = pattern.strip_prefix("minecraft:").unwrap_or(pattern);
-            let file = format!("data/minecraft/decorated_pot_pattern/{name}.json");
-            let Ok(def) = root.source().read(&file) else {
-                continue;
-            };
-            let def: Value = serde_json::from_slice(&def)?;
-            if let Some(asset) = def["asset_id"].as_str() {
-                let asset = asset.strip_prefix("minecraft:").unwrap_or(asset);
-                renderer
-                    .pot_patterns
-                    .insert(item.clone(), format!("entity/decorated_pot/{asset}"));
-            }
-        }
+        renderer.pot_patterns = pot_patterns::load_pot_patterns(root.source(), defaults.entries())?;
         Ok(renderer)
     }
     fn new(models: HashMap<&'static str, ModelPart>, registry: &BlockRegistry) -> Self {
@@ -3211,6 +3213,9 @@ impl BlockEntityRenderer {
         else {
             return (0.0, None);
         };
+        if pos == STANDALONE_POS {
+            return (0.0, None);
+        }
         let open = lid(pos);
         let Some(d) = double_with else {
             return (open, None);
@@ -3274,7 +3279,7 @@ impl BlockEntityRenderer {
             self.render_one(
                 &shapes,
                 scene,
-                [i32::MAX; 3],
+                STANDALONE_POS,
                 kind,
                 base,
                 packed,
@@ -3996,13 +4001,17 @@ impl BlockEntityRenderer {
         else {
             return;
         };
-        let phase = ((i64::from(pos[0]) * 7
-            + i64::from(pos[1]) * 9
-            + i64::from(pos[2]) * 13
-            + scene.game_time)
-            .rem_euclid(100) as f32
-            + scene.partial)
-            / 100.0;
+        let phase = if pos == STANDALONE_POS {
+            0.0
+        } else {
+            ((i64::from(pos[0]) * 7
+                + i64::from(pos[1]) * 9
+                + i64::from(pos[2]) * 13
+                + scene.game_time)
+                .rem_euclid(100) as f32
+                + scene.partial)
+                / 100.0
+        };
         let wave = move |name: &str, p: &mut [f32; 9]| {
             if name == "flag" {
                 p[3] = (-0.0125 + 0.01 * (2.0 * PI * phase).mcos()) * PI;
@@ -5551,6 +5560,265 @@ mod tests {
             shapes.texture("chest", "entity/chest/normal", &HashMap::new()),
             "entity/chest/normal"
         );
+    }
+
+    /// A chest drawn with its CEM texture draws that texture's emissive overlay over it at
+    /// full brightness, as the atlas pairs the overlay beside the CEM texture.
+    #[test]
+    fn a_chest_cem_texture_glows_with_its_overlay() {
+        use crate::block_entity_cem::tests::{BOX, chest, pack};
+        let root = pack(
+            "render-chest-glow",
+            &[
+                (
+                    "optifine/cem/chest.jem",
+                    format!(
+                        r#"{{"texture": "optifine/cem/chest.png",
+                            "models": [{{"part": "lid", {BOX}}}]}}"#
+                    ),
+                ),
+                ("optifine/cem/chest.png", "png".into()),
+                ("optifine/cem/chest_e.png", "png".into()),
+            ],
+        );
+        let source = ResourceSource::directory(root.to_path_buf());
+        // Pair the CEM folder's textures as the entity atlas does.
+        let mut emissive = horizon_optifine::emissive::Emissive::scan(
+            &source,
+            &horizon_optifine::random_textures::RandomTextures::scan(&source),
+        );
+        let cem = horizon_optifine::cem::files::texture_files(&source);
+        emissive.pair_beside(
+            &source,
+            cem.iter()
+                .map(|(file, name)| (file.as_str(), name.as_str())),
+        );
+        assert_eq!(
+            emissive.overlay("minecraft:optifine/cem/chest"),
+            Some("minecraft:optifine/cem/chest_e")
+        );
+        let vanilla = Arc::new(BlockEntityShapes::new(
+            HashMap::from([("chest", chest())]),
+            HashMap::new(),
+        ));
+        let renderer = BlockEntityRenderer {
+            shapes: RwLock::new(vanilla.clone()),
+            vanilla,
+            kinds: Vec::new(),
+            pot_patterns: HashMap::new(),
+            visibility: None,
+            sign_texts: Mutex::default(),
+            static_geometry: Mutex::default(),
+            sign_cache_enabled: AtomicBool::new(false),
+            static_cache_has_data: AtomicBool::new(false),
+            empty_snapshot_revision: AtomicU64::new(0),
+        };
+        renderer.set_shapes(renderer.shapes_for(&source));
+        let _ = std::fs::remove_dir_all(&root);
+        let rect = |u0: f32| Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.2,
+            v1: 0.2,
+            w: 16,
+            h: 16,
+        };
+        let sprites: HashMap<String, Rect> = [
+            ("minecraft:optifine/cem/chest", rect(0.0)),
+            ("minecraft:optifine/cem/chest_e", rect(0.4)),
+        ]
+        .map(|(name, r)| (name.to_owned(), r))
+        .into();
+        let world = World::new(BlockStateId(0), 1);
+        let scene = Scene {
+            camera: DVec3::ZERO,
+            spyglass_outline: false,
+            orientation: Quat::IDENTITY,
+            anim: &|_, _| BlockAnim::default(),
+            texts: None,
+            partial: 0.0,
+            game_time: 0,
+            max_y: 320,
+            world: &world,
+            sprites: &sprites,
+            emissive: &emissive,
+            translucent_sprites: &HashSet::new(),
+            atlas_revision: 1,
+            nether: false,
+            lid: &|_| 0.0,
+            sign: &|_| None,
+            sign_revision: None,
+            banner: &|_, _| {},
+            skull: &|_| None,
+            glyph: &|_| Glyph::default(),
+            glyphs: 0,
+            font: None,
+            dynamic_visible: None,
+        };
+        let kind = Kind::Chest {
+            block: "chest".into(),
+            texture: "entity/chest/normal",
+            part: ChestPart::Single,
+            y_rot: 0.0,
+            double_with: None,
+        };
+        let mut out = Vec::new();
+        let shapes = renderer.shapes();
+        renderer.render_one(
+            &shapes,
+            &scene,
+            [0; 3],
+            &kind,
+            Mat4::IDENTITY,
+            0xF0,
+            diffuse_lights(false),
+            false,
+            false,
+            &mut out,
+        );
+        assert!(!out.is_empty());
+        // Every polygon draws again in its overlay, at full brightness and in the overlay's
+        // corner of the atlas, beside its own drawing in the CEM texture's corner.
+        let glow: Vec<_> = out.iter().filter(|v| v.light == FULL_BRIGHT).collect();
+        assert_eq!(glow.len() * 2, out.len());
+        assert!(glow.iter().all(|v| (0.4..=0.6).contains(&v.uv[0])));
+        assert!(
+            out.iter()
+                .filter(|v| v.light != FULL_BRIGHT)
+                .all(|v| v.uv[0] <= 0.2)
+        );
+    }
+
+    #[test]
+    fn render_state_draws_standalone_special_blocks_without_block_entities() {
+        use crate::block_entity_cem::tests::chest;
+        let flag_part = ModelPart::parse(&serde_json::json!({
+            "texture": [64, 64],
+            "root": {
+                "origin": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0],
+                "scale": [1.0, 1.0, 1.0],
+                "boxes": [],
+                "children": {
+                    "flag": {
+                        "origin": [0.0, 0.0, 0.0],
+                        "rotation": [0.0, 0.0, 0.0],
+                        "scale": [1.0, 1.0, 1.0],
+                        "boxes": [{
+                            "origin": [-10.0, 0.0, -2.0],
+                            "size": [20.0, 40.0, 1.0],
+                            "uv": [0, 0]
+                        }],
+                        "children": {}
+                    }
+                }
+            }
+        }));
+        let vanilla = Arc::new(BlockEntityShapes::new(
+            HashMap::from([
+                ("double_chest_left", chest()),
+                ("standing_banner", chest()),
+                ("standing_banner_flag", flag_part),
+            ]),
+            HashMap::new(),
+        ));
+        let renderer = BlockEntityRenderer {
+            shapes: RwLock::new(vanilla.clone()),
+            vanilla,
+            kinds: vec![
+                Kind::None,
+                Kind::Chest {
+                    block: "chest".into(),
+                    texture: "entity/chest/normal_left",
+                    part: ChestPart::Left,
+                    y_rot: 0.0,
+                    double_with: Some([1, 0, 0]),
+                },
+                Kind::Banner {
+                    color: 0xFFFF_FFFF,
+                    wall: false,
+                    angle: 0.0,
+                },
+                Kind::EndGateway { state: 3 },
+            ],
+            pot_patterns: HashMap::new(),
+            visibility: None,
+            sign_texts: Mutex::default(),
+            static_geometry: Mutex::default(),
+            sign_cache_enabled: AtomicBool::new(false),
+            static_cache_has_data: AtomicBool::new(false),
+            empty_snapshot_revision: AtomicU64::new(0),
+        };
+        let rect = Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.5,
+            w: 16,
+            h: 16,
+        };
+        let sprites: HashMap<String, Rect> = [
+            ("entity/chest/normal_left", rect),
+            ("entity/chest/christmas_left", rect),
+            ("entity/banner/banner_base", rect),
+        ]
+        .map(|(name, r)| (name.to_owned(), r))
+        .into();
+        let world = World::new(BlockStateId(0), 1);
+        let mut scene = Scene {
+            camera: DVec3::ZERO,
+            spyglass_outline: false,
+            orientation: Quat::IDENTITY,
+            anim: &|_, _| BlockAnim::default(),
+            texts: None,
+            partial: 0.5,
+            game_time: 0,
+            max_y: 320,
+            world: &world,
+            sprites: &sprites,
+            emissive: &Default::default(),
+            translucent_sprites: &HashSet::new(),
+            atlas_revision: 1,
+            nether: false,
+            lid: &|_| 0.0,
+            sign: &|_| None,
+            sign_revision: None,
+            banner: &|_, _| {},
+            skull: &|_| None,
+            glyph: &|_| Glyph::default(),
+            glyphs: 0,
+            font: None,
+            dynamic_visible: None,
+        };
+
+        // Double chest half draws standalone without overflowing STANDALONE_POS or reading neighbors.
+        let mut chest_verts = Vec::new();
+        renderer.render_state(&scene, 1, Mat4::IDENTITY, 0xFF, &mut chest_verts);
+        assert!(
+            !chest_verts.is_empty(),
+            "double chest left half must draw standalone geometry"
+        );
+
+        // Standalone banner stays still (phase 0) regardless of game_time.
+        let mut banner_t0 = Vec::new();
+        renderer.render_state(&scene, 2, Mat4::IDENTITY, 0xFF, &mut banner_t0);
+        assert!(
+            !banner_t0.is_empty(),
+            "banner must draw standalone geometry"
+        );
+        scene.game_time = 37;
+        let mut banner_t37 = Vec::new();
+        renderer.render_state(&scene, 2, Mat4::IDENTITY, 0xFF, &mut banner_t37);
+        assert_eq!(
+            banner_t0.iter().map(|v| v.pos).collect::<Vec<_>>(),
+            banner_t37.iter().map(|v| v.pos).collect::<Vec<_>>(),
+            "standalone banner phase must stay 0 across ticks"
+        );
+
+        // Standalone end gateway emits all six faces (24 vertices) with no beam.
+        let mut gateway_verts = Vec::new();
+        renderer.render_state(&scene, 3, Mat4::IDENTITY, 0xFF, &mut gateway_verts);
+        assert_eq!(gateway_verts.len(), 24);
     }
 }
 

@@ -44,6 +44,33 @@ use super::native_sky::NativeSky;
 use super::pack_timing::PassTiming;
 use super::rt::scene::{RayScene, Traced};
 
+/// Runs `create` and returns its validation error, if any, or the backend's (a shader the
+/// driver's compiler refuses is an internal error). A panic while it runs is an error too:
+/// naga's backends turn a module they cannot write into a panic as the driver gets the pipeline
+/// (#3525), which a pack's program must not turn into a crash.
+pub(super) fn checked<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let value = crate::crash::contain(create);
+    let internal = pollster::block_on(internal.pop());
+    match pollster::block_on(validation.pop()).or(internal) {
+        Some(e) => {
+            // The details are in the error's description or its sources.
+            let mut message = match &e {
+                wgpu::Error::Validation { source, .. } => format!("{source:?}"),
+                e => e.to_string(),
+            };
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                message = format!("{message}: {s}");
+                source = s.source();
+            }
+            Err(message)
+        }
+        None => value.map_err(|panic| format!("the shader compiler failed: {panic}")),
+    }
+}
+
 pub struct NativePack {
     pub frame: NativeFrame,
     pub sky: Option<NativeSky>,
@@ -377,26 +404,24 @@ impl NativePack {
         // is refused with that error instead of a validation panic in the renderer. A stage
         // the backend can't translate (OpenGL and a depth `textureLoad`, #18349) is an
         // internal error, which a validation scope lets through: each scope takes both.
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let built = Self::build(
-            device,
-            queue,
-            terrain,
-            report,
-            constants,
-            (lights, sources),
-            cancel,
-        );
-        let internal = pollster::block_on(internal.pop());
-        let refused = internal.or(pollster::block_on(validation.pop()));
+        let built = checked(device, || {
+            Self::build(
+                device,
+                queue,
+                terrain,
+                report,
+                constants,
+                (lights, sources),
+                cancel,
+            )
+        });
         if cancel.load(Ordering::Relaxed) {
             return Err(BuildError::Cancelled);
         }
-        match (built, refused) {
-            (Ok(built), None) => Ok(built),
-            (Ok(_), Some(e)) => Err(BuildError::Refused(e.to_string())),
-            (Err(e), _) => Err(e),
+        match built {
+            Ok(Ok(built)) => Ok(built),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(BuildError::Refused(e)),
         }
     }
 
@@ -429,7 +454,12 @@ impl NativePack {
             lights,
             terrain.pbr,
             terrain.linear,
-        );
+        )?;
+        // The shared atlas's LabPBR maps, for a pack that sets `[entity] entity_maps`: only
+        // then does every stage's layout bind them.
+        if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
+            frame.set_entity_maps(device, queue, terrain.entity_maps);
+        }
         let sun_path_rotation = report.sky.as_ref().map_or(0.0, |s| {
             chosen_sun_path_rotation(s, &report.manifest.options, constants)
         });
@@ -621,7 +651,8 @@ impl NativePack {
                 let kept = StageReads::new(device, manifest, listed, &frame);
                 let shape = super::native_post::trace::TraceShape::of(terrain, false, None);
                 let stage = (stage, kept, &shape);
-                NativeEntity::new(device, format, groups, &frame, stage, constants, manifest)
+                let formats = [format, terrain.overlay];
+                NativeEntity::new(device, formats, groups, &frame, stage, constants, manifest)
             })
             .transpose()?;
         check_cancelled(cancel)?;
@@ -693,6 +724,8 @@ impl NativePack {
         );
         labels.extend(weather_label);
         labels.extend(post.labels().into_iter().map(str::to_owned));
+        frame.shadow_keepable =
+            displacement.is_none() && shadow.as_ref().is_some_and(|s| !s.moving);
         let pack = Self {
             traces: report.manifest.ray_tracing.is_some(),
             looks: terrain.looks.is_some(),
@@ -858,6 +891,7 @@ impl NativePack {
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
             material: self.material.is_some(),
+            mesh_terrain: self.material.as_ref().is_some_and(NativeMaterial::has_mesh),
             replaces_sky: self.sky.is_some(),
             hides_clouds: !self.vanilla_clouds,
             // `[sky]`'s sun, moon and stars are left out only where its stage draws its own.
@@ -1084,31 +1118,77 @@ file = \"material.wgsl\"
     #[test]
     fn a_pack_the_backend_refuses_is_an_error_not_a_panic() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((device, queue)) = limited_device() else {
             return;
         };
-        let mut limits = adapter.limits();
-        limits.max_sampled_textures_per_shader_stage = 16;
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: limits,
-                ..Default::default()
-            }))
-        else {
-            return;
-        };
-        let (globals, empty) = terrain_layouts(&device);
-        let report = pack("");
-        let built = NativePack::new(
-            &device,
-            &queue,
-            &terrain_shape(&globals, &empty),
-            report,
-            &[],
-            Default::default(),
+        let built = test_pack(&device, &queue, 10, 0, None);
+        let error = built.err().expect("the pack should be refused");
+        assert!(
+            error.contains("max_sampled_textures_per_shader_stage"),
+            "{error}"
         );
-        assert!(built.is_err(), "the pack should be refused");
+    }
+
+    #[test]
+    fn custom_textures_respect_the_device_limit_without_poisoning_the_next_pack() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = limited_device() else {
+            return;
+        };
+        // The frame has nine textures. Seven globals fit exactly; adding a custom
+        // texture exceeds the combined pipeline limit. Eight custom textures also
+        // exceed the frame group's limit even without globals. A valid pack still loads.
+        for (globals, textures, requested) in [(7, 0, 16), (7, 1, 17), (0, 8, 17), (7, 0, 16)] {
+            let built = test_pack(&device, &queue, globals, textures, None);
+            if requested == 16 {
+                assert!(built.is_ok(), "{}", built.err().unwrap());
+            } else {
+                let error = built.err().expect("an oversized pack must return Err");
+                assert!(
+                    error.contains("max_sampled_textures_per_shader_stage"),
+                    "{error}"
+                );
+                assert!(error.contains("17") && error.contains("16"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn post_targets_count_toward_the_sampled_texture_limit() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = limited_device() else {
+            return;
+        };
+        // Eight built-in post textures, seven custom textures and one target fit.
+        // A second target must be refused, even when the shader does not sample it.
+        for targets in [1, 2, 1] {
+            let built = test_pack(&device, &queue, 0, 7, Some(targets));
+            if targets == 1 {
+                assert!(built.is_ok(), "{}", built.err().unwrap());
+            } else {
+                let error = built.err().expect("too many post textures must return Err");
+                assert!(
+                    error.contains("max_sampled_textures_per_shader_stage"),
+                    "{error}"
+                );
+                assert!(error.contains("17") && error.contains("16"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_compiler_panic_is_an_error_and_leaves_the_scopes_usable() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _queue)) = limited_device() else {
+            return;
+        };
+        let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result: Result<(), String> = super::checked(&device, || panic!("test shader compiler"));
+        let error = result.unwrap_err();
+        assert!(error.starts_with("the shader compiler failed:"), "{error}");
+        assert!(error.contains("test shader compiler"), "{error}");
+        assert_eq!(super::checked(&device, || 42).unwrap(), 42);
+        assert!(pollster::block_on(outer.pop()).is_none());
     }
 
     /// The check passes 16 quarter-size `[[post]]` outputs and the pass that draws the picture
@@ -1374,6 +1454,145 @@ file = \"material.wgsl\"
         assert_eq!(drawn(""), (false, 0..12));
     }
 
+    /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
+    /// beside it too (every stage's layout binds the two maps), with the maps and without, on
+    /// a device with room for them: the sky stage's layout binds the terrain's 10 sampled
+    /// textures and the frame's 9 beside the two maps, 21 in all, so a device with 16 a stage
+    /// refuses the pack with its error instead of panicking, as the sky's own 19 do in
+    /// `a_pack_the_backend_refuses_is_an_error_not_a_panic`.
+    #[test]
+    fn a_pack_whose_entities_read_the_atlas_maps_builds() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let report = || {
+            let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
+                            [sky]\nfile = \"sky.wgsl\"\n[material]\nfile = \"material.wgsl\"\n\
+                            [entity]\nfile = \"entity.wgsl\"\nentity_maps = true\n";
+            let files = [
+                (MANIFEST, manifest),
+                (
+                    "sky.wgsl",
+                    "fn sky(input: SkyInput) -> vec4<f32> { return input.color; }\n",
+                ),
+                (
+                    "material.wgsl",
+                    "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n",
+                ),
+                (
+                    "entity.wgsl",
+                    "fn entity(input: EntityInput) -> Surface {\n    \
+                     let n = entity_normal_map(input.uv);\n    \
+                     return Surface(vec4<f32>(input.albedo.rgb * n.b, entity_specular_map(input.uv).a));\n}\n",
+                ),
+            ]
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .into();
+            check(&Pack::from_files(files).unwrap()).unwrap()
+        };
+        // Whether the pack builds (its terrain and entity layers made), without the maps and
+        // with them, on a device capped at `limit` sampled textures a stage; `None` where the
+        // adapter cannot expose that many.
+        let build = |limit: u32| -> Option<[bool; 2]> {
+            let mut limits = adapter.limits();
+            if limits.max_sampled_textures_per_shader_stage < limit {
+                return None;
+            }
+            limits.max_sampled_textures_per_shader_stage = limit;
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    ..Default::default()
+                }))
+                .ok()?;
+            let (globals, empty) = terrain_layouts(&device);
+            let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries,
+                })
+            };
+            let entities = layout(&super::super::native_entity::entity_entries());
+            let retained = layout(&[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }]);
+            // A 16x16 atlas whose one texture has a normal map, as `set_shared_material_maps`
+            // uploads.
+            let built = crate::paged_maps::build(
+                (16, 16),
+                &[crate::paged_maps::SpriteMaps {
+                    rect: [0, 0, 16, 16],
+                    maps: [Some(vec![200; 16 * 16 * 4]), None],
+                }],
+                2048,
+            );
+            let map = built[0].as_ref().unwrap();
+            let normals = device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: map.width,
+                        height: map.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &map.pixels,
+            );
+            let mut built = [false; 2];
+            for (slot, maps) in [[None, None], [Some(&normals), None]].iter().enumerate() {
+                let report = report();
+                assert!(report.stages.iter().any(|s| s.entity_maps()));
+                let shape = TerrainShape {
+                    entities: &entities,
+                    retained_entities: &retained,
+                    entity_maps: *maps,
+                    ..terrain_shape(&globals, &empty)
+                };
+                built[slot] =
+                    NativePack::new(&device, &queue, &shape, report, &[], Default::default())
+                        .map(|(pack, _labels)| {
+                            pack.terrain_layers().is_some() && pack.entity_layers().is_some()
+                        })
+                        .unwrap_or(false);
+            }
+            Some(built)
+        };
+        if let Some(built) = build(16) {
+            assert_eq!(
+                built,
+                [false, false],
+                "a device with 16 textures a stage refuses the pack"
+            );
+        }
+        let full = adapter.limits().max_sampled_textures_per_shader_stage;
+        if full >= 21 {
+            assert_eq!(
+                build(full).expect("the adapter exposes its own limit"),
+                [true, true],
+                "a device with room for 21 textures a stage builds the pack"
+            );
+        }
+    }
+
     /// A pack with a sky stage and the manifest's `stages` after it.
     fn pack(stages: &str) -> horizon_shader_api::Report {
         use horizon_shader_api::{MANIFEST, Pack, check};
@@ -1473,6 +1692,7 @@ file = \"material.wgsl\"
             sprite_views: &[],
             format: wgpu::TextureFormat::Rgba8Unorm,
             linear: false,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -1480,8 +1700,118 @@ file = \"material.wgsl\"
             retained_entities: empty,
             weather_groups: [empty, empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
+            mesh: None,
         }
+    }
+
+    fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("skipping native pack GPU test: no adapter");
+            return None;
+        };
+        let mut limits = adapter.limits();
+        limits.max_sampled_textures_per_shader_stage = 16;
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: limits,
+                ..Default::default()
+            }))
+        else {
+            eprintln!("skipping native pack GPU test: no device");
+            return None;
+        };
+        Some((device, queue))
+    }
+
+    fn test_pack(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals_count: u32,
+        textures: u32,
+        post_targets: Option<u32>,
+    ) -> Result<(NativePack, Vec<String>), String> {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty,
+            count: None,
+        };
+        let mut entries = vec![entry(
+            0,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        )];
+        entries.extend((1..=globals_count).map(|binding| {
+            entry(
+                binding,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            )
+        }));
+        let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[],
+        });
+        let mut terrain = terrain_shape(&globals, &empty);
+        terrain.pbr = None;
+        let mut manifest =
+            String::from("schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n");
+        let mut files = std::collections::BTreeMap::new();
+        if let Some(targets) = post_targets {
+            for i in 0..=targets {
+                let name = format!("post_{i}.wgsl");
+                manifest.push_str(&format!("[[post]]\nfile = \"{name}\"\n"));
+                if i < targets {
+                    manifest.push_str(&format!("output = \"target_{i}\"\n"));
+                }
+                files.insert(
+                    name,
+                    b"fn post(input: PostInput) -> vec4<f32> { return input.color; }".to_vec(),
+                );
+            }
+        } else {
+            manifest.push_str("[sky]\nfile = \"sky.wgsl\"\n");
+            files.insert(
+                "sky.wgsl".to_owned(),
+                b"fn sky(input: SkyInput) -> vec4<f32> { return input.color; }".to_vec(),
+            );
+        }
+        for i in 0..textures {
+            manifest.push_str(&format!(
+                "[[textures]]\nid = \"custom_{i}\"\nfile = \"texture_{i}.png\"\n"
+            ));
+        }
+        files.insert(MANIFEST.to_owned(), manifest.into_bytes());
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255; 4])
+                .unwrap();
+        }
+        for i in 0..textures {
+            files.insert(format!("texture_{i}.png"), png.clone());
+        }
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        NativePack::new(device, queue, &terrain, report, &[], Default::default())
     }
 
     /// A pack whose terrain takes the quads' looks (`TerrainShape::looks`): its material,
@@ -1534,6 +1864,7 @@ file = \"material.wgsl\"
         });
         let shape = TerrainShape {
             pbr: Some(&pbr),
+            entity_maps: [None, None],
             looks: Some(&looks),
             entities: &entities,
             ..terrain_shape(&globals, &empty)
@@ -1982,6 +2313,7 @@ file = \"material.wgsl\"
             sprite_views: &views,
             format: wgpu::TextureFormat::Rgba16Float,
             linear: true,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -1989,7 +2321,9 @@ file = \"material.wgsl\"
             retained_entities: &retained,
             weather_groups: [&empty, &empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
+            mesh: None,
         };
         let build = |entity: &str| {
             let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\

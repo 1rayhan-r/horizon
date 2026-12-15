@@ -17,6 +17,7 @@ impl PartRegistrar {
         for dimension in &self.dimensions {
             let generator = &dimension.settings.generator;
             if generator != mod_vocab::__private::NOISE_GENERATOR
+                && generator != mod_vocab::FLAT_GENERATOR
                 && !self.chunk_generators.iter().any(|g| *g.id == **generator)
             {
                 self.refused.push(format!(
@@ -120,13 +121,15 @@ impl DimensionsRegistrar for PartRegistrar {
                 return;
             }
         };
+        let noise = mod_vocab::__private::NOISE_GENERATOR;
+        let game_own = id == noise || id == mod_vocab::FLAT_GENERATOR;
         let refusal = if !valid_level_id(&id) {
             Some(format!(
                 "{} registered chunk generator {id:?}, whose name must be lowercase letters, \
                  digits and _ . - with / between segments, none empty, `.` or `..`",
                 self.mod_id
             ))
-        } else if id == mod_vocab::__private::NOISE_GENERATOR {
+        } else if game_own {
             Some(format!(
                 "{} registered chunk generator {id}, which is the game's own",
                 self.mod_id
@@ -197,7 +200,12 @@ impl DimensionsRegistrar for PartRegistrar {
                  digits and _ . - with / between segments, none empty, `.` or `..`",
                 self.mod_id
             ))
-        } else if self.biome_sources.iter().any(|s| *s.id == *id) {
+        } else if self.biome_sources.iter().any(|s| *s.id == *id)
+            || self
+                .biome_mapper_types
+                .iter()
+                .any(|mapper| *mapper.id == *id)
+        {
             Some(format!(
                 "{} registered biome source {id} twice",
                 self.mod_id
@@ -219,6 +227,37 @@ impl DimensionsRegistrar for PartRegistrar {
             biomes,
             source,
         });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_biome_mapper_type(&mut self, name: &str, mapper_type: Arc<dyn crate::BiomeMapperType>) {
+        let id = match self.owned_declaration_id(name) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        if !valid_level_id(&id) {
+            self.refused.push(format!(
+                "{} registered biome mapper type {id:?}, whose name is not a valid resource id",
+                self.mod_id
+            ));
+        } else if self.biome_sources.iter().any(|source| *source.id == *id)
+            || self
+                .biome_mapper_types
+                .iter()
+                .any(|mapper| *mapper.id == *id)
+        {
+            self.refused.push(format!(
+                "{} registered biome mapper type {id} with an already registered biome source id",
+                self.mod_id
+            ));
+        } else {
+            self.biome_mapper_types.push(BiomeMapperTypeInfo {
+                id: id.into(),
+                mapper_type,
+            });
+        }
     }
     fn add_density_function_type(
         &mut self,
@@ -297,6 +336,14 @@ impl FeaturesRegistrar for PartRegistrar {
         } else if let Err(error) = schema {
             Some(format!(
                 "{} registered feature type {id} with an invalid config schema: {error:?}",
+                self.mod_id
+            ))
+        } else if config.iter().any(|field| field.name == "type") {
+            // The feature JSON's `"type"` key names the feature type itself, and the game drops
+            // it before reading the config, so a field by that name could never be set.
+            Some(format!(
+                "{} registered feature type {id} with a config field named \"type\", which \
+                 feature JSON uses for the type's own id",
                 self.mod_id
             ))
         } else {

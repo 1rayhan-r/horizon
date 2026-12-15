@@ -60,6 +60,13 @@ macro_rules! checks {
             pub fn name(self) -> &'static str {
                 match self { $(Check::$Check => stringify!($field),)* }
             }
+            /// Look up a check by its `server.toml` / alert name.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($field) => Some(Check::$Check),)*
+                    _ => None,
+                }
+            }
         }
 
         $(
@@ -106,10 +113,11 @@ macro_rules! checks {
             /// The players' kicks by check ([`Strikes`]), relative to the server's folder; empty: kept
             /// only while the server runs.
             pub strikes: String,
-            /// Spare more players vanilla's floating kick, as the Season 3 server did: one standing on a
-            /// happy ghast, a shulker, a boat or a raft, one riding a flying or levitating mount, and one
-            /// whose vehicle rests on a happy ghast or a shulker. The reach it allows is wider than
-            /// vanilla's collision, so it is off by default: the floating kick is then vanilla's.
+            /// Spare more players than vanilla's floating kick, as the Season 3 server did: one standing
+            /// within wider reach of a happy ghast, a shulker, a boat or a raft, one riding a flying or
+            /// levitating mount, and one whose vehicle rests on a happy ghast or a shulker. Standing
+            /// exactly on a vanilla-collidable entity is vanilla's own support and is always spared;
+            /// the wider reach allowed here is off by default.
             pub lenient_floating: bool,
             $(pub $field: $Config,)*
             /// `[anticheat.recorder]`: windows of play around each flag, written to files.
@@ -219,6 +227,20 @@ checks! {
 
 /// How many checks there are.
 pub const CHECKS: usize = Check::ALL.len();
+
+impl Check {
+    /// Short, plain-English reason and hint shown on an anticheat kick screen, without exposing
+    /// internal violation levels or thresholds.
+    pub fn kick_hint(self) -> &'static str {
+        match self {
+            Check::Combat => "invalid combat actions (disable combat or auto-attack mods)",
+            Check::Timer => "client tick speed mismatch (disable timer/speed mods)",
+            Check::Ground | Check::Prediction | Check::Blatant => {
+                "invalid movement (disable movement or flight mods)"
+            }
+        }
+    }
+}
 
 impl Config {
     /// The `[anticheat]` section of a whole `server.toml`; the default (on) when it has none.
@@ -340,6 +362,10 @@ pub struct Player {
     /// When each check last alerted, in the same milliseconds.
     alerted: [Option<f64>; CHECKS],
     pub timer: timer::Balance,
+    /// When `timer` was last given the time that passed: the player's own clock, not its hub's, as a
+    /// player of a resident region is ticked by the region's hub and, when the region lands, by the
+    /// server's.
+    pub timer_at: Option<std::time::Instant>,
     /// The server tick and height where the ground last held the player.
     pub ground: Option<(u64, f64)>,
     /// Where `ground` last dropped a claim of the ground.
@@ -699,5 +725,28 @@ mod tests {
         }
         assert!(p.vl(&c, Check::Prediction, 100) <= MAX_VL);
         assert_eq!(p.flag(&c, Check::Prediction, 50.0, 100).vl, MAX_VL);
+    }
+
+    #[test]
+    fn check_kick_hints_and_names_cover_every_check() {
+        for &check in Check::ALL {
+            assert_eq!(Check::from_name(check.name()), Some(check));
+            assert!(!check.kick_hint().is_empty(), "{}", check.name());
+        }
+        assert_eq!(Check::from_name("unknown"), None);
+        assert_eq!(
+            Check::Combat.kick_hint(),
+            "invalid combat actions (disable combat or auto-attack mods)"
+        );
+        assert_eq!(
+            Check::Timer.kick_hint(),
+            "client tick speed mismatch (disable timer/speed mods)"
+        );
+        for movement in [Check::Ground, Check::Prediction, Check::Blatant] {
+            assert_eq!(
+                movement.kick_hint(),
+                "invalid movement (disable movement or flight mods)"
+            );
+        }
     }
 }

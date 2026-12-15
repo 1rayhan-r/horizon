@@ -56,6 +56,7 @@ fn can_attack(m: &Mob, w: &MobWorld) -> bool {
         p.alive
             && !p.spectator
             && !p.invulnerable
+            && !p.hidden
             && w.difficulty.base != 0
             && !crate::scoreboard::teams_allied(w.teams.of(Who::Mob(m.id)), w.teams.of(Who::Player))
     })
@@ -145,12 +146,16 @@ impl Goal for AttackStrategy {
                 Self::anchor_above_target(m, cx);
                 self.next_sweep = reduced((8 + m.random.next_int_bound(4).unwrap_or(0)) * 20);
                 let pitch = 0.95 + m.random.next_float() * 0.1;
-                cx.events.push(MobEvent::Sound(
-                    "entity.phantom.swoop",
-                    m.center(),
-                    10.0,
-                    pitch,
-                ));
+                // `Phantom.this.playSound(PHANTOM_SWOOP, 10, pitch)`: the pitch
+                // draw happens, then nothing from a silent phantom.
+                if !m.silent {
+                    cx.events.push(MobEvent::Sound(
+                        "entity.phantom.swoop",
+                        m.center(),
+                        10.0,
+                        pitch,
+                    ));
+                }
             }
         }
     }
@@ -256,7 +261,7 @@ impl Goal for SweepAttack {
         // the invulnerable ability the targeting test above asks.
         let player_ok =
             cx.w.selected_player()
-                .is_some_and(|p| p.alive && !p.spectator && !p.creative);
+                .is_some_and(|p| p.alive && !p.spectator && !p.creative && !p.hidden);
         if !player_ok || m.ai.target.is_none() || !m.extra.flag {
             return false;
         }

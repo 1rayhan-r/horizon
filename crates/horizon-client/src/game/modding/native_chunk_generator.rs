@@ -1,11 +1,14 @@
 //! Native terrain adapter for the API's worker context.
 use super::native_worldgen::WorkerResources;
 use horizon_world::worldgen::mod_generators::{
-    ChunkAccess as EngineChunk, ModChunkGenerator, ModChunkGenerators, VanillaStages,
-    install_mod_chunk_generators,
+    ChunkAccess as EngineChunk, ChunkBiomes as EngineChunkBiomes, ModChunkGenerator,
+    ModChunkGenerators, VanillaStages, install_mod_chunk_generators,
 };
-use mod_api::{BlockKey, BlockMetadata, BlockState, ChunkAccess, ChunkGenerator, ChunkPos};
-use std::sync::Arc;
+use mod_api::{
+    BlockKey, BlockMetadata, BlockState, ChunkAccess, ChunkBiomes, ChunkGenerator, ChunkPos,
+    Compound,
+};
+use std::{borrow::Cow, sync::Arc};
 
 /// A mod's generator with the vanilla stages it asked for at registration.
 struct Adapter {
@@ -24,6 +27,10 @@ impl ModChunkGenerator for Adapter {
             inner: chunk,
             worker,
         });
+    }
+    fn create_biomes(&self, chunk: &mut dyn EngineChunkBiomes) {
+        self.generator
+            .create_biomes(&mut ConvertingBiomes { inner: chunk });
     }
     fn vanilla_stages(&self) -> VanillaStages {
         self.stages
@@ -89,15 +96,46 @@ impl ChunkAccess for Converting<'_> {
             .to_engine(state)
             .is_ok_and(|state| self.inner.set_block(pos, state))
     }
+    fn set_block_entity_nbt(&mut self, nbt: Compound) {
+        self.inner.set_block_entity_nbt(nbt);
+    }
     fn biome_at(&self, pos: [i32; 3]) -> Option<String> {
         self.inner.biome_at(pos)
+    }
+}
+
+struct ConvertingBiomes<'a> {
+    inner: &'a mut dyn EngineChunkBiomes,
+}
+impl ChunkBiomes for ConvertingBiomes<'_> {
+    fn pos(&self) -> ChunkPos {
+        self.inner.pos()
+    }
+    fn level(&self) -> &str {
+        self.inner.level()
+    }
+    fn seed(&self) -> i64 {
+        self.inner.seed()
+    }
+    fn min_y(&self) -> i32 {
+        self.inner.min_y()
+    }
+    fn height(&self) -> i32 {
+        self.inner.height()
+    }
+    fn fill_biomes_from_noise(&mut self, resolver: &mut dyn FnMut([i32; 3]) -> Cow<'static, str>) {
+        self.inner.fill_biomes_from_noise(resolver);
     }
 }
 
 pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
     mod_api::__private::chunk_generator_declarations()
         .into_iter()
-        .map(|(id, stages, generator)| {
+        .filter_map(|(id, stages, generator)| {
+            let Ok(id) = horizon_core::identifier::Identifier::parse(&id) else {
+                log::warn!("Horizon: ignoring chunk generator with invalid id {id:?}");
+                return None;
+            };
             let mod_api::VanillaStages {
                 surface,
                 carvers,
@@ -110,14 +148,14 @@ pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
                 structures,
                 features,
             };
-            (
+            Some((
                 id,
                 Arc::new(Adapter {
                     stages,
                     declines: generator.declines_chunks(),
                     generator,
                 }) as Arc<dyn ModChunkGenerator>,
-            )
+            ))
         })
         .collect()
 }
@@ -131,6 +169,15 @@ pub(in crate::game) fn install() {
     let replacements: horizon_world::worldgen::mod_generators::LevelGeneratorReplacements =
         mod_api::__private::level_generator_replacements()
             .into_iter()
+            .filter_map(|(level, generator)| {
+                let Ok(generator) = horizon_core::identifier::Identifier::parse(&generator) else {
+                    log::warn!(
+                        "Horizon: ignoring level generator replacement with invalid id {generator:?}"
+                    );
+                    return None;
+                };
+                Some((level, generator))
+            })
             .collect();
     for (level, generator) in &replacements {
         log::info!("Horizon: the generator {generator} owns the level {level}");
@@ -183,9 +230,10 @@ mod tests {
         }
         install_parts(&[ModEntry::new("test", Box::new(Registers))]).unwrap();
         let generators = installed_chunk_generators();
+        let chaos = horizon_core::identifier::Identifier::parse("test:chaos").unwrap();
         for _ in 0..2 {
             assert_eq!(
-                generators["test:chaos"].vanilla_stages(),
+                generators[&chaos].vanilla_stages(),
                 VanillaStages {
                     surface: true,
                     carvers: false,

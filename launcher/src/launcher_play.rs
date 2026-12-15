@@ -586,6 +586,7 @@ impl Launcher {
         }
         self.client_error = None;
         self.crash = None;
+        self.client_stop_pressed = false;
         self.prepare_log.clear();
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
@@ -731,6 +732,14 @@ impl Launcher {
         true
     }
 
+    /// Stops the running game process on user request.
+    pub(crate) fn stop_client(&mut self) {
+        if let Some(client) = &self.client {
+            self.client_stop_pressed = true;
+            client.kill();
+        }
+    }
+
     /// Starts the game: the session first (a network round trip when the token needs
     /// renewing), then `drain` starts the process when it arrives.
     pub(crate) fn start_client(&mut self, tag: String, instance_id: Option<String>) {
@@ -761,6 +770,7 @@ impl Launcher {
         self.starting_work = work;
         self.client_error = None;
         self.crash = None;
+        self.client_stop_pressed = false;
         self.prepare_log.clear();
         // A little earlier than the spawn: file times can be coarse.
         self.client_started =
@@ -787,26 +797,41 @@ impl Launcher {
         let pack = self.starting_pack.clone();
         let launched = instance_id.clone();
         std::thread::spawn(move || {
-            // One step at a time, on stderr and in the window.
-            let say = |stderr: &str, shown: &str| play_step::say(&tx, stderr, shown.into());
-            say(
+            // One step at a time, timed on stderr and shown in the window.
+            let step = play_step::begin(
+                &tx,
                 "checking the game's assets",
-                tr("Checking the game's assets…"),
+                tr("Checking the game's assets…").into(),
             );
             backend::complete_assets(&tag);
+            step.done();
             // The game folder this start uses gets the index the launcher verified last, found as the start finds
             // it (`handle_game_session`), not by the window's list.
-            let home = match (&pack, launched.as_deref()) {
-                (Some(work), _) => horizon_launcher::instances::pack_for_launch(work).ok(),
-                (None, Some(id)) => horizon_launcher::instances::for_launch_id(id).ok(),
+            let home_result = match (&pack, launched.as_deref()) {
+                (Some(work), _) => Some(horizon_launcher::instances::pack_for_launch(work)),
+                (None, Some(id)) => Some(horizon_launcher::instances::for_launch_id(id)),
                 (None, None) => None,
-            }
-            .map(|i| i.home);
-            if let Some(home) = home {
-                horizon_launcher::browser::horizon::sync_copy(&home);
+            };
+            if let Some(result) = home_result {
+                let step = backend::PlayStepTimer::start("syncing the registry index");
+                match result {
+                    Ok(instance) => {
+                        let synced = horizon_launcher::browser::horizon::sync_copy(&instance.home);
+                        step.done_with(if synced.is_some() {
+                            "synced"
+                        } else {
+                            "skipped"
+                        });
+                    }
+                    Err(_) => step.failed(backend::PlayStepFailure::Unavailable),
+                }
             }
             if let Some(auto) = auto {
-                say("updating registry mods", tr("Updating registry mods…"));
+                let step = play_step::begin(
+                    &tx,
+                    "updating registry mods",
+                    tr("Updating registry mods…").into(),
+                );
                 // The project downloading now, once per project.
                 let last = std::cell::RefCell::new(String::new());
                 let progress = |project: &str| {
@@ -818,18 +843,33 @@ impl Launcher {
                     }
                 };
                 let lines = mods_page::auto_update(&[auto], auto_enabled, &progress);
-                if !lines.is_empty() {
+                let updated = !lines.is_empty();
+                if updated {
                     let _ = mods_tx.send(mods_page::Event::AutoUpdated(lines));
                 }
+                step.done_with(if updated { "updated" } else { "up to date" });
             }
-            say("reading the sign-in", tr("Reading the sign-in…"));
+            let step = play_step::begin(
+                &tx,
+                "reading the sign-in",
+                tr("Reading the sign-in…").into(),
+            );
             let session = if horizon_launcher::developer_offline::enabled(&tag) {
+                step.done_with("offline");
                 Ok(None)
             } else {
-                account::session_for_game(&backend::game_home()).map(Some)
+                let result = account::session_for_game(&backend::game_home()).map(Some);
+                match &result {
+                    Ok(_) => step.done(),
+                    Err(refused) => step.failed(if refused.keyring.is_some() {
+                        backend::PlayStepFailure::Keyring
+                    } else {
+                        backend::PlayStepFailure::Account
+                    }),
+                }
+                result
             };
-            say("starting the game", tr("Starting the game…"));
-            let _ = tx.send(Msg::Session(session));
+            send_game_session(&tx, session);
         });
     }
 
@@ -970,6 +1010,18 @@ impl Launcher {
     }
 }
 
+/// On refusal, leave the failed sign-in as the last step in both the log and the window.
+fn send_game_session(
+    tx: &Sender<Msg>,
+    session: Result<Option<account::GameSession>, account::NoOwner>,
+) {
+    if session.is_ok() {
+        horizon_launcher::launcher_log::info("Play: starting the game");
+        play_step::say(tx, "starting the game", tr("Starting the game…").into());
+    }
+    let _ = tx.send(Msg::Session(session));
+}
+
 fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
     error.take_if(|(failed, _)| failed == tag);
 }
@@ -1038,6 +1090,17 @@ mod tests {
         clear_install_error_for, enqueue_install, take_next_install, take_queued_play,
         InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
+
+    #[test]
+    fn a_refused_session_never_announces_game_start() {
+        use super::{send_game_session, Msg};
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_game_session(&tx, Err(Default::default()));
+        send_game_session(&tx, Ok(None));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Err(_)))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::PlayStep(_))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Ok(None)))));
+    }
 
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))

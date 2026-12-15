@@ -782,16 +782,21 @@ impl ItemStack {
     }
     /// `ItemStack.get(DataComponents.TOOLTIP_STYLE)`: the `Identifier` naming
     /// the tooltip background and frame sprites (`tooltip/<path>_background`
-    /// and `_frame`); None when absent or removed.
-    pub fn tooltip_style(&self) -> Option<String> {
-        let data = self.data()?;
-        if data.other("!minecraft:tooltip_style").is_some() {
-            return None;
+    /// and `_frame`), from the stack's own patch first and then its item
+    /// definition's default; None when absent or removed (`!minecraft:tooltip_style`).
+    pub fn tooltip_style(&self, info: Option<&ItemInfo>) -> Option<String> {
+        if let Some(data) = self.data() {
+            if data.other("!minecraft:tooltip_style").is_some() {
+                return None;
+            }
+            if let Some(value) = data.other("minecraft:tooltip_style") {
+                return match value {
+                    Tag::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                };
+            }
         }
-        match data.other("minecraft:tooltip_style")? {
-            Tag::String(s) => Some(s.to_string_lossy()),
-            _ => None,
-        }
+        info.and_then(|info| info.tooltip_style.clone())
     }
     /// Whether the stack carries component `id`: its own data sets it, or its item has it by
     /// default and the stack's changes don't remove it (a `!id` entry). Reads the live
@@ -1704,6 +1709,36 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
             }
         }
     }
+    // Codec defaults are elided on encode: an empty `death_effects` list
+    // and an attribute modifier's default `slot:"any"`.
+    match id {
+        "minecraft:death_protection" => {
+            if let Tag::Compound(fields) = &mut value
+                && matches!(fields.get(&JavaString::from("death_effects")), Some(Tag::List(effects)) if effects.is_empty())
+            {
+                fields.remove(&JavaString::from("death_effects"));
+            }
+        }
+        "minecraft:attribute_modifiers" => {
+            // Both the compound form and the retained bare-list form elide it.
+            let modifiers = match &mut value {
+                Tag::Compound(fields) => fields.get_mut(&JavaString::from("modifiers")),
+                list @ Tag::List(_) => Some(list),
+                _ => None,
+            };
+            if let Some(Tag::List(modifiers)) = modifiers {
+                for modifier in modifiers.iter_mut() {
+                    if let Some(Tag::String(slot)) = modifier.get("slot")
+                        && slot.to_string_lossy() == "any"
+                        && let Tag::Compound(entry) = modifier
+                    {
+                        entry.remove(&JavaString::from("slot"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
     value
 }
 /// The saved `DataComponentPatch.CODEC` compound, or None when default.
@@ -1883,6 +1918,12 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
     for (key, value) in &mut data.other {
         match key.as_str() {
             "minecraft:map_decorations" => *value = canonical_other_component(key, value),
+            // The save elides these codec defaults; comparison must see the
+            // same forms or a reloaded stack would not match the saved one.
+            "minecraft:death_protection" | "minecraft:attribute_modifiers" => {
+                *value = canonical_other_component(key, value);
+                crate::item_nbt::canonicalize_component_for_comparison(key, value);
+            }
             "minecraft:lodestone_tracker" => canonical_lodestone_tracker(value),
             _ => crate::item_nbt::canonicalize_component_for_comparison(key, value),
         }
@@ -2913,7 +2954,7 @@ mod tests {
                 .iter()
                 .all(|pearl| &*pearl.item == "minecraft:ender_pearl")
         );
-        let contents = crate::bundle::Contents::from_items(&items, pearls.clone());
+        let contents = crate::bundle::Contents::from_items(&items, pearls.clone()).unwrap();
         assert_eq!(contents.weight_fraction(), 0.25);
 
         apply_components_and_validate(
@@ -4219,36 +4260,6 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_style_round_trips() {
-        let components = Tag::compound([(
-            "minecraft:tooltip_style",
-            Tag::String("sunfall:rare".into()),
-        )]);
-        let (_, extra) = decode_components(Some(&components));
-        let mut stack = ItemStack::new("minecraft:stone", 1);
-        stack.extra = extra;
-        assert_eq!(stack.tooltip_style().as_deref(), Some("sunfall:rare"));
-        let encoded = encode_components(&stack).expect("the style is saved");
-        assert_eq!(
-            encoded.get("minecraft:tooltip_style"),
-            Some(&Tag::String("sunfall:rare".into()))
-        );
-
-        // A removal marker wins over a style the prototype may have.
-        let removed = Tag::compound([
-            (
-                "minecraft:tooltip_style",
-                Tag::String("sunfall:rare".into()),
-            ),
-            ("!minecraft:tooltip_style", Tag::String("".into())),
-        ]);
-        let (_, extra) = decode_components(Some(&removed));
-        let mut stack = ItemStack::new("minecraft:stone", 1);
-        stack.extra = extra;
-        assert_eq!(stack.tooltip_style(), None);
-    }
-
-    #[test]
     fn banner_pattern_patch_elides_only_the_prototype_value() {
         let key = "minecraft:banner_patterns";
         let empty = Tag::List(Vec::new());
@@ -5152,3 +5163,7 @@ mod writable_book_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "item_data/tooltip_style_tests.rs"]
+mod tooltip_style_tests;

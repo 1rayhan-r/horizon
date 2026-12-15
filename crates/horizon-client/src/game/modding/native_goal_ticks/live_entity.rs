@@ -12,6 +12,25 @@ use crate::mobs::Mob;
 use mod_api::{EntityRef, MobCategory};
 
 impl GoalCx<'_, '_> {
+    /// The entity's known UUID inside a goal: a mob of the tick (the ticking
+    /// mob, a live loan, a snapshot row, the dragon) answers from the game's
+    /// own UUID table by entity id, since the taken mob list cannot resolve
+    /// through the game host; the player the tick sees answers its captured
+    /// identity. A mob with no saved or minted UUID reads None, and the read
+    /// never mints one.
+    pub(super) fn r_entity_known_uuid(&self, entity: EntityRef) -> Option<u128> {
+        match self.resolve(entity)? {
+            Resolved::Own | Resolved::Live(_) | Resolved::Seen(_) | Resolved::Dragon(_) => {
+                self.w.goal_host?.mob_known_uuid(entity.id())
+            }
+            Resolved::Player => self
+                .w
+                .selected_player_identity()
+                .map(|(words, _)| horizon_client::lan::playerdata::ints_uuid(words)),
+            Resolved::Unavailable => None,
+        }
+    }
+
     pub(super) fn r_entity_tags(&self, entity: EntityRef) -> Option<Vec<String>> {
         self.w.goal_host?.mob_tags(self.entity_mob(entity)?)
     }
@@ -55,6 +74,17 @@ impl GoalCx<'_, '_> {
             Resolved::Own => Some(self.m),
             Resolved::Live(mob) => Some(mob),
             _ => None,
+        }
+    }
+
+    pub(super) fn r_entity_custom_name(
+        &self,
+        entity: EntityRef,
+    ) -> Result<Option<mod_api::Text>, mod_api::TextFormError> {
+        use super::super::api_values::TryIntoApi;
+        match self.entity_mob(entity).and_then(Mob::display_custom_name) {
+            Some(text) => text.try_into_api().map(Some),
+            None => Ok(None),
         }
     }
 
@@ -187,8 +217,20 @@ impl GoalCx<'_, '_> {
             .copied()
     }
 
+    pub(super) fn r_entity_main_arm(&self, entity: EntityRef) -> Option<mod_api::MainHand> {
+        Some(if self.entity_mob(entity)?.main_arm_left() {
+            mod_api::MainHand::Left
+        } else {
+            mod_api::MainHand::Right
+        })
+    }
+
     pub(super) fn r_entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
         Some(self.r_entity_pose(entity)? == "crouching")
+    }
+
+    pub(super) fn r_entity_is_sitting(&self, entity: EntityRef) -> Option<bool> {
+        self.entity_mob(entity)?.sitting()
     }
 
     pub(super) fn r_entity_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
@@ -263,16 +305,7 @@ impl GoalCx<'_, '_> {
         let from = [mob.position.x, mob.eye_y(), mob.position.z];
         let look = self.r_entity_view_vector(entity)?;
         let to = std::array::from_fn(|i| from[i] + look[i] * distance);
-        let level = self.r_entity_level(entity)?;
-        mod_api::__private::backend_read(self.host, |backend| {
-            backend.level_clip(
-                level,
-                from,
-                to,
-                mod_api::ClipBlock::Outline,
-                mod_api::ClipFluid::None,
-            )
-        })
-        .flatten()
+        let level = self.host.level(self.w.level.id())?;
+        self.w.goal_host?.mob_pick(mob, level, from, to)
     }
 }

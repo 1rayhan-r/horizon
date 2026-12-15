@@ -228,3 +228,95 @@ fn a_sign_a_builder_cannot_edit_passes_the_click_to_the_held_block() {
     assert_ne!(game.world.block(2, 4, 4), stone, "the editor keeps it");
     assert_eq!(game.held().map(|s| s.count), Some(2), "nothing is used");
 }
+
+/// #19359: the control socket's `signedit` reserves the sign for the
+/// acting player (`SignBlock.openTextEdit`), so the close that sends the
+/// text is not refused as a non-editor's update.
+#[test]
+fn signedit_reserves_the_editor_and_close_saves() {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::geometry::Vec3;
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
+    let sign_state = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:oak_sign")
+        .unwrap();
+    game.world.set(2, 4, 3, sign_state).unwrap();
+    game.world
+        .block_entities
+        .insert((2, 4, 3), BlockEntity::Sign(SignData::default()));
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 4.0, 6.5)).unwrap());
+
+    let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+    game.render_command(&["signedit", "2", "4", "3"], &reply_tx)
+        .unwrap();
+    assert!(game.sign_edit.is_some(), "the editor opened");
+    let reserved = matches!(
+        game.world.block_entities.get(&(2, 4, 3)),
+        Some(BlockEntity::Sign(sign)) if sign.allowed_editor.is_some()
+    );
+    assert!(reserved, "the acting player is the sign's editor");
+
+    game.sign_input(None, Some("hello"));
+    game.close_sign_editor();
+    let Some(BlockEntity::Sign(sign)) = game.world.block_entities.get(&(2, 4, 3)) else {
+        panic!("the sign is gone");
+    };
+    assert_eq!(sign.front.lines[0], "hello", "the close saved the text");
+    assert!(
+        sign.allowed_editor.is_none(),
+        "the close released the editor"
+    );
+}
+
+/// `TextFieldHelper.keyPressed` word-steps on `hasControlDownWithQuirk`
+/// (Cmd on macOS, Ctrl elsewhere), so on a sign line the word modifier
+/// held as a physical key with no modifier word bit word-deletes, where
+/// plain `hasControlDown` would delete one character.
+#[test]
+fn a_word_modifier_backspace_deletes_the_word_on_a_sign() {
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::geometry::Vec3;
+    use winit::keyboard::KeyCode;
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
+    let sign_state = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:oak_sign")
+        .unwrap();
+    game.world.set(2, 4, 3, sign_state).unwrap();
+    game.world
+        .block_entities
+        .insert((2, 4, 3), BlockEntity::Sign(SignData::default()));
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 4.0, 6.5)).unwrap());
+
+    let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+    game.render_command(&["signedit", "2", "4", "3"], &reply_tx)
+        .unwrap();
+    assert!(game.sign_edit.is_some(), "the editor opened");
+
+    game.sign_input(None, Some("hello world"));
+    // The quirk modifier on either platform, held physically only: Cmd
+    // (Super) on macOS, Control elsewhere.
+    game.physical_keys.insert(KeyCode::SuperLeft);
+    game.physical_keys.insert(KeyCode::ControlLeft);
+    game.sign_input(Some(KeyCode::Backspace), None);
+    game.close_sign_editor();
+
+    let Some(BlockEntity::Sign(sign)) = game.world.block_entities.get(&(2, 4, 3)) else {
+        panic!("the sign is gone");
+    };
+    assert_eq!(
+        sign.front.lines[0], "hello ",
+        "the word modifier deleted one character, not the word"
+    );
+}

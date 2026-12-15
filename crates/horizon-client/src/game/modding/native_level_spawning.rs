@@ -29,6 +29,7 @@ impl Game<'_> {
         let block = pos.map(|v| v.floor() as i32);
         if self.level_in_spawnable_bounds(level, block) != Some(true)
             || !self.world.loaded(block[0], block[2])
+            || (self.ui.difficulty == 0 && !self.entity_allowed_in_peaceful(kind))
         {
             return None;
         }
@@ -47,8 +48,12 @@ impl Game<'_> {
         pos: [f64; 3],
         spawn: &EntitySpawn,
     ) -> Option<EntityRef> {
-        let rotation_finite = spawn.rotation.is_none_or(|r| r.iter().all(|v| v.is_finite()));
-        if spawn.owner.is_some() || !spawn.velocity.iter().all(|v| v.is_finite()) || !rotation_finite
+        let rotation_finite = spawn
+            .rotation
+            .is_none_or(|r| r.iter().all(|v| v.is_finite()));
+        if spawn.owner.is_some()
+            || !spawn.velocity.iter().all(|v| v.is_finite())
+            || !rotation_finite
         {
             return None;
         }
@@ -89,6 +94,7 @@ impl Game<'_> {
         let block = pos.map(|v| v.floor() as i32);
         if self.level_in_spawnable_bounds(level, block) != Some(true)
             || !self.world.loaded(block[0], block[2])
+            || (self.ui.difficulty == 0 && !self.entity_allowed_in_peaceful(kind))
         {
             return None;
         }
@@ -154,19 +160,29 @@ impl Game<'_> {
         if self.native_level_world(level).is_none() {
             return false;
         }
-        set(self.spawn_policies.entry(level.dimension()).or_default());
+        set(self
+            .spawn_policies
+            .entry(level.dimension())
+            .or_insert_with(natural_spawning::SpawnPolicy::server_default));
         true
     }
-    /// `ServerLevel.canSpawnEntitiesInChunk` as natural spawning answers it. None for a
-    /// stale handle or on a client.
+    /// `ServerLevel.canSpawnEntitiesInChunk` as natural spawning answers it: the
+    /// chunk loaded and wholly inside the level's own border. None for a stale
+    /// handle or on a client.
     pub(super) fn level_can_spawn_entities_in_chunk(
         &self,
         level: LevelRef,
         pos: [i32; 2],
     ) -> Option<bool> {
         let world = self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        let border = if dim == self.dim {
+            &self.border
+        } else {
+            self.levels.parked_border(dim).unwrap_or(&self.border)
+        };
         Some(natural_spawning::can_spawn_entities_in_chunk(
-            world, pos[0], pos[1],
+            world, border, pos[0], pos[1],
         ))
     }
 }
@@ -380,6 +396,25 @@ mod tests {
             assert_eq!(
                 game.level_can_spawn_entities_in_chunk(level, [i32::MIN, i32::MAX]),
                 Some(false)
+            );
+            // Loaded is not enough: the whole chunk must sit inside the border,
+            // both corners (chunk (0, 0) spans blocks 0..=15).
+            game.border.set_center([8.0, 8.0]);
+            game.border.set_size(16.0);
+            assert_eq!(
+                game.level_can_spawn_entities_in_chunk(level, [0, 0]),
+                Some(true)
+            );
+            game.border.set_size(15.5);
+            assert_eq!(
+                game.level_can_spawn_entities_in_chunk(level, [0, 0]),
+                Some(false),
+                "a loaded chunk the border cuts reads false"
+            );
+            game.border.set_size(16.5);
+            assert_eq!(
+                game.level_can_spawn_entities_in_chunk(level, [0, 0]),
+                Some(true)
             );
         });
         with_client_game(|game| {

@@ -50,25 +50,79 @@ pub struct MenuKey(pub(crate) u32);
 pub struct EnchantmentKey(pub(crate) u32);
 
 /// The registry facts a recipe viewer needs for an enchantment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
 pub struct EnchantmentInfo {
     /// Registry name, including namespace.
     pub id: String,
     /// Largest supported level.
     pub max_level: u32,
+    /// Selection weight (`Enchantment.getWeight`, 1 to 1024).
+    pub weight: u32,
+    /// Anvil cost multiplier (`Enchantment.getAnvilCost`).
+    pub anvil_cost: u32,
     /// Whether the enchantment is in the curse tag.
     pub curse: bool,
+    /// The enchantment's description component as defined (`Enchantment.description`).
+    pub description: Text,
 }
 
 impl EnchantmentInfo {
     /// Construct registry facts for an enchantment.
-    pub fn new(id: String, max_level: u32, curse: bool) -> Self {
+    pub fn new(
+        id: String,
+        max_level: u32,
+        weight: u32,
+        anvil_cost: u32,
+        curse: bool,
+        description: Text,
+    ) -> Self {
         Self {
             id,
             max_level,
+            weight,
+            anvil_cost,
             curse,
+            description,
+        }
+    }
+}
+
+/// The registry facts for a jukebox song (`JukeboxSong`), as resolved from a
+/// music disc stack's `minecraft:jukebox_playable` component.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct JukeboxSongInfo {
+    /// Registry name, including namespace (for example `minecraft:13`).
+    pub id: Identifier,
+    /// Sound event played when the disc is inserted (`sound_event`).
+    pub sound_event: Identifier,
+    /// Song length in ticks (`ceil(length_in_seconds * 20)`).
+    pub length_ticks: u32,
+    /// Redstone comparator signal strength while playing (`0..=15`).
+    pub comparator_output: u8,
+    /// Song title shown in the disc tooltip and "Now Playing" overlay.
+    pub description: Text,
+}
+
+impl JukeboxSongInfo {
+    /// Construct registry facts for a jukebox song.
+    pub fn new(
+        id: Identifier,
+        sound_event: Identifier,
+        length_ticks: u32,
+        comparator_output: u8,
+        description: Text,
+    ) -> Self {
+        Self {
+            id,
+            sound_event,
+            length_ticks,
+            comparator_output,
+            description,
         }
     }
 }
@@ -178,7 +232,8 @@ impl LootDrops<'_> {
         if let Some(weapon) = self.weapon {
             return Some(weapon.clone());
         }
-        let entity = host.entity(u32::try_from(source.direct).ok().filter(|id| *id != 0)?)?;
+        let direct = u32::from_ne_bytes(source.direct.to_ne_bytes());
+        let entity = host.entity((direct != 0).then_some(direct)?)?;
         let living = host.living(entity)?;
         backend_of(host)?.living_weapon_item(living)
     }

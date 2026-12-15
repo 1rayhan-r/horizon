@@ -10,9 +10,14 @@ impl Game<'_> {
             .flat_map(|r| r.entities.values().filter_map(|t| t.vehicle))
     }
     /// The `SetPassengers` bookkeeping of the tracked entities.
-    pub(super) fn remote_seat_passengers_body(&mut self, vehicle: u32, passengers: &[i32]) {
+    pub(super) fn remote_seat_passengers_body(
+        &mut self,
+        vehicle: u32,
+        passengers: &[i32],
+        previous: &[i32],
+    ) {
         if let Some(r) = self.remote.as_mut() {
-            seat_passengers(&mut r.entities, vehicle, passengers);
+            seat_passengers(&mut r.entities, vehicle, passengers, previous);
         }
     }
     /// `recreateFromPacket`: yRot and xRot from the packet, the body and head
@@ -36,6 +41,9 @@ impl Game<'_> {
         rotation: [f32; 3],
     ) {
         self.detach_remote_tracking_entity(id);
+        if self.tracks_remote_entity(id) {
+            self.detach_replaced_rider(id);
+        }
         // ClientLevel.addEntity removes the entity under this id first
         // (removeEntity, DISCARDED): a camera on the entity it replaces
         // returns to the local player, with its spectator chain cleared.
@@ -73,12 +81,11 @@ impl Game<'_> {
             self.mobs.push(mob);
         }
         if let Some(r) = self.remote.as_mut() {
-            // A new entity has a new interpolation handler (a mob's or an
-            // armor stand's), even under an id the server used before.
-            r.stepped.remove(&id);
+            r.forget_interpolation(id);
             if kind == "minecraft:item" {
                 r.pending_items.insert(id, (position, Vec3::ZERO));
             }
+
             r.entities.insert(
                 id,
                 Tracked {
@@ -90,6 +97,43 @@ impl Game<'_> {
                     vehicle: None,
                 },
             );
+        }
+        // A declared general entity arriving here gets a client row unless
+        // the object-spawn path already made one: the draw reads the rows,
+        // and move packets below keep the copy in step.
+        if let Some(slot) = crate::game::general::general_type_catalog().slot(kind)
+            && self
+                .resident_entities
+                .general
+                .rows
+                .iter()
+                .all(|row| row.id != id as u32)
+        {
+            self.resident_entities
+                .general
+                .rows
+                .push(crate::game::general::GeneralRow {
+                    id: id as u32,
+                    uuid: horizon_client::lan::playerdata::uuid_ints(uuid),
+                    join: horizon_client::join_seq::JoinSeq::UNJOINED,
+                    type_slot: slot,
+                    position: at,
+                    previous: at,
+                    velocity: Vec3::ZERO,
+                    rotation: [yaw, pitch],
+                    previous_rotation: [yaw, pitch],
+                    age: 0,
+                    dimensions_override: None,
+                    render_bounds_override: None,
+                    fall_distance: 0.0,
+                    payload_version: 0,
+                    payload_bytes: Vec::new(),
+                    custom_name: None,
+                    custom_name_visible: false,
+                    mount: None,
+                    attachment_lifetime: Default::default(),
+                    base: Default::default(),
+                });
         }
     }
     /// A move packet for entity `id`: to the end of `path` (None: a
@@ -109,7 +153,20 @@ impl Game<'_> {
         // copy in the mob list draws nothing: given the move, it kept the
         // dragon where it spawned (arismoko/horizon#2083).
         let dragon = self.dragon.as_ref().is_some_and(|d| d.id as i32 == id);
-        let driven = self.driven_mount().is_some_and(|m| m.id as i32 == id);
+        // Its own list, when the tracked kind names one of the four below:
+        // their moves then skip every other kind's list (and their own scan
+        // is indexed), instead of walking projectiles, tridents and rockets
+        // of thousands of falling blocks first (#13007). A miss still falls
+        // through to the searches below, as before.
+        let own_kind = self.tracked_entity_kind(id);
+        // handleMoveEntity and handleEntityPositionSync updated the codec
+        // base already. Neither changes a driver's pose, ground or handler.
+        if self.riding == Some(id as u32)
+            && (self.driven_mount().is_some()
+                || self.controls_boat(id as u32) && self.boats.iter().any(|b| b.id == id as u32))
+        {
+            return;
+        }
         let mob = self
             .mob_index
             .get_mut(&mut self.mobs, id as u32)
@@ -131,13 +188,6 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             if let Some(t) = r.entities.get_mut(&id) {
                 t.position = position;
-            }
-            if driven {
-                // handleMoveEntity, handleEntityPositionSync: the mount this
-                // client moves (isLocalInstanceAuthoritative) keeps its own
-                // position, and no steps pile up for after the ride.
-                r.stepped.remove(&id);
-                return;
             }
             if let Some(m) = mob {
                 // Shulker.createInterpolationHandler is NO_OP, so a move packet
@@ -210,6 +260,55 @@ impl Game<'_> {
                     i.position = Vec3::new(position[0], position[1], position[2]);
                 }
                 return;
+            }
+            // An item, falling block, primed TNT or experience orb goes
+            // straight to its own indexed list (the tail below, reached
+            // without the scans in between); a miss falls through to them.
+            {
+                let at = Vec3::new(position[0], position[1], position[2]);
+                match own_kind {
+                    TrackedKind::Item => {
+                        if let Some(i) = self.dropped_index.find(&self.dropped, |d| d.id, id as u32)
+                        {
+                            self.dropped.update(i, |d| {
+                                d.set_position(at);
+                                d.on_ground = on_ground;
+                            });
+                            return;
+                        }
+                    }
+                    TrackedKind::FallingBlock => {
+                        if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id as u32)
+                        {
+                            self.falling.update(i, |f| f.position = at);
+                            return;
+                        }
+                    }
+                    TrackedKind::Tnt => {
+                        if let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id as u32) {
+                            self.tnts.update(i, |t| {
+                                t.position = at;
+                                t.on_ground = on_ground;
+                            });
+                            return;
+                        }
+                    }
+                    TrackedKind::ExperienceOrb => {
+                        if let Some(i) = self.orb_index.find(&self.orbs, |o| o.id, id as u32) {
+                            self.orbs.update(i, |o| o.on_ground = on_ground);
+                            r.lerps.insert(
+                                id,
+                                Lerp {
+                                    target: position,
+                                    rotation: None,
+                                    steps: 3,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    TrackedKind::Other => {}
+                }
             }
             // Projectiles keep Entity's NO_OP InterpolationHandler too: the
             // server's position replaces theirs at once and their own tick
@@ -309,6 +408,20 @@ impl Game<'_> {
                 );
                 return;
             }
+            // General rows have Entity's immediate interpolation handler.
+            let rows = &mut self.resident_entities.general.rows;
+            if let Some(i) = rows.iter().position(|row| row.id == id as u32) {
+                rows.update(i, |row| {
+                    if path.is_some() {
+                        row.position = at;
+                        row.previous = at;
+                    }
+                    if let Some((yaw, pitch)) = rotation {
+                        row.rotation = [yaw, pitch];
+                    }
+                });
+                return;
+            }
             if r.cart_lerps.contains_key(&id) {
                 // A minecart on NewMinecartBehavior keeps Entity's NO_OP
                 // InterpolationHandler: a teleport puts it there at once.
@@ -335,6 +448,22 @@ impl Game<'_> {
                         steps: 3,
                     },
                 );
+            }
+        }
+        // A declared general entity's client row follows its server copy:
+        // moves set position (and rotation when the packet carries it).
+        if let Some(row) = self
+            .resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id as u32)
+        {
+            row.previous = row.position;
+            row.position = Vec3::new(position[0], position[1], position[2]);
+            if let Some((yaw, pitch)) = rotation {
+                row.previous_rotation = row.rotation;
+                row.rotation = [yaw, pitch];
             }
         }
         self.turn_remote_object(id, rotation.map(|(yaw, _)| yaw), on_ground);

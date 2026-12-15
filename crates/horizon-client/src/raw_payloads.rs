@@ -204,13 +204,15 @@ impl Local {
         !self.manifest.entries().is_empty() || !self.raw.is_empty()
     }
     /// Whether a mod declared a negotiated payload, beside the engine's own declarations.
-    /// Only then does a client open negotiation itself: otherwise it answers the server's
-    /// query, so a vanilla server is sent nothing it was not sent before.
     pub fn has_mod_declarations(&self) -> bool {
         self.manifest
             .entries()
             .iter()
             .any(|entry| !engine::is_engine(entry.phase(), entry.id()))
+    }
+    #[cfg(test)]
+    pub(crate) fn for_manifest(manifest: Manifest) -> Arc<Self> {
+        Arc::new(Self::new(manifest, None))
     }
     /// Whether `id` is a raw play channel a mod declared on this server.
     pub fn is_raw(&self, id: &str) -> bool {
@@ -266,6 +268,7 @@ impl Local {
             local: self.clone(),
             side,
             phases,
+            connection_type: mod_api::ConnectionType::Other,
             silent: false,
             skip_logged: AtomicBool::new(false),
             credit: None,
@@ -278,6 +281,8 @@ pub struct Peer {
     pub local: Arc<Local>,
     side: Side,
     phases: [HashMap<String, Option<PayloadReceiver>>; 2],
+    /// Whether this peer actually negotiated `horizon:payloads`.
+    connection_type: mod_api::ConnectionType,
     /// A Horizon server from before the negotiation: it never sent on `horizon:payloads`.
     silent: bool,
     skip_logged: AtomicBool,
@@ -288,6 +293,10 @@ pub struct Peer {
     )>,
 }
 impl Peer {
+    /// The negotiated connection type for this peer.
+    pub fn connection_type(&self) -> mod_api::ConnectionType {
+        self.connection_type
+    }
     /// Whether this table came from a Horizon server that never negotiated
     /// ([`Transport::accept_from_silent_server`]).
     pub fn silent(&self) -> bool {

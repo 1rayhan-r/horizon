@@ -17,6 +17,14 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_client::datapack_net::CHANNEL => {
                 horizon_client::datapack_net::accept_chunk(&p.data)?;
             }
+            // The server's synced data maps after a `/reload`.
+            C::CustomPayload(p) if p.channel == horizon_client::data_maps_net::CHANNEL => {
+                if let Some(remote) = &mut self.remote
+                    && let Some(bytes) = remote.data_map_transfer.push(&p.data)?
+                {
+                    self.install_remote_data_maps(&bytes)?;
+                }
+            }
             C::CustomPayload(p)
                 if p.channel == horizon_client::lan::commands::selector_sync::CHANNEL =>
             {
@@ -56,6 +64,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // Per-map mod data synced alongside map updates.
+            C::CustomPayload(p) if p.channel == horizon_protocol::map_custom_data::CHANNEL => {
+                self.remote_map_custom_data(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;
@@ -68,6 +80,9 @@ impl Game<'_> {
                 }
                 // Configuration's tags, over the block ids the parts just bound.
                 self.install_remote_tags();
+                if let Some(bytes) = self.remote.as_mut().and_then(|r| r.initial_data_maps.take()) {
+                    self.install_remote_data_maps(&bytes)?;
+                }
                 self.refresh_render_visibility();
                 self.test_highlights.clear();
                 self.forget_synced_recipes();
@@ -175,7 +190,11 @@ impl Game<'_> {
                 // rides nothing: the server pairs a vehicle again with its
                 // passengers. A dimension change keeps the vehicle it travels in.
                 if p.keep & 2 == 0 {
-                    self.riding = None;
+                    if let Some((old_id, _)) = old_player {
+                        self.detach_replaced_rider(old_id);
+                    } else {
+                        self.riding = None;
+                    }
                     // KEEP_ENTITY_DATA copies the old player's synched data
                     // (its shared flags, its score) to the new one; without it they reset.
                     self.experience.score = 0;
@@ -219,8 +238,12 @@ impl Game<'_> {
                 self.enter_respawn_level(&p, reason);
                 // handleRespawn adds the new LocalPlayer after what the kept
                 // level holds; a new level holds nothing yet.
-                let before: std::collections::HashSet<u32> =
-                    self.mobs.iter().map(|m| m.id).collect();
+                let before = self
+                    .mobs
+                    .iter()
+                    .map(|m| m.id)
+                    .chain(self.boats.iter().map(|b| b.id))
+                    .collect();
                 if let Some(r) = self.remote.as_mut() {
                     let cause = if died {
                         DimensionTransitionCause::DeathRespawn
@@ -290,6 +313,7 @@ impl Game<'_> {
             // ClientPacketListener.handleBlockDestruction: another player's crack.
             C::BlockDestruction(p) => {
                 self.destroy_block_progress(p.id, p.pos, i32::from(p.progress));
+                self.client_break_progress(p.id, p.pos, i32::from(p.progress));
             }
             C::SectionBlocksUpdate(p) => {
                 for (pos, state) in super::super::remote_chunks::section_blocks(&p) {
@@ -446,6 +470,10 @@ impl Game<'_> {
                 } else {
                     Holder::Entity(p.id as u32)
                 };
+                let previous_kind = self
+                    .entity_initialization
+                    .constructing_kind
+                    .replace((p.id as u32, kind.clone()));
                 self.initialize_entity(holder, &kind);
                 let replace = self.tracks_remote_entity(p.id);
                 self.spawn_entity(p.id, p.uuid, &kind, p.position, rotation);
@@ -472,6 +500,7 @@ impl Game<'_> {
                 }
                 self.move_remote_text_display(p.id, p.position, Some((rotation[0], rotation[1])));
                 self.move_remote_interaction(p.id, p.position);
+                self.entity_initialization.constructing_kind = previous_kind;
             }
             C::RemoveEntities(p) => {
                 for &id in &p.ids {
@@ -539,6 +568,9 @@ impl Game<'_> {
                 }
                 self.remote_position_sync_and_file(p.id, path, p.yaw, p.pitch, p.on_ground);
             }
+            C::TeleportEntity(p) if self.remote_teleport_vehicle(&p) => {
+                self.entity_section_moved_id(p.id as u32);
+            }
             C::TeleportEntity(p) => {
                 let base = self
                     .remote
@@ -565,19 +597,6 @@ impl Game<'_> {
                     p.on_ground,
                     MovePacket::Teleport,
                 );
-                // handleTeleportEntity: the mount this client moves takes
-                // the packet's place, turn and motion.
-                self.remote_teleport_driven_mount(&p);
-                // That mount stands where its own place put it: a later relative teleport
-                // (after the rider gets off, too) counts from there, not from the server's.
-                if let Some(at) = self
-                    .driven_mount()
-                    .filter(|m| m.id as i32 == p.id)
-                    .map(|m| [m.position.x, m.position.y, m.position.z])
-                    && let Some(t) = self.remote.as_mut().and_then(|r| r.entities.get_mut(&p.id))
-                {
-                    t.position = at;
-                }
                 self.entity_section_moved_id(p.id as u32);
             }
             C::SetPassengers(p) => self.remote_set_passengers(p.vehicle, &p.passengers),
@@ -795,7 +814,7 @@ impl Game<'_> {
                                         self.previous_position = at;
                                     }
                                     self.pitch = 0.0;
-                                    self.snap_player_model_pitch();
+                                    self.snap_player_model_rotation();
                                 }
                             }
                             // Entity.DATA_SHARED_FLAGS_ID's sprinting bit: the
@@ -930,11 +949,27 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Entity.DATA_NO_GRAVITY_ID for a dropped item: read before
+                // the loop so a spawn carrying both the stack and the flag
+                // keeps the flag whatever order they arrive in.
+                let item_no_gravity = p.values.iter().find_map(|(index, _, value)| {
+                    (*index == 5)
+                        .then_some(value)
+                        .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })
+                });
                 for (index, _, value) in &p.values {
                     if *index == ITEM_ENTITY_ITEM
                         && let Value::Item(stack) = value
                     {
-                        self.remote_item_data(p.id, stack);
+                        self.remote_item_data(p.id, stack, item_no_gravity);
+                    }
+                    // A flag-only packet for an item that already spawned.
+                    if *index == 5
+                        && let Value::Bool(no_gravity) = value
+                        && let Some(item) =
+                            self.dropped.iter_mut().find(|d| d.id == p.id as u32)
+                    {
+                        item.no_gravity = *no_gravity;
                     }
                     // ExperienceOrb.DATA_VALUE (the icon's size).
                     if *index == 8
@@ -1126,7 +1161,7 @@ impl Game<'_> {
                     });
                     let by = p
                         .cause
-                        .and_then(|id| u32::try_from(id).ok())
+                        .map(super::super::wire_entity_id_to_u32)
                         .and_then(|id| {
                             self.mob_index
                                 .get(&self.mobs, id)
@@ -1424,12 +1459,19 @@ impl Game<'_> {
             C::GameRuleValues(p) => self.remote_world_options_rules(p.entries),
             // ClientPacketListener.handleSetHealth: LocalPlayer.hurtTo.
             C::SetHealth(p) => {
+                let previous = self.remote.as_ref().map(|r| r.health.0);
                 let flash = self.remote.as_mut().is_some_and(|r| {
                     r.health = (p.health, p.food, p.saturation);
                     std::mem::replace(&mut r.flash_on_set_health, true)
                 });
                 if flash && let Some(pl) = self.player.as_mut() {
                     pl.health.flash_health_change(p.health);
+                }
+                if flash
+                    && self.player.is_some()
+                    && let Some(damage) = previous.map(|health| health - p.health).filter(|v| *v > 0.0)
+                {
+                    self.input_feedback(horizon_client::input_source::Feedback::Hurt(damage));
                 }
                 self.apply_remote_health();
                 // The death screen opens (or the respawn is asked for) with the
@@ -1940,16 +1982,13 @@ impl Game<'_> {
                                         Signature::Unsigned,
                                         skins::texture_uris(),
                                     );
-                                    r.skin_textures
-                                        .entry(e.uuid)
-                                        .or_insert(super::StoredTextures {
+                                    r.skin_textures.entry(e.uuid).or_insert(
+                                        super::StoredTextures {
                                             textures,
-                                            property: Some((
-                                                t.value.clone(),
-                                                t.signature.clone(),
-                                            )),
+                                            property: Some((t.value.clone(), t.signature.clone())),
                                             verified: false,
-                                        });
+                                        },
+                                    );
                                 }
                             }
                         }

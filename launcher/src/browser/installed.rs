@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 mod transaction;
-pub(super) use transaction::{checked, move_new, staging};
+pub(super) use transaction::{checked, move_new, staging, write_atomic};
 
 pub(crate) const MANIFEST: &str = "mod-browser.json";
 /// The folders the browser installs into: an entry's `file` is always inside one of them.
@@ -130,7 +130,7 @@ impl Installed {
                     "{}: {}",
                     path.display(),
                     std::io::ErrorKind::InvalidData
-                ))
+                ));
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
@@ -163,15 +163,7 @@ impl Installed {
         Self::load(home)?;
         let path = home.join(MANIFEST);
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let mut part = tempfile::Builder::new()
-            .prefix(&format!(".{MANIFEST}."))
-            .suffix(".part")
-            .tempfile_in(home)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        std::io::Write::write_all(&mut part, &bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        part.persist(&path)
-            .map(|_| ())
+        write_atomic(home, &format!(".{MANIFEST}."), ".part", &path, &bytes)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -475,7 +467,10 @@ pub(super) fn put(
     for step in steps {
         let p = &step.project;
         let old = installed.find(p.source, &p.id).cloned();
-        if old.as_ref().is_some_and(|o| o.version == step.version.id) {
+        if old
+            .as_ref()
+            .is_some_and(|o| o.version == step.version.id && still_there(home, o))
+        {
             done.push(old.expect("checked"));
             continue;
         }
@@ -573,6 +568,11 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     // for a file refused by publish's prepare.
     let directory = entry.file.split('/').next() == Some(super::java::MODS_DIR)
         && fs::symlink_metadata(home.join(&entry.file)).is_ok_and(|m| m.is_dir());
+    let removed_jars = if entry.kind == Kind::Mod {
+        crate::jars::listed_in_package(&home.join(&entry.file))
+    } else {
+        Vec::new()
+    };
     let settings = super::horizon::mod_id(&entry)
         .map(|id| super::java::settings(home, &[id], None))
         .transpose()?;
@@ -580,7 +580,15 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
         .entries
         .retain(|e| !(e.source == entry.source && e.project == entry.project));
     installed.publish(home, Some(&entry.file), None, settings, directory)?;
+    crate::jars::prune_unused(home, &removed_jars);
     Ok(entry)
+}
+
+/// Whether `entry`'s file is still where the list says: an entry whose file
+/// was deleted (or trashed) must be installed again, not reported as done. A
+/// turned-off Java mod keeps its file under `.disabled`.
+fn still_there(home: &Path, entry: &Entry) -> bool {
+    !super::java_instance::is_on(home, entry) || !file_missing(home, entry)
 }
 
 /// Whether `entry`'s file is not found. Any other error reading it is not this.
@@ -686,7 +694,16 @@ pub fn install_datapack(
                     }
                 )
             })?;
-            let file = version.file().expect("pick keeps versions with a file");
+            // A combined version may list the mod jar first (primary) with
+            // the data-pack zip beside it: only the zip installs as a data
+            // pack. A version with no zip keeps the old pick (and its error).
+            let file = version
+                .files
+                .iter()
+                .find(|f| f.primary && f.name.ends_with(".zip"))
+                .or_else(|| version.files.iter().find(|f| f.name.ends_with(".zip")))
+                .or_else(|| version.file())
+                .expect("pick keeps versions with a file");
             source
                 .fetch(file, folder, progress)
                 .map(|zip| (zip, version.number.clone()))

@@ -473,6 +473,18 @@ class CompareTests(unittest.TestCase):
                 f'let p0: u32 = input.take()?;\nlet p1: Vec<u8> = input.take()?;\n let answer = receiver.{method}(p0, '
                 '&p1); out.put_owned(answer);  }\n')
 
+    @staticmethod
+    def handler_load(name, container):
+        return (f'if view == std::any::TypeId::of::<{container}<dyn crate :: {name}>>() '
+                f'{{ return Ok(Box::new({container}::new(crate::wire::guest::Held(id)))); }}\n')
+
+    @staticmethod
+    def held_handler_impl(name):
+        return (f'impl crate :: {name} for crate::wire::guest::Held {{\n'
+                'fn process(&self) -> u32 { let mut w = crate::wire::guest::begin(); '
+                f'let r = host_import!("held-{name}::process#ab", 8u32, w); r.take().expect("wrong type") }}'
+                f'fn stop(&self) {{ host_import!("held-{name}::stop#cd", 9u32, w); }}}}\n')
+
     def compare_handler_addition(self, head_view, head_arm, call=True):
         """The gate's status for a head that adds dragon_fight_won with `head_view` and `head_arm` beside it, and with
         a new host area's call that takes the handler when `call`; the base already has an `Existing` handler."""
@@ -493,6 +505,41 @@ class CompareTests(unittest.TestCase):
         head = {"catalog.json": json.dumps({"hooks": [old_hook, new_hook]}),
                 "wire_guest_generated.rs": edit(self.guest_dispatch(records, self.OWNED_ARM, added_name=True))}
         return self.run_compare(base, head, allow_added=True)
+
+    def test_an_added_handler_trait_with_its_held_impl_passes(self):
+        old_hook = {"name": "dimension_transition_screen_draw", "neoforge": "none"}
+        new_hook = {"name": "dragon_fight_won", "neoforge": "none"}
+        area = ('impl crate::SkinProcessors for Guest {\n'
+                'fn register(&mut self, p0: std::sync::Arc<dyn crate :: SkinProcessor>) { let r = host_import!('
+                '"SkinProcessors::register#ab", 5u32, w); }\n}\n')
+        base = {
+            "catalog.json": json.dumps({"hooks": [old_hook]}),
+            "wire_guest_generated.rs": (
+                self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                + self.handler_load("Existing", "std::sync::Arc")
+                + self.held_handler_impl("Existing")
+                + self.guest_dispatch((857, 858, 862, 861))
+            ),
+        }
+        head = {
+            "catalog.json": json.dumps({"hooks": [old_hook, new_hook]}),
+            "wire_guest_generated.rs": (
+                area + self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                + self.handler_load("Existing", "std::sync::Arc")
+                + self.held_handler_impl("Existing")
+                + self.handler_view("SkinProcessor") + self.handler_load("SkinProcessor", "Box")
+                + self.handler_load("SkinProcessor", "std::sync::Arc")
+                + self.held_handler_impl("SkinProcessor")
+                + self.guest_dispatch(
+                    (859, 861, 865, 864), self.handler_arm("SkinProcessor"), added_name=True
+                )
+            ),
+        }
+        status, text = self.run_compare(base, head, allow_added=True)
+        self.assertEqual(status, 0, text)
+        head["wire_guest_generated.rs"] = head["wire_guest_generated.rs"].replace(
+            "held-Existing::stop#cd", "held-Existing::stop#ef")
+        self.assertEqual(self.run_compare(base, head, allow_added=True)[0], 1)
 
     def test_an_added_handler_trait_with_the_call_that_takes_it_passes(self):
         # register_skin_processors: SkinProcessors::register takes an `Arc<dyn SkinProcessor>`, which brings the
@@ -516,6 +563,39 @@ class CompareTests(unittest.TestCase):
         for case, (view, arm, call) in cases.items():
             with self.subTest(case):
                 self.assertEqual(self.compare_handler_addition(view, arm, call)[0], 1)
+
+    def test_a_new_held_method_needs_its_own_import_and_dispatch_without_changing_old_calls(self):
+        def wire(methods):
+            forwarders, arms = [], []
+            for name, number, slot in methods:
+                forwarders.append(f'fn {name}(&self) {{ w.put(&self.0); let r = host_import!('
+                                  f'"held-Slots<Item>::{name}#1234567890abcdef", {slot}u32, w); }}')
+                arms.append(f'{number} => {{ let receiver = crate::wire::guest::handler::<dyn crate :: Slots '
+                            f'< crate :: Item >>(input.take()?)?; let answer = receiver.{name}(); '
+                            'out.put_owned(answer);  }\n')
+            return ('impl crate :: Slots < crate :: Item > for crate::wire::guest::Held {\n'
+                    + ''.join(forwarders) + '}\npub fn hook(id: u32, input: Reader) {\nmatch id {\n'
+                    + ''.join(arms) + '_ => return Err(Invalid)\n}}\n')
+
+        base = wire([("read", 65279561, 0)])
+        head = wire([("owner", 1048406784, 0), ("read", 65279561, 1)])
+        old = {"wire_guest_generated.rs": base}
+
+        def compare(text):
+            return self.run_compare(old, {"wire_guest_generated.rs": text}, allow_added=True)[0]
+
+        self.assertEqual(compare(head), 0)
+        for label, changed in {
+            "old signature": head.replace("read#1234", "read#abcd"),
+            "old dispatch": head.replace("receiver.read()", "receiver.write()"),
+            "reused id": head.replace("1048406784", "65279561"),
+            "other receiver": head.replace("dyn crate :: Slots", "dyn crate :: Other", 1),
+            "other method": head.replace("receiver.owner()", "receiver.read()"),
+            "missing import": head.replace("held-Slots<Item>::owner", "Other::owner"),
+            "missing dispatch": head.replace("1048406784", "860704099"),
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(compare(changed), 1)
 
     def test_a_changed_existing_arm_beside_an_added_hook_fails(self):
         cases = {
@@ -603,6 +683,17 @@ class CompareTests(unittest.TestCase):
             for scope in ("pub", "pub(crate)"):
                 line = ('#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
                         f'#[allow(unused_imports)] {scope} use features::*;\n')
+                for allow_added, expected in ((True, 0), (False, 1)):
+                    status, text = self.run_compare(
+                        {"parts_registration_modules.rs": existing},
+                        {"parts_registration_modules.rs": existing + line},
+                        base_root=base_root, head_root=head_root, allow_added=allow_added)
+                    self.assertEqual(status, expected, text)
+            # The generator's real form for a module with a public test
+            # module: it re-exports the module's fixtures, not the module.
+            for scope in ("pub", "pub(crate)"):
+                line = ('#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+                        f'#[allow(unused_imports)] {scope} use super::features::tests::*;\n')
                 for allow_added, expected in ((True, 0), (False, 1)):
                     status, text = self.run_compare(
                         {"parts_registration_modules.rs": existing},
@@ -707,7 +798,10 @@ class CompareTests(unittest.TestCase):
             ("renamed section", revised.replace("## Existing", "## Other"), addition, 1),
             ("unrelated section", revised + "\n## Other\n\nNew.\n", addition, 1),
             ("edited retained dispatch", revised, addition.replace("receiver.existing", "receiver.other"), 1),
-            ("no API addition", revised, base_wire, 1),
+            # A listed exact revision explains its own prose-only change (a hook version bump
+            # rewrites its bullet with no new hook or call), and nothing else.
+            ("no API addition", revised, base_wire, 0),
+            ("unrelated wire edit", revised, base_wire.replace("receiver.existing", "receiver.other"), 1),
         ]:
             with self.subTest(name):
                 status, text = root.run(

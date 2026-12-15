@@ -288,7 +288,10 @@ impl Game<'_> {
         self.streaming
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
+        self.streaming.hold_unknown_tickets();
         self.streaming.upload_backlog = self.pending_uploads.len();
+        let timing = Instant::now();
+        self.install_poi_claim_snapshot();
         let plan = horizon_client::spans::time("streaming_plan", || {
             let mut step = self.streaming.begin_plan_update(&mut self.world);
             loop {
@@ -308,6 +311,9 @@ impl Game<'_> {
         let (uploads, unloaded) = horizon_client::spans::time("streaming", || {
             self.streaming.complete_commit(&mut self.world, commit)
         });
+        self.regions
+            .prof
+            .add(super::region_profile::Step::StreamUpdate, timing);
         // A render distance shrink releases its memory only once the unloads it causes are over:
         // the smaller view is resident already, so the first update after the change has nothing
         // left to wait for, and the unloads come later (remotely, only when the server sends them).
@@ -316,6 +322,118 @@ impl Game<'_> {
         }
         self.streaming.extra.truncate(areas);
         (uploads, unloaded)
+    }
+    /// Synchronously load or generate `key` to `FULL` status (resident and lit) in any open
+    /// server level (`dimension`), in place or parked, without switching the acting level.
+    /// Pumps generation and light jobs until ready, asks `dynamic_light` cells, and fires
+    /// `chunk_load` for any newly loaded columns while they are resident and before returning.
+    pub(in crate::game) fn load_full_chunk(&mut self, dimension: &str, key: (i32, i32)) -> bool {
+        use horizon_client::streaming::{FullColumnStart, PumpColumn};
+        if dimension == self.dim.id() {
+            match self.streaming.begin_full_column(&mut self.world, key) {
+                FullColumnStart::Ready => return true,
+                FullColumnStart::Unavailable => return false,
+                FullColumnStart::Loading => {}
+            }
+            loop {
+                let step = self.streaming.pump_column(&mut self.world, key);
+                if !self.world.loaded_chunks.is_empty() {
+                    self.finish_loaded_chunks();
+                    self.ask_loaded_light_emission();
+                    self.native_chunks_loaded();
+                }
+                match step {
+                    // The emission asks above may have queued a relight of a column pump
+                    // already counted ready; succeed only once that relight has landed.
+                    PumpColumn::Ready if self.streaming.full_column_ready(&self.world, key) => {
+                        self.streaming.end_full_column(key, true);
+                        return true;
+                    }
+                    PumpColumn::Failed => {
+                        self.streaming.end_full_column(key, false);
+                        return false;
+                    }
+                    PumpColumn::Ready | PumpColumn::Progress => {}
+                }
+            }
+        }
+        let start = {
+            let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                return false;
+            };
+            parked.streaming.begin_full_column(&mut parked.world, key)
+        };
+        match start {
+            FullColumnStart::Ready => return true,
+            FullColumnStart::Unavailable => return false,
+            FullColumnStart::Loading => {}
+        }
+        loop {
+            let (step, newly_loaded) = {
+                let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                    return false;
+                };
+                let step = parked.streaming.pump_column(&mut parked.world, key);
+                let newly_loaded = std::mem::take(&mut parked.world.loaded_chunks);
+                (step, newly_loaded)
+            };
+            if !newly_loaded.is_empty() {
+                self.finish_parked_loaded_chunks(dimension, &newly_loaded);
+            }
+            for &(x, z, _) in &newly_loaded {
+                self.ask_parked_chunk_light_emission(dimension, (x, z));
+            }
+            for (x, z, new) in newly_loaded {
+                self.native_chunk_load(dimension, [x, z], new);
+            }
+            match step {
+                // As in place: succeed only once any relight the emission asks queued
+                // has landed.
+                PumpColumn::Ready
+                    if self
+                        .levels
+                        .parked_of(dimension)
+                        .is_some_and(|parked| {
+                            parked.streaming.full_column_ready(&parked.world, key)
+                        }) =>
+                {
+                    if let Some(parked) = self.levels.parked_mut_of(dimension) {
+                        parked.streaming.end_full_column(key, true);
+                    }
+                    return true;
+                }
+                PumpColumn::Failed => {
+                    if let Some(parked) = self.levels.parked_mut_of(dimension) {
+                        parked.streaming.end_full_column(key, false);
+                    }
+                    return false;
+                }
+                PumpColumn::Ready | PumpColumn::Progress => {}
+            }
+        }
+    }
+    /// [`Self::finish_loaded_chunks`] for a parked level's just-loaded columns: swap the
+    /// parked world in, run the same stack-cleanup and lectern fixups against its chunks,
+    /// block entities and entities, and swap back. The acting level (dim, streaming) never
+    /// changes; the fixups cannot close a level, so the parked world is still there to
+    /// swap back.
+    fn finish_parked_loaded_chunks(
+        &mut self,
+        dimension: &str,
+        newly_loaded: &[(i32, i32, bool)],
+    ) {
+        {
+            let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                return;
+            };
+            std::mem::swap(&mut self.world, &mut parked.world);
+        }
+        self.world.loaded_chunks = newly_loaded.to_vec();
+        self.finish_loaded_chunks();
+        self.world.loaded_chunks.clear();
+        if let Some(parked) = self.levels.parked_mut_of(dimension) {
+            std::mem::swap(&mut self.world, &mut parked.world);
+        }
     }
     /// The fixups a just-loaded chunk needs the game for, before anything
     /// reads it: its saved stacks cleaned against this world's item
@@ -348,18 +466,24 @@ impl Game<'_> {
     /// hook and drops its block entities afterwards. On a remote client the
     /// dirty set is empty and nothing is saved; the hooks still run.
     fn persist_unloaded_chunks(&mut self, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
+        self.sync_dirty_tick_chunks_with(unloaded);
         let census = self.collect_chunk_provenance(unloaded.iter().map(|c| (c.x, c.z)));
         let dirty: Vec<_> = unloaded
             .iter()
             .filter(|c| self.world.modified.remove(&(c.x, c.z)))
             .cloned()
             .collect();
+        let timing = Instant::now();
         let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
+        self.regions
+            .prof
+            .add(super::region_profile::Step::StreamEntities, timing);
         self.native_full_chunk_snapshots(&modified);
         let saved: Result<()> = if modified.is_empty() {
             Ok(())
         } else {
             horizon_client::spans::time("save_chunks", || {
+                self.install_poi_claim_snapshot();
                 self.save
                     .save_later(&modified, self.pack.assets.registry, world_biomes!(self))?;
                 if census.is_some() {
@@ -368,7 +492,9 @@ impl Game<'_> {
                 Ok(())
             })
         };
-        if let Err(e) = &saved {
+        if let Err(e) = &saved
+            && !e.is::<horizon_client::save::StorageFailed>()
+        {
             log::warn!("Horizon: failed to save unloaded chunks: {e}");
         }
         if let Some(census) = census {

@@ -108,6 +108,16 @@ fn tab_list_latency_draw(
 }
 ```
 
+## Scaled text
+
+`DrawContext::text_scaled(text, at, argb, shadow, scale)` draws a line as `text` does, scaled by
+`scale` about `at`: the glyphs and their shadow grow from the line's top left, as vanilla's pose
+scale draws them. A text-size setting of 1.5 draws the line half again as wide and tall. Scale 1.0
+is the unscaled draw; a scale that is not finite, zero or negative draws nothing. The drawn width
+is `text_width(text) * scale`, which is what centring or right-aligning the line needs. It follows
+the hook call's translation and clip as `text` does. In a `gui_paint` buffer, a `Push` with
+`PoseOp::Scale` around a `GuiDraw::Text` op does the same.
+
 ## Gradient fills
 
 `DrawContext::fill_gradient(rect, top, bottom)` is vanilla's `GuiGraphics.fillGradient`, the call screen
@@ -140,6 +150,43 @@ vanilla's corner arguments: `top` stays on the `y0` edge and `bottom` on the `y1
 - **Cost.** One quad on the GUI batch, as `fill`; nothing is drawn or kept when a mod doesn't call it.
 - **Wire layout.** `GuiDraw` gained the `FillGradient` variant: rebuild wasm mods against the new SDK.
 
+## Player faces
+
+In a `gui_paint` buffer, `GuiDraw::PlayerFace { uuid, x, y, size, hat, flip, color }` draws a player's skin face
+by UUID (vanilla's `PlayerFaceExtractor.extractRenderState`).
+
+- **Layers and transform.** The face is drawn first, then the hat layer when `hat` is `true`, both `size`×`size`
+  in GUI pixels with ARGB tint `color`, following the buffer's `Push` pose and the hook call's clip (`push_clip`).
+  Setting `flip` draws the face upside down.
+- **Skin lookup.** A UUID with a `PlayerInfo` on the current connection uses the skin drawn in the player list.
+  Any other UUID resolves non-blockingly through the player-head skin cache, drawing that UUID's default skin
+  until the texture is uploaded to the atlas. Nothing is inferred from a player name.
+## Coloured triangles
+
+`DrawContext::triangles(&[[GuiVertex; 3]])` draws untextured triangles for custom shapes that rectangles
+cannot make: discs, rings, rounded panels, line icons and arrows. Each corner is a `GuiVertex { pos, argb }`
+with a position `[x, y]` in GUI pixels and a straight-alpha ARGB colour (`0xAARRGGBB`) that blends across the
+triangle. Either winding draws.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let arrow = [[
+        GuiVertex { pos: [20.0, 10.0], argb: 0xFFFF_CC00 },
+        GuiVertex { pos: [32.0, 26.0], argb: 0xFFFF_4400 },
+        GuiVertex { pos: [8.0, 26.0], argb: 0xFFFF_4400 },
+    ]];
+    event.batch.triangles(&arrow);
+}
+```
+
+In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>)`.
+
+- **Pose and clip.** Triangles follow the current translation / `gui_paint` pose stack (`Push`) and the hook
+  call's clip (`push_clip`), keeping their per-corner colour ramp across clipped edges.
+- **Non-finite corners.** If any corner in a call is NaN or infinite (before or after the active pose or
+  translation), the whole call is refused and draws nothing.
+- **Wire layout.** `GuiDraw` gained the `Triangles` variant: rebuild wasm mods against the new SDK.
+
 ## Branded loading overlay (native client)
 
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
@@ -170,6 +217,24 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## Which contextual bar is up
+
+The bar above the hotbar is one of the jump bar, the locator bar, the experience bar, or none
+(`Hud.nextContextualInfoState`). `host.current_contextual_bar()` reads that choice as a
+`ContextualBar` (`Empty`, `Experience`, `Locator`, `JumpableVehicle`), the same value the
+`minecraft:contextual_info_bar` layer body branches on. A mod painting in `gui_layer_post` gates
+on it instead of re-deriving the choice from the waypoint, mount and experience reads, which
+cannot see the jump recharge or the experience window's exceptions. It reports the choice, not
+whether the HUD is drawn: F1 still hides the drawing. Outside a client world it is `Empty`.
+
+`host.set_experience_bar_pinned(true)` pins vanilla's own experience bar as the contextual bar for
+your mod, so it stays up over the locator bar with your layer painted over it; `false` releases
+your mod's pin. Each mod holds its own pin, and the bar stays pinned while any enabled mod holds
+one. The pin never beats the jump bar: while the player controls a jumpable mount it is
+suppressed, the vanilla choice stands, and it takes effect again on dismount. In creative and
+spectator there is no experience bar to pin. Set it from a tick or setup when a setting changes,
+not from a draw hook; it returns `false`, recording nothing, when the call is not a mod's.
 
 ## Where vanilla's layers drew
 

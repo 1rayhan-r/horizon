@@ -32,12 +32,15 @@ pub(in crate::gfx) struct OwnedTerrainShape {
     pub sprite_views: Vec<wgpu::TextureView>,
     pub format: wgpu::TextureFormat,
     pub linear: bool,
+    pub overlay: wgpu::TextureFormat,
     pub msaa: bool,
     pub entities: wgpu::BindGroupLayout,
     pub retained_entities: wgpu::BindGroupLayout,
     pub weather_groups: [wgpu::BindGroupLayout; 2],
     pub pbr: Option<[wgpu::Texture; 2]>,
+    pub entity_maps: [Option<wgpu::Texture>; 2],
     pub looks_layout: Option<wgpu::BindGroupLayout>,
+    pub mesh: Option<super::native_material::MeshShape>,
 }
 
 impl OwnedTerrainShape {
@@ -54,6 +57,7 @@ impl OwnedTerrainShape {
             sprite_views: &self.sprite_views,
             format: self.format,
             linear: self.linear,
+            overlay: self.overlay,
             msaa: self.msaa,
             sprite_tags,
             sprite_materials,
@@ -61,7 +65,9 @@ impl OwnedTerrainShape {
             retained_entities: &self.retained_entities,
             weather_groups: [&self.weather_groups[0], &self.weather_groups[1]],
             pbr: self.pbr.as_ref(),
+            entity_maps: [self.entity_maps[0].as_ref(), self.entity_maps[1].as_ref()],
             looks,
+            mesh: self.mesh.as_ref(),
         }
     }
 }

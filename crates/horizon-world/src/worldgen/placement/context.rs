@@ -4,6 +4,7 @@ use crate::{heightmap::HeightmapType, worldgen::anchor::WorldGenerationContext};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementQueryError {
     Unavailable,
+    MissingTopFeature,
     WorkLimit,
     Failed(String),
 }
@@ -12,6 +13,7 @@ impl std::fmt::Display for PlacementQueryError {
         match self {
             Self::WorkLimit => f.write_str("predicate work limit exceeded"),
             Self::Unavailable => f.write_str("placement world query is unavailable"),
+            Self::MissingTopFeature => f.write_str("biome filter requires a top feature"),
             Self::Failed(message) => f.write_str(message),
         }
     }
@@ -103,6 +105,10 @@ pub trait PlacementContext {
     }
     /// WorldGenLevel.getSeed: the world seed for seed-derived feature noise.
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
+    /// The level's dimension id (`minecraft:overworld`), when known.
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
     /// Set the entity type of the spawner block entity at `position`, when one
@@ -282,6 +288,10 @@ pub trait PlacementContext {
     }
     /// Test entity obstruction of a unit-block shape with no excluded entity.
     fn unobstructed_block(&mut self, _position: [i32; 3]) -> Result<bool, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
+    /// A raw noise-biome cell in the generation palette, before biome zoom.
+    fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Result<bool, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
     fn biome_identity(

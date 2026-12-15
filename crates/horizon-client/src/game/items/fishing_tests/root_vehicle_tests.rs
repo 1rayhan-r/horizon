@@ -83,6 +83,7 @@ fn cast_hook() -> Hook {
         lure: 0,
         medium: None,
         lerp: HookLerp::default(),
+        base: Default::default(),
         random: EntityRandom::own(LegacyRandom::new(42)),
     }
 }

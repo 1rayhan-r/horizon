@@ -48,7 +48,7 @@ impl Game<'_> {
         }
         self.with_level(|b, level, ticks| b.destroy_block(level, ticks, pos, false));
         let _ = self.process_level_events();
-        self.world.modified.insert((at[0] >> 4, at[2] >> 4));
+        self.world.mark_dirty((at[0] >> 4, at[2] >> 4));
     }
     /// Whether the block at `pos` is powder snow.
     pub(super) fn is_powder_snow(&self, pos: [i32; 3]) -> bool {
@@ -71,7 +71,7 @@ impl Game<'_> {
         let Some(filled) = picked else {
             return Ok(());
         };
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         self.award_stat("used", "minecraft:bucket", 1);
         if let Some(eye) = self
             .player
@@ -101,6 +101,31 @@ impl Game<'_> {
             dropper: None,
         };
         cauldron::create_filled_result(&mut held, filled, true);
+    }
+    /// `BeehiveBlock.useItemOn`'s glass-bottle branch, as the server copy
+    /// runs it (`use_beehive`): the bottle shrinks unconditionally — vanilla
+    /// inlines `itemStack.shrink(1)` with no creative branch — then the honey
+    /// bottle takes the emptied hand or the inventory. Not `filled_result`:
+    /// `createFilledResult`'s creative keep would leave the bottle in a
+    /// creative hand and swallow the honey bottle. Overflow is not dropped
+    /// locally: the server's copy drops it
+    /// with its own entity id, and a local drop would stand beside it as a
+    /// phantom second item.
+    pub(super) fn beehive_bottle_result(&mut self) {
+        self.edit_block_use_stack(|cell| {
+            if let Some(s) = cell.as_mut() {
+                s.count -= 1;
+                if s.count == 0 {
+                    *cell = None;
+                }
+            }
+        });
+        let bottle = ItemStack::new("minecraft:honey_bottle", 1);
+        if self.held().is_none() {
+            *self.held_mut() = Some(bottle);
+        } else {
+            let _ = self.add_stack_to_inventory(bottle);
+        }
     }
 }
 
@@ -172,8 +197,17 @@ mod tests {
         for creative in [false, true] {
             let (mut inventory, mut offhand) = (room_for_three(), None);
             let mut arrows = ItemStack::new("minecraft:arrow", 5);
-            let left =
-                super::super::inventory_add(&mut inventory, &mut offhand, 0, 64, &mut arrows);
+            let mut hotbar_pop = [0; 10];
+            let left = super::super::inventory_add(
+                &mut inventory,
+                &mut offhand,
+                0,
+                64,
+                false,
+                false,
+                &mut hotbar_pop,
+                &mut arrows,
+            );
             let rest = left.then(|| arrows.clone());
             assert_eq!(inventory[0].as_ref().map(|s| s.count), Some(64));
             let added = super::added(&mut arrows, rest, creative);

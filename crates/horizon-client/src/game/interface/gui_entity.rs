@@ -401,12 +401,18 @@ impl Game<'_> {
     /// One copy of the client's entity `handle`, as vanilla's `createRenderState` makes one a
     /// frame.
     fn existing_gui_entity(&self, handle: mod_api::EntityRef) -> Result<Mob, GuiEntityError> {
-        let found = match self.native_entity_read_target(handle) {
+        let target = self.native_entity_read_target(handle);
+        let is_local_player = matches!(&target, Some(Target::Player));
+        let found = match target {
             Some(Target::Mob(id)) => self.mobs.iter().find(|m| m.id == id && !m.removed),
             Some(Target::Player) => self.player_model.as_ref(),
             _ => None,
         };
-        Ok(found.ok_or(GuiEntityError::NoEntity)?.clone())
+        let mut copy = found.ok_or(GuiEntityError::NoEntity)?.clone();
+        if is_local_player {
+            copy.id = u32::try_from(self.own_entity_id()).unwrap_or(copy.id);
+        }
+        Ok(copy)
     }
 
     /// A new entity of living type `kind` loaded from `data`, made for drawing only.
@@ -457,6 +463,9 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         let added = self.mod_layers(mob);
+        if super::native_entity_render_state_modifiers::enabled() {
+            Self::clear_entity_render_state_cache();
+        }
         let mut parts = None;
         // A mod's renderer for the type draws in place of the model only: the mods' layers
         // still follow, as in the world.
@@ -465,6 +474,12 @@ impl Game<'_> {
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // A screen's entity: custom entity model animations see is_in_gui = 1.
         let worn = self.mob_armor_layers(mob);
+        // The local player's own model cloned for a screen carries the synthetic
+        // id 0 (`Mob::new(0, ..)` in `tick_player_model`): tell a listener the
+        // player's server id for it, as the world draw does. Screen-made kinds
+        // carry `u32::MAX` and cloned world mobs their server id, so only the
+        // local player matches here.
+        let _model_posed = self.mod_model_posed_scope(mob.id == 0);
         horizon_client::mobs::cem_anim::in_gui(|| {
             if modded {
                 return;

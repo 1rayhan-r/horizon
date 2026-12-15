@@ -843,8 +843,8 @@ class ParityRunnerTests(unittest.TestCase):
                 (target / name).mkdir(parents=True)
                 (target / name / "unit").write_bytes(b"x" * size)
             (target / "CACHEDIR.TAG").write_text("tag")  # a file at the top: not a folder of its own
-            if hasattr(os, "symlink"):
-                os.symlink(target / "fast", target / "linked")  # a link is never followed or counted
+            from tests.symlinks import symlink_or_skip
+            symlink_or_skip(target / "linked", target / "fast", target_is_directory=True)  # a link is never followed or counted
             (target / "my-experiment").mkdir()  # not a cargo profile: its name stays out of the public report
             (target / "my-experiment" / "unit").write_bytes(b"x" * 50_000)
             sizes = parity.target_sizes(target)
@@ -1086,6 +1086,21 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
         self.assertEqual(parity.named_only({}), {})
         self.assertIn("lan_integration", parity.named_only(parity.host_config()))
+
+    def test_deep_harnesses_stay_out_of_the_automatic_selection(self):
+        with mock.patch.dict(parity.TIERS, {"deep_tick": "deep", "food": None}, clear=True):
+            # The default, --changed and --failed runs leave the deep tier out.
+            self.assertEqual(parity.keep_deep(["deep_tick", "food"], explicit=False, deep=False),
+                             (["food"], ["deep_tick"]))
+            # Naming it, --deep, and --all (the nightly audit) run it.
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=True, deep=False), (["deep_tick"], []))
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=False, deep=True), (["deep_tick"], []))
+
+    def test_a_deep_harness_is_marked_in_its_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "test_soak_parity.py"
+            path.write_text("PARITY_TIER = 'deep'\n")
+            self.assertEqual(parity.harness_settings(path), {"PARITY_TIER": "deep"})
 
     def test_a_pass_from_another_worktree_counts_only_for_the_same_content(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2426,10 +2441,11 @@ class KnownFlakyTests(unittest.TestCase):
             results, _ = parity.run(scripts, state, None, "env", [executor], True, rounds, flaky)
         return results, executor.started
 
-    def test_a_known_flaky_failure_runs_once_more_from_scratch_and_says_so(self):
+    def test_a_known_flaky_failure_stays_failed_and_runs_a_diagnostic_retry(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual(results["dedicated_server"]["status"], "pass")
+        self.assertEqual(results["dedicated_server"]["status"], "fail")
         self.assertEqual(results["dedicated_server"]["retried"], "known flaky")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "pass")
         # The first run reused oracle results; a known flaky harness doesn't lose that by flaking.
         self.assertTrue(results["dedicated_server"]["oracle_reuse"])
         self.assertEqual(started, [("dedicated_server", True), ("dedicated_server", False)])
@@ -2437,11 +2453,13 @@ class KnownFlakyTests(unittest.TestCase):
     def test_only_once(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "fail"]}, {"dedicated_server": "timer"})
         self.assertEqual(results["dedicated_server"]["status"], "fail")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "fail")
         self.assertEqual(len(started), 2)
 
-    def test_other_harnesses_keep_only_the_reused_oracle_retry(self):
+    def test_reused_oracle_failure_stays_failed_and_clears_reuse_when_fresh_rerun_passes(self):
         results, started = self.run_harnesses({"food": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual((results["food"]["status"], results["food"]["retried"]), ("pass", "reused oracle results"))
+        self.assertEqual((results["food"]["status"], results["food"]["retried"], results["food"]["retry_status"]),
+                         ("fail", "reused oracle results", "pass"))
         self.assertEqual(started, [("food", True), ("food", False)])
         self.assertFalse(results["food"]["oracle_reuse"])
 
@@ -2457,6 +2475,7 @@ class KnownFlakyTests(unittest.TestCase):
                 (Path(tmp) / "logs/food.log").write_text("the first run")
                 state = {"harnesses": {"food": {"status": "pass", "oracle_reuse": True}}}
                 results, _ = parity.run({"food": ["fail", "pass"]}, state, None, "env", [FakeExecutor()], True)
+                self.assertEqual(results["food"]["status"], "fail")
                 self.assertEqual(results["food"]["retried"], "reused oracle results")
                 self.assertEqual(sorted(path.name for path in (Path(tmp) / "logs").iterdir()), logs)
 
@@ -2470,11 +2489,18 @@ class KnownFlakyTests(unittest.TestCase):
             summary = Path(tmp) / "summary.md"
             with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print"):
-                parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
-                                       "food": {"status": "pass"}}, {"dedicated_server": "timer"})
+                parity.report_retries(
+                    {"dedicated_server": {"status": "fail", "retried": "known flaky", "retry_status": "pass"},
+                     "food": {"status": "fail", "retried": "reused oracle results", "retry_status": "pass"},
+                     "light": {"status": "pass"}},
+                    {"dedicated_server": "timer"},
+                )
             text = summary.read_text()
-        self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
-        self.assertNotIn("food", text)
+        self.assertIn("RETRIED dedicated_server: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "known flaky: timer", text)
+        self.assertIn("RETRIED food: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "its first run reused oracle results; it no longer reuses them)", text)
+        self.assertNotIn("light", text)
 
     def test_the_known_flaky_list_has_a_reason_per_harness(self):
         flaky = parity.known_flaky(parity.host_config())

@@ -37,6 +37,7 @@ impl Game<'_> {
             // leave each hand's turn to its item: a crossbow aimed at it shoots.
             let is_painting = self.paintings.iter().any(|p| p.id as i32 == hit.id);
             let is_tnt = self.tnts.iter().any(|t| t.id as i32 == hit.id);
+            let is_falling = self.falling.iter().any(|f| f.id as i32 == hit.id);
             let held = self.with_hand(hand, |g| g.held().cloned());
             let frame_passes = self
                 .item_frames
@@ -82,6 +83,7 @@ impl Game<'_> {
                         .any(|m| m.extra.mount.is_some_and(|r| r as i32 == hit.id)));
             let passes = is_painting
                 || is_tnt
+                || is_falling
                 || frame_passes.unwrap_or(false)
                 || boat_passes
                 || cart_passes
@@ -186,6 +188,47 @@ impl Game<'_> {
             }
         }?;
         Some(position.map(|v| v.floor() as i32))
+    }
+    /// A synthetic empty-hand click on the block at `pos` (the control
+    /// socket's `signedit` on a remote server): the server uses the block
+    /// as a real click would — for a sign it reserves the editor for this
+    /// player and answers with `OpenSignEditor`. The face is the one
+    /// toward the player's eyes; the server derives the sign's side from
+    /// the player's position.
+    pub(in crate::game) fn remote_click_block(&mut self, pos: [i32; 3]) {
+        let centre = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        let eye = self.eye_position().unwrap_or(centre);
+        let d = [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]];
+        let axis = (0..3)
+            .max_by(|&a, &b| {
+                d[a]
+                    .abs()
+                    .partial_cmp(&d[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(2);
+        let (face, cursor) = match axis {
+            0 if d[0] >= 0.0 => (5, [1.0, 0.5, 0.5]),
+            0 => (4, [0.0, 0.5, 0.5]),
+            1 if d[1] >= 0.0 => (1, [0.5, 1.0, 0.5]),
+            1 => (0, [0.5, 0.0, 0.5]),
+            _ if d[2] >= 0.0 => (3, [0.5, 0.5, 1.0]),
+            _ => (2, [0.5, 0.5, 0.0]),
+        };
+        let sequence = self.next_sequence();
+        self.send(S::UseItemOn(play::UseItemOn {
+            hand: hand_id(Hand::Main),
+            pos,
+            face,
+            cursor,
+            inside: false,
+            world_border: false,
+            sequence,
+        }));
     }
     /// MultiPlayerGameMode.useItemOn for `hand`: whether the click ends there
     /// (the block reacts, or a block item is placed).
@@ -416,7 +459,26 @@ impl Game<'_> {
                 return true;
             }
             if reacts {
+                // BeehiveBlock.useItemOn's glass-bottle branch runs on this
+                // client too: the bottle shrinks (unconditionally, creative
+                // included) and a honey bottle takes its place at once (the
+                // server's copy confirms it by inventory sync). Asked before
+                // `predict_use` applies the predicted honey reset. The shears
+                // branch is server-only and swaps nothing here. Overflow is
+                // not dropped locally: the server drops the honey bottle
+                // with its own entity id, and a local drop would stand
+                // beside it as a phantom second item.
+                let beehive_bottle = vanilla_block
+                    && held
+                        .as_ref()
+                        .is_some_and(|s| &*s.item == "minecraft:glass_bottle")
+                    && self
+                        .hive_state(hit.pos)
+                        .is_some_and(|(honey, _)| honey == Some(5));
                 self.predict_use(&changes, seq);
+                if beehive_bottle {
+                    self.with_hand(hand, Game::beehive_bottle_result);
+                }
                 // LeverBlock.useWithoutItem on the client: the predicted pull puffs.
                 if vanilla_block || block_answer == Some(Answer::TryWithEmptyHand) {
                     if &*self.block_name(hit.pos) == "minecraft:lever" {
@@ -450,11 +512,9 @@ impl Game<'_> {
                 // and the click ends.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if let Some(stack) = held
-                .as_ref()
-                .filter(|_| item_used)
-                .filter(|s| s.item.ends_with("_spawn_egg"))
-            {
+            } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
+                horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+            }) {
                 // SpawnEggItem.useOn on a client level: FAIL for a mob that
                 // cannot spawn (the click ends, no swing), else SUCCESS (swing).
                 // Either way no UseItem follows, so the server does not spawn

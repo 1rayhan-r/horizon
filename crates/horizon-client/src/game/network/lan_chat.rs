@@ -178,13 +178,22 @@ impl Game<'_> {
     /// players, signed when the guest signed it (a disguised chat after an
     /// unsigned command packet). False when the command is another one, or
     /// one this can't run (selectors other than `@s` and `@a`), for the
-    /// game's dispatcher to handle.
+    /// game's dispatcher to handle. Only the command itself: one `execute`
+    /// runs (`execute if ... run say`) is the dispatcher's, with the source
+    /// and the conditions `execute` set up.
     pub(super) fn guest_message_command(
         &mut self,
         conn: u32,
         command: &str,
         signed: Option<&Signed>,
     ) -> bool {
+        // `tell` and `w` are MsgCommand's redirects.
+        if !matches!(
+            command.split(' ').next(),
+            Some("say" | "me" | "msg" | "tell" | "w")
+        ) {
+            return false;
+        }
         let Some(host) = self.lan.as_ref() else {
             return false;
         };
@@ -252,7 +261,29 @@ impl Game<'_> {
                     .collect(),
                 _ => return false,
             };
-            if targets.is_empty() {
+            // Players another hub holds (a region): a name, a UUID or `@a` reaches them too.
+            let remote: Vec<_> = match (raw, &selector.player_name, selector.uuid) {
+                (Some("@a"), ..) => host.hub.roster_others_list(),
+                (_, Some(name), _) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| {
+                        e.info
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    })
+                    .collect(),
+                (_, None, Some(uuid)) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| e.uuid == uuid)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if targets.is_empty() && remote.is_empty() {
                 let failure = Text::empty()
                     .append(Text::translate("argument.entity.notfound.player", &[]))
                     .with_color(text::RED);
@@ -263,6 +294,7 @@ impl Game<'_> {
                 return true;
             }
             host.hub.whisper(i, &targets, message, text);
+            host.hub.whisper_roster(i, &remote, text);
         } else {
             let chat_type = if id == "say" {
                 "say_command"
