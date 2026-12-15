@@ -742,8 +742,17 @@ fn main() -> Result<(), Error> {
     let mut decorate_wall_samples: Vec<f64> = Vec::new();
     let mut hashes_match = true;
     for r in 0..runs {
+        // Fresh generator per repeat so its shared biome/structure caches
+        // start cold, as in a fresh process; repeats share only the loaded
+        // resources. This also makes --check-hash compare independent runs.
+        let run_generator = OverworldGenerator::for_dimension(
+            data.clone(),
+            seed,
+            "minecraft:normal",
+            &dimension,
+        )?;
         let run = generate_region(
-            &generator,
+            &run_generator,
             center,
             size,
             threads,
