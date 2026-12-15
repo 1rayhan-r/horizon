@@ -63,6 +63,7 @@ fn death(loot: &LootData) -> Death<'_> {
         world_seed: 0,
         raid_at: false,
         this_score_holder: None,
+        this_nbt: None,
     }
 }
 
@@ -201,4 +202,79 @@ fn a_named_saddle_and_wolfs_armor_drop_with_their_names() {
         }));
     }
     assert_eq!(names, ["Seat", "Fang"]);
+}
+
+/// `CopyCustomDataFunction` on a death roll: the dying mob's captured save
+/// (`Death.this_nbt`, the `Entity.saveWithoutId` the game captures) is the
+/// entity source `this` copies from, so a named-tagged mob's tag lands on
+/// its drop.
+#[test]
+fn a_death_roll_copies_the_dying_mobs_save() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-drops-tests-{}-this-nbt",
+        std::process::id()
+    ));
+    let tables = root.join("data/minecraft/loot_table/entities");
+    std::fs::create_dir_all(&tables).unwrap();
+    std::fs::write(root.join("items.json"), "{}").unwrap();
+    std::fs::write(
+        tables.join("zombie.json"),
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+            "modifier":{"type":"minecraft:copy_custom_data",
+             "source":{"type":"minecraft:context","target":"this"},
+             "ops":[{"source":"birth","target":"copied","op":"replace"}]}}]}]}"#,
+    )
+    .unwrap();
+    let defaults = horizon_world::item_defaults::read(&root).unwrap();
+    let loot = LootData::load(&root, &PackOverlay::default(), &defaults).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let mut m = mob("minecraft:zombie", Species::Zombie);
+    let mut with_save = death(&loot);
+    let (nbt, _) = horizon_core::nbt::parse_snbt("{birth:{x:1}}").unwrap();
+    with_save.this_nbt = Some(nbt);
+    let (out, _) = die(
+        &mut m,
+        &with_save,
+        &mut RandomSequences::default(),
+        &mut level_random(7),
+    );
+    let stack = out.iter().find_map(|d| match d {
+        Drop::Item(s) if s.item == "minecraft:stick" => Some(s),
+        _ => None,
+    });
+    let stack = stack.unwrap_or_else(|| panic!("the stick dropped: {out:?}"));
+    let tag = stack
+        .components
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "minecraft:custom_data")
+        .and_then(|(_, v)| v.clone())
+        .expect("custom_data copied from this");
+    assert_eq!(
+        horizon_core::json_nbt::tag_to_json(&tag).unwrap(),
+        serde_json::json!({"copied": {"x": 1}}),
+        "the dying mob's save copied onto its drop"
+    );
+
+    // Without a captured save the entity source yields nothing.
+    let mut m = mob("minecraft:zombie", Species::Zombie);
+    let (out, _) = die(
+        &mut m,
+        &death(&loot),
+        &mut RandomSequences::default(),
+        &mut level_random(7),
+    );
+    let stack = out.iter().find_map(|d| match d {
+        Drop::Item(s) if s.item == "minecraft:stick" => Some(s),
+        _ => None,
+    });
+    let stack = stack.expect("the stick dropped");
+    assert!(
+        !stack
+            .components
+            .iter()
+            .any(|(k, _)| k == "minecraft:custom_data"),
+        "no save, no copy: {stack:?}"
+    );
 }

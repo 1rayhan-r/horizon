@@ -9733,9 +9733,10 @@ pub(super) fn projectile_entity(kind: horizon_client::mobs::DamageKind) -> Optio
     }
 }
 /// A Horizon item stack as a loot stack (id, count, damage, enchantments,
-/// and its custom data as SNBT for `minecraft:custom_data` predicates).
+/// its typed `potion_contents` whole, and its custom data as SNBT for
+/// `minecraft:custom_data` predicates).
 fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
-    let components = stack
+    let mut components: Vec<(String, Option<horizon_core::nbt::Tag>)> = stack
         .custom_data()
         .map(|data| {
             (
@@ -9745,6 +9746,15 @@ fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
         })
         .into_iter()
         .collect();
+    // The typed potion contents (potion id plus its custom fields) ride as
+    // the modelled potion and a whole-component patch entry, so a loot
+    // predicate or function reading them sees what the stack carries.
+    if let Some(potion_contents) =
+        horizon_items::item_data::components_tag(stack.damage, stack.data())
+            .and_then(|tag| tag.get("minecraft:potion_contents").cloned())
+    {
+        components.push(("minecraft:potion_contents".to_owned(), Some(potion_contents)));
+    }
     horizon_world::loot::LootStack {
         item: stack.item.to_string(),
         count: stack.count as i32,
@@ -9754,7 +9764,7 @@ fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
             .iter()
             .map(|(e, l)| (e.to_string(), *l as i32))
             .collect(),
-        potion: None,
+        potion: stack.potion().map(str::to_owned),
         map: false,
         exploration: None,
         ominous_amplifier: None,

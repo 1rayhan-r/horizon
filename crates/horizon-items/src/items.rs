@@ -2642,6 +2642,17 @@ impl<R: RandomSource> LootContext<'_, R> {
                     let p = Self::number(o.get("p").unwrap_or(&Value::Null), random);
                     (0..n).filter(|_| random.next_float() < p).count() as f32
                 }
+                // `StorageValue` (`StoredNumberAccess` by id and path in the
+                // roll's captured command storage), else its `fallback`.
+                "minecraft:storage" => {
+                    match horizon_world::loot::storage_float_value(
+                        horizon_world::loot::current_native_loot_place().as_deref(),
+                        v,
+                    ) {
+                        Some(n) => n,
+                        None => Self::number(o.get("fallback").unwrap_or(&Value::Null), random),
+                    }
+                }
                 // An unknown type gives 0, as in loot.rs `int` and `float`.
                 _ => 0.0,
             },
@@ -2649,6 +2660,20 @@ impl<R: RandomSource> LootContext<'_, R> {
         }
     }
     fn int_number(v: &Value, random: &mut R) -> i32 {
+        // `StorageValue` as in `number` above: the captured command
+        // storage's value at its id and path, else its `fallback` (the
+        // codec's default constant 0 when absent).
+        if let Value::Object(o) = v
+            && o.get("type").and_then(Value::as_str) == Some("minecraft:storage")
+        {
+            return match horizon_world::loot::storage_int_value(
+                horizon_world::loot::current_native_loot_place().as_deref(),
+                v,
+            ) {
+                Some(n) => n,
+                None => Self::int_number(o.get("fallback").unwrap_or(&Value::Null), random),
+            };
+        }
         if let Value::Object(o) = v
             && o.get("type")
                 .and_then(Value::as_str)
@@ -3551,6 +3576,12 @@ impl<R: RandomSource> LootContext<'_, R> {
                                 self.source_entity(target).and_then(|e| e.nbt.clone())
                             }
                         }
+                        // `StorageNbtProvider`: the whole `source` storage's
+                        // compound in the roll's captured command storage.
+                        "minecraft:storage" | "storage" => horizon_world::loot::storage_compound(
+                            horizon_world::loot::current_native_loot_place().as_deref(),
+                            provider["source"].as_str().unwrap_or(""),
+                        ),
                         _ => None,
                     };
                     if let Some(source_tag) = source_tag {
@@ -3593,10 +3624,18 @@ impl<R: RandomSource> LootContext<'_, R> {
                                     .filter_map(|(i, s)| u8::try_from(i).ok().map(|slot| (slot, s)))
                                     .collect();
                             }
+                            // `BundleContents.copyWithContents` on the empty
+                            // contents: each entry by `tryInsert` (what fits
+                            // by weight moves to the front merged with its
+                            // kind, a shulker box never fits), none selected.
                             "minecraft:bundle_contents" => {
-                                let data = stack.data_mut();
-                                data.bundle_contents = contents;
-                                data.bundle_selected = Default::default();
+                                let mut rebuilt =
+                                    crate::bundle::Contents::from_items(self.items, Vec::new());
+                                for mut inner in contents {
+                                    let fits = !inner.item.ends_with("shulker_box");
+                                    rebuilt.try_insert(self.items, &mut inner, fits);
+                                }
+                                rebuilt.store(stack);
                             }
                             _ => stack.data_mut().charged = contents,
                         }
@@ -3668,11 +3707,17 @@ impl<R: RandomSource> LootContext<'_, R> {
                                     .filter_map(|(slot, s)| slot.map(|slot| (slot, s)))
                                     .collect();
                             }
+                            // `modifyItems` ends in `setContents` on the
+                            // empty contents, so the modified copies rebuild
+                            // by `tryInsert` as a set does (none selected).
                             "minecraft:bundle_contents" => {
-                                let data = stack.data_mut();
-                                data.bundle_contents =
-                                    modified.into_iter().map(|(_, s)| s).collect();
-                                data.bundle_selected = Default::default();
+                                let mut rebuilt =
+                                    crate::bundle::Contents::from_items(self.items, Vec::new());
+                                for (_, mut inner) in modified {
+                                    let fits = !inner.item.ends_with("shulker_box");
+                                    rebuilt.try_insert(self.items, &mut inner, fits);
+                                }
+                                rebuilt.store(stack);
                             }
                             _ => {
                                 stack.data_mut().charged =
@@ -7068,6 +7113,137 @@ mod tests {
         assert_eq!(container[0].1.count, 9);
         assert_eq!(container[1].0, 1);
         assert_eq!(&*container[1].1.item, "minecraft:apple");
+    }
+
+    /// A bundle rebuilds by `BundleContents.Mutable.tryInsert` in both
+    /// `set_contents` and `modify_contents`: front-inserted and merged
+    /// with its kind, capped by weight (a shulker box never fits), with
+    /// no item selected.
+    #[test]
+    fn bundle_contents_rebuild_by_try_insert() {
+        let mut items = Items::for_tests(HashMap::new());
+        for (id, max_stack) in [
+            ("minecraft:stick", 64),
+            ("minecraft:apple", 64),
+            ("minecraft:ender_pearl", 16),
+        ] {
+            std::sync::Arc::make_mut(&mut items.items).insert(
+                id.into(),
+                ItemInfo {
+                    max_stack,
+                    components: vec!["minecraft:max_stack_size".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+        "modifier":{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[
+            {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":3}},
+            {"type":"minecraft:item","name":"minecraft:apple"},
+            {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":2}},
+            {"type":"minecraft:item","name":"minecraft:white_shulker_box"}
+        ]}}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let data = drops[0].data().expect("components");
+        let got: Vec<(&str, u32)> = data
+            .bundle_contents
+            .iter()
+            .map(|s| (&*s.item, s.count))
+            .collect();
+        assert_eq!(
+            got,
+            [("minecraft:stick", 5), ("minecraft:apple", 1)],
+            "{got:?}"
+        );
+        assert_eq!(
+            data.bundle_selected.0, -1,
+            "nothing is selected after a rebuild"
+        );
+
+        // Weight cap: sixteen pearls fill it, the rest inserts nothing.
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+        "modifier":{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[
+            {"type":"minecraft:item","name":"minecraft:ender_pearl","modifier":{"type":"minecraft:set_count","count":10}},
+            {"type":"minecraft:item","name":"minecraft:ender_pearl","modifier":{"type":"minecraft:set_count","count":10}}
+        ]}}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let data = drops[0].data().expect("components");
+        assert_eq!(data.bundle_contents.len(), 1, "{:?}", data.bundle_contents);
+        assert_eq!(data.bundle_contents[0].count, 16);
+
+        // Modify rebuilds the modified copies the same way (order reverses).
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+        "modifier":[
+            {"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[
+                {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":2}},
+                {"type":"minecraft:item","name":"minecraft:apple"}]},
+            {"type":"minecraft:modify_contents","component":"minecraft:bundle_contents",
+             "modifier":{"type":"minecraft:set_count","count":5}}
+        ]}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let data = drops[0].data().expect("components");
+        let got: Vec<(&str, u32)> = data
+            .bundle_contents
+            .iter()
+            .map(|s| (&*s.item, s.count))
+            .collect();
+        // The set rebuild already reversed the entry order ([apple, stick]),
+        // so the modify rebuild reverses it back.
+        assert_eq!(
+            got,
+            [("minecraft:stick", 5), ("minecraft:apple", 5)],
+            "{got:?}"
+        );
+        assert_eq!(data.bundle_selected.0, -1);
+    }
+
+    /// `StorageNbtProvider` and a `storage` number provider in a function
+    /// read the roll's captured command storage.
+    #[test]
+    fn storage_sources_read_the_captured_place() {
+        use horizon_core::nbt::Tag;
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+        "modifier":[
+            {"type":"minecraft:copy_custom_data",
+             "source":{"type":"minecraft:storage","source":"minecraft:test"},
+             "ops":[{"source":"nested","target":"copied","op":"merge"}]},
+            {"type":"minecraft:set_count",
+             "count":{"type":"minecraft:storage","storage":"minecraft:test","path":"value",
+                      "fallback":{"type":"minecraft:constant","value":3}}}
+        ]}]}]});
+        let place = horizon_world::loot::LootPlace {
+            storage: Some(std::sync::Arc::new(
+                [(
+                    "minecraft:test".to_owned(),
+                    Tag::compound([
+                        ("value", Tag::Int(7)),
+                        ("nested", Tag::compound([("keep", Tag::Int(1))])),
+                    ]),
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            ..horizon_world::loot::LootPlace::default()
+        };
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
+        });
+        assert_eq!(drops[0].count, 7, "the storage value counts the stack");
+        let custom = drops[0]
+            .data()
+            .expect("components")
+            .other("minecraft:custom_data")
+            .cloned()
+            .expect("custom_data");
+        assert_eq!(
+            horizon_client_core::scoreboard::tag_to_json(&custom),
+            json!({"copied": {"keep": 1}})
+        );
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].count, 3, "no captured storage reads the fallback");
     }
 
     /// `ModifyContainerContentsFunction` parity: no contents, no work;

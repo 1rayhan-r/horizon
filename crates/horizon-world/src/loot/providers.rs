@@ -606,6 +606,26 @@ fn score_name<R: RandomSource, H: ProviderHost<R>>(host: &H, target: &Value) -> 
     }
 }
 
+/// A `storage` number provider's int value in a captured place: the tag at
+/// its `storage`/`path` as an int, for the engines' lenient number reads
+/// (their conditions use the safe evaluator above). None reads the
+/// provider's `fallback` there.
+pub fn storage_int_value(place: Option<&LootPlace>, v: &Value) -> Option<i32> {
+    storage_tag(place, v).and_then(tag_int_value)
+}
+
+/// A `storage` number provider's float value in a captured place, as
+/// [`storage_int_value`].
+pub fn storage_float_value(place: Option<&LootPlace>, v: &Value) -> Option<f32> {
+    storage_tag(place, v).and_then(tag_float_value)
+}
+
+/// The whole captured command-storage compound for `StorageNbtProvider`'s
+/// `source` id (`CommandStorage.get`), when the place captured one.
+pub fn storage_compound(place: Option<&LootPlace>, id: &str) -> Option<Tag> {
+    place?.storage.as_ref()?.get(id).cloned()
+}
+
 /// The tag a `storage` provider's `StoredNumberAccess` reads: the first
 /// `NbtPath` match in the captured command storage's compound for `storage`,
 /// when the place captured one (see [`LootPlace::storage`]).

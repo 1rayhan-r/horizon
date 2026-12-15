@@ -61,6 +61,11 @@ pub struct Death<'a> {
     /// when the roll's caller named it: what an `entity_scores` condition on
     /// `this` reads. `loot_entity` alone holds no holder.
     pub this_score_holder: Option<String>,
+    /// The dying mob saved without its id (`Entity.saveWithoutId`), when the
+    /// roll's caller captured it: the entity source a `copy_custom_data`
+    /// function on `this` copies from. `loot_entity` alone holds no save
+    /// (it has neither the mob's UUID nor its loaded compound).
+    pub this_nbt: Option<horizon_core::nbt::Tag>,
 }
 
 /// What a death's loot rolls with: the world's random sequences, the level's
@@ -541,6 +546,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     death_state(m);
     let mut this = loot_entity(m, d.vehicle.clone());
     this.score_holder = d.this_score_holder.clone();
+    this.nbt = d.this_nbt.clone();
     if this.captain.is_some() {
         this.has_raid = d.raid_at;
     }
@@ -912,6 +918,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let items = |seed: i64, own: bool| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -962,6 +969,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let kind = crate::mobs::sensor_scan_tests::kind();
         let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -1007,6 +1015,7 @@ mod death_loot_table_tests {
                 world_seed: 0,
                 raid_at,
                 this_score_holder: None,
+                this_nbt: None,
             };
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:pillager".into();
@@ -1108,6 +1117,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let run = |mut level_random: LegacyRandom, draws: bool| {
             let mut sequences = RandomSequences::default();
@@ -1153,6 +1163,7 @@ mod death_loot_table_tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let run = |chosen: Option<f32>| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -1295,6 +1306,7 @@ mod slot_tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let zombie = |helmet: bool| {
             let mut m = mob("minecraft:zombie", Species::Zombie);

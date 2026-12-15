@@ -71,6 +71,7 @@ fn horse_head_and_body_survive_save_load_and_drop_independently() {
         world_seed: 0,
         raid_at: false,
         this_score_holder: None,
+        this_nbt: None,
     };
     let (items, _) = drops::die(
         &mut horse,

@@ -1598,6 +1598,107 @@ fn loot_stack_from_template(tag: &Tag) -> Option<LootStack> {
     Some(stack)
 }
 
+/// `ItemStack.isSameItemSameComponents` over the modelled fields and patch
+/// entries a generated stack carries (its count and the exploration-map
+/// request aside, as those are no component).
+fn loot_same_stack(a: &LootStack, b: &LootStack) -> bool {
+    a.item == b.item
+        && a.damage == b.damage
+        && a.enchantments == b.enchantments
+        && a.potion == b.potion
+        && a.map == b.map
+        && a.ominous_amplifier == b.ominous_amplifier
+        && a.stew_effects == b.stew_effects
+        && a.names == b.names
+        && a.components == b.components
+}
+
+/// `BundleContents.getWeight` of a generated stack, as an exact dyadic
+/// fraction in an f64: a nested bundle weighs its contents plus 1/16, a
+/// beehive holding bees weighs 1, the rest 1 / max stack size. Every weight
+/// here is a sum of dyadic rationals with denominator at most 64, so the
+/// additions and the room division in [`bundle_rebuild`] are exact.
+fn loot_stack_weight(data: &LootData, stack: &LootStack) -> f64 {
+    let carried = stack
+        .components
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "minecraft:bundle_contents")
+        .map(|(_, v)| v);
+    match carried {
+        Some(Some(Tag::List(entries))) => {
+            let inside: f64 = entries
+                .iter()
+                .filter_map(loot_stack_from_template)
+                .map(|inner| loot_stack_weight(data, &inner) * f64::from(inner.count.max(0)))
+                .sum();
+            inside + 1.0 / 16.0
+        }
+        Some(Some(_)) | None if stack.item == "minecraft:bundle" => 1.0 / 16.0,
+        Some(None) => 1.0 / f64::from(data.stack_max(stack)),
+        _ => {
+            let bees = stack
+                .components
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "minecraft:bees")
+                .and_then(|(_, v)| v.as_ref())
+                .is_some_and(|b| matches!(b, Tag::List(l) if !l.is_empty()));
+            if bees {
+                1.0
+            } else {
+                1.0 / f64::from(data.stack_max(stack))
+            }
+        }
+    }
+}
+
+/// `BundleContents.copyWithContents`, the rebuild both
+/// `ContainerComponentManipulator.setContents` and `modifyItems` end in for
+/// a bundle: an empty `BundleContents.Mutable` takes each stack by
+/// `tryInsert` — what fits by weight moves to the front merged with its
+/// kind, the rest is left behind, and no item is selected. A stack that
+/// cannot be in a bundle (empty, or a shulker box: `canItemBeInBundle`)
+/// inserts nothing.
+fn bundle_rebuild(data: &LootData, contents: Vec<LootStack>) -> Vec<LootStack> {
+    let mut out: Vec<LootStack> = Vec::new();
+    let mut weight = 0.0f64;
+    for stack in contents {
+        if stack.is_empty() || stack.item.ends_with("shulker_box") {
+            continue;
+        }
+        let each = loot_stack_weight(data, &stack);
+        if each <= 0.0 {
+            continue;
+        }
+        // `getMaxAmountToAdd`: `(1 - weight) / each`, truncated, at least 0.
+        let room = (((1.0 - weight) / each) as i32).max(0);
+        let amount = stack.count.min(room);
+        if amount <= 0 {
+            continue;
+        }
+        weight += each * f64::from(amount);
+        // `findStackIndex`: only a stackable stack (undamaged, stacks past
+        // one) merges, into the first hold of its kind.
+        let stackable = data.stack_max(&stack) > 1 && stack.damage == 0;
+        let at = stackable.then(|| out.iter().position(|held| loot_same_stack(held, &stack)));
+        let added = match at.flatten() {
+            Some(i) => {
+                let mut held = out.remove(i);
+                held.count += amount;
+                held
+            }
+            None => {
+                let mut part = stack;
+                part.count = amount;
+                part
+            }
+        };
+        out.insert(0, added);
+    }
+    out
+}
+
 /// An id as written in a table, with the `minecraft` namespace its codecs
 /// default a bare name to.
 fn loot_id(id: &str) -> String {
@@ -1688,8 +1789,8 @@ pub use predicates::{load_predicates, load_providers};
 mod providers;
 pub use providers::{
     ProviderHost, entity_scores_matches, environment_attribute_matches, eval_float_provider,
-    eval_int_provider, float_range_matches, int_range_matches, time_check_matches,
-    weather_check_matches,
+    eval_int_provider, float_range_matches, int_range_matches, storage_compound,
+    storage_float_value, storage_int_value, time_check_matches, weather_check_matches,
 };
 
 /// Loot tables by id. Each is kept as its JSON text and read into a [`Value`]
@@ -2785,6 +2886,15 @@ impl<R: RandomSource> Context<'_, R> {
                     let p = self.float(&v["p"]);
                     (0..n).filter(|_| self.random.next_float() < p).count() as i32
                 }
+                // `StorageValue` (`StoredNumberAccess` by id and path in the
+                // roll's captured command storage), else its `fallback`
+                // (the codec's default constant 0 when absent).
+                "minecraft:storage" => {
+                    match storage_int_value(current_native_loot_place().as_deref(), v) {
+                        Some(n) => n,
+                        None => self.int(&v["fallback"]),
+                    }
+                }
                 _ => 0,
             },
             _ => 0,
@@ -2807,6 +2917,13 @@ impl<R: RandomSource> Context<'_, R> {
                 // `EnchantmentLevelProvider`: its amount at the level the
                 // evaluated enchantment carries as ENCHANTMENT_LEVEL.
                 "minecraft:enchantment_level" => level_value(&v["amount"], self.enchant_level),
+                // `StorageValue` as in `int` above.
+                "minecraft:storage" => {
+                    match storage_float_value(current_native_loot_place().as_deref(), v) {
+                        Some(n) => n,
+                        None => self.float(&v["fallback"]),
+                    }
+                }
                 _ => 0.,
             },
             _ => 0.,
@@ -3067,7 +3184,22 @@ impl<R: RandomSource> Context<'_, R> {
                     );
                 }
             }
-            "minecraft:set_potion" => stack.potion = f["id"].as_str().map(str::to_owned),
+            // SetPotionFunction: the `potion_contents` potion becomes `id`,
+            // its custom fields kept (`new PotionContents(potion, old.customColor,
+            // old.customEffects, old.customName)`): the modelled potion and any
+            // carried patch's potion id move together, as `set_random_potion` does.
+            "minecraft:set_potion" => {
+                stack.potion = f["id"].as_str().map(str::to_owned);
+                if let Some(id) = &stack.potion
+                    && let Some((_, Some(Tag::Compound(contents)))) = stack
+                        .components
+                        .iter_mut()
+                        .rev()
+                        .find(|entry| entry.0 == "minecraft:potion_contents")
+                {
+                    contents.insert("potion".into(), Tag::String(id.as_str().into()));
+                }
+            }
             "minecraft:set_stew_effect" => {
                 let effects = f["effects"].as_array().cloned().unwrap_or_default();
                 if stack.item == "minecraft:suspicious_stew" && !effects.is_empty() {
@@ -3549,10 +3681,8 @@ impl<R: RandomSource> Context<'_, R> {
                 }
             }
             // CopyCustomDataFunction: the provider's tag (the block
-            // entity's saved tag, or the entity's carried save) copied
-            // into `custom_data` by the operations. Command storage is
-            // not carried into loot contexts, so that provider reads as
-            // absent here.
+            // entity's saved tag, the entity's carried save, or a command
+            // storage compound) copied into `custom_data` by the operations.
             "minecraft:copy_custom_data" => {
                 let provider = &f["source"];
                 let target = provider["target"].as_str().unwrap_or("");
@@ -3564,6 +3694,12 @@ impl<R: RandomSource> Context<'_, R> {
                             self.target(target).and_then(|e| e.nbt.clone())
                         }
                     }
+                    // `StorageNbtProvider`: the whole `source` storage's
+                    // compound in the roll's captured command storage.
+                    "minecraft:storage" | "storage" => storage_compound(
+                        current_native_loot_place().as_deref(),
+                        provider["source"].as_str().unwrap_or(""),
+                    ),
                     _ => None,
                 };
                 if let Some(source_tag) = source_tag {
@@ -3604,6 +3740,11 @@ impl<R: RandomSource> Context<'_, R> {
                         self.contents_entry(entry, &mut contents);
                     }
                     contents.retain(|s| !s.is_empty());
+                    // A bundle rebuilds by `tryInsert` (`copyWithContents`
+                    // on the empty contents), as the manipulator does.
+                    if component == "minecraft:bundle_contents" {
+                        contents = bundle_rebuild(data, contents);
+                    }
                     let tag = container_contents_tag(&component, &contents, loot_stack_template);
                     set_loot_component(&mut stack, &component, Some(tag));
                 }
@@ -3676,6 +3817,12 @@ impl<R: RandomSource> Context<'_, R> {
                                 ]));
                             }
                             contents.push(inner);
+                        }
+                        // A bundle rebuilds by `tryInsert` over the modified
+                        // copies (`modifyItems` ends in `setContents` on the
+                        // empty contents), as a set does.
+                        if component == "minecraft:bundle_contents" {
+                            contents = bundle_rebuild(data, contents);
                         }
                         let tag = if component == "minecraft:container" {
                             Tag::List(tagged)
@@ -5636,6 +5783,252 @@ mod native_kinds_tests {
         assert_eq!(
             horizon_core::json_nbt::tag_to_json(&tag).unwrap(),
             serde_json::json!({"existing": 9, "list": [1, 2], "nested": {"x": 1}, "xs": [], "list2": [1, 2]})
+        );
+    }
+
+    /// `StorageNbtProvider`: a `copy_custom_data` copies the whole named
+    /// command-storage compound from the roll's captured place, and a
+    /// `storage` number provider in a function (`set_count`) reads its
+    /// id-and-path value there, falling back when it has none.
+    #[test]
+    fn copy_custom_data_and_counts_read_command_storage() {
+        let storage = LootPlace {
+            storage: Some(std::sync::Arc::new(
+                [(
+                    "minecraft:test".to_owned(),
+                    Tag::compound([
+                        ("value", Tag::Int(7)),
+                        ("nested", Tag::compound([("keep", Tag::Int(1))])),
+                    ]),
+                )]
+                .into_iter()
+                .collect(),
+            )),
+            ..LootPlace::default()
+        };
+        let data = table(
+            "copy_storage",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":[
+                    {"type":"minecraft:copy_custom_data",
+                     "source":{"type":"minecraft:storage","source":"minecraft:test"},
+                     "ops":[{"source":"nested","target":"copied","op":"merge"}]},
+                    {"type":"minecraft:set_count",
+                     "count":{"type":"minecraft:storage","storage":"minecraft:test","path":"value",
+                              "fallback":{"type":"minecraft:constant","value":3}}}
+                ]}]}]}"#,
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = with_native_loot_place(storage, || {
+            data.roll("minecraft:test", &mut random, 0.0, None, None)
+        });
+        assert_eq!(items[0].count, 7, "the storage value counts the stack");
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:custom_data")
+            .and_then(|(_, v)| v.clone())
+            .expect("custom_data");
+        assert_eq!(
+            horizon_core::json_nbt::tag_to_json(&tag).unwrap(),
+            serde_json::json!({"copied": {"keep": 1}}),
+            "the storage compound copies"
+        );
+        // Without a captured place the count reads its fallback (3).
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        assert_eq!(items[0].count, 3, "no captured storage reads the fallback");
+    }
+
+    /// A bundle rebuilds by `BundleContents.Mutable.tryInsert` in both
+    /// `set_contents` and `modify_contents` (`copyWithContents` on the
+    /// empty contents): inserted stacks move to the front merged with
+    /// their kind, capped by weight, so order reverses and kinds merge.
+    #[test]
+    fn bundle_contents_rebuild_by_try_insert() {
+        let data = table(
+            "bundle_set",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+                "modifier":{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[
+                    {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":3}},
+                    {"type":"minecraft:item","name":"minecraft:apple"},
+                    {"type":"minecraft:item","name":"minecraft:stick","modifier":{"type":"minecraft:set_count","count":2}},
+                    {"type":"minecraft:item","name":"minecraft:white_shulker_box"}
+                ]}}]}]}"#,
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:bundle_contents")
+            .and_then(|(_, v)| v.clone())
+            .expect("bundle_contents");
+        let Tag::List(contents) = &tag else {
+            panic!("contents")
+        };
+        let got: Vec<(String, i32)> = contents
+            .iter()
+            .map(|t| {
+                (
+                    match t.get("id") {
+                        Some(Tag::String(s)) => s.to_string_lossy(),
+                        _ => String::new(),
+                    },
+                    match t.get("count") {
+                        Some(Tag::Int(n)) => *n,
+                        _ => 1,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("minecraft:stick".to_owned(), 5),
+                ("minecraft:apple".to_owned(), 1)
+            ],
+            "front-inserted and merged, the shulker box refused: {tag:?}"
+        );
+
+        // Weight cap: sixteen ender pearls (1/16 each, as the stack-max
+        // component the test data lacks otherwise) fill the bundle; the
+        // rest of the stream inserts nothing.
+        let pearl = r#"{"type":"minecraft:item","name":"minecraft:ender_pearl",
+            "modifier":[
+                {"type":"minecraft:set_components","components":{"minecraft:max_stack_size":16}},
+                {"type":"minecraft:set_count","count":10}]}"#;
+        let data = table(
+            "bundle_cap",
+            &format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:bundle",
+                    "modifier":{{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[{pearl},{pearl}]}}}}]}}]}}"#
+            ),
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:bundle_contents")
+            .and_then(|(_, v)| v.clone())
+            .expect("bundle_contents");
+        let Tag::List(contents) = &tag else {
+            panic!("contents")
+        };
+        assert_eq!(contents.len(), 1, "{tag:?}");
+        assert_eq!(contents[0].get("count"), Some(&Tag::Int(16)), "{tag:?}");
+
+        // Modify rebuilds the same way: copies in hold order, front-inserted.
+        let data = table(
+            "bundle_modify",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+                "modifier":[
+                    {"type":"minecraft:set_components","components":{"minecraft:bundle_contents":[
+                        {"id":"minecraft:stick","count":2},
+                        {"id":"minecraft:apple","count":1}]}},
+                    {"type":"minecraft:modify_contents","component":"minecraft:bundle_contents",
+                     "modifier":{"type":"minecraft:set_count","count":5}}
+                ]}]}]}"#,
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:bundle_contents")
+            .and_then(|(_, v)| v.clone())
+            .expect("bundle_contents");
+        let Tag::List(contents) = &tag else {
+            panic!("contents")
+        };
+        let ids: Vec<_> = contents.iter().map(|t| t.get("id").cloned()).collect();
+        assert_eq!(
+            ids,
+            [
+                Some(Tag::String("minecraft:apple".into())),
+                Some(Tag::String("minecraft:stick".into()))
+            ],
+            "the rebuild reverses the hold order: {tag:?}"
+        );
+    }
+
+    /// A potion's `potion_contents` custom fields survive a world's
+    /// template round-trip through `set_contents` and `modify_contents`:
+    /// the typed contents ride the template whole.
+    #[test]
+    fn potion_contents_custom_fields_survive_contents_round_trips() {
+        let potion_entry = r#"{"type":"minecraft:item","name":"minecraft:potion",
+            "modifier":{"type":"minecraft:set_components","components":{
+                "minecraft:potion_contents":{"potion":"minecraft:water","custom_color":255,
+                    "custom_effects":[{"id":"minecraft:speed","duration":100,"amplifier":1}]}}}}"#;
+        let data = table(
+            "potion_set",
+            &format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:bundle",
+                    "modifier":{{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[{potion_entry}]}}}}]}}]}}"#
+            ),
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:bundle_contents")
+            .and_then(|(_, v)| v.clone())
+            .expect("bundle_contents");
+        let Tag::List(contents) = &tag else {
+            panic!("contents")
+        };
+        let contents_tag = contents[0].get("components").expect("components");
+        let potion = contents_tag
+            .get("minecraft:potion_contents")
+            .expect("potion_contents");
+        assert_eq!(
+            horizon_core::json_nbt::tag_to_json(potion).unwrap(),
+            serde_json::json!({"potion": "minecraft:water", "custom_color": 255,
+                "custom_effects": [{"id": "minecraft:speed", "duration": 100, "amplifier": 1}]}),
+            "the custom fields ride the set_contents template: {tag:?}"
+        );
+
+        let data = table(
+            "potion_modify",
+            &format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:bundle",
+                    "modifier":[
+                        {{"type":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[{potion_entry}]}},
+                        {{"type":"minecraft:modify_contents","component":"minecraft:bundle_contents",
+                         "modifier":{{"type":"minecraft:set_count","count":3}}}}
+                    ]}}]}}]}}"#
+            ),
+        );
+        let mut random = LegacyRandom::new(1);
+        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+        let tag = items[0]
+            .components
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "minecraft:bundle_contents")
+            .and_then(|(_, v)| v.clone())
+            .expect("bundle_contents");
+        let Tag::List(contents) = &tag else {
+            panic!("contents")
+        };
+        let contents_tag = contents[0].get("components").expect("components");
+        let potion = contents_tag
+            .get("minecraft:potion_contents")
+            .expect("potion_contents");
+        assert_eq!(contents[0].get("count"), Some(&Tag::Int(3)));
+        assert_eq!(
+            horizon_core::json_nbt::tag_to_json(potion).unwrap(),
+            serde_json::json!({"potion": "minecraft:water", "custom_color": 255,
+                "custom_effects": [{"id": "minecraft:speed", "duration": 100, "amplifier": 1}]}),
+            "the custom fields ride the modify_contents template: {tag:?}"
         );
     }
 

@@ -23,7 +23,7 @@ impl Game<'_> {
     /// server launched with (name, UUID, and account properties once fetched).
     /// Available before the owner joins and after they leave; `None` on a
     /// dedicated server or a client.
-    pub(super) fn native_singleplayer_profile(&self) -> Option<GameProfile> {
+    pub(in crate::game) fn native_singleplayer_profile(&self) -> Option<GameProfile> {
         let config = &self.lan.as_ref()?.hub.lan.shared.config;
         let (name, uuid) = config.singleplayer_profile.as_ref()?;
         let properties = config

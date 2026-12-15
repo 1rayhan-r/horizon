@@ -802,6 +802,7 @@ mod tests {
             world_seed: 0,
             raid_at: false,
             this_score_holder: None,
+            this_nbt: None,
         };
         let mut sequences = RandomSequences::default();
         let mut random = horizon_core::random::LegacyRandom::new(0);

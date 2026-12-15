@@ -280,6 +280,7 @@ impl Game<'_> {
                 .uuids
                 .get(&m.id)
                 .map(|u| horizon_client::save::uuid_text(*u)),
+            this_nbt: self.mob_loot_nbt(m),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {

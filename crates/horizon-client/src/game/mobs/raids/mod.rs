@@ -548,6 +548,8 @@ impl Game<'_> {
             .uuids
             .get(&m.id)
             .map(|u| horizon_client::save::uuid_text(*u));
+        // `Entity.saveWithoutId`: the save a `copy_custom_data` copies from.
+        e.nbt = self.mob_loot_nbt(m);
         e
     }
     /// `/raid start`: a raid in the local village at the given omen level.

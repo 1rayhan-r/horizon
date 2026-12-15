@@ -1,6 +1,111 @@
 use super::{Game, to_loot};
 
+/// A login property as its saved `ResolvableProfile` entry.
+fn profile_property_tag(
+    p: &horizon_protocol::packets::login::Property,
+) -> horizon_core::nbt::Tag {
+    let mut fields: Vec<(&str, horizon_core::nbt::Tag)> = vec![
+        ("name", horizon_core::nbt::Tag::String(p.name.as_str().into())),
+        ("value", horizon_core::nbt::Tag::String(p.value.as_str().into())),
+    ];
+    if let Some(signature) = &p.signature {
+        fields.push((
+            "signature",
+            horizon_core::nbt::Tag::String(signature.as_str().into()),
+        ));
+    }
+    horizon_core::nbt::Tag::compound(fields)
+}
+
+/// A guest's game profile properties (`ServerPlayer.getGameProfile`): the
+/// login properties with a mod's overrides over them by name.
+fn guest_profile_properties(
+    guest: &horizon_client::lan::guest::Guest,
+) -> Vec<horizon_protocol::packets::login::Property> {
+    let mut properties = guest.properties.clone();
+    for property in &guest.profile_overrides {
+        match properties.iter_mut().find(|p| p.name == property.name) {
+            Some(old) => *old = property.clone(),
+            None => properties.push(property.clone()),
+        }
+    }
+    properties
+}
+
+/// A player's `ResolvableProfile` in its saved form, as
+/// `ResolvableProfile.createResolved` of their game profile saves:
+/// `name`, `id`, and — in online mode, when the profile carries any —
+/// `properties`. With none (offline mode) the tag is name and id alone.
+fn loot_profile_tag(
+    name: &str,
+    uuid: Option<[i32; 4]>,
+    properties: &[horizon_protocol::packets::login::Property],
+) -> horizon_core::nbt::Tag {
+    let mut fields = vec![("name", horizon_core::nbt::Tag::String(name.into()))];
+    if let Some(uuid) = uuid {
+        fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
+    }
+    if !properties.is_empty() {
+        fields.push((
+            "properties",
+            horizon_core::nbt::Tag::List(properties.iter().map(profile_property_tag).collect()),
+        ));
+    }
+    horizon_core::nbt::Tag::compound(fields)
+}
+
+/// `Entity.saveWithoutId` of a tag a full save made: the save minus `id`.
+fn without_id(mut tag: horizon_core::nbt::Tag) -> horizon_core::nbt::Tag {
+    if let horizon_core::nbt::Tag::Compound(map) = &mut tag {
+        map.remove(&horizon_core::nbt::JavaString::from("id"));
+    }
+    tag
+}
+
 impl Game<'_> {
+    /// `Entity.saveWithoutId` of a live mob (`NbtPredicate.getEntityTagToCompare`):
+    /// the copy-operations source a `copy_custom_data` function reads for an
+    /// entity parameter. The mob's saved UUID (from this level's records)
+    /// and its loaded compound feed `mob_to_nbt` as a save's do; without a
+    /// recorded UUID there is no save to carry.
+    pub(in crate::game) fn mob_loot_nbt(
+        &self,
+        m: &crate::mobs::Mob,
+    ) -> Option<horizon_core::nbt::Tag> {
+        let uuid = *self.persist.uuids.get(&m.id)?;
+        let raw = self.persist.raw.get(&m.id);
+        let tag = crate::entity_nbt::mob_to_nbt(
+            m,
+            uuid,
+            raw,
+            Some(self.pack.assets.registry),
+            |id| self.persist.uuids.get(&id).copied(),
+        );
+        Some(without_id(tag))
+    }
+
+    /// The integrated server owner's account properties (`OwnerProfile`)
+    /// for the profile a fill-player-head reads, when the sign-in record
+    /// names this player: `Minecraft.getGameProfile`'s properties, its
+    /// signed `textures` among them. Empty in offline mode, as before.
+    fn own_profile_properties(&self, name: &str) -> Vec<horizon_protocol::packets::login::Property> {
+        let Some(profile) = self.native_singleplayer_profile() else {
+            return Vec::new();
+        };
+        if profile.name != name {
+            return Vec::new();
+        }
+        profile
+            .properties
+            .iter()
+            .map(|p| horizon_protocol::packets::login::Property {
+                name: p.name.clone(),
+                value: p.value.clone(),
+                signature: p.signature.clone(),
+            })
+            .collect()
+    }
+
     /// The killing player as a loot entity: their worn and held items, read
     /// from the guest who struck the last blow when a server's player did
     /// (on the server thread that is every player, the window's too), so
@@ -10,21 +115,27 @@ impl Game<'_> {
         guest: Option<u32>,
     ) -> horizon_world::loot::LootEntity {
         // `FillPlayerHeadFunction`'s source is the acting player's profile
-        // in its saved form (name and uuid; no authlib properties are
-        // carried for the acting player). The pair is resolved from one
-        // player record and handed to `own`, never assembled from the
-        // host's name and a guest's uuid.
-        let own = |g: &Self, profile: Option<(String, Option<[i32; 4]>)>| {
+        // in its saved form (`ResolvableProfile.createResolved` of
+        // `Player.getGameProfile`): name, uuid and, in online mode, the
+        // account's properties. The record is resolved from one player
+        // record and handed to `own`, never assembled from the host's name
+        // and a guest's uuid; with no properties the tag is name and id
+        // alone, exactly as offline mode saves it. The entity source a
+        // `copy_custom_data` reads (`saveWithoutId`) rides along the same
+        // way.
+        let own = |g: &Self,
+                   profile: Option<(
+                       String,
+                       Option<[i32; 4]>,
+                       Vec<horizon_protocol::packets::login::Property>,
+                   )>,
+                   nbt: Option<horizon_core::nbt::Tag>| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
             // `Entity.getScoreHolder`: a player's holder is their name.
             e.score_holder = Some(g.acting_player_name().to_owned());
-            if let Some((name, uuid)) = profile {
-                let mut fields =
-                    vec![("name", horizon_core::nbt::Tag::String(name.as_str().into()))];
-                if let Some(uuid) = uuid {
-                    fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
-                }
-                e.profile = Some(horizon_core::nbt::Tag::compound(fields));
+            e.nbt = nbt;
+            if let Some((name, uuid, properties)) = profile {
+                e.profile = Some(loot_profile_tag(&name, uuid, &properties));
             }
             e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
             e.position = g
@@ -49,19 +160,32 @@ impl Game<'_> {
         };
         if let Some(conn) = guest {
             if self.lan_acting == Some(conn) {
-                // The guest's own turn records their name and uuid together.
+                // The guest's own turn records their name and uuid together;
+                // their login properties and save ride their hub record.
+                let record = self.lan.as_ref().and_then(|lan| lan.hub.guest(conn));
                 let profile = self.lan_acting_name.clone().map(|name| {
                     (
                         name,
                         self.lan_acting_uuid
                             .map(horizon_client::lan::playerdata::uuid_ints),
+                        record.map(guest_profile_properties).unwrap_or_default(),
                     )
                 });
-                return own(self, profile);
+                let nbt = record.map(|guest| {
+                    without_id(horizon_client::lan::playerdata::player_tag(guest))
+                });
+                return own(self, profile, nbt);
             }
             if self.lan_acting.is_none()
                 && let Some(entity) = self.as_guest(conn, |g| {
-                    own(g, Some((g.options.player_name(), g.player_uuid_of(None))))
+                    let name = g.options.player_name();
+                    let properties = g.own_profile_properties(&name);
+                    let nbt = g.player.is_some().then(|| without_id(g.level.player_tag()));
+                    own(
+                        g,
+                        Some((name, g.player_uuid_of(None), properties)),
+                        nbt,
+                    )
                 })
             {
                 return entity;
@@ -69,21 +193,26 @@ impl Game<'_> {
             // The guest's game is unavailable: the profile, if any, comes
             // from that guest's hub record alone (equipment still falls
             // back to this game, as before).
-            let profile = self
-                .lan
-                .as_ref()
-                .and_then(|lan| lan.hub.guest(conn))
-                .map(|guest| {
-                    (
-                        guest.name.clone(),
-                        Some(horizon_client::lan::playerdata::uuid_ints(guest.uuid)),
-                    )
-                });
-            return own(self, profile);
+            let record = self.lan.as_ref().and_then(|lan| lan.hub.guest(conn));
+            let profile = record.map(|guest| {
+                (
+                    guest.name.clone(),
+                    Some(horizon_client::lan::playerdata::uuid_ints(guest.uuid)),
+                    guest_profile_properties(guest),
+                )
+            });
+            let nbt = record.map(|guest| {
+                without_id(horizon_client::lan::playerdata::player_tag(guest))
+            });
+            return own(self, profile, nbt);
         }
+        let name = self.options.player_name();
+        let properties = self.own_profile_properties(&name);
+        let nbt = self.player.is_some().then(|| without_id(self.level.player_tag()));
         own(
             self,
-            Some((self.options.player_name(), self.player_uuid_of(None))),
+            Some((name, self.player_uuid_of(None), properties)),
+            nbt,
         )
     }
 
@@ -108,6 +237,10 @@ impl Game<'_> {
                 .uuids
                 .get(&id)
                 .map(|u| horizon_client::save::uuid_text(*u));
+            // A mob vehicle's save, for a `copy_custom_data` that reads it.
+            if let Some(o) = self.mobs.iter().find(|o| o.id == id) {
+                e.nbt = self.mob_loot_nbt(o);
+            }
         }
         e
     }
@@ -148,6 +281,49 @@ fn resolve_vehicle_loot_entity(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod profile_tag_tests {
+    use super::loot_profile_tag;
+    use horizon_core::nbt::Tag;
+    use horizon_protocol::packets::login::Property;
+
+    /// The captured player-head profile: offline (no properties) it is
+    /// name and id alone, exactly as saved before; online the account's
+    /// signed `textures` property rides along.
+    #[test]
+    fn captured_profile_is_exact_offline_and_carries_textures_online() {
+        let offline = loot_profile_tag("Steve", Some([1, 2, 3, 4]), &[]);
+        assert_eq!(
+            offline,
+            Tag::compound([
+                ("name", Tag::String("Steve".into())),
+                ("id", Tag::IntArray(vec![1, 2, 3, 4])),
+            ])
+        );
+
+        let online = loot_profile_tag(
+            "Steve",
+            Some([1, 2, 3, 4]),
+            &[Property {
+                name: "textures".into(),
+                value: "skin-value".into(),
+                signature: Some("sig".into()),
+            }],
+        );
+        assert_eq!(
+            online.get("properties"),
+            Some(&Tag::List(vec![Tag::compound([
+                ("name", Tag::String("textures".into())),
+                ("value", Tag::String("skin-value".into())),
+                ("signature", Tag::String("sig".into())),
+            ])])),
+            "{online:?}"
+        );
+        assert_eq!(online.get("name"), offline.get("name"));
+        assert_eq!(online.get("id"), offline.get("id"));
+    }
 }
 
 #[cfg(test)]
