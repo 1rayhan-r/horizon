@@ -21,7 +21,7 @@ use horizon_protocol::{
     packets::{Empty, configuration as cfg, handshake, login, play},
     registry::Dynamic,
     rsa::RsaPublicKey,
-    servers::{parse_address, parse_address_with_query},
+    servers::parse_address_with_query,
     text::{Language, plain, translatable},
 };
 use queued_writer::QueuedWriter;
@@ -2754,14 +2754,14 @@ fn legacy_ping_request(host: &str, port: u16) -> Vec<u8> {
 /// `ServerStatusPinger.pingLegacyServer`: ask a server that does not answer
 /// the status handshake with the pre-1.7 ping.
 pub fn ping_legacy(address: &str, timeout: Duration) -> Result<LegacyStatus, String> {
-    let (host, port) = parse_address(address).ok_or("Invalid address")?;
+    let (host, port, query) = parse_address_with_query(address).ok_or("Invalid address")?;
     let mut c = Connection::connect_server(&host, port, timeout).map_err(|e| e.to_string())?;
     c.reader
         .set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     let e = |e: horizon_protocol::Error| e.to_string();
     c.writer
-        .write_raw(&legacy_ping_request(&host, port))
+        .write_raw(&legacy_ping_request(&format!("{host}{query}"), port))
         .map_err(e)?;
     let head = c.reader.read_raw(3).map_err(e)?;
     if head[0] != 255 {
@@ -3757,7 +3757,7 @@ mod tests {
     #[test]
     fn the_connecting_line_is_vanillas() {
         let line = |address: &str| {
-            let (host, port) = parse_address(address).unwrap();
+            let (host, port) = horizon_protocol::servers::parse_address(address).unwrap();
             connecting_line(&host, port)
         };
         assert_eq!(

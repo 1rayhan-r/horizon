@@ -2618,6 +2618,30 @@ mod tests {
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);
     }
 
+    #[test]
+    fn legacy_status_requires_a_listed_connection_id_when_configured() {
+        use std::io::Write;
+
+        let config = NetConfig {
+            allowed_connection_ids: vec!["panel".into()],
+            ..NetConfig::loopback(0, "Allowed".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let timeout = Duration::from_secs(5);
+        let address = format!("127.0.0.1:{}", lan.port);
+        for request in [&[0xFE][..], &[0xFE, 1]] {
+            let mut socket = TcpStream::connect(&address).unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.write_all(request).unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        }
+        for suffix in ["", "?_id=wrong"] {
+            assert!(crate::net::ping_legacy(&format!("{address}{suffix}"), timeout).is_err());
+        }
+        let reply = crate::net::ping_legacy(&format!("panel@{address}"), timeout).unwrap();
+        assert_eq!(reply.motd, "Allowed");
+    }
+
     /// allowed-connection-ids gates status and login: a handshake without a matching
     /// `_id` query closes (status) or disconnects (login), while the listed id proceeds.
     #[test]
