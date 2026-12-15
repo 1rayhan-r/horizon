@@ -11,10 +11,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-/// The argument kinds a native usage may name, each with a [`parser`]; `resource:<registry>`
-/// and `mod_id` come on top.
-pub(super) const KINDS: [&str; 19] = [
+/// The argument kinds a native usage may name, each with a [`parser`]; `resource:<registry>`,
+/// `resource_or_tag:<registry>` and `mod_id` come on top.
+pub(super) const KINDS: [&str; 20] = [
     "word",
+    "string",
     "text",
     "integer",
     "number",
@@ -79,6 +80,19 @@ const MAX_REGISTRY_NAME: usize = 256;
 pub(super) fn resource_parser(name: &str) -> Result<(&'static str, Value), String> {
     let registry = registry(name)?;
     Ok(("minecraft:resource_key", json!({ "registry": registry })))
+}
+
+/// The brigadier parser and properties of `resource_or_tag:<registry>`:
+/// `ResourceOrTagKeyArgument` (`minecraft:resource_or_tag_key`) on the wire and in the
+/// dispatcher, so both `#tags` and entry ids of that registry complete and parse with vanilla's
+/// rules. A name that is not a resource location, or a registry past the budget, refuses the
+/// usage with the reason.
+pub(super) fn resource_or_tag_parser(name: &str) -> Result<(&'static str, Value), String> {
+    let registry = registry(name)?;
+    Ok((
+        "minecraft:resource_or_tag_key",
+        json!({ "registry": registry }),
+    ))
 }
 
 /// A registry name a usage named, kept for the game's life (`ArgType::Res` holds
@@ -146,6 +160,7 @@ pub(super) fn command_word(word: &str, first: bool) -> bool {
 pub(super) fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
     Some(match kind {
         "word" => ("brigadier:string", json!({"type": "word"}), ArgType::Word),
+        "string" => ("brigadier:string", json!({"type": "phrase"}), ArgType::Str),
         "text" => (
             "brigadier:string",
             json!({"type": "greedy"}),
@@ -267,6 +282,23 @@ pub(super) fn nbt_value(text: &str) -> Result<mod_api::CommandArgumentValue, Com
     snbt::parse_compound_argument(&mut reader).map(mod_api::CommandArgumentValue::Nbt)
 }
 
+/// A `resource_or_tag:<registry>` argument's value: `#namespace:path` becomes
+/// `ResourceOrTag { tag: true, id }`, and `namespace:path` becomes
+/// `ResourceOrTag { tag: false, id }`.
+pub(super) fn resource_or_tag_value(
+    id: &str,
+) -> Result<mod_api::CommandArgumentValue, CommandError> {
+    let (tag, id) = match id.strip_prefix('#') {
+        Some(id) => (true, id),
+        None => (false, id),
+    };
+    Ok(mod_api::CommandArgumentValue::ResourceOrTag {
+        tag,
+        id: mod_api::Identifier::parse_namespaced(id)
+            .ok_or_else(|| CommandError::tr("argument.id.invalid", &[]))?,
+    })
+}
+
 /// The message a mod's argument parser refused with, as the engine's text. A text the
 /// boundary cannot carry is reported as its own diagnostic: the refusal still fails the
 /// argument, never silently passing it.
@@ -307,6 +339,12 @@ pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgTy
             self::registry(registry).expect("native command tree names validated registries"),
         );
     }
+    if node["parser"] == "minecraft:resource_or_tag_key" {
+        let registry = node["properties"]["registry"].as_str().unwrap_or_default();
+        return ArgType::ResOrTagKey(
+            self::registry(registry).expect("native command tree names validated registries"),
+        );
+    }
     if let Some(id) = node["custom_argument"].as_str() {
         let argument = arguments
             .get(id)
@@ -315,8 +353,12 @@ pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgTy
         let suggest = argument.clone();
         let kind_id = id.to_owned();
         // Use the validated tree property rather than calling mod code again.
-        let kind = if node["properties"]["type"] == "greedy" {
+        let kind = if node["parser"] == "minecraft:resource_location" {
+            horizon_client::command::CustomArgumentKind::Id
+        } else if node["properties"]["type"] == "greedy" {
             horizon_client::command::CustomArgumentKind::Greedy
+        } else if node["properties"]["type"] == "phrase" {
+            horizon_client::command::CustomArgumentKind::Quotable
         } else if node[TOKEN] == true {
             horizon_client::command::CustomArgumentKind::Token
         } else {

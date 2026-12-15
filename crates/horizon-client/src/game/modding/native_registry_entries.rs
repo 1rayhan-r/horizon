@@ -15,6 +15,7 @@ enum LocalRegistry<'a> {
     Loot(&'a horizon_client::items::Items),
     Recipes(&'a horizon_client::crafting::Recipes),
     Professions(&'a horizon_client::mobs::villager::ResolvedProfessions),
+    VillagerTypes(&'a horizon_client::mobs::villager_types::Registry),
 }
 impl LocalRegistry<'_> {
     fn contains(&self, id: &str) -> bool {
@@ -26,6 +27,7 @@ impl LocalRegistry<'_> {
             Self::HashJson(table) => table.contains_key(id),
             Self::Loot(table) => table.has_loot_table(id),
             Self::Professions(table) => table.registry_contains(id),
+            Self::VillagerTypes(table) => table.contains(id),
             // RecipeSnapshot is the accepted recipe table, including custom recipe types.
             // Unlike the other owners it has no global name index.
             Self::Recipes(table) => table
@@ -47,6 +49,7 @@ impl LocalRegistry<'_> {
             Self::HashJson(table) => table.keys().map(String::as_str).collect(),
             Self::Loot(table) => table.loot_table_ids().collect(),
             Self::Professions(table) => table.registry_ids().collect(),
+            Self::VillagerTypes(table) => table.ids().collect(),
             Self::Recipes(table) => table
                 .by_type
                 .values()
@@ -85,6 +88,14 @@ impl Game<'_> {
             "minecraft:villager_trade" => LocalRegistry::HashJson(&self.stations().trades.trades),
             "minecraft:villager_profession" => {
                 LocalRegistry::Professions(&self.stations().professions)
+            }
+            horizon_client::mobs::villager_types::REGISTRY_ID => {
+                let registry = if self.remote.is_some() {
+                    self.declared_villager_types().ok()?
+                } else {
+                    &self.mob_maps().villager_type_registry
+                };
+                LocalRegistry::VillagerTypes(registry)
             }
             _ => LocalRegistry::HashJson(self.context_registry(registry)?),
         })
@@ -135,10 +146,20 @@ impl Game<'_> {
             })
     }
 
-    fn registry_has_entry(&self, registry: &str, id: &str) -> bool {
+    pub(super) fn registry_has_entry(&self, registry: &str, id: &str) -> bool {
         if let Some(remote) = &self.remote {
+            if super::native_holder_set_kinds::is_holder_set_types_registry(registry) {
+                return super::native_holder_set_kinds::registered_ids()
+                    .iter()
+                    .any(|entry| entry == id);
+            }
             if registry == "minecraft:game_rule" {
                 return self.ui.rules.registry().position(id).is_some();
+            }
+            if registry == horizon_client::mobs::villager_types::REGISTRY_ID {
+                return self
+                    .declared_villager_types()
+                    .is_ok_and(|table| table.contains(id));
             }
             return network_id(&remote.builtin, &remote.registries, registry, id).is_some()
                 || self
@@ -147,6 +168,11 @@ impl Game<'_> {
         }
         if !self.is_logical_server() || self.native_lifecycle.epoch().is_none() {
             return false;
+        }
+        if super::native_holder_set_kinds::is_holder_set_types_registry(registry) {
+            return super::native_holder_set_kinds::registered_ids()
+                .iter()
+                .any(|entry| entry == id);
         }
         if self
             .registry_datapacks(registry)
@@ -201,6 +227,10 @@ impl Game<'_> {
         if self.remote.is_none() {
             self.native_lifecycle.epoch()?;
         }
+        if super::native_holder_set_kinds::is_holder_set_types_registry(&registry) {
+            let ids = super::native_holder_set_kinds::registered_ids();
+            return identifiers(ids.iter().map(String::as_str));
+        }
         if let Some(set) = self.registry_datapacks(&registry)
             && let Ok(entries) = set.entries(&registry)
         {
@@ -209,6 +239,12 @@ impl Game<'_> {
         if let Some(remote) = &self.remote {
             if registry == "minecraft:game_rule" {
                 return identifiers(LocalRegistry::Rules(self.ui.rules.registry()).ids());
+            }
+            if registry == horizon_client::mobs::villager_types::REGISTRY_ID {
+                return self
+                    .declared_villager_types()
+                    .ok()
+                    .and_then(|table| identifiers(table.ids()));
             }
             return network_entries(&remote.builtin, &remote.registries, &registry);
         }
@@ -344,6 +380,99 @@ impl Game<'_> {
         )
     }
 
+    /// Ordered members of `tag` in `registry` from the same owners `registry_entry_in_tag` uses.
+    ///
+    /// Returns `Some(members)` for any bound tag (including `Some(vec![])` for a bound empty tag)
+    /// with first-occurrence deduplication, and `None` for an unavailable or unknown registry or
+    /// an unbound tag.
+    pub(super) fn registry_tag_members(
+        &self,
+        registry: &str,
+        tag: &str,
+    ) -> Option<Vec<Identifier>> {
+        let registry = normalized(registry);
+        let tag = normalized(tag.trim_start_matches('#'));
+        if !self.is_logical_server() && self.remote.is_none() {
+            return None;
+        }
+        if self.remote.is_none() {
+            self.native_lifecycle.epoch()?;
+        }
+        if let Some(set) = self.registry_datapacks(&registry)
+            && let Some(members) = set.tag_members(&registry, &tag)
+        {
+            return Some(identifiers_ordered(members.iter().map(String::as_str)));
+        }
+        if let Some(remote) = &self.remote {
+            let ids = remote.registries.tag(&registry, &tag)?;
+            return Some(network_tag_identifiers(
+                &remote.builtin,
+                &remote.registries,
+                &registry,
+                ids,
+            ));
+        }
+        if registry == "minecraft:enchantment" {
+            let members = self.active_enchantment_definitions().tag_members(&tag)?;
+            return Some(identifiers_ordered(members.iter().map(Arc::as_ref)));
+        }
+        if registry == "minecraft:slot_source" {
+            let members = self.fns.store.slot_source_tag(&tag).ok()?;
+            return Some(identifiers_ordered(members.iter().map(String::as_str)));
+        }
+        if registry == "minecraft:villager_trade" {
+            let members = self.stations().trades.tags.get(tag.as_ref())?;
+            return Some(identifiers_ordered(members.iter().map(String::as_str)));
+        }
+        let item_tags = match registry.as_ref() {
+            "minecraft:block" => Some(horizon_client::items::TagRegistry::Block),
+            "minecraft:item" => Some(horizon_client::items::TagRegistry::Item),
+            "minecraft:fluid" => Some(horizon_client::items::TagRegistry::Fluid),
+            _ => None,
+        };
+        if let Some(kind) = item_tags {
+            let members = self.items().tag_members(kind, &tag)?;
+            return Some(identifiers_ordered(members.iter().map(String::as_str)));
+        }
+        if let Some(members) = self.res.behaviours().live_features().and_then(|features| {
+            features
+                .registry_tag_members(&registry, &tag)
+                .map(|members| identifiers_ordered(members.iter().map(String::as_str)))
+        }) {
+            return Some(members);
+        }
+        if let Some(members) = self.registry_generator_data().and_then(|data| {
+            data.registry_tag_members(&registry, &tag)
+                .map(|members| identifiers_ordered(members.iter().map(String::as_str)))
+        }) {
+            return Some(members);
+        }
+        if let Some(tables) = &self.world_tables
+            && let Some(kind) = registry.strip_prefix("minecraft:")
+            && let Some(tags) = tables.pack_tags.get(kind)
+            && let Some(members) = tags.get(tag.as_ref())
+        {
+            let mut sorted: Vec<&str> = members.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            return Some(identifiers_ordered(sorted));
+        }
+        let sync = self.registry_sync()?;
+        let tag_def = sync
+            .tags
+            .registries
+            .iter()
+            .find(|tags| tags.registry == registry)?
+            .tags
+            .iter()
+            .find(|candidate| candidate.name == tag)?;
+        Some(network_tag_identifiers(
+            &sync.builtin,
+            &sync.dynamic,
+            &registry,
+            &tag_def.ids,
+        ))
+    }
+
     pub(super) fn registry_entry_key_slot(&self, entry: &RegistryEntry) -> Option<u32> {
         if !self.registry_has_entry(&entry.registry.to_string(), &entry.id.to_string()) {
             return None;
@@ -358,6 +487,45 @@ fn identifiers<'a>(entries: impl IntoIterator<Item = &'a str>) -> Option<Vec<Ide
             .into_iter()
             .filter_map(|name| Identifier::parse(name).ok())
             .collect(),
+    )
+}
+fn identifiers_ordered<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<Identifier> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ordered = Vec::new();
+    for name in entries {
+        if let Ok(id) = Identifier::parse(name)
+            && seen.insert(id.clone())
+        {
+            ordered.push(id);
+        }
+    }
+    ordered
+}
+fn network_name<'a>(
+    builtin: &'a Builtin,
+    dynamic: &'a Dynamic,
+    registry: &str,
+    id: i32,
+) -> Option<&'a str> {
+    builtin
+        .get(registry)
+        .and_then(|entries| entries.name(id))
+        .or_else(|| dynamic.name(registry, id))
+        .or_else(|| {
+            (dynamic.custom_components && registry == "minecraft:data_component_type")
+                .then(|| horizon_protocol::item::custom::name(id))
+                .flatten()
+        })
+}
+fn network_tag_identifiers(
+    builtin: &Builtin,
+    dynamic: &Dynamic,
+    registry: &str,
+    ids: &[i32],
+) -> Vec<Identifier> {
+    identifiers_ordered(
+        ids.iter()
+            .filter_map(|&id| network_name(builtin, dynamic, registry, id)),
     )
 }
 fn network_id(builtin: &Builtin, dynamic: &Dynamic, registry: &str, id: &str) -> Option<i32> {

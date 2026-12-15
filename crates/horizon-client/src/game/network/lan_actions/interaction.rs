@@ -612,7 +612,9 @@ impl Game<'_> {
                     .iter()
                     .map(|slot| {
                         slot.as_ref().is_some_and(|stack| {
-                            standing.is_some_and(|standing| standing.holds(stack))
+                            standing
+                                .as_ref()
+                                .is_some_and(|standing| standing.holds(stack))
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -790,9 +792,8 @@ impl Game<'_> {
                 // A boat's mobs sit over its middle: aim low at its near
                 // side, so the ray meets the boat before them (the server
                 // attacks the entity it is sent).
-                let carries = u32::try_from(id).is_ok_and(|v| {
-                    self.boats.iter().any(|b| b.id == v) && !self.boat_mobs(v).is_empty()
-                });
+                let v = crate::game::wire_entity_id_to_u32(id);
+                let carries = self.boats.iter().any(|b| b.id == v) && !self.boat_mobs(v).is_empty();
                 if carries {
                     let near = |k: usize| eye[k].clamp(lo[k] + 0.01, hi[k] - 0.01);
                     return Some([near(0), lo[1] + 0.05, near(2)]);
@@ -854,7 +855,7 @@ impl Game<'_> {
         let players = self.stab_players_for(conn);
         let sound = self
             .guest_hit_by(conn, |g| {
-                if g.cannot_attack_with_item(g.attack_ticks as i32, 5) {
+                if g.cannot_attack_with_item(g.attack_ticks, 5) {
                     None
                 } else {
                     let outer = std::mem::replace(&mut g.stab_players, players);
@@ -886,13 +887,14 @@ impl Game<'_> {
     /// an id the level doesn't have (the handlers then find nothing either).
     pub(in crate::game) fn guest_target_box(&self, gi: usize, id: i32) -> Option<Aabb> {
         let host = self.lan.as_ref()?;
-        let conn = host.hub.guests[gi].conn;
-        if let Some(g) = host
-            .hub
-            .guests
-            .simulation_iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
-        {
+        let viewer = &host.hub.guests[gi];
+        let conn = viewer.conn;
+        if let Some(g) = host.hub.guests.simulation_iter().find(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && host.hub.viewer_sees_guest(viewer, g)
+        }) {
             return Some(g.bounds());
         }
         // A mob discarded earlier this tick waits in the list for the creature pass, but
@@ -980,16 +982,24 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        let spectator = self
-            .lan
-            .as_ref()
-            .is_some_and(|host| host.hub.guests[gi].spectator());
+        let (spectator, awaiting) = self.lan.as_mut().map_or((false, false), |host| {
+            host.hub.guests.update(gi, |g| {
+                // The state when the packet was read, when it came as one (`use_on_waits`).
+                let awaiting = g
+                    .use_on_waiting
+                    .take()
+                    .unwrap_or(g.awaiting_teleport.is_some());
+                (g.spectator(), awaiting)
+            })
+        });
         let face = hit.face;
         // handleUseItemOn: above or below the world nothing is used and
         // the player is told the limit (the blocks are not resent);
         // under spawn protection nothing is used or placed; the player
         // is told and the blocks below go back. mayInteract: nothing is
-        // used on a block outside the world border either.
+        // used on a block outside the world border either. Nor while a
+        // teleport waits for the client's acceptance
+        // (`awaitingPositionFromClient`): the blocks go back as well.
         let min_y = self.world.shape.min_y;
         let max_y = self.world.shape.max_y() - 1;
         if hit.pos[1] > max_y {
@@ -1004,9 +1014,10 @@ impl Game<'_> {
         if self.under_spawn_protection(gi, hit.pos) {
             self.spawn_protection_message(conn, hit.pos);
             refused = Some(ActionRefused::Protected);
-        } else if self
-            .border
-            .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]))
+        } else if !awaiting
+            && self
+                .border
+                .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]))
         {
             if spectator && self.spectator_use_portal(conn, gi, hit.pos) {
                 return Ok(true);
@@ -1108,7 +1119,9 @@ impl Game<'_> {
         } else {
             g.inventory.get(g.selected).and_then(Option::as_ref)
         };
-        if held.is_some_and(|s| s.item.ends_with("_spawn_egg")) {
+        if held.is_some_and(|s| {
+            horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+        }) {
             let hit = self
                 .as_guest_at(gi, conn, |g| g.with_hand(hand, |g| g.spawn_egg_fluid_hit()))
                 .ok()
@@ -1250,7 +1263,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };
-        if host.hub.guests[gi].spectator() {
+        let attacker = &host.hub.guests[gi];
+        if attacker.spectator() {
+            return Ok(false);
+        }
+        // Reject attacks on players hidden from this attacker (`player_hide` / `player_hide_node` /
+        // per-viewer entity hiding) before range, hook, or combat processing.
+        if host.hub.guests.iter().any(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && !host.hub.viewer_sees_guest(attacker, g)
+        }) {
             return Ok(false);
         }
         // handleAttack: a target inside the world border, then
@@ -1264,22 +1288,55 @@ impl Game<'_> {
                 return Err(ActionRefused::OutOfReach);
             }
         }
+        // `handleAttack`, next: a main hand with a `PIERCING_WEAPON` ends
+        // the attack here, before the invalid-target disconnect in
+        // `guest_attack_stops` — a spear only jabs, through the Stab
+        // player action (`guest_jab`), so a raw Attack packet naming a
+        // mob, a player or a fireball lands nothing.
+        if self.as_guest_at(gi, conn, |g| g.holds_piercing_weapon()) == Ok(true) {
+            return Ok(false);
+        }
         if self.guest_attack_stops(gi, id) {
             return Ok(false);
         }
+        self.guest_player_attack(conn, gi, id, true)
+            .map_err(|refused| match refused {
+                mod_api::AttackRefused::Stale | mod_api::AttackRefused::OtherLevel => {
+                    ActionRefused::Stale
+                }
+                mod_api::AttackRefused::Busy => ActionRefused::Busy,
+                _ => ActionRefused::InvalidTarget,
+            })
+    }
+
+    /// `Player.attack(target)` for guest `conn` (at `gi`) hitting entity `id`.
+    /// Both the packet path (`guest_attack`, with `packet_reach = true`) and `PlayerRef::attack`
+    /// (`packet_reach = false`, under an unswung `Acting` guard) run through here.
+    pub(in crate::game) fn guest_player_attack(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        id: i32,
+        packet_reach: bool,
+    ) -> Result<bool, mod_api::AttackRefused> {
+        use mod_api::AttackRefused;
         // Native mods, where Player.attack starts: the global `attack_entity`,
         // then the held item's `on_left_click_entity` Part. A canceled blow
         // does nothing (game/native_hooks.rs).
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
-        let aimed = if let Some(g) = host
+        let attacker = &host.hub.guests[gi];
+        let target_entity = if let Some(g) = host
             .hub
             .guests
             .iter()
             .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
         {
-            Some(("minecraft:player".to_owned(), g.position, None))
+            if !host.hub.viewer_sees_guest(attacker, g) {
+                return Ok(false);
+            }
+            Some((None, "minecraft:player".to_owned(), g.position, None))
         } else {
             // The mod hooks hear no natural fence knot (#13036).
             self.level_entity(id)
@@ -1290,13 +1347,14 @@ impl Game<'_> {
                         _ => None,
                     };
                     (
+                        Some(t),
                         self.target_type(t),
                         self.target_position(t).unwrap_or_default(),
                         primed_tnt,
                     )
                 })
         };
-        if let Some((kind, at, primed_tnt)) = aimed {
+        if let Some((target_opt, kind, at, primed_tnt)) = target_entity {
             if self.as_guest_at(gi, conn, |g| {
                 let mut canceled = false;
                 let dimension = g.dim.id();
@@ -1306,11 +1364,17 @@ impl Game<'_> {
             {
                 return Ok(false);
             }
+            // `Player.cannotAttack`: `!target.isAttackable()` stops the attack cleanly.
+            if let Some(target) = target_opt
+                && !self.entity_is_attackable(target)
+            {
+                return Ok(false);
+            }
             if let Some(tnt) = primed_tnt {
                 // The packet names the TNT. Its refused hit must never be
                 // redirected to a mob intersecting the server's recomputed ray.
                 let _ = self.as_guest_at(gi, conn, |g| g.attack_primed_tnt(tnt));
-                return Ok(false);
+                return Ok(!packet_reach);
             }
         }
         // `Interaction.skipAttackInteraction` keeps the blow on itself, and
@@ -1337,7 +1401,7 @@ impl Game<'_> {
                 self.send_guest_motion(conn, sent);
                 return Ok(true);
             }
-            return Ok(false);
+            return Ok(!packet_reach);
         }
         // A ghast's fireball or a wind charge: turned along the guest's own
         // view (ServerGamePacketListenerImpl.handleInteract, then
@@ -1349,7 +1413,7 @@ impl Game<'_> {
             .position(|p| p.id != 0 && p.id as i32 == id && self.attackable_projectile(p))
         {
             return Ok(self.as_guest_at(gi, conn, |g| {
-                if !g.within_interaction_range(i) {
+                if packet_reach && !g.within_interaction_range(i) {
                     return false;
                 }
                 if matches!(
@@ -1370,7 +1434,7 @@ impl Game<'_> {
             .filter(|_| self.dragon.as_ref().is_none_or(|d| d.id as i32 != id))
         {
             let Some(host) = self.lan.as_ref() else {
-                return Err(ActionRefused::Stale);
+                return Err(AttackRefused::Stale);
             };
             if host.hub.guests[gi].vehicle == Some(self.mobs[index].id) {
                 return Ok(false);
@@ -1402,14 +1466,19 @@ impl Game<'_> {
             return Ok(true);
         }
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         let (old_yaw, old_pitch) = (host.hub.guests[gi].yaw, host.hub.guests[gi].pitch);
         let boat = self.boats.iter().position(|boat| boat.id as i32 == id);
+        if !packet_reach && boat.is_none() {
+            return self
+                .as_guest_at(gi, conn, |g| g.strike_named_special(id as u32))
+                .map_err(|_| AttackRefused::Stale)?;
+        }
         // A packet names its target already. Keep the attacker's actual yaw
         // for the boat's knockback instead of aiming a ray at its center.
         if boat.is_none() && self.look_at_entity(gi, id, None).is_none() {
-            return Err(ActionRefused::InvalidTarget);
+            return Err(AttackRefused::Unsupported);
         }
         // A mace's smash sets the attacker's velocity and sends it at once, before the
         // Wind Burst's push (MaceItem.hurtEnemy, then the post-attack effects).
@@ -1434,7 +1503,7 @@ impl Game<'_> {
         self.send_guest_motion(conn, sent);
         // The mob now answers to this guest (game/network/lan_mobs.rs).
         let Some(host) = self.lan.as_mut() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         if host.hub.guests[gi].participates_in_player_simulation()
             && let Ok(id) = u32::try_from(id)
@@ -2199,7 +2268,9 @@ mod display_provenance_tests {
         let entity = game.world.block_entities.get(&(pos[0], pos[1], pos[2]));
         let stacks = entity.map(|entity| entity.contents()).unwrap_or_default();
         let shown = stacks.iter();
-        shown.map(|stack| (stack.count, stack.stack_id.raw())).collect()
+        shown
+            .map(|stack| (stack.count, stack.stack_id.raw()))
+            .collect()
     }
 
     /// An operator's command to the ledger, which the hub hears of at once.
@@ -2213,11 +2284,21 @@ mod display_provenance_tests {
     }
 
     fn hold(game: &mut Game<'_>, sink: &Arc<dyn Sink>, id: u64) {
-        ask(game, sink, Query::Quarantine(StackId::from_raw(id)), "held.");
+        ask(
+            game,
+            sink,
+            Query::Quarantine(StackId::from_raw(id)),
+            "held.",
+        );
     }
 
     fn release(game: &mut Game<'_>, sink: &Arc<dyn Sink>, id: u64) {
-        ask(game, sink, Query::Release(StackId::from_raw(id)), "released.");
+        ask(
+            game,
+            sink,
+            Query::Release(StackId::from_raw(id)),
+            "released.",
+        );
     }
 
     /// A packet of guest 12.
@@ -2243,13 +2324,19 @@ mod display_provenance_tests {
             interact(game, stand, 1.0);
             assert_eq!(hand(game), Some((2, diamonds)));
             let one = shown(&game.armor_stands[0].equipment[0]);
-            assert!(matches!(one, Some((1, id)) if id != 0 && id != diamonds), "{one:x?}");
+            assert!(
+                matches!(one, Some((1, id)) if id != 0 && id != diamonds),
+                "{one:x?}"
+            );
             let emeralds = take(game, Some(ItemStack::new("minecraft:emerald", 2)));
             assert_ne!(emeralds, 0);
             interact(game, frame, 0.5);
             assert_eq!(hand(game), Some((1, emeralds)));
             let one = shown(&game.item_frames[0].item);
-            assert!(matches!(one, Some((1, id)) if id != 0 && id != emeralds), "{one:x?}");
+            assert!(
+                matches!(one, Some((1, id)) if id != 0 && id != emeralds),
+                "{one:x?}"
+            );
 
             // A whole stack takes its ID along.
             let ingot = take(game, Some(ItemStack::new("minecraft:netherite_ingot", 1)));
@@ -2314,7 +2401,11 @@ mod display_provenance_tests {
                 }),
             );
             assert_eq!(hand(game), None);
-            assert!(game.dropped.iter().any(|item| item.stack.stack_id.raw() == ingot));
+            assert!(
+                game.dropped
+                    .iter()
+                    .any(|item| item.stack.stack_id.raw() == ingot)
+            );
         });
     }
 
@@ -2420,10 +2511,12 @@ mod display_provenance_tests {
             use_on(game, LECTERN, TOP);
             let host = game.lan.as_ref().unwrap();
             let container = host.play[&12].lectern.as_ref().unwrap().window;
-            let take_book = || S::ContainerButtonClick(play::ContainerButtonClick {
-                container,
-                button: 3,
-            });
+            let take_book = || {
+                S::ContainerButtonClick(play::ContainerButtonClick {
+                    container,
+                    button: 3,
+                })
+            };
             packet(game, take_book());
             assert_eq!(inside(game, LECTERN), [(1, book)]);
             packet(
@@ -2447,12 +2540,15 @@ mod display_provenance_tests {
             // A powered shelf swaps its slots with the last three of the hotbar.
             let sixth = |game: &Game<'_>| {
                 let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                guest.inventory[6].as_ref().map(|stack| stack.stack_id.raw())
+                guest.inventory[6]
+                    .as_ref()
+                    .map(|stack| stack.stack_id.raw())
             };
             take(game, None);
             let hub = &mut game.lan.as_mut().unwrap().hub;
             let totem = Some(ItemStack::new("minecraft:totem_of_undying", 1));
-            hub.update_guest(12, |guest| guest.inventory[6] = totem).unwrap();
+            hub.update_guest(12, |guest| guest.inventory[6] = totem)
+                .unwrap();
             let index = game.guest_index(12).unwrap();
             game.observe_finished_guest(index);
             let totem = sixth(game).unwrap();
@@ -2464,10 +2560,16 @@ mod display_provenance_tests {
             assert_eq!((sixth(game), inside(game, POWERED_SHELF)), shelved);
             release(game, sink, totem);
             use_on(game, POWERED_SHELF, FRONT);
-            assert_eq!((sixth(game), inside(game, POWERED_SHELF)), (Some(totem), vec![]));
+            assert_eq!(
+                (sixth(game), inside(game, POWERED_SHELF)),
+                (Some(totem), vec![])
+            );
             hold(game, sink, totem);
             use_on(game, POWERED_SHELF, FRONT);
-            assert_eq!((sixth(game), inside(game, POWERED_SHELF)), (Some(totem), vec![]));
+            assert_eq!(
+                (sixth(game), inside(game, POWERED_SHELF)),
+                (Some(totem), vec![])
+            );
             release(game, sink, totem);
         });
     }
@@ -2528,7 +2630,10 @@ mod display_provenance_tests {
             let ground: Vec<u64> = (game.dropped.iter())
                 .map(|item| item.stack.stack_id.raw())
                 .collect();
-            assert!(ground.contains(&emerald) && ground.contains(&disc), "{ground:x?}");
+            assert!(
+                ground.contains(&emerald) && ground.contains(&disc),
+                "{ground:x?}"
+            );
         });
     }
 
@@ -2563,7 +2668,10 @@ mod display_provenance_tests {
             assert!(alerts.is_empty(), "{alerts:#?}");
             let shown = game.armor_stands[0].equipment[0].as_ref();
             assert_eq!(shown.map(|stack| stack.stack_id.raw()), Some(pickaxe));
-            assert_eq!(game.dropped.iter().next().unwrap().stack.stack_id.raw(), sword);
+            assert_eq!(
+                game.dropped.iter().next().unwrap().stack.stack_id.raw(),
+                sword
+            );
         });
     }
 
@@ -2621,7 +2729,10 @@ mod display_provenance_tests {
             let disc = take(game, Some(ItemStack::new("minecraft:music_disc_13", 1)));
             hold(game, sink, disc);
             use_on(game, JUKEBOX, TOP);
-            assert_eq!((hand(game), inside(game, JUKEBOX)), (Some((1, disc)), vec![]));
+            assert_eq!(
+                (hand(game), inside(game, JUKEBOX)),
+                (Some((1, disc)), vec![])
+            );
             release(game, sink, disc);
 
             for (item, pos) in [

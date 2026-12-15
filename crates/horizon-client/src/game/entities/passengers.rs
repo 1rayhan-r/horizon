@@ -944,8 +944,9 @@ impl Game<'_> {
         // its feet for exactly that.
         let remote = self.remote.as_ref()?;
         let (kind, position) = remote.tracked(vehicle as i32)?;
-        let position = if let Some(&parent) = remote.passenger_vehicles.get(&vehicle) {
-            let at = self.passenger_riding_position_inner(parent, me, own_seat, index, path)?;
+        let position = if let Some(seat) = remote.passenger_vehicles.get(&vehicle) {
+            let at =
+                self.passenger_riding_position_inner(seat.vehicle, me, own_seat, index, path)?;
             [at.x, at.y, at.z]
         } else {
             position
@@ -2152,7 +2153,7 @@ mod nested_vehicle_discard_tests {
                             crate::game::minecarts::CartHit::default(),
                         ),
                         2 => {
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                         }
                         3 | 4 => {
                             assert!(game.run_command(&format!("kill @e[type=minecraft:{kind}]")));
@@ -2501,7 +2502,7 @@ mod nested_vehicle_discard_tests {
                     } else {
                         game.carts
                             .update(0, |cart| cart.kind = super::super::minecarts::CartKind::Tnt);
-                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                        game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                     }
                     assert_eq!(calls.load(Ordering::Relaxed), 1);
                     assert!(game.entity(71).is_none());
@@ -2778,7 +2779,7 @@ mod nested_vehicle_discard_tests {
                             game.carts.update(0, |cart| {
                                 cart.kind = super::super::minecarts::CartKind::Tnt
                             });
-                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None);
+                            game.arrow_hits_cart(0, 1.0, Vec3::ZERO, true, false, None, None, 951);
                         }
                     }
                     assert_eq!(game.mob_object(72).unwrap().extra.mount, Some(71));

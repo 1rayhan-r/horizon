@@ -1172,21 +1172,25 @@ impl Game<'_> {
         let (ox, oy) = self.inventory_origin(&batch);
         let local = (self.cursor.0 - ox, self.cursor.1 - oy);
         let shift = self.has_shift_down();
+        // A slot a mod moved (`set_screen_slot`) is clicked where it is drawn, even
+        // over a station button; with no moved slot hit, buttons keep their order.
+        let slot = self.slot_at(&batch, self.cursor.0, self.cursor.1);
+        let moved_hit = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
         if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
-            if kind == Kind::Merchant && !right && self.merchant_click(local) {
+            if kind == Kind::Merchant && !right && !moved_hit && self.merchant_click(local) {
                 return true;
             }
             if kind == Kind::Merchant && self.remote.is_some() {
                 // A server's trading window: its slots are the server's.
                 return false;
             }
-            if kind == Kind::Loom && !right && self.loom_click(local) {
+            if kind == Kind::Loom && !right && !moved_hit && self.loom_click(local) {
                 return true;
             }
-            if kind == Kind::Beacon && !right && self.beacon_click(local) {
+            if kind == Kind::Beacon && !right && !moved_hit && self.beacon_click(local) {
                 return true;
             }
-            if kind == Kind::Enchanting && !right {
+            if kind == Kind::Enchanting && !right && !moved_hit {
                 for i in 0..3 {
                     let (x, y, w, h) = enchant_button(i);
                     if inside(local, x, y, w, h) {
@@ -1195,14 +1199,14 @@ impl Game<'_> {
                     }
                 }
             }
-            if kind == Kind::Stonecutter && self.stonecutter_click(local) {
+            if kind == Kind::Stonecutter && !moved_hit && self.stonecutter_click(local) {
                 return true;
             }
-            if kind == Kind::Anvil && !right && self.anvil_name_click(ox, oy) {
+            if kind == Kind::Anvil && !right && !moved_hit && self.anvil_name_click(ox, oy) {
                 return true;
             }
         }
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = slot else {
             return true;
         };
         // Every station's clicks (and the brewing stand's) run on the
@@ -1439,7 +1443,8 @@ impl Game<'_> {
         edit.focused = true;
         edit.text_color = u32::MAX;
         edit.max_length = anvil::NAME_CHARS;
-        edit.draw(batch, &self.gui.atlas, None);
+        let hovered = edit.hovered_at(self.cursor);
+        edit.draw_hovered(batch, &self.gui.atlas, None, hovered);
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1517,7 +1522,12 @@ impl Game<'_> {
     ) {
         self.galactic(batch, text, x, y, max, color);
     }
+    /// Where the station screen draws slot `i`, None for one it doesn't show
+    /// or a mod hid (`set_screen_slot`).
     fn slot_position_any(&self, i: usize) -> Option<(f32, f32)> {
+        if let Some(moved) = self.moved_slot(i) {
+            return moved;
+        }
         self.station_slot_position(i)
             .or_else(|| (i < 36).then(|| self.slot_position(i)))
     }
@@ -1570,9 +1580,7 @@ impl Game<'_> {
         name
     }
     /// `ItemStack.getHoverName` as plain text: the custom name, a part's
-    /// `item_name`, else vanilla's hover name (potion/tipped arrow contents,
-    /// written book title, player head, `item_name` component, ominous banner,
-    /// or the item's name).
+    /// `item_name`, else vanilla's hover name (see `stations::hover_name`).
     pub(in crate::game) fn stack_hover_name(&self, stack: &ItemStack) -> String {
         if let Some(n) = stack.custom_name() {
             return n;
@@ -1737,7 +1745,7 @@ impl Game<'_> {
         let map = stack
             .data()
             .and_then(|d| d.map_id)
-            .and_then(|id| self.maps.data.get(&id))
+            .and_then(|id| self.maps.data.get(id))
             .map(|m| (m.locked, m.scale));
         for text in
             horizon_client::item_tooltip::map_id_lines(stack, &display, advanced, map, &translate)
@@ -1774,7 +1782,7 @@ impl Game<'_> {
         // BannerPatternLayers.addToTooltip: up to six layer names.
         if display.shows("minecraft:banner_patterns") {
             for layer in horizon_client::banner::tooltip_layers(stack).iter().take(6) {
-                let key = self.stations().banners.layer_key(layer);
+                let key = self.active_banners().layer_key(layer);
                 push(
                     &mut lines,
                     self.translate_with_fallback(&key, &key),
@@ -2018,16 +2026,13 @@ impl Game<'_> {
             push(&mut lines, text, gray);
         }
         details.start("minecraft:entity_data", lines.len());
-        // TypedEntityData.addToTooltip: a spawn egg of a monster in Peaceful.
+        // TypedEntityData.addToTooltip: a spawn egg of a type disallowed in Peaceful.
         if let Some(text) = horizon_client::item_tooltip::spawn_egg_peaceful_line(
             stack,
+            world_items!(self).get(&stack.item),
             self.ui.difficulty == 0,
             &display,
-            &|id| {
-                self.res.mob_types().get(id).is_none_or(|t| {
-                    horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species)
-                })
-            },
+            &|id| self.entity_allowed_in_peaceful(id),
             &translate,
         ) {
             push(&mut lines, text, rgba(255, 85, 85, 255));
@@ -2216,7 +2221,10 @@ impl Game<'_> {
                 .get(&stack.item)
                 .is_some_and(|i| i.block.is_some())
                 && block_entity_item::op_warning(stack)
-                || block_entity_item::spawn_egg_op_warning(stack))
+                || block_entity_item::spawn_egg_op_warning_with(
+                    stack,
+                    self.items().get(&stack.item),
+                ))
         {
             for (i, (key, fallback)) in [
                 ("item.op_warning.line1", "Warning:"),
@@ -2703,6 +2711,204 @@ mod tests {
                 assert_eq!(station.anvil.cost, -7);
                 assert_eq!(calls.load(Ordering::Relaxed), 2);
                 assert!(mod_api::__private::listened(HookId::AnvilUpdate));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
+        use mod_api::{
+            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, ModEntry,
+            PlayerRef,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let api_stack = |id: &str, count: u32| -> ItemStack {
+            crate::game::api_values::test_snapshot(&super::ItemStack::new(id, count))
+        };
+
+        struct FirstListener {
+            target: Arc<Mutex<Option<PlayerRef>>>,
+            cancel: Arc<AtomicBool>,
+            seen: Arc<Mutex<Vec<(u128, i32, [i32; 3], Option<PlayerRef>)>>>,
+            reentrant_returned_none: Arc<AtomicBool>,
+            replacement: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for FirstListener {
+            fn anvil_update(
+                &self,
+                mut host: HostSide<'_>,
+                event: &mut AnvilUpdateEvent<'_>,
+            ) -> Flow {
+                let acting = match &host {
+                    HostSide::Server(server) => server.players().acting_player(),
+                    HostSide::Client(_) => None,
+                };
+                self.seen.lock().unwrap().push((
+                    event.player,
+                    event.player_entity_id,
+                    event.pos,
+                    acting,
+                ));
+                // Re-entrant call from inside an anvil_update listener must return None.
+                if let Some(player) = *self.target.lock().unwrap() {
+                    let reentrant = AnvilUpdateInputs {
+                        left: event.update.left.clone(),
+                        right: event.update.right.clone(),
+                        name: event.update.name.clone(),
+                        output: event.update.output.clone(),
+                        xp_cost: event.update.xp_cost,
+                        material_cost: event.update.material_cost,
+                    };
+                    let inner = player.anvil_update(host.reborrow(), event.pos, &reentrant);
+                    self.reentrant_returned_none
+                        .store(inner.is_none(), Ordering::Relaxed);
+                }
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Flow::Cancel;
+                }
+                event.update.xp_cost *= 2;
+                event.update.material_cost = 0;
+                event.update.output = self.replacement.lock().unwrap().clone();
+                Flow::Continue
+            }
+        }
+
+        struct SecondListener {
+            ran_after_first: Arc<AtomicBool>,
+            expected: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for SecondListener {
+            fn anvil_update(&self, _: HostSide<'_>, event: &mut AnvilUpdateEvent<'_>) -> Flow {
+                assert_eq!(event.update.xp_cost, 6);
+                assert_eq!(event.update.material_cost, 0);
+                assert_eq!(event.update.output, *self.expected.lock().unwrap());
+                event.update.xp_cost += 2;
+                self.ran_after_first.store(true, Ordering::Relaxed);
+                Flow::Continue
+            }
+        }
+
+        let target = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reentrant_returned_none = Arc::new(AtomicBool::new(false));
+        let ran_after_first = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(Mutex::new(None));
+
+        let mods = vec![
+            ModEntry::new(
+                "first",
+                Box::new(FirstListener {
+                    target: target.clone(),
+                    cancel: cancel.clone(),
+                    seen: seen.clone(),
+                    reentrant_returned_none: reentrant_returned_none.clone(),
+                    replacement: replacement.clone(),
+                }),
+            ),
+            ModEntry::new(
+                "second",
+                Box::new(SecondListener {
+                    ran_after_first: ran_after_first.clone(),
+                    expected: replacement.clone(),
+                }),
+            ),
+        ]
+        .into();
+
+        let pos = [4, 65, -2];
+
+        // Server side: fake player runs listeners in order in its turn, returns edits or None on cancel/stale.
+        mod_platform::testing::with_mods(Arc::clone(&mods), || {
+            super::super::native_entity_refs::tests::with_game(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let level = game.level(game.dim.id()).unwrap();
+                let fake = game.fake_player(level, 0xA11CE, "anvil_bot").unwrap();
+                *target.lock().unwrap() = Some(fake);
+
+                let edited = fake
+                    .anvil_update(HostSide::Server(game), pos, &inputs)
+                    .expect("uncancelled listeners return edits");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    vec![(fake.uuid(), fake.entity().id() as i32, pos, Some(fake))]
+                );
+
+                // Cancel returns None and stops later listeners.
+                ran_after_first.store(false, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+                assert!(!ran_after_first.load(Ordering::Relaxed));
+
+                // Stale player handle returns None without calling listeners.
+                cancel.store(false, Ordering::Relaxed);
+                assert!(game.player_remove_fake(fake));
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+            });
+        });
+
+        // Client side: local player runs listeners in order on HostSide::Client.
+        cancel.store(false, Ordering::Relaxed);
+        ran_after_first.store(false, Ordering::Relaxed);
+        reentrant_returned_none.store(false, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let local = game.local_player().unwrap();
+                *target.lock().unwrap() = Some(local);
+
+                let edited = local
+                    .anvil_update(HostSide::Client(game), pos, &inputs)
+                    .expect("client local player runs anvil_update listeners");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    local
+                        .anvil_update(HostSide::Client(game), pos, &inputs)
+                        .is_none()
+                );
             });
         });
     }

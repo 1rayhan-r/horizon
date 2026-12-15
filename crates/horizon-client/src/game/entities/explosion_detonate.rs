@@ -105,6 +105,12 @@ impl Game<'_> {
     /// the dragon and its parts, hooks, players) answer None: their own
     /// passes and the player walk read the list for them.
     pub(in crate::game) fn blast_handle(&self, id: u32) -> Option<EntityHandle> {
+        // The resident table names the list and the join search finds the place, so a blast that lists
+        // thousands of entities does not scan the storages for each of them. The table's answer is one the scan
+        // below would give (ids are unique), and a table that cannot say falls through to it.
+        if let Some(handle) = self.indexed_walk_entity(id) {
+            return Some(handle);
+        }
         if let Some(i) = self.mobs.iter().position(|m| m.id == id) {
             return Some(EntityHandle::Mob(i));
         }
@@ -555,6 +561,7 @@ mod tests {
                         time: 0,
                         beam: None,
                         invulnerable: false,
+                        fire_ticks: 0,
                         fall: (false, 0.0),
                         motion: Vec3::ZERO,
                         rotation: [0.0, 0.0],
@@ -651,6 +658,7 @@ mod tests {
             check_interval: 0,
             custom_name: None,
             random: horizon_core::random::EntityRandom::own(LegacyRandom::new(1)),
+            size_answer: None,
         });
         game.paintings.push(Painting {
             attachment_lifetime: Default::default(),
@@ -662,6 +670,7 @@ mod tests {
             width: 1,
             height: 1,
             check_interval: 0,
+            size_answer: None,
         });
         game.cushions.push(Cushion {
             attachment_lifetime: Default::default(),
@@ -673,6 +682,7 @@ mod tests {
             color: 0,
             check_interval: 0,
             custom_name: None,
+            size_answer: None,
         });
         game.crystals.push(crate::game::dragon::Crystal {
             attachment_lifetime: Default::default(),
@@ -683,6 +693,7 @@ mod tests {
             time: 0,
             beam: None,
             invulnerable: false,
+            fire_ticks: 0,
             fall: (false, 0.0),
             motion: Vec3::ZERO,
             rotation: [0.0, 0.0],

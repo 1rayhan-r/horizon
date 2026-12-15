@@ -131,6 +131,22 @@ pub fn entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool 
         .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
 }
 
+/// Whether any enabled part subscribed to the scoped block-entity hook `hook`
+/// is attached to block entity type `kind`.
+pub fn block_entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
+    if !crate::parts::has_part_hook(hook) {
+        return false;
+    }
+    crate::parts::parts(hook, name)
+        .for_hook(hook)
+        .is_some_and(|table| {
+            table
+                .block_entity_kind(|| Some(kind))
+                .iter()
+                .any(|part| crate::mod_index_on(part.mod_index))
+        })
+}
+
 /// Whether a block entity type has opted into the scene-only ticker.
 pub fn scene_block_entity_ticker(kind: &str) -> Option<BlockEntityTypeKey> {
     let hook = HookId::BlockEntitySceneTick;
@@ -415,6 +431,11 @@ pub mod built {
     /// Wrap a slot in the persistent instance group store.
     pub fn instance_group_ref(generation: u64, slot: u32) -> crate::InstanceGroupRef {
         crate::InstanceGroupRef::from_parts(generation, slot).expect("published group generation")
+    }
+    /// Wrap a slot in the retained prepared world text store.
+    pub fn prepared_world_text_ref(generation: u64, slot: u32) -> crate::PreparedWorldTextRef {
+        crate::PreparedWorldTextRef::from_parts(generation, slot)
+            .expect("published prepared world text generation")
     }
     /// Wrap a slot in the model store's published generation.
     pub fn model_ref(generation: u64, slot: u32) -> crate::ModelRef {

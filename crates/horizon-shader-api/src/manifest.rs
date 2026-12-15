@@ -165,6 +165,9 @@ pub struct Manifest {
     /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
     pub entity_surface: bool,
+    /// 0.2, `[entity] entity_maps`: the entity stage gets `entity_normal_map` and
+    /// `entity_specular_map`, reading the shared atlas's LabPBR maps.
+    pub entity_maps: bool,
     /// `[frame] fog`.
     pub fog: Fog,
     /// `[frame] jitter`.
@@ -520,6 +523,10 @@ pub struct Stage {
     /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
     #[serde(default)]
     pub surface: Option<bool>,
+    /// 0.2, the entity stage only: whether it gets `entity_normal_map` and `entity_specular_map`
+    /// to the shared atlas's LabPBR maps (false when absent), `Manifest::entity_maps`.
+    #[serde(default)]
+    pub entity_maps: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own.
     #[serde(default)]
@@ -1010,6 +1017,20 @@ impl Manifest {
         }
         let entity_surface = raw.entity.as_ref().and_then(|s| s.surface) == Some(true);
         if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.entity_maps.is_some())
+        {
+            return Err(err("`entity_maps` is a key of [entity] only".into()));
+        }
+        let entity_maps = raw.entity.as_ref().and_then(|s| s.entity_maps) == Some(true);
+        if raw
             .material
             .iter()
             .chain(&raw.vertex)
@@ -1221,12 +1242,13 @@ impl Manifest {
             if m.sprites.is_empty() && m.blocks.is_empty() || listed.clone().any(String::is_empty) {
                 return Err(err(format!("material {}: needs sprites or blocks", m.id)));
             }
-            if let Some(tag) = m.blocks.iter().find(|b| {
-                b.strip_prefix('#')
-                    .is_some_and(|t| t.is_empty() || t.ends_with(':'))
-            }) {
+            if let Some(tag) = m
+                .blocks
+                .iter()
+                .find(|b| b.strip_prefix('#').is_some_and(|t| !tag_name(t)))
+            {
                 return Err(err(format!(
-                    "material {}: the tag {tag:?} has no name",
+                    "material {}: the tag {tag:?} is not `#name` or `#namespace:name`",
                     m.id
                 )));
             }
@@ -1545,6 +1567,7 @@ impl Manifest {
             material_coverage,
             entity_coverage,
             entity_surface,
+            entity_maps,
             fog,
             jitter,
             options,
@@ -1721,6 +1744,19 @@ fn numbers_in(options: &[PackOption], id: &str, valid: impl Fn(f64) -> bool) -> 
                 _ => false,
             }
     })
+}
+
+/// Whether `tag`, a `[[materials]] blocks` tag after its `#`, is `name` or `namespace:name` in a
+/// resource location's characters, as the world's tags are named: `logs`, `c:ores`,
+/// `minecraft:mineable/axe`, not `#logs`, `:logs` or `a:b:c`.
+fn tag_name(tag: &str) -> bool {
+    let (namespace, path) = tag.split_once(':').unwrap_or(("minecraft", tag));
+    let part = |s: &str, slash: bool| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-') || slash && c == '/')
+    };
+    part(namespace, false) && part(path, true)
 }
 
 /// A WGSL identifier the renderer leaves to packs: ASCII, not starting

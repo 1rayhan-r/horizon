@@ -2826,6 +2826,27 @@ def world_misc():
         cmd('/data get entity @s Rotation'),
         cmd('/execute rotated 30 10 run rotate @s 5 ~-5'),
         cmd('/data get entity @s Rotation'),
+        # /rotate on a stand keeps pitch, on an item keeps yaw and pitch, and facing pitch keeps vanilla float digits (#23783)
+        cmd('/summon minecraft:armor_stand 8.5 230 12.5 {NoGravity:1b,Tags:[\"rotstand\"]}'),
+        cmd('/rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] -180 90'),
+        cmd('/data get entity @e[type=minecraft:armor_stand,tag=rotstand,limit=1] Rotation'),
+        cmd('/summon minecraft:item 10.5 230 12.5 {NoGravity:1b,PickupDelay:32767,Tags:[\"rotitem\"],Item:{id:\"minecraft:stone\",count:1}}'),
+        cmd('/rotate @e[type=minecraft:item,tag=rotitem,limit=1] facing 12.5 231 13.5'),
+        cmd('/data get entity @e[type=minecraft:item,tag=rotitem,limit=1] Rotation'),
+        cmd('/summon minecraft:pig 8.5 230 16.5 {NoAI:1b,NoGravity:1b,Tags:[\"rotpig\"]}'),
+        cmd('/rotate @e[type=minecraft:pig,tag=rotpig,limit=1] facing 12.5 231 16.5'),
+        cmd('/data get entity @e[type=minecraft:pig,tag=rotpig,limit=1] Rotation'),
+        cmd('/summon minecraft:experience_orb 14.5 230 12.5 {NoGravity:1b,Tags:[\"rotororb\"]}'),
+        cmd('/rotate @e[type=minecraft:experience_orb,tag=rotororb,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:experience_orb,tag=rotororb,limit=1] Rotation'),
+        cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
+        cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        cmd('/kill @e[tag=rotstand]'),
+        cmd('/kill @e[tag=rotitem]'),
+        cmd('/kill @e[tag=rotpig]'),
+        cmd('/kill @e[tag=rotororb]'),
+        cmd('/kill @e[tag=rotarrow]'),
         cmd('/tp @s 8.5 230 8.5 0 0'),
         cmd('/locate biome minecraft:plains'),
         cmd('/locate biome #minecraft:is_ocean'),
@@ -5705,6 +5726,51 @@ def sulfur_cube_size_attributes():
     ops += setup(SHRINK_SULFUR_CUBES.format('@e[type=sulfur_cube]'), '/kill @e[type=sulfur_cube]',
                  '/fill 0 199 0 12 199 12 air', '/gamemode creative', '/clear @s',
                  '/tp @s 8.5 230 8.5', '/forceload remove 0 0 15 15')
+    return ops
+
+
+def sulfur_cube_pickup_reach():
+    """Mob.aiStep queries item boxes, including a wool item whose centre is outside."""
+    ops = setup(
+        '/gamerule mob_griefing true',
+        '/forceload add 0 0 15 15',
+        '/fill 0 209 0 15 209 15 minecraft:stone',
+    )
+    cases = [
+        ('edge', 2.5, 3.5, 1.55, True),
+        ('outside', 8.5, 3.5, 1.75, False),
+        ('near', 2.5, 10.5, 0.75, True),
+    ]
+    for tag, x, z, gap, _ in cases:
+        ops.extend(setup(
+            f'/summon minecraft:sulfur_cube {x:.2f} 210 {z:.2f} '
+            f'{{NoAI:1b,NoGravity:1b,Size:1,PersistenceRequired:1b,Tags:["pickup_cube_{tag}"]}}',
+            f'/summon minecraft:item {x + gap:.2f} 210 {z:.2f} '
+            f'{{NoGravity:1b,PickupDelay:0s,Item:{{id:"minecraft:white_wool",count:1}},Tags:["pickup_wool_{tag}"]}}',
+        ))
+    # The edge cube has a closer item above its pickup box. The near
+    # cube has a second, closer item that comes later in the query.
+    ops += setup(
+        '/summon minecraft:item 2.5 211.25 3.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_above"]}',
+        '/summon minecraft:item 2.75 210 10.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_later"]}',
+    )
+    ops.append({'op': 'tick', 'n': 5})
+    for tag, _, _, _, swallowed in cases:
+        body = 'if' if swallowed else 'unless'
+        item = 'unless' if swallowed else 'if'
+        ops += [
+            cmd(f'/execute {body} data entity @e[tag=pickup_cube_{tag},limit=1] equipment.body',
+                expect_result=1),
+            cmd(f'/execute {item} entity @e[type=minecraft:item,tag=pickup_wool_{tag}]',
+                expect_result=1),
+        ]
+    ops += [
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_above]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_later]', expect_result=1),
+    ]
+    ops += setup('/fill 0 209 0 15 209 15 minecraft:air', '/forceload remove 0 0 15 15')
     return ops
 
 
@@ -9226,6 +9292,7 @@ def groups():
         ('sulfur cube loaded health', sulfur_cube_loaded_health()),
         ('sulfur cube size attributes', sulfur_cube_size_attributes()),
         ('sulfur cube size ticks', sulfur_cube_size_ticks()),
+        ('sulfur cube pickup reach', sulfur_cube_pickup_reach()),
         ('function return feedback', function_return_feedback()),
         ('fork function feedback', fork_function_feedback_cases()),
         ('function condition fallthrough', function_condition_fallthrough()),

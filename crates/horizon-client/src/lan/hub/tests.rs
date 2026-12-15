@@ -36,6 +36,8 @@ mod sound_tests;
 mod terrain_send_bench;
 mod terrain_view_tests;
 mod timer_stall_tests;
+mod unanswered_teleport_tests;
+mod vanish_leaks_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
 use crate::lan::{Body, Holding, Joined, PlayerSender, flush_all};
@@ -513,7 +515,7 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
 
 /// A hub with one placed guest, the speed effect registered, and what the
 /// guest is sent.
-fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
+pub(in crate::lan) fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:mob_effect".to_string(),
@@ -1175,6 +1177,97 @@ fn entity_events_reach_tracking_players_and_self() {
     assert_eq!(sent_entity_events(&rx), vec![(37, 2), (own, 35)]);
 }
 
+/// `ServerPlayer.stopSleepInBed`: the wake-up animation reaches the guests
+/// tracking the sleeper and the sleeper itself, not every guest within a
+/// flat radius: a tracker over 128 blocks away still gets it, and a guest
+/// 10 blocks away that does not track the sleeper does not.
+#[test]
+fn wake_up_animation_reaches_trackers_and_self_only() {
+    let (mut hub, self_rx) = hub_with_a_guest();
+    let own = hub.guests[0].entity_id;
+    let far_rx = add_broadcast_test_guest(&mut hub, 2);
+    let near_rx = add_broadcast_test_guest(&mut hub, 3);
+    // The far guest is past the old flat 128-block radius, with a view
+    // distance that reaches the sleeper and the sleeper's chunk sent, so
+    // it tracks the sleeper. The near guest has no such chunk, so it does
+    // not track the sleeper however close it lies.
+    hub.guests.update(1, |g| {
+        g.position = [200.5, 64.0, 0.5];
+        g.previous_position = g.position;
+        g.view_distance = 16;
+        g.sent_chunks.insert((0, 0));
+    });
+    hub.guests.update(2, |g| {
+        g.position = [10.5, 64.0, 0.5];
+        g.previous_position = g.position;
+    });
+    hub.guests.update(0, |g| {
+        g.bed = Some([0, 64, 0]);
+        g.sent_bed = Some([0, 64, 0]);
+        g.sleeping = true;
+    });
+    // The test hub syncs no entity type registry.
+    hub.entity_types.insert("minecraft:player".into(), 1);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 100;
+    let mut ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+    hub.track_entities(&mut ctx);
+    assert!(
+        hub.guests[1].tracker.is_tracking(own),
+        "the far guest tracks"
+    );
+    assert!(
+        !hub.guests[2].tracker.is_tracking(own),
+        "the near guest does not track"
+    );
+    // Pairing and spawn packets from the tracking pass are not the wake.
+    let _ = sent_animates(&self_rx);
+    let _ = sent_animates(&far_rx);
+    let _ = sent_animates(&near_rx);
+    hub.wake(0, false);
+    assert_eq!(sent_animates(&self_rx), [(own, 0)], "the sleeper itself");
+    assert_eq!(
+        sent_animates(&far_rx),
+        [(own, 0)],
+        "a tracker past 128 blocks"
+    );
+    assert!(
+        sent_animates(&near_rx).is_empty(),
+        "a non-tracker within 128 blocks"
+    );
+}
+
+/// The animations (id, action) the guest was sent, in order.
+fn sent_animates(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(i32, u8)> {
+    let mut sent = Vec::new();
+    while let Ok(crate::lan::Out::Packet(body)) = rx.try_recv() {
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        let pid = r.varint().unwrap();
+        if let Ok(C::Animate(p)) = C::decode(pid, r.rest()) {
+            sent.push((p.id, p.action));
+        }
+    }
+    sent
+}
+
 /// The entity events (id, event) the guest was sent, in order.
 fn sent_entity_events(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(i32, i8)> {
     let mut sent = Vec::new();
@@ -1186,6 +1279,50 @@ fn sent_entity_events(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(i
         }
     }
     sent
+}
+
+/// An arrow is noted as freshly joined on every tick until the hub tracks it. In a level that
+/// ticks while its only player is elsewhere, nothing tracks it, and the level must not keep
+/// each tick's copy for a viewer that may come later (#22369).
+#[test]
+fn a_level_nobody_watches_keeps_no_fresh_entity_backlog() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests
+        .update(0, |g| g.dimension = "minecraft:the_nether".into());
+    let arrow = EntityState {
+        id: 50,
+        uuid: 50,
+        kind: "minecraft:arrow".into(),
+        position: [0.5, 64.0, 0.5],
+        ..EntityState::default()
+    };
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 51;
+    let mut ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+    for tick in 0..100 {
+        hub.note_fresh_joined(std::slice::from_ref(&arrow));
+        let held: usize = hub.fresh_joined.values().map(Vec::len).sum();
+        assert!(held <= 1, "tick {tick}: {held} copies of the arrow kept");
+        let _ = hub.tick_level(&mut ctx);
+    }
 }
 
 /// The blocks the guest was sent as `ClientboundBlockUpdatePacket`s, in order, with the
@@ -1338,6 +1475,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
             slots: 27,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: None,
         }));
@@ -1385,6 +1523,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: true,
+                block_entity_generation: None,
             });
         });
     };
@@ -1514,6 +1653,22 @@ fn held_network_guests_keep_level_updates_without_including_fake_actors() {
         "held guests watch but are not placed online players"
     );
     assert_eq!(fake_rx.try_iter().count(), 0);
+}
+
+#[test]
+fn a_player_a_region_holds_counts_as_online_until_they_leave() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.placed = true);
+    hub.publish_guest(&hub.guests[0]);
+    let conn = hub.guests[0].conn;
+    // A resident region takes the player: the server's hub holds no guest for them, and waits for their packets.
+    hub.guests.remove(0);
+    hub.away.insert(conn);
+    assert_eq!(hub.online_count(), 0);
+    assert_eq!(hub.online_or_away_count(), 1);
+    // They leave in the region: the roster drops them, and the server is empty.
+    hub.lan.shared.roster_remove(conn);
+    assert_eq!(hub.online_or_away_count(), 0);
 }
 
 #[test]
@@ -3905,6 +4060,64 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert!(hub.guests[0].awaiting_teleport.is_some());
     assert!(hub.guests[0].left_reason.is_empty());
 }
+/// A profile name is what other clients' player list gives the player, and the real name again
+/// once it is taken away.
+#[test]
+fn a_profile_name_replaces_the_name_in_the_player_list() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let listed = |hub: &Hub| hub.player_info(1, "Bob", 0, 0).name;
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+    hub.guests
+        .update(0, |g| g.profile_name = Some("Zed".into()));
+    assert_eq!(listed(&hub).as_deref(), Some("Zed"));
+    hub.guests.update(0, |g| g.profile_name = None);
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+}
+
+/// A disguise is set once, changing it marks the entity for the tracker once, and clearing it
+/// does too; only the disguised entity's state is rewritten.
+#[test]
+fn a_disguise_is_marked_when_it_changes() {
+    use crate::lan::entity::EntityState;
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert!(hub.set_disguise(7, Some("minecraft:pig")));
+    assert!(!hub.set_disguise(7, Some("minecraft:pig")), "already so");
+    assert_eq!(hub.disguise_of(7), Some("minecraft:pig"));
+    assert!(hub.set_disguise(7, Some("minecraft:cow")));
+    assert_eq!(hub.disguise_dirty, [7], "marked once");
+    let mut e = EntityState::default();
+    e.reset(1, 7, "minecraft:zombie");
+    let mut other = EntityState::default();
+    other.reset(2, 8, "minecraft:zombie");
+    let shown = hub.disguised_states([&e, &other].into_iter());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].kind, "minecraft:cow");
+    assert!(hub.set_disguise(7, None));
+    assert!(!hub.set_disguise(7, None));
+    assert_eq!(hub.disguise_of(7), None);
+    assert!(hub.disguised_states([&e].into_iter()).is_empty());
+}
+
+/// A tracking pass takes only the disguise repairs of the entities it carries (its dimension's);
+/// another dimension's stay pending for its own pass instead of being drained here.
+#[test]
+fn a_disguise_repair_waits_for_the_dimension_that_carries_the_entity() {
+    use crate::lan::entity::EntityState;
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert!(hub.set_disguise(7, Some("minecraft:pig")));
+    assert!(hub.set_disguise(9, Some("minecraft:cow")));
+    let mut e = EntityState::default();
+    e.reset(1, 7, "minecraft:zombie");
+    let due = hub.take_disguise_dirty_for(&[&e]);
+    assert_eq!(due, [7]);
+    assert_eq!(
+        hub.disguise_dirty,
+        [9],
+        "the other dimension's repair stays pending"
+    );
+    assert!(hub.disguise_repair_pending(9));
+    assert!(!hub.disguise_repair_pending(7));
+}
 
 /// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in
 /// any case, with the players not placed and the fake players left out, and for names nobody has.
@@ -4558,4 +4771,59 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
         assert_eq!(left(&hub), (false, false, false), "{what}");
         spun(first_move(&mut hub), &what);
     }
+}
+
+#[test]
+fn track_entities_clears_guest_scratch_when_guest_is_removed() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:entity_type".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:player".into()]),
+    );
+    let (mut hub, _rx1) = hub_with_sync(sync);
+    let _rx2 = add_broadcast_test_guest(&mut hub, 2);
+    let _rx3 = add_broadcast_test_guest(&mut hub, 3);
+    hub.guests.update_all(|g| {
+        g.sent_chunks.insert((0, 0));
+    });
+
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 100;
+    let entities = [];
+    let mut ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &entities,
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+
+    let g0 = hub.guests[0].entity_id;
+    let g1 = hub.guests[1].entity_id;
+    let g2 = hub.guests[2].entity_id;
+
+    hub.track_entities(&mut ctx);
+    assert!(hub.guests[0].tracker.is_tracking(g1));
+    assert!(hub.guests[0].tracker.is_tracking(g2));
+
+    // Remove the middle guest so guest 2 shifts into slot 1; cleared scratch buffers must not
+    // leak stale entries from the removed guest into the next tick's tracking.
+    let _ = hub.guests.remove(1);
+    hub.track_entities(&mut ctx);
+    assert!(!hub.guests[0].tracker.is_tracking(g1));
+    assert!(hub.guests[0].tracker.is_tracking(g2));
+    assert!(hub.guests[1].tracker.is_tracking(g0));
+    assert!(!hub.guests[1].tracker.is_tracking(g1));
 }

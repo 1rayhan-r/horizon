@@ -68,6 +68,51 @@ focused): the grab is then asked for again when the window gets the focus back. 
 grab; Escape or `mod_screen_close` back to the world grabs the pointer for the world as before, and a screen
 that replaces the mod's gets a free pointer.
 
+## Grabbing and releasing the pointer in the world
+
+A mod that looks around without holding the pointer (free-look, freecam, a HUD editor over the
+world with no screen open) releases it with `ClientHost::set_mouse_grabbed(false)` and takes it
+back with `set_mouse_grabbed(true)`, as vanilla's `MouseHandler.releaseMouse` and `grabMouse` do
+when a screen opens or closes. `ClientHost::mouse_grabbed()` reads the grab state
+(`MouseHandler.mouseGrabbed`) from any client hook:
+
+```rust
+// client_tick_pre (a `&mut dyn ClientHost`), while playing with no screen open:
+if self.freecam_active {
+    host.set_mouse_grabbed(false);
+}
+let held = host.mouse_grabbed();
+```
+
+`set_mouse_grabbed(grabbed)` returns whether the pointer is grabbed after the call. A call that
+changes the grab state puts the game's cursor at the window's centre, hidden while grabbed and
+visible while free, as vanilla's grab and release do; a call that leaves the state as it was
+doesn't move the cursor. Releasing also ends a grabbing mod screen's grab and cancels the regrab
+owed when the window gets its focus back, so a mod that keeps the pointer free keeps it free
+across a focus loss. A new grab is refused while a screen is open or the title is up (a mod's own
+screen keeps `mod_screen_grab_pointer` for its grab), for a splitscreen player without the mouse,
+and with no player. A pointer already grabbed, such as a mod screen's, stays grabbed and the call
+returns `true`, so `true` doesn't mean no screen is open. A grab asked for while the window is unfocused returns `false` and is asked
+again when the focus returns, unless a release came first.
+
+A mod that wants the pointer to stay free whenever the game would take it cancels the grab at its
+source instead of releasing it after the fact:
+
+```rust
+fn mouse_grab_pre(&self, _: &dyn ClientHost, _: &mut MouseGrabPreEvent) -> Flow {
+    if self.freecam_active {
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+```
+
+`mouse_grab_pre` fires once per free to grabbed change (`MouseHandler.grabMouse`), for the world,
+for a grabbing mod screen and for `set_mouse_grabbed(true)`: not for a grab of an already grabbed
+pointer, not for a release, and not when the window cannot grab now. A cancelled grab does
+nothing: no grab, no warp to the centre and no held keys restored.
+
 ## Book and sign overlay hooks
 
 The active editor has a stable `event.screen.id` in the screen render and input hooks:
@@ -305,6 +350,48 @@ capture at its uncompressed size after the hook (4 bytes a pixel, 6 for an HDR c
 the PNGs, and at least 1 MiB: about 500 screenshots at 1920 by 1080, 120 at 3840 by 2160, and never more
 than 4096. A capture that would pass the budget once the hook has run is not written, and the chat line
 reports the failure. The budget is reset when the game restarts. F2 itself is never limited.
+
+## Moving and hiding a container screen's slots
+
+A client mod that redraws a vanilla container screen (Legacy4J's inventory, crafting table or
+furnace layouts, for example) can move the open screen's slots to its own artwork, or hide them, as
+a Java screen sets `Slot.x`/`Slot.y` or deactivates a slot:
+
+```rust
+// Menu index 0 of a crafting table is its result: put it at (134, 30).
+host.set_screen_slot(0, Some([134.0, 30.0]))?;
+// On the same screen, hide the first slot of the player's inventory.
+host.set_screen_slot(10, None)?;
+// Where a slot is now, or None while hidden.
+let result = host.screen_slot(0);
+```
+
+`slot` is a menu slot index, in the order `MenuRef::slot_boxes` uses. A position is the item's top
+left corner in GUI pixels from the screen's `rect` top left (`leftPos`, `topPos`): the numbers a Java
+`Slot` holds. From the next frame the slot (its item, its empty-slot icon and the recipe book's ghost
+item) is drawn, hovered, highlighted, clicked, dragged over and given its tooltip at its new place,
+and `MenuRef::slot_boxes` reports it there; a hidden slot is none of these, and `ScreenView.slots` no
+longer counts it. A position outside the screen's image is allowed: a click on a moved slot there is
+a click on the slot, where vanilla would count it outside the window, as a Java screen that places
+slots outside its image widens `hasClickedOutside` over them. The screen's background is the mod's
+to draw. `ClientHost::screen_slot()` reads the slot's place back at once, before the frame
+that draws it.
+
+Only the screen changes. Nothing is sent: the menu, its slot indices and the server keep every
+slot, so a hidden slot keeps its item and a shift-click may still fill it, as with a deactivated
+Java slot. The changes last until the screen closes or another menu replaces it; the next open
+starts from the screen's own layout. Repeating a slot's current place changes nothing, so a screen
+hook may call it every frame.
+
+It returns `Err(ScreenSlotRefusal)` and changes nothing:
+
+| Refusal | When |
+|---|---|
+| `NoScreen` | no container screen is open: another screen or none, the creative inventory, or a native mod's own screen for the menu, which places its slots itself |
+| `NoSuchSlot` | the open menu has no slot of that index |
+| `HiddenAtOpen` | showing a slot the screen did not lay out when it opened, as vanilla leaves a mount's missing saddle or body armour slot inactive (hiding it again is already so, and returns `Ok`) |
+| `BadPosition` | a coordinate is not finite, or is more than 1,000,000 from `leftPos`/`topPos` either way (Java's `Slot.x` is an int) |
+| `Unavailable` | on a server, or with no game backend |
 
 ## Files dropped onto the window
 

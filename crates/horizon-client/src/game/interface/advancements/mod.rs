@@ -32,7 +32,10 @@ mod location_memo;
 mod progress_tests;
 
 /// Capture the owning progress without changing its dates or requirement semantics.
-fn progress_snapshot(a: &adv::Advancement, progress: &Progress) -> mod_api::AdvancementProgress {
+pub(super) fn progress_snapshot(
+    a: &adv::Advancement,
+    progress: &Progress,
+) -> mod_api::AdvancementProgress {
     let obtained = progress.criteria.get(&a.id);
     mod_api::AdvancementProgress::new(
         a.criteria
@@ -208,6 +211,12 @@ fn store_vec3(saved: &mut Option<horizon_core::nbt::Tag>, key: &str, at: Option<
         map.insert(key.into(), Tag::List(bits.map(Tag::Double).to_vec()));
     }
 }
+struct PendingCompletion {
+    player: u128,
+    advancement: String,
+    superseded: bool,
+}
+
 #[derive(Default)]
 pub(super) struct AdvState {
     pub(super) tree: Arc<Tree>,
@@ -219,6 +228,9 @@ pub(super) struct AdvState {
     /// (the game's own player under 0): a grant that ran a hook which replaced that player's progress
     /// completed nothing itself.
     pub(super) replaced: std::collections::HashMap<u128, u32>,
+    /// Completion transitions still inside their progress listeners. A nested completion supersedes
+    /// an earlier one for the same player and advancement, not any other pending reward.
+    pending_completions: Vec<PendingCompletion>,
     pub(super) loaded: bool,
     pub(super) toasts: VecDeque<Toast>,
     /// Awards skip the toast (`/advancement grant ... everything`).
@@ -234,7 +246,7 @@ pub(super) struct AdvState {
     /// unlocked and the announcements, for their client and everyone's.
     pub(super) changed: BTreeSet<usize>,
     pub(super) unlocked: Vec<String>,
-    pub(super) announced: Vec<Text>,
+    pub(super) announced: Vec<(Option<u128>, Text)>,
     /// The tree being read on another thread since the world opened
     /// (`prefetch_advancement_tree`), taken by the first `advancement_tree`.
     pub(super) pending_tree: Option<std::thread::JoinHandle<Arc<Tree>>>,
@@ -1287,20 +1299,77 @@ impl Game<'_> {
         }
         let date = now_text();
         for (ai, ci) in hits {
-            let a = &tree.list[ai];
-            let was = self.adv.progress.done(a);
-            let replaced = self.replacements();
-            let criterion = &a.criteria[ci].name;
-            if self.adv.progress.grant(&a.id, criterion, &date) {
-                self.advancement_progress(a, criterion, ProgressType::Grant);
-            }
-            self.progress_changed(ai);
-            // A mod's hook that replaced the progress is no grant of this criterion: what it imported
-            // completed the advancement, not this trigger, and nothing is awarded for it.
-            if !was && self.adv.progress.done(a) && self.replacements() == replaced {
-                self.award(ai);
+            self.grant_criterion(&tree.list[ai], &tree.list[ai].criteria[ci].name, &date);
+        }
+    }
+
+    /// Mutate progress first, then tell listeners. Only the grant that actually completed the
+    /// advancement may give rewards, and only if that completion survives the listeners.
+    fn grant_criterion(&mut self, a: &adv::Advancement, criterion: &str, date: &str) -> bool {
+        let was_done = self.adv.progress.done(a);
+        if !self.adv.progress.grant(&a.id, criterion, date) {
+            return false;
+        }
+        let player = self.lan_acting_uuid.unwrap_or(0);
+        let completed = !was_done && self.adv.progress.done(a);
+        let eligible = self.with_pending_completion(player, a, completed, |game| {
+            game.advancement_progress(a, criterion, ProgressType::Grant);
+        });
+        // A hook can reload the tree. Queue the change under the current index, not the old one.
+        if let Some(&index) = self.adv.tree.by_id.get(&a.id) {
+            self.progress_changed(index);
+        }
+        if eligible {
+            // A hook may have reloaded the tree: award the definition it holds
+            // now, and only if it is still done under that definition.
+            let tree = Arc::clone(&self.adv.tree);
+            let award_index = tree.by_id.get(&a.id).copied().filter(|_| {
+                tree.get(&a.id)
+                    .is_some_and(|current| self.adv.progress.done(current))
+            });
+            if let Some(index) = award_index {
+                self.award(index);
             }
         }
+        true
+    }
+
+    fn with_pending_completion(
+        &mut self,
+        player: u128,
+        a: &adv::Advancement,
+        completed: bool,
+        notify: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !completed {
+            notify(self);
+            return false;
+        }
+        if let Some(outer) = self
+            .adv
+            .pending_completions
+            .iter_mut()
+            .rev()
+            .find(|pending| pending.player == player && pending.advancement == a.id)
+        {
+            outer.superseded = true;
+        }
+        // `player` is the acting player the caller captured; snapshot its count
+        // before notifying, then compare against that same player afterwards.
+        let replaced = self.replacements();
+        self.adv.pending_completions.push(PendingCompletion {
+            player,
+            advancement: a.id.clone(),
+            superseded: false,
+        });
+        notify(self);
+        let pending = self
+            .adv
+            .pending_completions
+            .pop()
+            .expect("pending completion");
+        // Imported progress does not pay out rewards, even if it is complete.
+        !pending.superseded && self.replacements_of(player) == replaced
     }
     /// How many times a mod replaced the progress of the player the game acts as now.
     pub(in crate::game) fn replacements(&self) -> u32 {
@@ -1378,65 +1447,61 @@ impl Game<'_> {
         for task in tasks {
             let mut fresh = Vec::new();
             for grant in &task.grants {
-                let replaced = self.replacements_of(task.player);
-                let Some(was_done) = self
+                let Some(completed) = self
                     .with_advancement_hub(|hub, owners| hub.grant_native_tick(&task, grant, owners))
                     .flatten()
                 else {
                     continue;
                 };
                 fresh.push(grant.clone());
-                if mod_api::__private::listened(mod_api::HookId::PlayerAdvancementProgress) {
-                    let definition = task
-                        .sync
-                        .advancements
-                        .definition(&grant.advancement)
-                        .expect("granted advancement");
-                    let progress = self
-                        .with_advancement_hub(|hub, owners| {
-                            hub.advancement_task_progress(&task, owners, |progress| {
-                                progress_snapshot(definition, progress)
-                            })
-                        })
-                        .flatten()
-                        .expect("granted task's progress");
-                    self.native_player_advancement_progress(
-                        mod_api::__private::PlayerAdvancementProgressCall {
-                            player: task.player,
-                            player_entity_id: task.entity_id,
-                            name: &task.name,
-                            advancement: &grant.advancement,
-                            criterion: &grant.criterion,
-                            progress_type: ProgressType::Grant,
-                            progress: &progress,
-                        },
-                    );
-                }
                 let definition = task
                     .sync
                     .advancements
                     .definition(&grant.advancement)
                     .expect("granted advancement");
-                let done = self
-                    .with_advancement_hub(|hub, owners| {
-                        hub.advancement_task_progress(&task, owners, |progress| {
-                            progress.done(definition)
-                        })
-                    })
-                    .flatten()
-                    .unwrap_or(false);
-                // A hook that replaced this player's progress during the grant is no grant of this
-                // criterion: what it imported completed the advancement, so nothing is awarded.
-                if self.replacements_of(task.player) != replaced {
+                let eligible =
+                    self.with_pending_completion(task.player, definition, completed, |game| {
+                        if mod_api::__private::listened(mod_api::HookId::PlayerAdvancementProgress)
+                        {
+                            let progress = game
+                                .with_advancement_hub(|hub, owners| {
+                                    hub.advancement_task_progress(&task, owners, |progress| {
+                                        progress_snapshot(definition, progress)
+                                    })
+                                })
+                                .flatten()
+                                .expect("granted task's progress");
+                            game.native_player_advancement_progress(
+                                mod_api::__private::PlayerAdvancementProgressCall {
+                                    player: task.player,
+                                    player_entity_id: task.entity_id,
+                                    name: &task.name,
+                                    advancement: &grant.advancement,
+                                    criterion: &grant.criterion,
+                                    progress_type: ProgressType::Grant,
+                                    progress: &progress,
+                                },
+                            );
+                        }
+                    });
+                if !eligible {
                     continue;
                 }
                 if self.lan_acting == Some(task.conn) {
-                    if !was_done && done {
+                    let done = self
+                        .with_advancement_hub(|hub, owners| {
+                            hub.advancement_task_progress(&task, owners, |progress| {
+                                progress.done(definition)
+                            })
+                        })
+                        .flatten()
+                        .unwrap_or(false);
+                    if done {
                         self.award_definition(definition);
                     }
                 } else {
                     self.with_advancement_hub(|hub, owners| {
-                        hub.reward_native_tick(&task, grant, was_done, owners);
+                        hub.reward_native_tick(&task, grant, owners);
                     });
                 }
             }
@@ -1579,6 +1644,8 @@ impl Game<'_> {
         self.award_definition(&tree.list[index]);
     }
 
+    /// `PlayerAdvancements.award` once done: `AdvancementRewards.grant`,
+    /// then toast and announcement. Callers pass the definition they granted to.
     fn award_definition(&mut self, a: &adv::Advancement) {
         if self.lan_acting_fake {
             return;
@@ -1622,16 +1689,23 @@ impl Game<'_> {
                         let player = self.target_name(super::commands::Target::Player);
                         self.adv
                             .announced
-                            .push(Text::translate(key, &[player, name]));
+                            .push((self.lan_acting_uuid, Text::translate(key, &[player, name])));
                     }
                     None => {
                         let text = Text::translate(key, &[self.player_display_text(), name]);
-                        // The guests hear of the host's advancement too.
+                        // The guests hear of the host's advancement too, unless the host is hidden.
                         if let Some(host) = &self.lan {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
+                            let content =
+                                horizon_client::lan::data::component_nbt(&text.component());
+                            if let Some(uuid) = self
+                                .level
+                                .player_uuid
+                                .map(horizon_client::lan::playerdata::ints_uuid)
+                            {
+                                host.hub.system_message_about(uuid, content, |_| true);
+                            } else {
+                                host.hub.system_message(content);
+                            }
                         }
                         self.system_message(text);
                     }
@@ -2273,6 +2347,8 @@ impl Game<'_> {
         let mut offer = |t: Option<Target>, b: Aabb| {
             if let Some(t) = t
                 && let Some(d) = super::ray_box(eye, dir, 100.0, b)
+                && (d > 0.0
+                    || !matches!(t, Target::Mob(id) if self.mobs.iter().any(|m| m.id == id && !super::pick_entity::mob_can_be_picked_from_inside(m))))
                 && best.is_none_or(|(_, bd)| d < bd)
             {
                 best = Some((t, d));
@@ -2283,11 +2359,8 @@ impl Game<'_> {
                 offer(e.selector_target(), e.bounds());
             }
         });
-        let aabb = |(lo, hi): ([f64; 3], [f64; 3])| {
-            Aabb::new(
-                Vec3::new(lo[0], lo[1], lo[2]),
-                Vec3::new(hi[0], hi[1], hi[2]),
-            )
+        let aabb = |(l, h): ([f64; 3], [f64; 3])| {
+            Aabb::new(Vec3::new(l[0], l[1], l[2]), Vec3::new(h[0], h[1], h[2]))
         };
         for f in self.item_frames.iter() {
             offer(Some(Target::Frame(f.id)), aabb(f.bounds()));
@@ -3115,17 +3188,8 @@ impl Game<'_> {
         let date = now_text();
         let mut changed = false;
         for c in names {
-            let was = self.adv.progress.done(a);
-            let replaced = self.replacements();
-            if self.adv.progress.grant(&a.id, c, &date) {
+            if self.grant_criterion(a, c, &date) {
                 changed = true;
-                self.advancement_progress(a, c, ProgressType::Grant);
-                self.progress_changed(index);
-                // A progress hook that replaced this player's progress (a mod's import) completed
-                // nothing by this grant: no reward for it.
-                if !was && self.adv.progress.done(a) && self.replacements() == replaced {
-                    self.award(index);
-                }
             }
         }
         changed || criterion.is_none()
@@ -3185,8 +3249,48 @@ impl Game<'_> {
             self.adv.progress.criteria.remove(id);
             self.adv.progress.memo = None;
         }
-        for a in p.added {
-            list.retain(|o| o.id != a.id);
+        // `AdvancementTree.addAll`: repeated `tryInsert` passes over the
+        // added advancements. One inserts only once its parent is in the
+        // tree -- kept, or inserted earlier in this batch in any packet
+        // order -- so an advancement whose parent chain never reaches a
+        // root (absent, or below another uninserted advancement) stays
+        // out, logged, and its progress is unknown below.
+        let mut inserted: BTreeSet<String> = list.iter().map(|a| a.id.clone()).collect();
+        let mut accepted = vec![false; p.added.len()];
+        let mut pending: Vec<usize> = (0..p.added.len()).collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|&i| {
+                let ready = p.added[i]
+                    .parent
+                    .as_ref()
+                    .is_none_or(|parent| inserted.contains(parent));
+                if ready {
+                    inserted.insert(p.added[i].id.clone());
+                    accepted[i] = true;
+                }
+                !ready
+            });
+            if pending.len() == before {
+                break;
+            }
+        }
+        for &i in &pending {
+            let a = &p.added[i];
+            log::warn!(
+                "Couldn't add advancement {} as it's missing parent {}",
+                a.id,
+                a.parent.as_deref().unwrap_or_default()
+            );
+        }
+        for (a, insert) in p.added.into_iter().zip(accepted) {
+            if !insert {
+                continue;
+            }
+            if let Some(old) = list.iter().position(|o| o.id == a.id) {
+                list.remove(old);
+                positions.remove(old);
+            }
             let display = a.display.map(|d| adv::Display {
                 icon: self.remote_advancement_icon(d.icon),
                 title: tag_to_json(&d.title),
@@ -3232,6 +3336,7 @@ impl Game<'_> {
         let tree = self.adv.tree.clone();
         for (id, criteria) in p.progress {
             let Some(&i) = tree.by_id.get(&id) else {
+                log::warn!("Unknown advancement {id}");
                 continue;
             };
             // The client only shows whether a criterion is obtained, not when.
@@ -3600,13 +3705,9 @@ mod tests {
         let speed_two = serde_json::json!({"minecraft:speed": {"amplifier": 2}});
         assert!(!matches(&game, 32300, speed_two.clone()));
         game.mobs[0].add_effect_with("minecraft:speed", -1, 2, false, false);
-        assert_eq!(
-            game.mobs[0].extra.effects,
-            vec![horizon_client::mobs::StoredEffect {
-                show_icon: false,
-                ..horizon_client::mobs::StoredEffect::new("minecraft:speed", -1, 2)
-            }]
-        );
+        let mut expected = horizon_client::mobs::StoredEffect::new("minecraft:speed", -1, 2);
+        expected.show_icon = false;
+        assert_eq!(game.mobs[0].extra.effects, vec![expected]);
         assert_eq!(
             game.entity_view_of(Target::Mob(32300)).effects,
             vec![adv::EffectView {

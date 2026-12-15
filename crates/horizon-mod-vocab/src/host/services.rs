@@ -197,13 +197,28 @@ pub trait Commands {
         )
     }
     /// Side: server.
+    /// A command's success feedback, routed to its originating source and broadcast
+    /// to other operators and the server log (`CommandSourceStack.sendSuccess(..., true)`),
+    /// honouring silent sources, `sendCommandFeedback`, `logAdminCommands`,
+    /// `commandBlockOutput`, and operator permissions.
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn feedback_broadcast(&mut self, line: Text) -> Result<(), TextFormError> {
+        crate::world::phase::unprovided(
+            "Commands::feedback_broadcast",
+            "feedback_broadcast",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
     /// Runs `line` (no slash) as the server's console does: permission
     /// level 4, from the overworld's spawn, with no output. A teleport to
     /// another level (`execute in minecraft:the_nether run tp Alex 0 70 0`)
     /// happens at the next tick's start, as the console's. Whether it ran
     /// without failing. During a guest's turn, live players (including the
     /// acting player) are reachable; displaced outer players are excluded
-    /// from name, UUID and selector resolution on this path only.
+    /// from name, UUID and selector resolution on this path only. With
+    /// regions on, what the command works on in another region is done
+    /// there at that region's next tick: true then, whatever it does there.
     fn run_command(&mut self, line: &str) -> bool {
         crate::world::phase::unprovided(
             "Commands::run_command",

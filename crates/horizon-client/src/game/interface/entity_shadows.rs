@@ -16,7 +16,7 @@ impl Game<'_> {
     /// `FallingBlockRenderer`, `EndCrystalRenderer` and `EnderDragonRenderer`
     /// (0.5). The camera entity seen from its own eyes is never extracted
     /// (`LevelRenderer`), so it casts none.
-    pub(super) fn entity_shadow_casters(&self, alpha: f64) -> Vec<(DVec3, f32, f32)> {
+    pub(in crate::game) fn entity_shadow_casters(&self, alpha: f64) -> Vec<(DVec3, f32, f32)> {
         let lerp = |p: Vec3, q: Vec3| {
             DVec3::new(
                 p.x + (q.x - p.x) * alpha,
@@ -24,7 +24,7 @@ impl Game<'_> {
                 p.z + (q.z - p.z) * alpha,
             )
         };
-        let mut casters: Vec<(DVec3, f32, f32)> = mob_casters(self.drawn_mobs(), alpha).collect();
+        let mut casters: Vec<(DVec3, f32, f32)> = mob_casters(&self.mobs, alpha).collect();
         let item = shadow_params("minecraft:item");
         casters.extend(
             self.dropped
@@ -94,6 +94,7 @@ mod tests {
             game.carts.push(cart);
             let tnt_at = Vec3::new(20.0, 64.0, 0.0);
             game.tnts.push(crate::game::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 id: 903,
@@ -112,6 +113,7 @@ mod tests {
                 used_portal: false,
                 block_state: None,
                 join: Default::default(),
+                size_answer: None,
             });
             let sand = game
                 .pack
@@ -138,6 +140,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                size_answer: None,
             });
             game.crystals.push(crate::game::dragon::Crystal {
                 attachment_lifetime: Default::default(),
@@ -148,6 +151,7 @@ mod tests {
                 time: 0,
                 beam: None,
                 invulnerable: false,
+                fire_ticks: 0,
                 fall: (false, 0.0),
                 motion: Vec3::ZERO,
                 rotation: [0.0, 0.0],
