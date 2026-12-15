@@ -308,6 +308,14 @@ pub fn clientbound(
         {
             position_sync(payload)?
         }
+        (State::Play, cb::MOVE_ENTITY_POS | cb::MOVE_ENTITY_POS_ROT)
+            if session.version == ServerVersion::V26_3 =>
+        {
+            stepped_move_from_26_3(payload)?
+        }
+        (State::Play, cb::ENTITY_POSITION_SYNC) if session.version == ServerVersion::V26_3 => {
+            position_sync_from_26_3(payload)?
+        }
         (State::Play, cb::ANIMATE) if session.version.at_most(ServerVersion::V26_2) => {
             return animate(payload).map(|(id, body)| Some((id, Some(body))));
         }
@@ -1214,6 +1222,51 @@ pub(super) fn position_sync(payload: &[u8]) -> Result<Vec<u8>> {
         &play::EntityPositionSync {
             id,
             path: play::PositionPath::Linear(position),
+            yaw,
+            pitch,
+            head_yaw: yaw,
+            on_ground,
+        },
+        &mut w,
+    );
+    Ok(w.data)
+}
+
+/// 26.4's stepped VecDelta starts with `startImmediately` (true cancels the interpolation under way); 26.3's
+/// has no flag and always queues the steps after it, which is false.
+pub(super) fn stepped_move_from_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    r.varint()?;
+    let steps = r.varint()? as u32 >> 1;
+    let mut w = Writer::new();
+    w.bytes(&payload[..r.position()]);
+    if steps > 0 {
+        w.bool(false);
+    }
+    w.bytes(&payload[r.position()..]);
+    Ok(w.data)
+}
+
+/// 26.3's position sync: a path whose steps end without 26.4's `startImmediately` (false, as for a move),
+/// and no head yaw, which takes the body's as the 26.2 one does.
+pub(super) fn position_sync_from_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let id = r.varint()?;
+    let path = match r.varint()? {
+        1 => play::PositionPath::Stepped(
+            r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+            false,
+        ),
+        _ => play::PositionPath::Linear(Vec3d::read(&mut r)?),
+    };
+    let yaw = r.f32()?;
+    let pitch = r.f32()?;
+    let on_ground = r.bool()?;
+    let mut w = Writer::new();
+    play::EntityPositionSync::write(
+        &play::EntityPositionSync {
+            id,
+            path,
             yaw,
             pitch,
             head_yaw: yaw,
@@ -3063,6 +3116,68 @@ mod tests {
         // oak_slab's first state, 13330 in 26.2, is 16002 in 26.4.
         assert_eq!(new.get(330), 16002);
         assert_eq!(new.get(0), ids.block_state.up(13000).unwrap());
+    }
+
+    /// A 26.3 server's stepped move and stepped position sync (VecDelta.read and PositionPath.Stepped's codec
+    /// with no `startImmediately`, the sync with no head yaw) read as 26.4's, the steps queued as 26.3 did.
+    #[test]
+    fn a_26_3_stepped_move_and_sync_read_as_26_4s() {
+        use packet_ids::play::clientbound as cb;
+        let mut w = Writer::new();
+        w.varint(7);
+        w.varint(1 | 2 << 1);
+        for (ticks, d) in [(1, [4096i16, 0, -2048]), (3, [0, 512, 0])] {
+            w.varint(ticks);
+            d.iter().for_each(|v| w.i16(*v));
+        }
+        w.i8(10);
+        w.i8(-20);
+        let body = stepped_move_from_26_3(&w.data).unwrap();
+        assert_eq!(
+            play::Clientbound::decode(cb::MOVE_ENTITY_POS_ROT, &body).unwrap(),
+            play::Clientbound::MoveEntityPosRot(play::MoveEntityPosRot(play::MoveEntity {
+                id: 7,
+                delta: Some(play::VecDelta::Stepped(
+                    vec![([4096, 0, -2048], 1), ([0, 512, 0], 3)],
+                    false
+                )),
+                rotation: Some((10, -20)),
+                on_ground: true,
+            }))
+        );
+        // A linear move has no flag in 26.4 either.
+        let mut w = Writer::new();
+        w.varint(7);
+        w.varint(0);
+        [1i16, 2, 3].iter().for_each(|v| w.i16(*v));
+        assert_eq!(stepped_move_from_26_3(&w.data).unwrap(), w.data);
+
+        let mut w = Writer::new();
+        w.varint(9);
+        w.varint(1);
+        w.varint(2);
+        for (p, ticks) in [([1.0, 64.0, -3.5], 0), ([1.5, 64.0, -3.5], 2)] {
+            p.iter().for_each(|v| w.f64(*v));
+            w.varint(ticks);
+        }
+        w.f32(90.0);
+        w.f32(-10.0);
+        w.bool(true);
+        let body = position_sync_from_26_3(&w.data).unwrap();
+        assert_eq!(
+            play::Clientbound::decode(cb::ENTITY_POSITION_SYNC, &body).unwrap(),
+            play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                id: 9,
+                path: play::PositionPath::Stepped(
+                    vec![([1.0, 64.0, -3.5], 0), ([1.5, 64.0, -3.5], 2)],
+                    false
+                ),
+                yaw: 90.0,
+                pitch: -10.0,
+                head_yaw: 90.0,
+                on_ground: true,
+            })
+        );
     }
 
     #[test]

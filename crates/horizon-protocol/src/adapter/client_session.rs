@@ -803,10 +803,10 @@ impl ClientSession {
             Some((id, p)) => (*id, &p[..]),
             None => (id, payload),
         };
-        // 26.2 has no swing_animation: its hands swing through animate (world.rs).
+        // 26.2 has no swing_animation: its hands swing through animate (world.rs). 26.3 added it.
         if state == State::Play
             && id == packet_ids::play::clientbound::SWING_ANIMATION
-            && self.version.ids().is_some()
+            && self.version.at_most(ServerVersion::V26_2)
         {
             let animate = packet_ids::play::clientbound::ANIMATE;
             let Some(mapped) = self.version.clientbound_id_down(state, animate) else {
@@ -1621,12 +1621,14 @@ fn down(
     if state != State::Play {
         return Ok(Sent::AsIs);
     }
-    // Packets whose layout 26.2 has differently (world.rs). A 26.3 client's explode is
-    // 26.4's still here: step_26_3 puts it in 26.3's layout.
-    let is_explode = (state, id) == (State::Play, cb::EXPLODE);
-    if (!is_explode || version.at_most(ServerVersion::V26_2))
-        && let Some(sent) = world::down(ids, id, payload)?
-    {
+    // Packets whose layout 26.2 has differently (world.rs), and the few a 26.3 client reads in its own. A
+    // 26.3 client's explode is 26.4's still here: step_26_3 puts it in 26.3's layout.
+    let world = if version == ServerVersion::V26_3 {
+        world::down_for_26_3(ids, id, payload)?
+    } else {
+        world::down(ids, id, payload)?
+    };
+    if let Some(sent) = world {
         return Ok(sent);
     }
     match id {
@@ -2728,6 +2730,61 @@ mod tests {
         want.extend([3, b'O', b'l', b'd', 0]);
         want.extend(9u128.to_be_bytes());
         assert_eq!(sent, want);
+    }
+
+    /// A 26.3 client reads a stepped move and position sync in its own layout (VecDelta.read and
+    /// PositionPath.Stepped's codec without `startImmediately`, the sync without the head yaw).
+    #[test]
+    fn a_26_3_client_gets_stepped_moves_in_its_layout() {
+        let s = ClientSession::new(ServerVersion::V26_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let moved = play::Clientbound::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
+            id: 7,
+            delta: Some(play::VecDelta::Stepped(vec![([4096, 0, -2048], 1)], true)),
+            rotation: None,
+            on_ground: true,
+        }));
+        let sent = s.clientbound(&moved.encode()).unwrap().unwrap();
+        let mut want = Writer::new();
+        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::MOVE_ENTITY_POS).unwrap());
+        want.varint(7);
+        want.varint(1 | 1 << 1);
+        want.varint(1);
+        [4096i16, 0, -2048].iter().for_each(|v| want.i16(*v));
+        assert_eq!(sent, want.data, "move");
+        let sync = play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+            id: 9,
+            path: play::PositionPath::Stepped(vec![([1.0, 64.0, -3.5], 2)], true),
+            yaw: 90.0,
+            pitch: -10.0,
+            head_yaw: 45.0,
+            on_ground: true,
+        });
+        let sent = s.clientbound(&sync.encode()).unwrap().unwrap();
+        let mut want = Writer::new();
+        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::ENTITY_POSITION_SYNC).unwrap());
+        want.varint(9);
+        want.varint(1);
+        want.varint(1);
+        [1.0, 64.0, -3.5].iter().for_each(|v| want.f64(*v));
+        want.varint(2);
+        want.f32(90.0);
+        want.f32(-10.0);
+        want.bool(true);
+        assert_eq!(sent, want.data, "sync");
+        // 26.3 has swing_animation itself (26.2 swings through animate).
+        let swing = play::Clientbound::SwingAnimation(play::SwingAnimation {
+            id: 7,
+            hand: 1,
+            kind: 2,
+            duration: 8,
+        });
+        let sent = s.clientbound(&swing.encode()).unwrap().unwrap();
+        let mut want = Writer::new();
+        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::SWING_ANIMATION).unwrap());
+        [7, 1, 2, 8].into_iter().for_each(|v| want.varint(v));
+        assert_eq!(sent, want.data, "swing");
     }
 
     #[test]

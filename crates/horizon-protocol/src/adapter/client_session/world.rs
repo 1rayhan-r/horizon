@@ -17,11 +17,26 @@ use horizon_core::nbt::{JavaString, Tag};
 /// `SoundEvents.EMPTY`: what a 26.2 client is told to play for a blast 26.3 keeps silent.
 const SILENT: &str = "minecraft:intentionally_empty";
 
+/// The pinned play packet `id` for a 26.3 client, which reads 26.4's layout but for its moves and position
+/// syncs, and takes its own block states and particles; `None` when it goes as it is.
+pub(super) fn down_for_26_3(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<Sent>> {
+    use packet_ids::play::clientbound as cb;
+    Ok(Some(match id {
+        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload, false)?),
+        cb::LEVEL_PARTICLES => particles_26_3(ids, payload)?,
+        cb::MOVE_ENTITY_POS | cb::MOVE_ENTITY_POS_ROT => {
+            Sent::Rewritten(stepped_move_26_3(payload)?)
+        }
+        cb::ENTITY_POSITION_SYNC => Sent::Rewritten(position_sync_26_3(payload)?),
+        _ => return Ok(None),
+    }))
+}
+
 /// The pinned play packet `id` in 26.2's layout; `None` when 26.2 lays it out as the pinned version does.
 pub(super) fn down(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<Sent>> {
     use packet_ids::play::clientbound as cb;
     Ok(Some(match id {
-        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload)?),
+        cb::LEVEL_CHUNK_WITH_LIGHT => Sent::Rewritten(level_chunk(ids, payload, true)?),
         cb::LIGHT_UPDATE => Sent::Rewritten(light_update(payload)?),
         cb::LEVEL_PARTICLES => particles(ids, payload)?,
         cb::EXPLODE => explode(ids, payload)?,
@@ -35,9 +50,9 @@ pub(super) fn down(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Option<
 }
 
 /// The column with its block states renumbered (stand-ins for states 26.2 lacks) and packed for 26.2's
-/// narrower global palette, the block entities 26.2 has, and the light masks as 26.2 sends them. Biomes are
-/// the server's own registry and stay as they are.
-fn level_chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
+/// narrower global palette, the block entities 26.2 has, and the light masks as 26.2 sends them (`light_26_2`;
+/// a 26.3 client reads 26.4's). Biomes are the server's own registry and stay as they are.
+fn level_chunk(ids: &'static Ids, payload: &[u8], light_26_2: bool) -> Result<Vec<u8>> {
     let mut p = play::LevelChunkWithLight::read(&mut Reader::new(payload))?;
     let (old_bits, new_bits) = ids.state_bits();
     let mut r = Reader::new(&p.chunk.buffer);
@@ -60,7 +75,11 @@ fn level_chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     w.i32(p.x);
     w.i32(p.z);
     chunk::ChunkData::write(&p.chunk, &mut w);
-    light_down(&p.light, &mut w);
+    if light_26_2 {
+        light_down(&p.light, &mut w);
+    } else {
+        chunk::LightData::write(&p.light, &mut w);
+    }
     Ok(w.data)
 }
 
@@ -190,6 +209,19 @@ fn particles(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
     Ok(Sent::Rewritten(w.data))
 }
 
+/// 26.4's particles for a 26.3 client: the same layout, the particle in 26.3's numbering.
+fn particles_26_3(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
+    let mut p = play::LevelParticles::read(&mut Reader::new(payload))?;
+    let Some(particle) = particle_down(ids, &p.particle) else {
+        return Ok(Sent::Dropped);
+    };
+    p.particle = particle;
+    let _down = ids::renumbering(ids, Way::Down);
+    let mut w = Writer::new();
+    play::LevelParticles::write(&p, &mut w);
+    Ok(Sent::Rewritten(w.data))
+}
+
 /// 26.2's explode is 26.3's without the trailing "sound plays" flag: 26.2 always plays the sound, so a
 /// silent blast names `SoundEvents.EMPTY`. The knockback is empty here, as 26.4 sends the push as
 /// its own packet. Its particles and sound take 26.2's ids; a scattered particle 26.2 has nothing
@@ -301,6 +333,46 @@ fn position_sync(payload: &[u8]) -> Result<Vec<u8>> {
     w.varint(p.id);
     p.path.end().iter().for_each(|v| w.f64(*v));
     (0..3).for_each(|_| w.f64(0.0));
+    w.f32(p.yaw);
+    w.f32(p.pitch);
+    w.bool(p.on_ground);
+    Ok(w.data)
+}
+
+/// 26.3's stepped VecDelta has no `startImmediately`, which 26.4's starts with: 26.3 always queues the steps
+/// after the interpolation under way.
+fn stepped_move_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    r.varint()?;
+    let steps = r.varint()? as u32 >> 1;
+    let mut w = Writer::new();
+    w.bytes(&payload[..r.position()]);
+    if steps > 0 {
+        r.bool()?;
+    }
+    w.bytes(&payload[r.position()..]);
+    Ok(w.data)
+}
+
+/// 26.3's position sync: the path's steps without 26.4's trailing `startImmediately`, and no head yaw.
+fn position_sync_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let p = play::EntityPositionSync::read(&mut Reader::new(payload))?;
+    let mut w = Writer::new();
+    w.varint(p.id);
+    match &p.path {
+        play::PositionPath::Linear(end) => {
+            w.varint(0);
+            Vec3d::write(end, &mut w);
+        }
+        play::PositionPath::Stepped(steps, _) => {
+            w.varint(1);
+            w.varint(steps.len() as i32);
+            for (at, ticks) in steps {
+                Vec3d::write(at, &mut w);
+                w.varint(*ticks);
+            }
+        }
+    }
     w.f32(p.yaw);
     w.f32(p.pitch);
     w.bool(p.on_ground);
