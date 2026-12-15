@@ -3084,6 +3084,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-simd",
  "libm",
+ "rustix",
  "serde",
  "serde_json",
  "unicode_names2",
@@ -3212,6 +3213,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+ "x11rb",
  "zip",
 ]
 
@@ -3409,6 +3411,7 @@ dependencies = [
  "idna_adapter",
  "ipconfig",
  "log",
+ "nix 0.31.4",
  "serde_json",
  "sha1",
  "sha2",
@@ -3431,11 +3434,13 @@ name = "horizon-server-files"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.3.4",
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
  "horizon-world",
+ "iana-time-zone",
  "log",
  "serde",
  "ureq",
@@ -4685,6 +4690,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

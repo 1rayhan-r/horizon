@@ -619,9 +619,9 @@ impl Game<'_> {
                     && g.dimension == level.dimension_id()
                     && g.menu.as_ref().is_some_and(|m| menu_holds(m, key))
             })
-            .filter_map(|g| {
-                let id = u32::try_from(g.entity_id).ok()?;
-                Some(player_ref(mod_api::EntityRef::new(epoch, id), g.uuid))
+            .map(|g| {
+                let id = super::wire_entity_id_to_u32(g.entity_id);
+                player_ref(mod_api::EntityRef::new(epoch, id), g.uuid)
             })
             .collect();
         if self.level_in_place(level)
@@ -787,7 +787,20 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn retained_handles_reject_replacements_and_rollback_restores_identity() {
-        use super::super::native_entity_refs::tests::with_game;
+        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game};
+        use horizon_client::block_entity_types::{self, BlockEntityTypes};
+        if run_fresh_cases(
+            "game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity",
+            "HORIZON_RETAINED_BE_HANDLE_CHILD",
+            &["holder"],
+        ) {
+            return;
+        }
+        block_entity_types::install(BlockEntityTypes::new(
+            [("minecraft:air".into(), "test:holder".into())].into(),
+            vec!["test:holder".into()],
+        ))
+        .unwrap();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world

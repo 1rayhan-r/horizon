@@ -13,6 +13,10 @@ pub(super) struct ClosingSave {
     close: bool,
     reply: Option<std::sync::mpsc::Sender<String>>,
     started: Instant,
+    /// When the quit exit started waiting for an in-flight screenshot;
+    /// the wait is bounded (`SCREENSHOT_EXIT_HOLD`) so no capture state
+    /// can hang the exit.
+    screenshot_hold_started: Option<Instant>,
     stage: Stage,
     disconnect_reason: Option<Text>,
 }
@@ -41,6 +45,17 @@ pub(super) fn integrated_save_ready(stopped: bool, pending_mod_export: bool) -> 
 // is indivisible; check the time budget after each snapshot, not each batch.
 const SNAPSHOTS_PER_FRAME: usize = 16;
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(2);
+
+/// How long a quit may wait for an in-flight screenshot before dropping
+/// it and exiting anyway. A readback and its PNG write take well under
+/// this; the bound only fires when no frame can ever complete the
+/// capture (a suspended renderer, a lost device), paths that must not
+/// hang the exit.
+const SCREENSHOT_EXIT_HOLD: Duration = Duration::from_secs(10);
+
+fn screenshot_hold_expired(started: Option<Instant>, now: Instant) -> bool {
+    started.is_some_and(|started| now.duration_since(started) > SCREENSHOT_EXIT_HOLD)
+}
 
 use horizon_client::{lan::provenance::maybe_disk_codec, save};
 use horizon_core::{
@@ -101,7 +116,7 @@ impl Game<'_> {
         &mut self,
         chunks: impl IntoIterator<Item = (i32, i32)>,
     ) -> Option<ChunkProvenance> {
-        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        let mut host = self.lan.as_mut()?.hub.provenance_host_mut()?;
         let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
         let max_stack =
             |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
@@ -183,6 +198,10 @@ impl Game<'_> {
                 provenance_pot(&mut view, &mut self.world, world_items!(self), at);
             }
             if view.changed_ids() {
+                // Queued directly, not through `World::mark_dirty`: an unload
+                // census runs after streaming removed the column, and the IDs
+                // it assigned must still select the chunk for its unload save
+                // before its block entities drop.
                 self.world.modified.insert((cx, cz));
             }
             self_ids.extend(view.finish());
@@ -242,6 +261,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                screenshot_hold_started: None,
                 stage: Stage::Quit,
                 disconnect_reason: None,
             });
@@ -262,6 +282,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                screenshot_hold_started: None,
                 stage: Stage::Server,
                 disconnect_reason: None,
             });
@@ -279,6 +300,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                screenshot_hold_started: None,
                 stage: Stage::Quit,
                 disconnect_reason: None,
             });
@@ -292,6 +314,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                screenshot_hold_started: None,
                 stage: Stage::Generation,
                 disconnect_reason: None,
             });
@@ -332,6 +355,7 @@ impl Game<'_> {
             close: false,
             reply: Some(reply),
             started: Instant::now(),
+            screenshot_hold_started: None,
             stage: Stage::Generation,
             disconnect_reason: None,
         });
@@ -365,6 +389,7 @@ impl Game<'_> {
                     Ok(true)
                 }
                 Stage::Generation => {
+                    self.install_poi_claim_snapshot();
                     if save.started.elapsed() > Duration::from_secs(30) {
                         return Err("chunk generation did not finish before saving".into());
                     }
@@ -379,6 +404,7 @@ impl Game<'_> {
                             horizon_client::streaming::SaveStep::Protos(protos) => {
                                 self.native_proto_snapshots(&protos);
                                 if self.streaming.submit_protos(protos) {
+                                    self.sync_dirty_tick_chunks();
                                     save.stage = Stage::Chunks(
                                         self.world.modified.iter().copied().collect(),
                                     );
@@ -390,6 +416,7 @@ impl Game<'_> {
                     Ok(false)
                 }
                 Stage::Chunks(keys) => {
+                    self.install_poi_claim_snapshot();
                     let started = Instant::now();
                     for _ in 0..SNAPSHOTS_PER_FRAME {
                         let Some(&key) = keys.front() else { break };
@@ -408,6 +435,7 @@ impl Game<'_> {
                     }
                     if keys.is_empty() {
                         self.spawn_loaded_entities();
+                        self.unique_entity_uuids();
                         save.stage = Stage::Entities(self.world.chunks.keys().copied().collect());
                     }
                     Ok(false)
@@ -451,6 +479,26 @@ impl Game<'_> {
                     return Ok(false);
                 }
                 if save.quit {
+                    // A screenshot accepted above the pending-save gate (the
+                    // keyboard's globals, and now the mouse's) is still in
+                    // flight on the renderer or its writer: hold the exit
+                    // (the caller keeps requesting redraws, which complete
+                    // it) rather than dropping the accepted capture. The
+                    // save is durable, so the rest of it only needs the
+                    // `Quit` stage to be polled again.
+                    if self.screenshot_outstanding() {
+                        let hold_started =
+                            *save.screenshot_hold_started.get_or_insert_with(Instant::now);
+                        if !screenshot_hold_expired(Some(hold_started), Instant::now()) {
+                            save.stage = Stage::Quit;
+                            self.pending_save = Some(save);
+                            return Ok(false);
+                        }
+                        log::warn!(
+                            "Horizon: quitting with a screenshot still in flight after \
+                             {SCREENSHOT_EXIT_HOLD:?}; dropping it"
+                        );
+                    }
                     self.saved_for_exit = true;
                     Ok(true)
                 } else {
@@ -482,7 +530,16 @@ impl Game<'_> {
         let Some(save) = &self.pending_save else {
             return Ok(());
         };
-        if matches!(save.stage, Stage::Quit) {
+        // A quit with no saving screen draws nothing — unless a screenshot
+        // accepted above the gate is still queued or being read back, which
+        // only a drawn frame completes; the exit waits for it in
+        // `poll_closing_save`.
+        if matches!(save.stage, Stage::Quit)
+            && !self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.screenshot_in_flight())
+        {
             return Ok(());
         }
         // disconnectWithSavingScreen: a GenericMessageScreen, its title and
@@ -509,6 +566,7 @@ impl Game<'_> {
         };
         let mut replacement = None;
         if !renderer.suspended
+            && !matches!(save.stage, Stage::Quit)
             && mod_api::__private::listened(mod_api::HookId::ClosingSaveScreenDraw)
         {
             let operation = if !save.close {
@@ -588,9 +646,10 @@ impl Game<'_> {
         if renderer.drawn_sections <= 10 {
             return;
         }
-        if renderer.screenshot.is_some() {
+        if renderer.screenshot.is_some() || renderer.suspended {
             // F2's or an agent's screenshot owns the frame this time; ours
-            // comes around again with the next attempt.
+            // comes around again with the next attempt. A suspended
+            // (minimised) renderer draws no frame to take ours either.
             return;
         }
         let path = icon.path.clone();
@@ -618,16 +677,46 @@ impl Game<'_> {
         self.save_level_pass(true, false)
     }
 
+    /// Publish the tickets the living villagers hold, so the POI records a
+    /// chunk save queues write each record's live `free_tickets`
+    /// (`PoiSection.pack`) instead of its type's max. Called before every
+    /// chunk save queues its records, eager saves included.
+    pub(crate) fn install_poi_claim_snapshot(&self) {
+        self.save.install_poi_claim_snapshot(std::sync::Arc::new(
+            crate::mobs::villager_brain::taken_poi_tickets(&self.mobs),
+        ));
+    }
+
     /// With `drain`, the generation and the saves in flight are waited for, and their proto
     /// chunks are saved here rather than by a worker (a save job of the streamer's pool is not
     /// the writer's, and nothing else would wait for it before the level goes). With `durable`,
     /// the writer is waited for too: the level's chunks, entities and attachments are on disk
     /// when this returns.
-    fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+    ///
+    /// With resident regions, none is brought home: each saves its own part on its own thread
+    /// (region_saves.rs), and this writes what this game holds. A region's game writes its
+    /// chunks and entities only; the level's own files are the server's.
+    pub(super) fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+        let region = self.regions.worker;
+        if region || self.regions_hold_levels() {
+            self.regions.entities_before_save = Some(self.live_entity_ids().len());
+            if !region {
+                self.ask_regions_to_save(durable);
+            }
+        } else {
+            self.regions.entities_before_save = self.entities_with_residents();
+            self.land_residents();
+        }
         self.admit_level_save()?;
-        self.save_border();
-        self.save_chunk_tickets()?;
+        if !region {
+            self.save_border();
+            self.save_chunk_tickets()?;
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
+        // Fresh chunks this writes through `save_finished` save their POI
+        // records too, so the snapshot is installed before the loop as well
+        // as before the modified chunks below.
+        self.install_poi_claim_snapshot();
         loop {
             match self
                 .streaming
@@ -645,14 +734,19 @@ impl Game<'_> {
                 horizon_client::streaming::SaveStep::Pending => unreachable!(),
             }
         }
+        self.sync_dirty_tick_chunks();
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
         let census = self.collect_chunk_provenance(keys.iter().copied());
-        self.save.save_attachments(&self.world.attachments)?;
+        // The level's attachments stay with the server's game (`World::lend` leaves them).
+        if !region {
+            self.save.save_attachments(&self.world.attachments)?;
+        }
         for key in &keys {
             self.world.modified.remove(key);
         }
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
+        self.install_poi_claim_snapshot();
         self.save
             .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
         // Prepare entities while the chunk writer runs, then use one barrier.
@@ -660,16 +754,37 @@ impl Game<'_> {
             self.world.modified.autosaved(&keys, Instant::now());
         }
         self.save_entities(false)?;
-        self.save_raids();
+        if !region {
+            self.save_raids();
+        }
         if durable || census.is_some() {
             self.save.flush()?;
         }
         if let Some(census) = census {
             self.publish_provenance_census(Pass::Save, &census);
         }
-        if mod_api::__private::listened(mod_api::HookId::LevelSave) {
+        if !region && mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_screenshot_exit_hold_expires() {
+        let now = Instant::now();
+        // No hold in progress, and a hold just started: the exit waits.
+        assert!(!screenshot_hold_expired(None, now));
+        assert!(!screenshot_hold_expired(Some(now), now));
+        // A hold older than the bound: the exit gives up the capture
+        // instead of polling for it forever.
+        assert!(screenshot_hold_expired(
+            Some(now - SCREENSHOT_EXIT_HOLD - Duration::from_secs(1)),
+            now
+        ));
     }
 }

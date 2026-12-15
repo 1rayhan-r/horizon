@@ -10,7 +10,7 @@ FlowingFluid.BlockStatePairKey.equals	skip:java	-	cache key record equality
 FlowingFluid.BlockStatePairKey.hashCode	skip:java	-	cache key record hash
 FlowingFluid.SpreadContext.getBlockState	port	crates/horizon-world/src/level/fluids.rs::Sim::context_state	-
 FlowingFluid.SpreadContext.isHole	port	crates/horizon-world/src/level/fluids.rs::Sim::context_is_hole	-
-Fluid.getAABB	inline	crates/horizon-client/src/arrows.rs::Ticker::collided_with_fluid	the fluid box (block to block plus height) is built inside collided_with_fluid for the sweep test
+Fluid.getAABB	inline	crates/horizon-client/src/arrows.rs::ArrowScene::collided_with_fluid	the fluid box (block to block plus height) is built inside collided_with_fluid for the sweep test
 FluidState.isSourceOfType	port	crates/horizon-world/src/level/fluids.rs::Sim::is_source_of	family comparison instead of owner identity; same result for source states
 LavaFluid.hasFlammableNeighbours	inline	crates/horizon-world/src/level/fluids.rs::Sim::lava_random_tick	the six-neighbour check is folded into the random tick; uses the plain IGNITED_BY_LAVA flag, no face argument
 LavaFluid.isFlammable	port	crates/horizon-world/src/level/fluids.rs::Sim::lava_flammable	deprecated no-face overload; same build-height and chunk check and flag
@@ -34,7 +34,7 @@ pathfinder/Node.createDebugStreamCodec	skip:debug	-	stream codec for the debug p
 pathfinder/Node.cloneAndMove	inline	crates/horizon-client/src/mobs/path.rs::Path::raise_cauldron_nodes	the copy-and-move is written in place: PathNode is Copy, so the cauldron trim writes the raised y
 pathfinder/Node.createHash	skip:java	-	Java map key; Horizon indexes nodes inside Finder
 pathfinder/Node.distanceTo	port	crates/horizon-client/src/mobs/path.rs::Node::distance	both overloads: node to node and node to block position
-pathfinder/Node.distanceToXZ	missing	-	minor: only the Warden path finder uses horizontal distance as its cost; Horizon costs use 3D distance everywhere (Finder::find)
+pathfinder/Node.distanceToXZ	port	crates/horizon-client/src/mobs/path.rs::Node::distance_xz	the horizontal distance; the warden finder costs steps with it (Finder::horizontal_step_cost), other steps use Node::distance
 pathfinder/Node.distanceToSqr	skip:other	-	no vanilla caller in pathfinding or navigation; Horizon has no squared node distance
 pathfinder/Node.distanceManhattan	port	crates/horizon-client/src/mobs/path.rs::Node::manhattan	-
 pathfinder/Node.asVec3	skip:debug	-	only the pathfinding debug renderer calls it

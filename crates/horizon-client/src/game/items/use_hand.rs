@@ -545,7 +545,7 @@ impl Game<'_> {
             self.use_instrument(&stack);
             return Ok(true);
         }
-        if !on_block && &*stack.item == "minecraft:bow" {
+        if !on_block && info.is("minecraft:bow") {
             // BowItem.use: ArrowNockEvent, then FAIL without ammunition.
             let found_projectile = self.get_projectile(&stack).is_some();
             let has_ammo = found_projectile || self.creative;
@@ -688,7 +688,10 @@ impl Game<'_> {
             Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
             Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
             Some(BlockEntity::Sign(sign))
-                if !sign.waxed && sign.front.has_editable_text(self.acting_player_text_filtering()) =>
+                if !sign.waxed
+                    && sign
+                        .front
+                        .has_editable_text(self.acting_player_text_filtering()) =>
             {
                 self.open_text_edit(key, true)
             }
@@ -858,7 +861,17 @@ impl Game<'_> {
                     Some(living) => self.entity_sound_source(living.entity())?,
                     None => mod_api::SoundSource::Players,
                 };
-                self.native_queue_sound(level, sound, at, source, 1.0, 1.0, None)?;
+                if !self.native_queue_sound(
+                    level,
+                    sound,
+                    at,
+                    source,
+                    1.0,
+                    1.0,
+                    super::native_level_effects::SoundBinding::default(),
+                ) {
+                    return None;
+                }
                 true
             }
             ConsumeEffect::Native { kind, data } => {
@@ -927,15 +940,17 @@ impl Game<'_> {
             // using the ammo, so the arrow is CREATIVE_ONLY, and only the first
             // of a volley is the player's to take; else setOwner(player) lets
             // it be picked up.
+            let drawn =
+                horizon_client::arrows::drawn_ammo(&ammo, self.creative || infinity || index > 0);
             if let Some(a) = arrow.arrow.as_mut() {
-                a.set_item(&horizon_client::arrows::drawn_ammo(
-                    &ammo,
-                    self.creative || infinity || index > 0,
-                ));
+                a.set_item(&drawn);
                 a.set_owner(Some(horizon_client::mobs::Who::Player));
                 a.fired_from_weapon = weapon.clone();
                 a.pierce = pierce;
             }
+            // AbstractArrow's pickup constructor: the ammo's CAN_BREAK
+            // component becomes the arrow's break predicate.
+            arrow.apply_can_break_from_stack(&drawn);
             // Flame: the arrow is spawned burning (EnchantmentHelper.onProjectileSpawned).
 
             // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
@@ -973,7 +988,7 @@ impl Game<'_> {
             .map_or(eye, |pl| [pl.position.x, pl.position.y, pl.position.z]);
         self.audio
             .play("minecraft:entity.arrow.shoot", Some(feet), 1.0, pitch);
-        self.award_stat("used", "minecraft:bow", 1);
+        self.award_stat("used", &stack.item, 1);
         // useAmmo takes one arrow for the first drawn projectile and none for
         // the rest, and none at all when the weapon draws none.
         if count > 0

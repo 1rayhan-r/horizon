@@ -191,6 +191,25 @@ pub struct Settings {
     pub reduce_motion: Option<bool>,
 }
 
+/// Writes `bytes` to `path`, owner-only on Unix (`0600`): `settings.json` can hold a proxy's
+/// user name and password, and it reaches its name by a rename of this file. The mode is set
+/// before the bytes are written (and again on a file a crashed save left behind, whose mode
+/// creation alone would not tighten), so the bytes never sit in a wider file. On Windows the
+/// file inherits the data folder's ACLs, as `fs::write` did.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 impl Settings {
     /// Takes the selection (`selected`, `following`) as `saved` has it: what the command line,
     /// or another window, saved meanwhile.
@@ -419,6 +438,65 @@ impl Settings {
                 }
             }
             look_settings::tidy(fields);
+            // The rest of the fields, each dropped alone when it isn't what it says, for the
+            // same reason: one mistyped value must not lose every setting at the next save.
+            fn drop_bad<T: serde::de::DeserializeOwned>(
+                fields: &mut serde_json::Map<String, serde_json::Value>,
+                key: &str,
+            ) {
+                if fields
+                    .get(key)
+                    .is_some_and(|v| serde_json::from_value::<T>(v.clone()).is_err())
+                {
+                    fields.remove(key);
+                }
+            }
+            drop_bad::<Option<String>>(fields, "selected");
+            drop_bad::<Option<String>>(fields, "following");
+            drop_bad::<bool>(fields, "instance_versions_migrated");
+            drop_bad::<Option<String>>(fields, "instance");
+            drop_bad::<std::path::PathBuf>(fields, "minecraft_dir");
+            drop_bad::<std::path::PathBuf>(fields, "server_dir");
+            drop_bad::<Option<bool>>(fields, "install_new_versions");
+            drop_bad::<Option<bool>>(fields, "prune_old_versions");
+            drop_bad::<Option<usize>>(fields, "keep_versions");
+            drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<String>(fields, "game_args");
+            drop_bad::<Option<String>>(fields, "proxy");
+            drop_bad::<bool>(fields, "ping_notice_seen");
+            drop_bad::<bool>(fields, "ping_off");
+            drop_bad::<bool>(fields, "welcomed");
+            drop_bad::<bool>(fields, "owner_notice_seen");
+            drop_bad::<u64>(fields, "partner_seen_secs");
+            drop_bad::<bool>(fields, "partner_hidden");
+            drop_bad::<Option<String>>(fields, "theme");
+            drop_bad::<Option<bool>>(fields, "performance");
+            drop_bad::<Option<String>>(fields, "background");
+            drop_bad::<Option<bool>>(fields, "mods_auto_update");
+            drop_bad::<Option<u64>>(fields, "native_mods_allowed_at");
+            // A malformed migration flag counts as migrated: dropping it would re-run the
+            // migration and grant consent to enabled mods the player never approved.
+            if fields
+                .get("native_consents_migrated")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                fields.insert(
+                    "native_consents_migrated".into(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            drop_bad::<Option<u64>>(fields, "cache_limit_gib");
+            // Consents keep the entries that are digest lists; a map that isn't one goes whole.
+            match fields.get_mut("native_mod_consents") {
+                Some(serde_json::Value::Object(consents)) => consents.retain(|_, digests| {
+                    serde_json::from_value::<std::collections::BTreeSet<String>>(digests.clone())
+                        .is_ok()
+                }),
+                Some(_) => {
+                    fields.remove("native_mod_consents");
+                }
+                None => {}
+            }
             // A language this launcher doesn't have yet follows the system's.
             if fields.get("language").is_some_and(|l| {
                 serde_json::from_value::<Option<crate::i18n::Language>>(l.clone()).is_err()
@@ -482,7 +560,7 @@ impl Settings {
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
         let written = fs::create_dir_all(&dir)
-            .and_then(|()| fs::write(&tmp, json))
+            .and_then(|()| write_owner_only(&tmp, &json))
             .and_then(|()| fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
@@ -512,6 +590,31 @@ mod tests {
             native_mod_consents,
             ..Settings::default()
         }
+    }
+
+    /// One mistyped field loses only itself: the rest of the settings (and the good
+    /// consent entries) survive to the next save.
+    #[test]
+    fn mistyped_fields_drop_alone() {
+        let s = Settings::parse(
+            r##"{"game_args":"--x","proxy":42,"keep_versions":"many","ping_off":"no",
+                "partner_seen_secs":-3,"minecraft_dir":7,
+                "native_mod_consents":{"maps":["aaa"],"hud":"bbb"},"theme":"nord"}"##,
+        );
+        assert_eq!(s.game_args, "--x");
+        assert_eq!(s.proxy, None);
+        assert_eq!(s.keep_versions, None);
+        assert!(!s.ping_off);
+        assert_eq!(s.partner_seen_secs, 0);
+        assert_eq!(s.minecraft_dir, None);
+        assert_eq!(s.theme.as_deref(), Some("nord"));
+        assert_eq!(s.native_mod_consents.len(), 1);
+        assert!(s.native_mod_consents["maps"].contains("aaa"));
+        // A mistyped migration flag counts as migrated, never as not-yet-migrated.
+        let s =
+            Settings::parse(r##"{"native_mods_allowed_at":1,"native_consents_migrated":"true"}"##);
+        assert!(s.native_consents_migrated);
+        assert_eq!(s.native_mods_allowed_at, Some(1));
     }
 
     #[test]
@@ -562,5 +665,46 @@ mod tests {
         never.grandfather_native_mods(&[("maps".into(), "aaa".into())]);
         assert!(never.native_consents_migrated);
         assert!(!never.native_mod_consented("maps", "aaa"));
+    }
+
+    /// `save` renames its temporary file over `settings.json`: the renamed file, proxy
+    /// credentials included, must be owner-only on Unix, not just the temporary. Re-executes
+    /// itself with a scratch data folder, as the other env-driven tests do, because `save`
+    /// resolves the folder from the environment.
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_json_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const HERE: &str = "backend::settings::tests::saved_settings_json_is_owner_only_on_unix";
+        let Some(_root) = std::env::var_os("HORIZON_TEST_SETTINGS_OWNER_ONLY") else {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", HERE])
+                .env("HORIZON_TEST_SETTINGS_OWNER_ONLY", root.path())
+                .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let settings = Settings {
+            proxy: Some("http://user:pass@127.0.0.1:7890".into()),
+            ..Settings::default()
+        };
+        settings.save().unwrap();
+        let path = crate::backend::data_dir().join("settings.json");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "{}",
+            path.display()
+        );
     }
 }

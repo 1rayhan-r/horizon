@@ -16,6 +16,7 @@ pub mod frame;
 pub mod hash_ops;
 pub mod ids;
 pub mod item;
+pub mod map_custom_data;
 pub mod menu_extra;
 pub mod mod_list;
 pub mod packets;
@@ -25,6 +26,13 @@ pub mod quiet;
 pub mod registry;
 mod resolver;
 pub use resolver::server_redirect;
+
+/// Resolves a Minecraft server host to socket addresses, including named or numeric IPv6 scopes.
+/// Status pings use this without performing an SRV lookup.
+pub fn resolve_server_addresses(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    resolver::resolve_addresses(host, port)
+}
+
 pub mod rsa;
 pub mod secure_chat;
 pub mod server_status;

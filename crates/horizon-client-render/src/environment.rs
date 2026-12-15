@@ -40,6 +40,13 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub sky_light_factor: f32,
+    /// Light palette inputs independent of the vanilla formula. Older scene captures omit them.
+    #[serde(default)]
+    pub lightmap_world: i32,
+    #[serde(default)]
+    pub lightmap_weather: (f32, f32),
+    #[serde(default)]
+    pub lightning_flash: bool,
     pub sky_light_color: [f32; 3],
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
@@ -298,7 +305,7 @@ fn as_number(value: &Value) -> f64 {
         Value::Argb([r, g, b, a]) => {
             f64::from((byte(*a) << 24 | byte(*r) << 16 | byte(*g) << 8 | byte(*b)) as i32)
         }
-        Value::Other(_) => 0.0,
+        Value::Other(_) | Value::TriState(_) => 0.0,
     }
 }
 
@@ -1041,6 +1048,12 @@ impl Environment {
             }
         }
         builder.biome_layer(biomes.values());
+        // A world's biome can set `visual/moon_phase` where no loaded biome does (a data
+        // pack's biome, in a level whose timelines have no moon): the layer must exist for
+        // a positional read of that biome's map, before the timeline layers below.
+        if let Some(moon_phase) = attribute("visual/moon_phase") {
+            builder.biome_layer_for(moon_phase);
+        }
         let mut ids = Vec::new();
         timeline_ids(root, &json["timelines"], &mut ids, 0);
         for id in ids {
@@ -1169,6 +1182,11 @@ impl Environment {
         }
     }
 
+    /// Whether a timeline layer evaluates this attribute (`addDynamicLayers`).
+    pub fn has_timeline_layer(&self, id: &str) -> bool {
+        attribute(id).is_some_and(|a| self.system.has_timeline_layer(a))
+    }
+
     /// `EnvironmentAttributeSystem.getValue(attribute, pos)` with no interpolator: the biome
     /// layer reads one biome, `full` for an attribute with full-resolution biomes
     /// (`BiomeManager.getBiome`), `noise` for the others (`getNoiseBiomeAtPosition`). Each
@@ -1213,6 +1231,9 @@ impl Environment {
             sky_color: rgb("visual/sky_color"),
             fog_color: rgb("visual/fog_color"),
             sky_light_factor: float("visual/sky_light_factor"),
+            lightmap_world: 0,
+            lightmap_weather: (at.rain, at.thunder),
+            lightning_flash: false,
             sky_light_color: rgb("visual/sky_light_color"),
             block_light_tint: rgb("visual/block_light_tint"),
             ambient_light_color: rgb("visual/ambient_light_color"),
@@ -1743,6 +1764,37 @@ mod tests {
         ));
         Environment::set_level_attributes(Vec::new());
         assert!(std::ptr::eq(Environment::for_level(id, &base), &base));
+    }
+
+    /// A biome's `visual/moon_phase` applies where no loaded biome sets one and the
+    /// dimension has no moon timeline: the biome layer exists for the attribute, and a
+    /// biome without the entry keeps the `FULL_MOON` default.
+    #[test]
+    fn a_biome_map_sets_the_moon_phase_where_no_loaded_biome_does() {
+        use horizon_assets::resource_source::Resource;
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
+            "data/minecraft/dimension_type/overworld.json".into(),
+            Resource::bytes(br#"{"attributes":{},"timelines":[]}"#.to_vec()),
+        )]));
+        let env = Environment::load(&source).unwrap();
+        let biome =
+            AttributeMap::parse(&serde_json::json!({"minecraft:visual/moon_phase": "new_moon"}))
+                .unwrap();
+        let clock = |_: &str| 0;
+        assert_eq!(
+            env.value_at(
+                "visual/moon_phase",
+                &clock,
+                (0.0, 0.0),
+                Some(&biome),
+                Some(&biome)
+            ),
+            Some(Value::Other(serde_json::json!("new_moon")))
+        );
+        assert_eq!(
+            env.value_at("visual/moon_phase", &clock, (0.0, 0.0), None, None),
+            Some(Value::Other(serde_json::json!("full_moon")))
+        );
     }
 
     /// A client's own environment for a server's type: its attributes over the base's, owned.

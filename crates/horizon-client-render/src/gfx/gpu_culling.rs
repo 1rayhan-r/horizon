@@ -342,27 +342,76 @@ const TEST_READ: wgpu::BufferUsages = if cfg!(test) {
 };
 
 /// What a frame's pass works from.
+#[derive(Clone, Copy)]
 pub(super) struct FrameInputs<'a> {
-    pub camera: DVec3,
+    pub(super) camera: DVec3,
     /// The level's lowest block y and its height in sections.
-    pub min_y: i32,
-    pub sections: i32,
+    pub(super) min_y: i32,
+    pub(super) sections: i32,
     /// The render distance in columns, as the walk takes it.
-    pub radius: i32,
+    pub(super) radius: i32,
     /// The frustum the walk culls with (a GPU frame has no water mirror).
-    pub frustum: &'a Frustum,
+    pub(super) frustum: &'a Frustum,
     /// The cave-culling graph, while cave culling runs and has one
     /// (`Occlusion::reach`); `None`: every section counts as reached.
-    pub reach: Option<Reach<'a>>,
+    pub(super) reach: Option<Reach<'a>>,
     /// The eye (`view::projection_center`), while solid quads facing away
     /// from it are left out (`sides_on`); `None`: every solid quad is drawn. A
     /// GPU frame has no water mirror, whose eye below would see more of them.
-    pub eye: Option<Vec3>,
+    pub(super) eye: Option<Vec3>,
     /// The world pass's view projection (gfx.rs `globals.view_proj`), and
     /// whether occlusion culling is on: frames that can run its test then
     /// do, by its gate (`GpuCulling::occluding`).
-    pub view_proj: Mat4,
-    pub occlude: bool,
+    pub(super) view_proj: Mat4,
+    pub(super) occlude: bool,
+}
+
+impl<'a> FrameInputs<'a> {
+    pub(super) fn new(
+        camera: DVec3,
+        min_y: i32,
+        sections: i32,
+        radius: i32,
+        frustum: &'a Frustum,
+    ) -> Self {
+        Self {
+            camera,
+            min_y,
+            sections,
+            radius,
+            frustum,
+            reach: None,
+            eye: None,
+            view_proj: Mat4::IDENTITY,
+            occlude: false,
+        }
+    }
+
+    pub(super) fn with_reach(mut self, reach: Option<Reach<'a>>) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    pub(super) fn with_eye(mut self, eye: Option<Vec3>) -> Self {
+        self.eye = eye;
+        self
+    }
+
+    pub(super) fn with_view_proj(mut self, view_proj: Mat4) -> Self {
+        self.view_proj = view_proj;
+        self
+    }
+
+    pub(super) fn with_occlude(mut self, occlude: bool) -> Self {
+        self.occlude = occlude;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_camera(mut self, camera: DVec3) -> Self {
+        self.camera = camera;
+        self
+    }
 }
 
 /// What `GpuCulling::prepare` made of a frame.
@@ -577,6 +626,8 @@ pub(super) fn offer(
 struct Grown {
     buffer: wgpu::Buffer,
     bytes: u64,
+    /// The size `new` made: what `reset` gives back (#19332).
+    start: u64,
     label: &'static str,
     usage: wgpu::BufferUsages,
 }
@@ -591,9 +642,23 @@ impl Grown {
         Some(Self {
             buffer: try_create(device, label, bytes, usage)?,
             bytes,
+            start: bytes,
             label,
             usage,
         })
+    }
+    /// Back to the size `new` made, for a world that left (#19332): `false` where the
+    /// device has no room for it, the grown buffer kept.
+    fn reset(&mut self, device: &wgpu::Device) -> bool {
+        if self.bytes <= self.start {
+            return true;
+        }
+        let Some(buffer) = try_create(device, self.label, self.start, self.usage) else {
+            return false;
+        };
+        self.buffer = buffer;
+        self.bytes = self.start;
+        true
     }
     /// Room for `bytes`, in a power of two within the device's limits:
     /// `Some(true)` when the buffer was made anew (its contents lost), `None`
@@ -758,6 +823,14 @@ impl Records {
         self.page_sections.clear();
         self.fading = 0;
     }
+    /// A world left (`Renderer::release_world_memory`): as `clear`, and the tables a
+    /// world grew give their room back (#19332).
+    pub fn release(&mut self) {
+        self.clear();
+        self.records.shrink_to_fit();
+        self.free.shrink_to_fit();
+        self.page_sections.shrink_to_fit();
+    }
     /// The sections with a record.
     #[cfg(any(test, debug_assertions))]
     pub fn live(&self) -> usize {
@@ -829,6 +902,11 @@ impl Fades {
     /// Every end goes; `fade_ms` stays.
     pub fn clear(&mut self) {
         self.due.clear();
+    }
+    /// As `clear`, the heap a world filled giving its room back (#19332).
+    pub fn release(&mut self) {
+        self.clear();
+        self.due.shrink_to_fit();
     }
     /// The sections an end is waited for.
     #[cfg(debug_assertions)]
@@ -1736,6 +1814,40 @@ impl GpuCulling {
     pub fn forget(&mut self) {
         self.records.all_dirty = true;
     }
+    /// A world left (`Renderer::release_world_memory`): its records, fades and the
+    /// buffers and lists they grew give their room back, and the next world's frame
+    /// binds them anew (#19332).
+    pub fn release(&mut self, device: &wgpu::Device) {
+        self.group = None;
+        if let Some(test) = &mut self.test {
+            test.group = None;
+        }
+        for buffer in [
+            &mut self.sections,
+            &mut self.tables,
+            &mut self.updates,
+            &mut self.counts,
+            &mut self.draws,
+            &mut self.origins,
+            &mut self.runs,
+            &mut self.reach,
+        ] {
+            buffer.reset(device);
+        }
+        self.reach_generation = None;
+        self.records.release();
+        self.fades.release();
+        self.pages.clear();
+        self.pages.shrink_to_fit();
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        self.words.clear();
+        self.words.shrink_to_fit();
+        self.ids = 0;
+        self.n_updates = 0;
+        self.pass_pages = 0;
+        self.hidden = None;
+    }
     pub fn submitted(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         let i = self.current.take()?;
         let r = &self.readbacks[i];
@@ -1890,17 +2002,7 @@ mod tests {
     /// A frame of the overworld's 24 sections, cave culling off, every solid
     /// quad drawn.
     fn inputs(camera: DVec3, radius: i32, frustum: &Frustum) -> FrameInputs<'_> {
-        FrameInputs {
-            camera,
-            min_y: crate::chunk::MIN_Y,
-            sections: 24,
-            radius,
-            frustum,
-            reach: None,
-            eye: None,
-            view_proj: Mat4::IDENTITY,
-            occlude: false,
-        }
+        FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, frustum)
     }
 
     /// The frustum `draw_frame` culls with for the view and projection `m`, and
@@ -2224,17 +2326,9 @@ mod tests {
         let queue_wrap = Queue::new(queue, false);
         cull.bind_depth(&device, &depth);
         let mut encoder = device.create_command_encoder(&Default::default());
-        let input = FrameInputs {
-            camera: DVec3::new(0.0, 8.0, 0.0),
-            min_y: 0,
-            sections: 16,
-            radius: 8,
-            frustum: &frustum,
-            reach: None,
-            eye: None,
-            view_proj: proj,
-            occlude: true,
-        };
+        let input = FrameInputs::new(DVec3::new(0.0, 8.0, 0.0), 0, 16, 8, &frustum)
+            .with_view_proj(proj)
+            .with_occlude(true);
         let prepared = gpu.prepare(
             &device,
             &queue_wrap,
@@ -2874,10 +2968,14 @@ mod tests {
                 (Vec3::new(0.5, f32::NAN, -0.25), false),
                 (Vec3::NEG_INFINITY, true),
             ] {
-                let input = FrameInputs {
-                    eye: Some(eye),
-                    ..inputs(DVec3::new(x, 64.5, z), radius, &frustum)
-                };
+                let input = FrameInputs::new(
+                    DVec3::new(x, 64.5, z),
+                    crate::chunk::MIN_Y,
+                    24,
+                    radius,
+                    &frustum,
+                )
+                .with_eye(Some(eye));
                 assert_eq!(tables(&input, &mut words).is_some(), fits, "eye {eye}");
             }
         }
@@ -2967,10 +3065,8 @@ mod tests {
                     inside += usize::from(frustum.contains(min, top + Vec3::splat(16.0)));
                 }
             }
-            let input = FrameInputs {
-                eye: Some(eye),
-                ..inputs(camera, radius, &frustum)
-            };
+            let input = FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, &frustum)
+                .with_eye(Some(eye));
             let mut params =
                 tables(&input, &mut words).unwrap_or_else(|| panic!("case {case}: the planes fit"));
             params.pages = 1;
@@ -3444,24 +3540,14 @@ mod tests {
                 t.begin(device, queue);
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: height,
-                radius,
-                frustum: &frustum,
-                reach,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, height, radius, &frustum)
+                .with_reach(reach)
+                .with_eye(eye)
+                .with_occlude(false);
             if case == 7 {
                 // Planes past the integers: the CPU draws that frame, nothing is
                 // written, and the records that changed wait for the next.
-                let up = FrameInputs {
-                    camera: camera + DVec3::Y * 2.0e7,
-                    ..input
-                };
+                let up = input.with_camera(camera + DVec3::Y * 2.0e7);
                 let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &up, None);
                 assert_eq!(prepared, Prepared::Cpu, "case 7");
                 assert!(gpu.records.all_dirty || !gpu.records.dirty.is_empty());
@@ -3674,17 +3760,8 @@ mod tests {
                         t.begin(device, queue);
                     }
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    let input = FrameInputs {
-                        camera: DVec3::new(0.5, 70.0, 0.5),
-                        min_y: -64,
-                        sections: 24,
-                        radius: 5,
-                        frustum: &frustum,
-                        reach: None,
-                        eye: None,
-                        view_proj: Mat4::IDENTITY,
-                        occlude: true,
-                    };
+                    let input = FrameInputs::new(DVec3::new(0.5, 70.0, 0.5), -64, 24, 5, &frustum)
+                        .with_occlude(true);
                     let prepared = gpu.prepare(
                         device,
                         queue,
@@ -3974,17 +4051,7 @@ struct Quad {
                 }
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: levels,
-                radius,
-                frustum,
-                reach: None,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, levels, radius, frustum).with_eye(eye);
             let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &input, None);
             assert_eq!(prepared, Prepared::Gpu, "frame {frame}");
             let mut params = tables(&input, &mut words).expect("the planes fit");
@@ -4051,5 +4118,36 @@ struct Quad {
                 assert_eq!(got, want, "frame {frame}, section {i}, quad {q}");
             }
         }
+    }
+
+    /// A world that left gives its memory back (#19332): `release` returns the buffers the
+    /// pass grew to the sizes `new` made, leaves the records, fades and per-frame lists
+    /// empty, and the pass takes a record again afterwards.
+    #[test]
+    fn a_world_that_left_gives_its_buffers_back() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        on_each_device(|device, _queue| {
+            let mut gpu = GpuCulling::new(device, None).expect("the pass");
+            let (sections, updates) = (gpu.sections.bytes, gpu.updates.bytes);
+            // A world's peak: buffers grown past the sizes they were made at.
+            assert_eq!(gpu.sections.reserve(device, sections * 8), Some(true));
+            assert_eq!(gpu.updates.reserve(device, updates * 8), Some(true));
+            let end = std::time::Instant::now();
+            gpu.records.insert(Record::new((1, 2, 3), 0, 0, 4, 0));
+            gpu.fades.push(end, (1, 2, 3));
+            gpu.pages.push((0, 0, 4));
+            gpu.words.extend([0, 4]);
+            gpu.release(device);
+            assert_eq!(gpu.sections.bytes, sections, "the sections' buffer's size");
+            assert_eq!(gpu.updates.bytes, updates, "the updates' buffer's size");
+            assert_eq!(gpu.records.ids(), 0, "no records");
+            assert!(gpu.fades.due.is_empty(), "no fades");
+            assert!(
+                gpu.pages.is_empty() && gpu.words.is_empty(),
+                "no per-frame lists"
+            );
+            // The next world's sections take ids from the start again.
+            assert_eq!(gpu.records.insert(Record::new((0, 0, 0), 0, 0, 4, 0)), 0);
+        });
     }
 }

@@ -32,10 +32,11 @@ impl OptionsUi {
     pub fn layout_changed(&mut self) {
         self.relayout();
     }
-    /// Splitscreen: the first player's sound device, from the game's every frame.
-    pub fn set_split_output(&mut self, device: &str) {
-        if self.split_output != device {
+    /// Splitscreen: the first player's sound output, from the game's every frame.
+    pub fn set_split_output(&mut self, device: &str, directional: bool) {
+        if self.split_output != device || self.split_directional != directional {
             device.clone_into(&mut self.split_output);
+            self.split_directional = directional;
             self.relayout();
         }
     }
@@ -659,7 +660,14 @@ impl OptionsUi {
                         Row::Pair(a, b) => {
                             out.push(option_widget(s, a, cx - 155.0, y + 2.0, 150.0));
                             if let Some(b) = b {
-                                out.push(option_widget(s, b, cx + 5.0, y + 2.0, 150.0));
+                                let at = (cx + 5.0, y + 2.0);
+                                out.push(if self.split_guest && b == Opt::DirectionalAudio {
+                                    let label =
+                                        generic(b.caption(), on_off(self.split_directional));
+                                    inactive(button(at.0, at.1, 150.0, label, Act::Cycle(b)))
+                                } else {
+                                    option_widget(s, b, at.0, at.1, 150.0)
+                                });
                             }
                             y += 25.0;
                         }
@@ -715,6 +723,37 @@ impl OptionsUi {
             .into_iter()
             .map(|band| band.map(|y| y + previous_scroll - self.scroll))
             .collect();
+        // Drop stale focus or slider drag targeting a native mod setting that is no longer in
+        // this layout (for example, hidden by a visibility rule), while leaving unrelated focus
+        // (such as the separately drawn search box) intact.
+        if let Some(focus) = &self.focus
+            && matches!(
+                focus,
+                FocusId::Act(Act::NativeSetting(..)) | FocusId::Slider(Opt::ModSetting(..))
+            )
+            && !out
+                .iter()
+                .enumerate()
+                .any(|(idx, wd)| matches_focus(focus, idx, wd))
+        {
+            self.focus = None;
+            self.focus_from_keyboard = false;
+            self.can_change_value = false;
+        }
+        if let Some(opt @ Opt::ModSetting(..)) = self.dragging
+            && !out
+                .iter()
+                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
+        {
+            self.dragging = None;
+        }
+        if let Some((opt @ Opt::ModSetting(..), _, _)) = self.slider_value
+            && !out
+                .iter()
+                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
+        {
+            self.slider_value = None;
+        }
         (out, top, bottom, content)
     }
 }

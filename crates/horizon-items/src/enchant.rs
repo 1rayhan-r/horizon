@@ -546,11 +546,15 @@ impl Enchantments {
                 binding.bind(id, value)?;
             }
         }
-        let lang: HashMap<String, String> =
-            horizon_core::prepared_files::read(&root.join("assets/minecraft/lang/en_us.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-                .unwrap_or_default()
+        let read_lang = |path: &Path| {
+            let mut map = HashMap::new();
+            if let Ok(b) = horizon_core::prepared_files::read(path) {
+                horizon_client_core::lang::read_lang_file(&b, &mut map);
+            }
+            map
+        };
+        let mut lang: HashMap<String, String> =
+            read_lang(&root.join("assets/minecraft/lang/en_us.json"))
                 .into_iter()
                 .filter(|(k, _)| {
                     k.starts_with("enchantment.")
@@ -574,18 +578,8 @@ impl Enchantments {
                         || k.starts_with("recipe.toast.")
                 })
                 .collect();
-        // Mods' English names for their enchantments (`assets/<ns>/lang/`),
-        // under vanilla's, which win a clash.
-        let mut lang = lang;
         for ns in &namespaces {
-            let path = root.join("assets").join(ns).join("lang/en_us.json");
-            let Some(map) = horizon_core::prepared_files::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-            else {
-                continue;
-            };
-            for (k, v) in map {
+            for (k, v) in read_lang(&root.join("assets").join(ns).join("lang/en_us.json")) {
                 if k.starts_with("enchantment.") {
                     lang.entry(k).or_insert(v);
                 }
@@ -733,9 +727,12 @@ impl Enchantments {
         seconds
     }
     pub fn tag(&self, name: &str) -> &[Arc<str>] {
+        self.tag_members(name).unwrap_or(&[])
+    }
+    pub fn tag_members(&self, name: &str) -> Option<&[Arc<str>]> {
         self.tags
             .get(name.trim_start_matches('#'))
-            .map_or(&[], Vec::as_slice)
+            .map(Vec::as_slice)
     }
     pub fn in_tag(&self, name: &str, id: &str) -> bool {
         self.tag(name).iter().any(|e| &**e == id)
@@ -3009,3 +3006,7 @@ mod ignite_tests {
         assert_eq!(reg.ignite_seconds(&[], &ctx, &mut random), 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "enchant_lang_tests.rs"]
+mod lang_tests;

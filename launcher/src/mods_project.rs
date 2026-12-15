@@ -335,9 +335,7 @@ impl Launcher {
                 for _ in 0..IMAGE_WORKERS {
                     let (receive, tx, home) = (receive.clone(), tx.clone(), home.clone());
                     std::thread::spawn(move || loop {
-                        let Ok(next) = receive.lock().map(|r| r.recv()) else {
-                            break;
-                        };
+                        let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok((url, size)) = next else {
                             break;
                         };
@@ -1339,6 +1337,7 @@ mod tests {
             kind: PackKind::ResourcePack,
             game_versions: Vec::new(),
             loaders: Vec::new(),
+            built_for: None,
             blocked: None,
         };
         let mut browse = Browse {
