@@ -237,6 +237,16 @@ impl Game<'_> {
             p.border = Some(self.border.geometry().clone());
         }
     }
+    /// The acting player's spawn square on its motion body, as its border
+    /// is: landing (`FarmlandBlock.fallOn`, `TurtleEggBlock.canDestroyEgg`)
+    /// reads it there, the game having set it for this turn or tick. An
+    /// operator's and the integrated server's own player carry none.
+    pub(in crate::game) fn player_spawn_protection(&mut self) {
+        let protection = self.acting_spawn_protection();
+        if let Some(p) = self.player.as_mut() {
+            p.spawn_protection = protection;
+        }
+    }
     /// `LivingEntity.baseTick`: a player outside the border, further than
     /// its safe zone, is hurt by the blocks beyond it. The game's player, or
     /// a guest's in their turn (`as_guest`). It is the `else` of the in-wall
@@ -651,7 +661,8 @@ impl Game<'_> {
                 _ => drops.len(),
             };
             for o in owners {
-                // `prefix.N` continues as `prefix.N+1`, ...
+                // `prefix.N` continues by slot id (`prefix.N+1` within one
+                // alias, `container.<id>` across the hotbar/inventory seam), ...
                 let (prefix, start) = match slot_name.rsplit_once('.') {
                     Some((p, n)) if n.parse::<usize>().is_ok() => {
                         (Some(p.to_owned()), n.parse::<usize>().unwrap_or(0))
@@ -670,10 +681,26 @@ impl Game<'_> {
                 }
                 for i in 0..count {
                     let slot = match &prefix {
-                        Some(p) => self
-                            .slots_named(&o, &format!("{p}.{}", start + i))
-                            .first()
-                            .cloned(),
+                        Some(p) => {
+                            // LootCommand advances the slot id (`slot + i`),
+                            // not the alias name: a counted `hotbar.8` reaches
+                            // id 9 (`inventory.0`). A block or player owner
+                            // resolves that id by its canonical container name.
+                            let name = match (p.as_str(), &o) {
+                                (
+                                    "hotbar",
+                                    Owner::Block(_)
+                                    | Owner::Entity(Target::Player | Target::Guest(_)),
+                                ) => format!("container.{}", start + i),
+                                (
+                                    "inventory",
+                                    Owner::Block(_)
+                                    | Owner::Entity(Target::Player | Target::Guest(_)),
+                                ) => format!("container.{}", 9 + start + i),
+                                _ => format!("{p}.{}", start + i),
+                            };
+                            self.slots_named(&o, &name).first().cloned()
+                        }
                         None => first.first().cloned().filter(|_| i == 0),
                     };
                     let Some(slot) = slot else { continue };

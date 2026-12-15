@@ -434,6 +434,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         hurt_log: _,
         attack_log: _,
         border,
+        spawn_protection: _,
         collision_exclusions,
         collision_reads: _,
         inside_quiet: _,
@@ -872,11 +873,13 @@ pub fn put_restart(w: &mut W, restart: &Restart) {
     let Restart {
         at,
         kept_motion,
+        flying,
         ended,
         changed,
     } = *restart;
     w.three(at);
     w.bool(kept_motion);
+    w.opt(flying, W::bool);
     w.u64(ended);
     w.u64(changed);
 }
@@ -885,6 +888,7 @@ pub fn get_restart(r: &mut R) -> Result<Restart> {
     Ok(Restart {
         at: r.three()?,
         kept_motion: r.bool()?,
+        flying: r.opt(R::bool)?,
         ended: r.u64()?,
         changed: r.u64()?,
     })

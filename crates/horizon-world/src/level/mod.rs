@@ -287,6 +287,15 @@ pub fn register_sea_level(level: LevelKey, sea_level: i32) {
         .insert(level, sea_level);
 }
 
+/// Removes one level's registered sea level, as a runtime level is unpublished: a later
+/// open of the same id must not inherit the previous generator's sea level.
+pub fn remove_sea_level(level: LevelKey) {
+    SEA_LEVELS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&level);
+}
+
 /// The sea level a mod's level was registered with, if it has one.
 pub fn registered_sea_level(level: LevelKey) -> Option<i32> {
     SEA_LEVELS
@@ -1435,9 +1444,19 @@ pub fn raw_brightness<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos, sky_dar
 }
 
 /// Access only the gameplay fields needed by level behaviour tables.
-/// Both the JSON fallback and the client's typed decoder implement this.
+/// Accepted sources include the shared gameplay decoder and the client's compact projection.
 pub trait GameplayStateSource {
     fn flag(&self, name: &str) -> bool;
+    /// Deferred loaders can keep the final bit layout through to the world load.
+    fn gameplay_flags(&self) -> u32 {
+        let mut flags = 0;
+        for (name, bit) in data::state_flags::GAMEPLAY {
+            if self.flag(name) {
+                flags |= bit;
+            }
+        }
+        flags
+    }
     fn unsigned(&self, name: &str) -> u64;
     fn number(&self, name: &str) -> f64;
     fn text(&self, name: &str) -> &str;
