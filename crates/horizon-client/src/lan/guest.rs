@@ -70,6 +70,9 @@ pub struct SavedBody {
     pub food_tick_timer: i32,
     /// `TicksFrozen`: the time spent in powder snow.
     pub ticks_frozen: i32,
+    /// `Entity.tickCount`: lived ticks of the player body (carried in memory
+    /// across swaps; defaults to 0 when loaded from a player file).
+    pub tick_count: i32,
     /// `Invulnerable` and its `invulnerableTime` window (arismoko/horizon#916), the same
     /// tags the host's own save keeps.
     pub invulnerable: bool,
@@ -95,6 +98,7 @@ impl SavedBody {
             food_exhaustion: motion.health.food.exhaustion,
             food_tick_timer: motion.health.food.timer,
             ticks_frozen: motion.ticks_frozen,
+            tick_count: motion.health.tick_count,
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
@@ -111,6 +115,7 @@ impl SavedBody {
         motion.health.food.exhaustion = self.food_exhaustion;
         motion.health.food.timer = self.food_tick_timer;
         motion.ticks_frozen = self.ticks_frozen;
+        motion.health.tick_count = self.tick_count;
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
@@ -612,6 +617,8 @@ pub struct Guest {
     /// without the attribute), as read when its attributes had the revision given
     /// (`lan_waypoints::guest_waypoint_attributes`).
     pub waypoint_ranges: std::cell::Cell<Option<(u64, [Option<f64>; 2])>>,
+    /// `LivingEntity.locatorBarIcon`: travels with this player between region owners.
+    pub waypoint_icon: super::waypoints::Icon,
     pub sent_selected: usize,
     /// Packets waiting for the player's next turn, and their bytes on the wire.
     pub inbox: VecDeque<InboxItem>,
@@ -1068,6 +1075,7 @@ impl Guest {
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
             waypoint_ranges: std::cell::Cell::new(None),
+            waypoint_icon: Default::default(),
             sent_selected: 0,
             inbox: VecDeque::new(),
             joined_tick: 0,

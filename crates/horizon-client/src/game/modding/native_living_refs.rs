@@ -715,7 +715,7 @@ impl Game<'_> {
         if let Some(credit) = credit {
             let conn = self.resolve_player_credit(credit)?;
             let id = self.player_entity_id_by_connection(conn)?;
-            return self.entity(u32::try_from(id).ok()?);
+            return self.entity(super::wire_entity_id_to_u32(id));
         }
         self.living_last_attacker(living)
     }
@@ -1910,6 +1910,32 @@ mod tests {
             game.mobs[1].removed = false;
             game.mobs[0].age += 101;
             assert_eq!(living.kill_credit(game), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn kill_credit_resolves_high_bit_player_id() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let high_bit_id: u32 = 0x8000_0007;
+            let wire_id = super::super::entity_id_to_wire(high_bit_id);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.entity_id = wire_id);
+
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs.push(Mob::new(100, pig, Vec3::ZERO, 0.0));
+            game.as_guest(12, |game| game.remember_mob_player_credit(100))
+                .unwrap();
+
+            let living = game.living(game.entity(100).unwrap()).unwrap();
+            assert_eq!(living.kill_credit(game).map(|e| e.id()), Some(high_bit_id));
         });
     }
 
@@ -3199,6 +3225,71 @@ mod set_tamed_tests {
             assert_eq!(game.living_owner(wolf), None);
             assert!(game.living_set_tamed(wolf, false));
             assert_eq!(game.living_is_tamed(wolf), Some(false));
+        });
+    }
+}
+
+#[cfg(test)]
+mod entity_type_default_attribute_tests {
+    use mod_api::Host;
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_type_default_attribute_reads_vanilla_mod_and_unknown_entries() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let host: &dyn Host = game;
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:zombie", "minecraft:max_health"),
+                Some(20.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("zombie", "armor"),
+                Some(2.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute(":zombie", ":attack_damage"),
+                Some(3.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:item", "minecraft:max_health"),
+                None
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("missing:mob", "minecraft:max_health"),
+                None
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:zombie", "missing:attr"),
+                None
+            );
+            // Mod-declared entity row (including clamped out-of-range base) and mod addition
+            // on the game's live catalog.
+            let extended = game
+                .motion
+                .attributes
+                .with_entity_row(
+                    "ruby:boss",
+                    "minecraft:zombie",
+                    &[("minecraft:max_health".into(), 5000.0)],
+                )
+                .unwrap()
+                .with_entity_additions(
+                    "minecraft:skeleton",
+                    &[("minecraft:luck".into(), Some(1.5))],
+                )
+                .unwrap();
+            assert_eq!(
+                extended.type_default("ruby:boss", "minecraft:max_health"),
+                Some(1024.0)
+            );
+            assert_eq!(
+                extended.type_default("ruby:boss", "minecraft:armor"),
+                Some(2.0)
+            );
+            assert_eq!(
+                extended.type_default("minecraft:skeleton", "minecraft:luck"),
+                Some(1.5)
+            );
         });
     }
 }
