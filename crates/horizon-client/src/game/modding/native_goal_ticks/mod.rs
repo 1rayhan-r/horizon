@@ -14,7 +14,7 @@ use crate::mobs::{
     self, Mob, MobWorld, Seen, TargetInfo, Who,
     part_goals::{BehaviorOp, GoalOp},
 };
-use horizon_core::geometry::Axis;
+use horizon_core::geometry::{Axis, Vec3};
 use mod_api::{
     BehaviorCxBackend, EntityRef, GoalCxBackend, Host, LegacyRandom, LivingRef, MobRef, PlayerRef,
     content::crash::{ModCall, enter_native_mod},
@@ -489,6 +489,34 @@ impl GoalCxBackend for GoalCx<'_, '_> {
         // handle writes it.
         self.m.ai.jump = true;
     }
+
+    fn delta_movement(&self) -> [f64; 3] {
+        [self.m.velocity.x, self.m.velocity.y, self.m.velocity.z]
+    }
+
+    fn set_delta_movement(&mut self, velocity: [f64; 3]) -> bool {
+        if !velocity.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        self.m.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        true
+    }
+
+    fn add_delta_movement(&mut self, delta: [f64; 3]) -> bool {
+        if !delta.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let next = [
+            self.m.velocity.x + delta[0],
+            self.m.velocity.y + delta[1],
+            self.m.velocity.z + delta[2],
+        ];
+        if !next.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        self.m.velocity = Vec3::new(next[0], next[1], next[2]);
+        true
+    }
 }
 
 impl BehaviorCxBackend for GoalCx<'_, '_> {
@@ -652,7 +680,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         Some(
             self.resolve_player_credit(credit)
                 .and_then(|conn| self.player_entity_id_by_connection(conn))
-                .and_then(|id| u32::try_from(id).ok()),
+                .map(super::wire_entity_id_to_u32),
         )
     }
 
@@ -674,7 +702,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
                     None => {
                         let host = self.lan.as_ref()?;
                         let conn = host.mob_players.get(&mob.id)?;
-                        u32::try_from(host.hub.guest(*conn)?.entity_id).ok()?
+                        super::wire_entity_id_to_u32(host.hub.guest(*conn)?.entity_id)
                     }
                 };
                 let entity = self.entity(id)?;
