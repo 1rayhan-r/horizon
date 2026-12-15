@@ -887,13 +887,14 @@ impl Game<'_> {
     /// an id the level doesn't have (the handlers then find nothing either).
     pub(in crate::game) fn guest_target_box(&self, gi: usize, id: i32) -> Option<Aabb> {
         let host = self.lan.as_ref()?;
-        let conn = host.hub.guests[gi].conn;
-        if let Some(g) = host
-            .hub
-            .guests
-            .simulation_iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
-        {
+        let viewer = &host.hub.guests[gi];
+        let conn = viewer.conn;
+        if let Some(g) = host.hub.guests.simulation_iter().find(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && host.hub.viewer_sees_guest(viewer, g)
+        }) {
             return Some(g.bounds());
         }
         // A mob discarded earlier this tick waits in the list for the creature pass, but
@@ -1118,7 +1119,9 @@ impl Game<'_> {
         } else {
             g.inventory.get(g.selected).and_then(Option::as_ref)
         };
-        if held.is_some_and(|s| s.item.ends_with("_spawn_egg")) {
+        if held.is_some_and(|s| {
+            horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+        }) {
             let hit = self
                 .as_guest_at(gi, conn, |g| g.with_hand(hand, |g| g.spawn_egg_fluid_hit()))
                 .ok()
@@ -1260,7 +1263,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };
-        if host.hub.guests[gi].spectator() {
+        let attacker = &host.hub.guests[gi];
+        if attacker.spectator() {
+            return Ok(false);
+        }
+        // Reject attacks on players hidden from this attacker (`player_hide` / `player_hide_node` /
+        // per-viewer entity hiding) before range, hook, or combat processing.
+        if host.hub.guests.iter().any(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && !host.hub.viewer_sees_guest(attacker, g)
+        }) {
             return Ok(false);
         }
         // handleAttack: a target inside the world border, then
@@ -1312,12 +1326,16 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(AttackRefused::Stale);
         };
+        let attacker = &host.hub.guests[gi];
         let target_entity = if let Some(g) = host
             .hub
             .guests
             .iter()
             .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
         {
+            if !host.hub.viewer_sees_guest(attacker, g) {
+                return Ok(false);
+            }
             Some((None, "minecraft:player".to_owned(), g.position, None))
         } else {
             // The mod hooks hear no natural fence knot (#13036).

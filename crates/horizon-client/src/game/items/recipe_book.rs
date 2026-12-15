@@ -837,7 +837,7 @@ impl Game<'_> {
     fn swap_index(&self) -> usize {
         (self.recipe_ui.time / SWAP_TICKS).floor() as usize
     }
-    fn batch_for_size(&self) -> Option<HudBatch> {
+    pub(super) fn batch_for_size(&self) -> Option<HudBatch> {
         #[cfg(test)]
         if let Some(size) = self.recipe_ui.test_viewport {
             return Some(HudBatch::new(size, self.settings.gui_scale_inputs()));
@@ -2064,6 +2064,7 @@ impl Game<'_> {
             .recipe_ui
             .ghost
             .iter()
+            .filter(|g| !self.screen_slot_hidden(g.slot))
             .map(|g| {
                 let (sx, sy) = self.slot_position(g.slot);
                 GhostView {

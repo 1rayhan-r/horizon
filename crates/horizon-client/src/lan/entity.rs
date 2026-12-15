@@ -1100,8 +1100,7 @@ pub struct Viewer<'a> {
     /// Its player's permission level: players a native mod hid from lower
     /// levels are not tracked by it.
     pub permission: u8,
-    /// Its client is Horizon's (`Guest::is_horizon`): it may be sent a native
-    /// mod's particle.
+    /// Its client is Horizon's (`Guest::is_horizon`): it may receive Horizon-only data.
     pub horizon: bool,
     /// It accepted a move since the last tick (ChunkMap.move): every pair
     /// of it is checked again.
@@ -1208,34 +1207,41 @@ const SEND_APART_ENTITIES: usize = 400;
 const SEES: u8 = 1;
 const TRACKS: u8 = 2;
 
-/// Entity data naming a native mod's particle (`Particle::horizon_only`).
-fn names_mod_particle(packet: &play::Clientbound) -> bool {
-    let play::Clientbound::SetEntityData(data) = packet else {
-        return false;
-    };
-    (data.values.iter()).any(|(_, _, value)| {
-        matches!(value, Value::Particles(list) if list.iter().any(Particle::horizon_only))
+/// Synched entity data with no counterpart a vanilla client can decode.
+fn names_horizon_data(data: &SetEntityData) -> bool {
+    data.values.iter().any(|(_, _, value)| match value {
+        Value::VillagerType(_) => true,
+        Value::Particles(list) => list.iter().any(Particle::horizon_only),
+        _ => false,
     })
 }
 
-/// `packet` as a client that isn't Horizon's may read it: a particle list
-/// without the native mods' particles. The list still goes out, so a client
-/// shown the swirls that a mod's particle replaced loses them too.
-fn vanilla_body(packet: &play::Clientbound) -> Vec<u8> {
-    let play::Clientbound::SetEntityData(data) = packet else {
-        return packet.encode();
-    };
-    let mut values = data.values.clone();
-    for (_, _, value) in &mut values {
-        if let Value::Particles(list) = value {
-            list.retain(|p| !p.horizon_only());
-        }
-    }
-    play::Clientbound::SetEntityData(SetEntityData {
-        id: data.id,
-        values,
+/// Omit a Horizon-only outfit name. An effect particle list still goes out,
+/// so a vanilla client loses the swirls that a mod's particle replaced.
+fn vanilla_metadata(data: &SetEntityData) -> Option<super::Body> {
+    let values: Vec<_> = data
+        .values
+        .iter()
+        .filter_map(|(index, kind, value)| {
+            let value = match value {
+                Value::VillagerType(_) => return None,
+                Value::Particles(list) => {
+                    Value::Particles(list.iter().filter(|p| !p.horizon_only()).cloned().collect())
+                }
+                _ => value.clone(),
+            };
+            Some((*index, *kind, value))
+        })
+        .collect();
+    (!values.is_empty()).then(|| {
+        super::Body::shared(
+            play::Clientbound::SetEntityData(SetEntityData {
+                id: data.id,
+                values,
+            })
+            .encode(),
+        )
     })
-    .encode()
 }
 
 /// Puts the data a native mod keeps for this client (`Tracker::watches`) over what the tick
@@ -1313,7 +1319,7 @@ fn apply_watches(v: &mut Viewer, from: usize) {
 #[derive(Default)]
 struct Bodies {
     all: Vec<super::Body>,
-    /// What other clients get instead, when a native mod's particle is among them.
+    /// What vanilla clients get instead when the packets contain Horizon-only data.
     vanilla: Option<Vec<super::Body>>,
 }
 
@@ -1322,12 +1328,23 @@ impl Bodies {
         self.all.clear();
         self.all
             .extend(packets.iter().map(|p| super::Body::shared(p.encode())));
-        self.vanilla = (packets.iter().any(names_mod_particle)).then(|| {
-            packets
-                .iter()
-                .map(|p| super::Body::shared(vanilla_body(p)))
-                .collect()
-        });
+        self.vanilla = packets
+            .iter()
+            .any(
+                |p| matches!(p, play::Clientbound::SetEntityData(data) if names_horizon_data(data)),
+            )
+            .then(|| {
+                packets
+                    .iter()
+                    .zip(&self.all)
+                    .filter_map(|(packet, body)| match packet {
+                        play::Clientbound::SetEntityData(data) if names_horizon_data(data) => {
+                            vanilla_metadata(data)
+                        }
+                        _ => Some(body.clone()),
+                    })
+                    .collect()
+            });
     }
 
     fn of(packets: &[play::Clientbound]) -> Self {
@@ -1345,6 +1362,33 @@ impl Bodies {
 }
 
 impl Entities {
+    /// Sends the entities `uuids` to the clients that track them again, because what they are
+    /// shown as changed (`entity_set_disguise`): each such client loses them, with their
+    /// tracking stopping, and the next pass pairs them as they are now.
+    pub fn repair(&mut self, uuids: &[u128], viewers: &mut [Viewer]) {
+        for v in viewers {
+            let ids: Vec<i32> = v
+                .tracker
+                .seen
+                .iter()
+                .filter(|(_, t)| uuids.contains(&t.uuid))
+                .map(|(id, _)| *id)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for &id in &ids {
+                v.tracker.forget(id);
+            }
+            v.out.push(
+                play::Clientbound::RemoveEntities(play::RemoveEntities { ids })
+                    .encode()
+                    .into(),
+            );
+        }
+        self.states.retain(|s| !uuids.contains(&s.tracked.uuid));
+    }
+
     /// `ChunkMap.addEntity` after this tick's tracking pass: pair now without
     /// running sendChanges or advancing either clock. The first sendChanges
     /// belongs to the next pass, including for an arrow that lands meanwhile.
@@ -2925,6 +2969,15 @@ mod tests {
             }
         }
         fn tick(&mut self, level: &mut Entities, entities: &[&EntityState]) {
+            self.tick_repairing(level, entities, &[]);
+        }
+        /// A tick that first sends the entities `repair` names to their trackers again.
+        fn tick_repairing(
+            &mut self,
+            level: &mut Entities,
+            entities: &[&EntityState],
+            repair: &[u128],
+        ) {
             for sent in &mut self.sent {
                 sent.clear();
             }
@@ -2960,6 +3013,9 @@ mod tests {
                     gone: None,
                 },
             ];
+            if !repair.is_empty() {
+                level.repair(repair, &mut viewers);
+            }
             level.tick(entities, &Riding::default(), &mut viewers, |_| Some(100));
             for (out, sent) in self.out.iter_mut().zip(&self.sent) {
                 *out = super::super::Body::flatten(sent);
@@ -3728,6 +3784,49 @@ mod tests {
             matches!(paired, Some(play::Clientbound::AddEntity(ref a)) if a.id == 1),
             "{paired:?}"
         );
+    }
+    /// `entity_set_disguise`: the clients tracking an entity lose it and are paired with it again,
+    /// their tracking stopping and starting, and another entity is left alone.
+    #[test]
+    fn a_changed_disguise_sends_the_entity_to_its_trackers_again() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let zombie = state(0.0);
+        let mut pig = state(0.0);
+        (pig.id, pig.uuid) = (8, 2);
+        c.tick(&mut level, &[&zombie, &pig]);
+        c.tick(&mut level, &[&zombie, &pig]);
+        for t in &mut c.trackers {
+            t.take_events();
+        }
+        c.tick_repairing(&mut level, &[&zombie, &pig], &[1]);
+        let decoded = |bytes: &Vec<u8>| play::Clientbound::decode(i32::from(bytes[0]), &bytes[1..]);
+        for (i, t) in c.trackers.iter_mut().enumerate() {
+            assert!(t.is_tracking(7) && t.is_tracking(8));
+            let events: Vec<_> = t
+                .take_events()
+                .iter()
+                .map(|e| (e.start, e.entity))
+                .collect();
+            assert_eq!(events, [(false, 7), (true, 7)], "client {i}");
+            let packets: Vec<_> = c.out[i].iter().map(decoded).collect();
+            assert!(
+                matches!(&packets[0], Ok(play::Clientbound::RemoveEntities(r)) if r.ids == [7]),
+                "{packets:?}"
+            );
+            assert!(
+                packets
+                    .iter()
+                    .any(|p| matches!(p, Ok(play::Clientbound::AddEntity(a)) if a.id == 7)),
+                "{packets:?}"
+            );
+            assert!(
+                !packets
+                    .iter()
+                    .any(|p| matches!(p, Ok(play::Clientbound::AddEntity(a)) if a.id == 8)),
+                "the pig was not touched"
+            );
+        }
     }
 
     #[test]

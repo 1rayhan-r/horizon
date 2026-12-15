@@ -701,6 +701,11 @@ pub fn reads_targets(p: &Projectile) -> bool {
 /// `finish_entity_hit` once it has hurt the entity. With no tree handed in
 /// (`tick`), the owner's own box alone keeps it from having left them.
 pub fn tick(p: &mut Projectile, scene: &ArrowScene, targets: &[(Who, Aabb)]) -> (bool, Hit) {
+    horizon_threads::work::set_chunk(
+        horizon_core::jmath::floor_i32(p.position.x) >> 4,
+        horizon_core::jmath::floor_i32(p.position.z) >> 4,
+    );
+    horizon_threads::work::set_entity(horizon_threads::work::entity_id(p.entity_type()));
     let (who, boxes) = legacy_owner_tree(p, targets);
     tick_with(p, scene, targets, &who, &boxes, true, false)
 }
@@ -714,6 +719,11 @@ pub fn tick_tree(
     owner_who: &[Who],
     owner_boxes: &[Aabb],
 ) -> (bool, Hit) {
+    horizon_threads::work::set_chunk(
+        horizon_core::jmath::floor_i32(p.position.x) >> 4,
+        horizon_core::jmath::floor_i32(p.position.z) >> 4,
+    );
+    horizon_threads::work::set_entity(horizon_threads::work::entity_id(p.entity_type()));
     tick_with(p, scene, targets, owner_who, owner_boxes, true, false)
 }
 /// One arrow tick whose hit is canceled (`ProjectileImpactEvent`): the arrow
