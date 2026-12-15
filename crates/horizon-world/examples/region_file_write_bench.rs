@@ -15,6 +15,9 @@
 //!
 //! Usage: `region_file_write_bench [--json] [--small] [--chunks N]
 //! [--rounds N] [scratch-dir]`. `--small` is the callgrind-sized workload.
+//! The bench writes into an exclusively created per-run subdirectory of
+//! the scratch dir (or the current dir), never into an existing region,
+//! and removes only what that subdirectory holds.
 use horizon_core::position::ChunkPos;
 use horizon_world::{
     compression::Compression,
@@ -26,6 +29,7 @@ use std::{
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    process,
     time::Instant,
 };
 
@@ -98,9 +102,34 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let directory = dir.unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&directory)?;
-    let path = directory.join("r.0.0.mca");
+    let parent = dir.unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&parent)?;
+    // An exclusively created per-run directory, even inside a supplied
+    // scratch parent: an existing `r.0.0.mca` there is never deleted or
+    // written into, and the fresh directory keeps the file (and its hash)
+    // free of stale sectors. `create_dir` fails rather than reuse a name.
+    let mut run_dir = None;
+    for attempt in 0..100 {
+        let candidate = parent.join(format!(
+            ".region_file_write_bench-{}-{attempt}",
+            process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                run_dir = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(run_dir) = run_dir else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a fresh bench directory",
+        ));
+    };
+    let path = run_dir.join("r.0.0.mca");
 
     // One record per chunk slot, generated outside the timed section.
     let records: Vec<(ChunkPos, ChunkRecord)> = (0..chunks)
@@ -117,9 +146,6 @@ fn main() -> io::Result<()> {
         })
         .collect();
     let payload_bytes: usize = records.iter().map(|(_, r)| r.compressed.len()).sum();
-
-    // A fresh region each run: no stale sectors from a previous invocation.
-    let _ = fs::remove_file(&path);
 
     let started = Instant::now();
     let mut region = RegionFile::open_writable(&path, true)?;
@@ -150,7 +176,13 @@ fn main() -> io::Result<()> {
         }
     }
     drop(reopened);
-    let _ = fs::remove_file(&path);
+    // Clean up only what this run created, inside its exclusive directory.
+    if let Ok(entries) = fs::read_dir(&run_dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(&run_dir);
 
     let writes = (chunks * rounds) as u128;
     println!(
