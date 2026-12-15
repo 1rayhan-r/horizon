@@ -760,15 +760,16 @@ texture and the layer's opacity, or under `"pack"` on the returned alpha), then 
 then fog (the pack's own under `[frame] fog = "pack"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities, block entities and items** (`kind` 0, 1 and 2):
-dropped items and those in item frames and item displays, translucent ones (stained glass, ice, a slime block)
-blended as Horizon blends them (Improved Transparency doesn't run under a Horizon
-pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface. Until a later release brings them in, Horizon
-lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
-items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, particles
-(`kind` 4), the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text, and the
-first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
+**What the game draws through the stage so far: entities, block entities, items and particles** (`kind` 0, 1,
+2 and 4): dropped items and those in item frames and item displays, particles, and translucent ones (stained glass,
+ice, a slime block; spell and cloud particles) blended as Horizon blends them (Improved Transparency doesn't run
+under a Horizon pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface.
+Until a later release brings them in, Horizon lights the rest itself, exactly as without the stage: what a block
+shows of an item (a campfire's food, a shelf's items), what flies as its item (a snowball, a potion, a fireball, an
+eye of ender), firework rockets, the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text,
+and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
+End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows (a
+resource pack's glowing particles, the dragon's death rays).
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
@@ -811,6 +812,7 @@ Helpers:
 
 - `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the camera-relative `position` (rgb) and how strongly it reaches it (a), as the material stage's.
 - `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`, under `[entity] surface = true` only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.
+- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`, under `[entity] entity_maps = true` only: the resource packs' LabPBR maps (`_n`, `_s`) beside the texture at `input.uv`, one texel, nearest, laid out as `block_normal_map` and `block_specular_map` read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where the texture has none. A pack with the key binds the maps at bindings 82 and 83, two more sampled textures in every stage.
 - `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is
   stored in the shadow map, for `textureSampleCompareLevel`.
 - `fn shadow_distort(xy: vec2<f32>) -> vec2<f32>`: the map's distortion of a point at shadow clip `xy`.
@@ -863,9 +865,9 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `has_reflection` | `u32` | 516 | 1 while the material stage's `reflection` holds this frame's water mirror, else 0. |
 | `reflection_resolution` | `vec2<f32>` | 520 | The size of `reflection`, in pixels: half the world's picture, its longer side at most 1920. |
 | `mods` | `array<vec4<f32>, 8>` | 528 | Eight values a native mod hands its own pack each frame (`native_shader_params`, docs/modding/src/how-to/native-mods.md): what they mean is that mod's, such as where and when something happened in the world. All 0 when no mod sets them. |
-| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. |
+| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. With the Shadow Cache option on, a pack with `[shadow]` and neither `[vertex]` nor `[displacement]` sees it move in steps of 0.25° of the sky's angle. |
 | `has_shadow` | `u32` | 668 | 1 while `shadow_map` holds this frame's shadow map, else 0. |
-| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). |
+| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). It steps with `light_direction` under the Shadow Cache. |
 | `shadow_distance` | `f32` | 736 | Half the side of the square the shadow map covers, in blocks (the manifest's `[shadow] distance`); 0 without a shadow map. |
 | `shadow_distortion` | `f32` | 740 | How strongly the shadow map is distorted toward its centre, 0..1: a point at shadow clip `xy` is stored at `xy / (length(xy) * k + 1 - k)`, so texels near the camera cover less ground (`shadow_position` applies it). |
 | `shadow_resolution` | `f32` | 744 | The shadow map's side, in texels; 0 without a shadow map. |
@@ -900,6 +902,27 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `end_flash_direction` | `vec3<f32>` | 912 | Unit world-space direction toward the End flash, or zero while there is no flash. |
 | `end_flash` | `f32` | 924 | The End flash's strength, from 0 to 1. Zero while there is no flash. |
 | `lightning` | `vec4<f32>` | 928 | The nearest active lightning bolt's foot relative to the camera, in world axes. `w` is 1 while a bolt is present. All four components are zero without a bolt. |
+| `dynamic_lights` | `array<vec4<f32>, 16>` | 944 | The light-giving items held or dropped and the burning entities nearest the camera while Horizon's dynamic lights are on: xyz the light's camera-relative position in blocks, w its level 1..15 (the light falls off one level per block), nearest first. Entries from `dynamic_light_count` on are zero; all are zero while dynamic lights are off. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `dynamic_light_count` | `u32` | 1200 | How many entries of `dynamic_lights` are set, 0..16. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `boss_battle` | `u32` | 1216 | Which boss bar shows: 0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another. Mapped from Horizon's boss bar classification (`BossOverlay::boss_battle`: dragon over wither over raid over other). Only a pack whose files name `boss_battle` has this field. |
+| `health` | `f32` | 1232 | The player's health over `max_health`, 0..1; -1 in creative and spectator. Only a pack whose files name one of the player state fields (`PLAYER_FIELDS`) has them. |
+| `max_health` | `f32` | 1236 | The player's maximum health (vanilla's `minecraft:max_health` attribute); -1 in creative and spectator. |
+| `food` | `f32` | 1240 | The player's food level over 20, 0..1; -1 in creative and spectator. |
+| `air` | `f32` | 1244 | The player's air supply over 300 ticks, 0..1; -1 in creative and spectator. |
+| `armor` | `f32` | 1248 | The player's armor over 50 points, 0..1; -1 in creative and spectator. |
+| `mood` | `f32` | 1252 | The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness). |
+| `is_hurt` | `u32` | 1256 | 1 while the player's hurt animation is playing, else 0. |
+| `is_burning` | `u32` | 1260 | 1 while the player is on fire (and not a spectator), else 0. |
+| `is_sneaking` | `u32` | 1264 | 1 while the player is crouching, else 0. |
+| `is_sprinting` | `u32` | 1268 | 1 while the player is sprinting, else 0. |
+| `is_swimming` | `u32` | 1272 | 1 while the player is in the swimming animation, else 0. |
+| `is_gliding` | `u32` | 1276 | 1 while the player is gliding with elytra, else 0. |
+| `is_spectator` | `u32` | 1280 | 1 while the player is in spectator mode, else 0. |
+| `is_invisible` | `u32` | 1284 | 1 while the player is invisible (spectators count as invisible), else 0. |
+| `is_riding` | `u32` | 1288 | 1 while the player is riding an entity, else 0. |
+| `is_on_ground` | `u32` | 1292 | 1 while the player is on the ground, else 0. |
+| `right_handed` | `u32` | 1296 | 1 when the Main Hand option is right, else 0. |
+| `first_person` | `u32` | 1300 | 1 in the first-person camera view, else 0. |
 
 ## Anti-aliasing
 

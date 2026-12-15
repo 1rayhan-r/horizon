@@ -52,6 +52,17 @@ pub(super) struct SpawnPolicy {
     pub(super) ticks: SpawnTicks,
 }
 
+impl SpawnPolicy {
+    /// Starting policy for a level that no mod has overridden: `server.toml`'s
+    /// `[entities.spawn_limits]` merged onto vanilla's caps.
+    pub(super) fn server_default() -> Self {
+        Self {
+            limits: horizon_client::mobs::spawn_tuning::default_spawn_limits(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Ticks between one category's natural spawn passes (Paper's `ticks-per-spawn`),
 /// set through `LevelRef::set_ticks_per_spawn`. Vanilla: monsters every tick, creatures
 /// every 400 ticks (`ServerChunkCache`'s persistent pass), the rest every tick.
@@ -1363,18 +1374,86 @@ impl horizon_client::mobs::spawner::SpawnerLevel for GameLevel<'_, '_> {
     fn entity_dimensions(&self, id: &str) -> Option<[f32; 2]> {
         self.game.registered_entity_dimensions(id)
     }
+    fn no_spawner_collision(&self, bounds: Aabb) -> bool {
+        // AbstractBoat.canBeCollidedWith(null), including an earlier
+        // attempt this tick that has not joined the boat list yet.
+        self.no_collision(bounds)
+            && !self
+                .game
+                .boats
+                .iter()
+                .any(|b| b.bounds().intersects(bounds))
+            && !self
+                .pending_ids
+                .borrow()
+                .iter()
+                .any(|(id, b)| b.intersects(bounds) && super::boats::any_boat_wood(id).is_some())
+    }
+    /// `EntityTypeTest.forExactClass` over the level and the tick's pending additions.
     fn count_entities(&self, id: &str, bounds: Aabb) -> usize {
-        let mobs = self
-            .mobs_near(bounds)
-            .filter(|&(i, b, ..)| self.game.mobs[i].kind.id == id && b.intersects(bounds))
-            .count();
+        let present = if self.host.mob_types.contains_key(id) {
+            self.mobs_near(bounds)
+                .filter(|&(i, b, ..)| self.game.mobs[i].kind.id == id && b.intersects(bounds))
+                .count()
+        } else {
+            self.game.spawner_non_mobs(id, bounds)
+        };
+        // One SpawnData for the whole batch: all pending non-mob
+        // roots are the same type, even for classes shared by several ids.
         let pending = self
             .pending_ids
             .borrow()
             .iter()
             .filter(|(k, b)| k == id && b.intersects(bounds))
             .count();
-        mobs + pending
+        present + pending
+    }
+}
+
+impl Game<'_> {
+    /// `EntityTypeTest.forExactClass` counts intersections, not centres.
+    /// Woods share one class for ordinary boats and another for chest boats.
+    /// The two kinds of bamboo raft each have their own class.
+    fn spawner_non_mobs(&self, id: &str, bounds: Aabb) -> usize {
+        use super::entity::{Entity as _, entity_lists_of, for_each_entity};
+
+        if let Some((wood, chest)) = super::boats::any_boat_wood(id) {
+            return self
+                .boats
+                .iter()
+                .filter(|boat| {
+                    boat.chest == chest
+                        && (boat.wood.as_ref() == "bamboo") == (wood == "bamboo")
+                        && boat.bounds().intersects(bounds)
+                })
+                .count();
+        }
+        let mut lists = entity_lists_of!(self);
+        lists.mobs = &[];
+        lists.boats = &[];
+        let mut count = 0;
+        for_each_entity!(lists, entity => {
+            if !entity.is_removed() && entity.bounds().intersects(bounds) && entity.native_type() == id {
+                count += 1;
+            }
+        });
+        // The dragon, hanging entities and other separately stored families.
+        // level_entity omits the dragon's parts, whose type is the parent's.
+        let dimensions = self.registered_entity_dimensions(id);
+        let separate = self
+            .entity_ids_off_walk()
+            .filter_map(|key| self.level_entity(key as i32))
+            .filter(|&target| self.target_type(target) == id)
+            .filter_map(|target| {
+                self.selector_target_bounds(target).or_else(|| {
+                    let [x, y, z] = self.target_position(target)?;
+                    let [w, h] = dimensions?;
+                    Some(spawn_selection::spawn_box(x, y, z, w, h))
+                })
+            })
+            .filter(|b| b.intersects(bounds))
+            .count();
+        count + separate
     }
 }
 /// Every entity type with a spawn cost in some biome, each once.
@@ -1388,13 +1467,13 @@ fn spawn_cost_types(biomes: &horizon_client::biome::Biomes) -> Vec<&str> {
     types
 }
 impl<'a> Game<'a> {
-    /// The natural spawning policy of the level `dimension`: vanilla's until a
-    /// mod sets one.
+    /// The natural spawning policy of the level `dimension`: `server.toml`'s
+    /// `[entities.spawn_limits]` (vanilla when unset) until a mod sets one.
     pub(super) fn spawn_policy(&self, dimension: mod_api::DimensionKey) -> SpawnPolicy {
         self.spawn_policies
             .get(&dimension)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_else(SpawnPolicy::server_default)
     }
     /// What a level reads of the game besides its world view.
     pub(super) fn spawn_host(&self) -> SpawnHost<'_> {

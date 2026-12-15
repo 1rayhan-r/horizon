@@ -779,10 +779,11 @@ pub struct DataStore {
     /// apply them to the resource root, below every pack.
     pub filters: Vec<PackFilter>,
 }
-/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read:
-/// `recipe/`, `recipe_filter/`, `loot_table/`, `advancement/`, `trade_set/`,
-/// `villager_trade/`, `dialog/`, `damage_type/`, `dimension_type/`, `data_maps/`, enchantments, songs,
-/// instruments, painting variants, predicates, item modifiers, trim materials/patterns, or `tags/<sub>/`.
+</// `<kind-dir>/<ns>:<path>` for a pack file the content tables read (recipes,
+/// loot, advancements, trades, dialogs, damage/dimension types, data maps,
+/// banner patterns, enchantments, songs, instruments, painting variants,
+/// predicates, modifiers, trims, or `tags/<sub>/` keeping the sub path for
+/// nested tag kinds).
 fn content_id(file: &str) -> Option<String> {
     let rest = file.strip_prefix("data/")?;
     let (ns, rest) = rest.split_once('/')?;
