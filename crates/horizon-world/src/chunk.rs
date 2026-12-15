@@ -105,9 +105,15 @@ impl PalettedContainer {
             result.aliases = duplicate_palette_slots(palette);
             result.storage = Some(storage);
         }
-        result.extra = map.clone();
-        result.extra.remove(&key("palette"));
-        result.extra.remove(&key("data"));
+        // Only the fields beside palette/data are kept: cloning the whole
+        // compound first would clone the palette list and data array too,
+        // the two largest entries, only to drop them.
+        let (palette_key, data_key) = (key("palette"), key("data"));
+        result.extra = map
+            .iter()
+            .filter(|(k, _)| **k != palette_key && **k != data_key)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Ok(result)
     }
 
@@ -126,11 +132,25 @@ impl PalettedContainer {
     }
 
     pub fn set(&mut self, index: usize, value: Tag) -> io::Result<Tag> {
-        let old = self.get(index)?.clone();
+        if index >= self.entries {
+            return Err(invalid("section index out of bounds"));
+        }
         if matches!(value, Tag::End) {
             return Err(invalid("End cannot be a palette entry"));
         }
+        // The slot the cell holds now, without cloning its tag: the old tag
+        // is only materialized when the value actually changes.
+        let current = self
+            .storage
+            .as_ref()
+            .map_or(0, |s| s.get(index).unwrap() as usize);
         let id = if let Some(id) = self.palette.iter().position(|v| *v == value) {
+            if id == current {
+                // The cell already holds this value: the tag moved in is
+                // itself the previous value, so hand it back instead of
+                // cloning the palette slot's copy.
+                return Ok(value);
+            }
             id
         } else {
             if self.palette.len() >= i32::MAX as usize {
@@ -147,9 +167,13 @@ impl PalettedContainer {
                 }
                 self.storage = Some(next);
             }
+            // The pushed value is the one just compared against every slot,
+            // so its id is known without moving it into the palette yet.
+            let id = self.palette.len();
             self.palette.push(value);
-            self.palette.len() - 1
+            id
         };
+        let old = self.palette[current].clone();
         if let Some(storage) = &mut self.storage {
             storage
                 .set(index, id as u32)
@@ -230,9 +254,20 @@ impl PalettedContainer {
             map.insert(key("palette"), Tag::List(vec![self.palette[0].clone()]));
             return Tag::Compound(map);
         };
-        let mut ids = storage.unpack();
+        // A section's cells fit the stack buffer a section-sized unpack
+        // needs; only an oversized container pays for the heap copy.
+        let mut stack = [0u32; 4096];
+        let mut heap;
+        let ids: &mut [u32] = if self.entries <= stack.len() {
+            let slice = &mut stack[..self.entries];
+            storage.unpack_into(slice);
+            slice
+        } else {
+            heap = storage.unpack();
+            &mut heap
+        };
         if let Some(aliases) = &self.aliases {
-            for id in &mut ids {
+            for id in ids.iter_mut() {
                 if let Some(&first) = aliases.get(*id as usize) {
                     *id = first;
                 }
@@ -240,7 +275,7 @@ impl PalettedContainer {
         }
         let mut palette = Vec::with_capacity(self.palette.len().min(self.entries));
         let mut remap = vec![u32::MAX; self.palette.len()];
-        for id in &mut ids {
+        for id in ids.iter_mut() {
             let saved = &mut remap[*id as usize];
             if *saved == u32::MAX {
                 *saved = palette.len() as u32;
@@ -252,7 +287,7 @@ impl PalettedContainer {
         map.insert(key("palette"), Tag::List(palette));
         if bits > 0 {
             let mut storage = PackedStorage::new(bits, self.entries).unwrap();
-            for (index, id) in ids.into_iter().enumerate() {
+            for (index, &id) in ids.iter().enumerate() {
                 storage.set(index, id).unwrap();
             }
             map.insert(
