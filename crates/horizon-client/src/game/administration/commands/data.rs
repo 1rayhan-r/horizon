@@ -408,42 +408,7 @@ impl Game<'_> {
                 );
                 // Entity.saveWithoutId's common fields, also for a cloud never saved.
                 crate::game::persist::write_static_entity_fields(&mut tag);
-                set_key(&mut tag, "Age", Tag::Int(c.age));
-                set_key(&mut tag, "Duration", Tag::Int(c.duration));
-                set_key(&mut tag, "Radius", Tag::Float(c.radius.to_bits()));
-                let wait = c.potion.as_ref().map_or(20, |p| p.settings.wait_time);
-                set_key(&mut tag, "WaitTime", Tag::Int(wait));
-                if let Some(p) = &c.potion {
-                    set_key(
-                        &mut tag,
-                        "ReapplicationDelay",
-                        Tag::Int(p.settings.reapplication_delay),
-                    );
-                    set_key(
-                        &mut tag,
-                        "DurationOnUse",
-                        Tag::Int(p.settings.duration_on_use),
-                    );
-                    set_key(
-                        &mut tag,
-                        "RadiusOnUse",
-                        Tag::Float(p.settings.radius_on_use.to_bits()),
-                    );
-                    set_key(
-                        &mut tag,
-                        "RadiusPerTick",
-                        Tag::Float(p.radius_per_tick.to_bits()),
-                    );
-                    if p.settings.duration_scale != 1.0 {
-                        set_key(
-                            &mut tag,
-                            "potion_duration_scale",
-                            Tag::Float(p.settings.duration_scale.to_bits()),
-                        );
-                    } else if let Tag::Compound(c) = &mut tag {
-                        c.remove(&"potion_duration_scale".into());
-                    }
-                }
+                crate::game::potions::write_cloud_data_fields(&mut tag, c);
                 tag
             }
             Target::Trident(id) => {
@@ -559,6 +524,13 @@ impl Game<'_> {
                     Some(self.pack.assets.registry),
                 )
                 .ok_or_else(stale)?;
+                // AbstractChestedHorse.readAdditionalSaveData creates a new
+                // inventory even when this reload leaves its size unchanged.
+                let species = new.species();
+                let replaces_mount_inventory = matches!(
+                    species,
+                    horizon_client::mobs::Species::Donkey | horizon_client::mobs::Species::Mule
+                ) || horizon_client::mobs::llama::is_llama(species);
                 new.clean_saved_stacks(&tag, &self.items().component_defaults);
                 horizon_client::mobs::armor::prepare(&new, &self.motion.attributes);
                 self.resolve_loaded_profession(&mut new);
@@ -652,6 +624,9 @@ impl Game<'_> {
                         // `readPersistentAngerSaveData` set the end time as written.
                         slot.extra.anger_stamp = Some((slot.extra.anger, slot.age));
                     }
+                }
+                if replaces_mount_inventory {
+                    self.invalidate_mount_windows(id);
                 }
                 if unresolved {
                     self.close_opaque_merchant(id);
@@ -1059,7 +1034,9 @@ impl Game<'_> {
                             a.fire_ticks = fa.fire_ticks;
                             a.fall_distance = fa.fall_distance;
                             a.has_been_shot = fa.has_been_shot;
-                            a.can_break = fa.can_break.clone();
+                            // `Projectile.readAdditionalSaveData`'s can_break
+                            // (the predicate lives on the projectile).
+                            p.can_break.clone_from(&fresh.can_break);
                         }
                     });
                 } else {
@@ -1074,6 +1051,14 @@ impl Game<'_> {
                         p.pitch = pitch;
                         p.no_gravity = entity_nbt::flag(&tag, "NoGravity");
                         p.on_ground = entity_nbt::flag(&tag, "OnGround");
+                        // `Projectile.readAdditionalSaveData`'s can_break
+                        // (`orElse(null)` when absent/invalid): the
+                        // predicate lives on the projectile, and the save
+                        // writes only it, so a `/data` edit here must adopt
+                        // it (including clearing it) for every kind.
+                        p.can_break = tag
+                            .get("can_break")
+                            .and_then(horizon_client::projectiles::can_break_predicate);
                     });
                 }
                 // Entity.load reads portalCooldown and leaves the portal
@@ -1394,7 +1379,7 @@ impl Game<'_> {
     /// The `role`th provider of the command (`entity`, `block` or `storage`).
     pub(in crate::game) fn data_ref(&mut self, ctx: &Context, role: usize) -> R<DataRef> {
         let prefix = if role == 0 { "target" } else { "source" };
-        self.data_ref_named(ctx, role, prefix)
+        self.data_ref_named(ctx, role, prefix, false)
     }
     /// `PistonMovingBlockEntity.saveAdditional`, with full command metadata.
     fn moving_piston_data(&self, p: [i32; 3]) -> Option<Tag> {
@@ -1414,6 +1399,7 @@ impl Game<'_> {
         ctx: &Context,
         role: usize,
         prefix: &str,
+        defer_block_invalid: bool,
     ) -> R<DataRef> {
         let kind = ctx
             .literals
@@ -1435,7 +1421,8 @@ impl Game<'_> {
             }
             "block" => {
                 let p = self.block_pos_arg(ctx, &format!("{prefix}Pos"))?;
-                if !self.world.block_entities.contains_key(&(p[0], p[1], p[2]))
+                if !defer_block_invalid
+                    && !self.world.block_entities.contains_key(&(p[0], p[1], p[2]))
                     && self.comparator_data(p).is_none()
                     && self.pot_data(p).is_none()
                     && self.moving_piston_data(p).is_none()
@@ -1741,7 +1728,14 @@ impl Game<'_> {
         NbtPath::parse(text).map_err(path_error)
     }
     pub(super) fn cmd_data(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let target = self.data_ref(ctx, 0)?;
+        // DataCommands.manipulateData builds the source tags before
+        // target.getData(), so a modify target's missing block entity is
+        // only reported once the source has been read.
+        let target = if id == "data.modify" {
+            self.data_ref_named(ctx, 0, "target", true)?
+        } else {
+            self.data_ref(ctx, 0)?
+        };
         // An entity in another level is read and written in the level that
         // holds it.
         if let DataRef::Entity(t) = &target {
@@ -2075,6 +2069,38 @@ mod tests {
                 assert_eq!(game.persist.forced_meta.get(&12), Some(&[1 << 8, 0, 0, 0]));
                 game.spend_forced_meta();
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn data_modify_reads_its_source_before_the_block_target() {
+        with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(!game.run_command(
+                "data modify block 4 200 4 fz.a[0] prepend string storage fz:probe"
+            ));
+            let lines = game.ui.chat.recent_lines(4);
+            assert!(
+                lines.iter().any(|l| l == "Expected a value: got {}"),
+                "{lines:?}"
+            );
+            assert!(!game.run_command("data modify block 4 200 4 fz.a set value {x:1}"));
+            let lines = game.ui.chat.recent_lines(4);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l == "The target block is not a block entity"),
+                "{lines:?}"
+            );
         });
     }
 }
