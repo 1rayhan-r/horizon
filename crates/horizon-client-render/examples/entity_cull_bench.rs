@@ -136,13 +136,7 @@ fn workload(
         }
         cull_ns += start.elapsed().as_nanos();
     }
-    (
-        visible_count,
-        visible_hash,
-        state_hash,
-        update_ns,
-        cull_ns,
-    )
+    (visible_count, visible_hash, state_hash, update_ns, cull_ns)
 }
 
 fn main() {
@@ -150,11 +144,11 @@ fn main() {
     let json = args.iter().any(|a| a == "--json");
     let small = args.iter().any(|a| a == "--small");
     let arg = |name: &str| -> Option<String> {
-        args.windows(2)
-            .find(|w| w[0] == name)
-            .map(|w| w[1].clone())
+        args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
     };
-    let seed: u64 = arg("--seed").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SEED);
+    let seed: u64 = arg("--seed")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_SEED);
     let count: usize = if small { 256 } else { 8192 };
     let count: usize = arg("--count").and_then(|v| v.parse().ok()).unwrap_or(count);
     let iters: usize = if small { 20 } else { 200 };
@@ -166,8 +160,7 @@ fn main() {
     let joined = JoinedFrusta::from(frustum);
 
     let entities = build_entities(seed, count);
-    let (visible, vhash, shash, update_ns, cull_ns) =
-        workload(&entities, &frustum, &joined, iters);
+    let (visible, vhash, shash, update_ns, cull_ns) = workload(&entities, &frustum, &joined, iters);
     // Repeat from the same seed: hashes must be identical across repeats.
     let again = build_entities(seed, count);
     let (visible2, vhash2, shash2, _, _) = workload(&again, &frustum, &joined, iters);
