@@ -4,7 +4,7 @@ use horizon_client::{
     lan::guest::Guest,
     motion::{MotionResources, PlayerMotion},
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::{geometry::Vec3, random::RandomSource};
 
 pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool {
     let p = Vec3::new(guest.position[0], guest.position[1], guest.position[2]);
@@ -27,6 +27,11 @@ pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool
         let _ = m.set_walking_speed_base(g.abilities.walking_speed);
         // LivingEntity.readAdditionalSaveData: the saved attributes.
         let _ = m.apply_saved_attributes(g.saved.as_ref().and_then(|t| t.get("attributes")));
+        // Player.readAdditionalSaveData: a loaded player with a zero XpSeed
+        // draws one from its own Entity.random.
+        if g.xp_seed == 0 {
+            g.xp_seed = m.random.next_int();
+        }
     }
     // ServerPlayer.restoreFrom: a body that follows another takes its
     // attributes (a scale of 0.1 stays 0.1 after a respawn or a trip
@@ -472,6 +477,7 @@ impl Game<'_> {
                 // reaches every player around but the hurt one, whose own
                 // client plays it from handleDamageEvent (arismoko/horizon#4149).
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 // LivingEntity.checkFallDamage: the crumbs reach every player.
                 MotionEvent::Fall(horizon_client::landing::FallEvent::Particles {
                     state,

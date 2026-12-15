@@ -296,6 +296,7 @@ impl Game<'_> {
         let loyalty = loyalty_from_item(
             &world_stations!(self).enchantments,
             &thrown,
+            Some([start.x, start.y, start.z]),
             &mut self.world.random,
         );
         self.tridents.push(ThrownTrident {
@@ -315,6 +316,7 @@ impl Game<'_> {
             life: 0,
             shake: 0,
             dealt_damage: false,
+            critical: false,
             no_physics: false,
             returning: 0,
             pickup: if self.creative {
@@ -365,21 +367,20 @@ impl Game<'_> {
         uncertainty: f32,
         owner: Option<[i32; 4]>,
     ) {
-        let one = ItemStack {
-            count: 1,
-            ..stack.clone()
-        };
+        // Only a whole stack takes its ID along: two stacks never share one.
+        let one = Self::one_of(stack);
         let mut t = ThrownTrident::remote(self.take_entity_id(), at, 0.0, 0.0);
         // The constructor's `getLoyaltyFromItem` draws from the level's random.
         t.loyalty = loyalty_from_item(
             &world_stations!(self).enchantments,
             &one,
+            Some([at.x, at.y, at.z]),
             &mut self.world.random,
         );
         t.stack = one;
         t.pickup = Pickup::Allowed;
         let mut shot = horizon_client::projectiles::Projectile::new(
-            horizon_client::projectiles::ProjectileKind::Trident,
+            horizon_client::projectiles::ProjectileKind::Trident { critical: false },
             at,
             None,
         );
@@ -496,9 +497,11 @@ impl Game<'_> {
             if t.pickup != Pickup::Allowed && !returning_to_owner {
                 return false;
             }
+            let mut observation = None;
             let rest = match by.guest {
                 None => self.add_stack_to_inventory(t.stack.clone()),
                 Some(conn) => {
+                    observation = self.provenance_trident_pickup_before(conn, t.id, &t.stack);
                     let rest = self.as_guest(conn, |g| g.add_stack_to_inventory(t.stack.clone()));
                     let Some(rest) = rest else {
                         return false;
@@ -508,6 +511,13 @@ impl Game<'_> {
             };
             if let Some(rest) = rest {
                 self.spawn_item(rest, [by.feet.x, by.feet.y, by.feet.z], [0.0; 3], 0);
+            }
+            if let Some(observation) = observation {
+                self.provenance_player_after(
+                    observation,
+                    horizon_core::provenance::Cause::Pickup,
+                    None,
+                );
             }
         }
         // Player.take, for a creative thrower's trident too: the clients near
@@ -536,9 +546,25 @@ impl Game<'_> {
         let extinguished = {
             let rain = self.arrow_rain();
             // Block-contact hooks are already delivered by the game's inside pass.
+            let scene = self.arrow_scene(&rain);
+            let (fall_distance, fire_ticks, facts) = (t.fall_distance, t.fire_ticks, scene.facts);
+            // HoneyBlock.entityInside, at the end of the move; `doSlideMovement`
+            // resets the fall.
             let (ticks, extinguished) =
-                self.arrow_scene(&rain)
-                    .apply_block_effects(from, to, t.fire_ticks, |_, _, _| {});
+                scene.apply_block_effects(from, to, fall_distance, fire_ticks, |state, p, _| {
+                    if &*facts.get(state).name == "minecraft:honey_block"
+                        && let Some(v) = horizon_client::projectiles::honey_slide(
+                            t.velocity,
+                            to,
+                            t.on_ground,
+                            0.5,
+                            [p.x, p.y, p.z],
+                        )
+                    {
+                        t.velocity = v;
+                        t.fall_distance = 0.0;
+                    }
+                });
             t.fire_ticks = ticks;
             extinguished
         };
@@ -742,26 +768,26 @@ impl Game<'_> {
                 }
                 // ProjectileImpactEvent for the mob hit: a canceled one does
                 // nothing, and the trident stays where it would have hit.
-                let canceled_mob = hit_mob.is_some_and(|(id, d)| {
-                    // `at` is where the movement enters the mob's box.
+                // Where the movement enters the mob's box, fixed before the
+                // block effects (`AbstractArrow.stepMoveAndHit` keeps the hit
+                // result while honey changes the motion).
+                let hit_at = hit_mob.map(|(id, d)| {
                     let at = Vec3::new(
                         t.position.x + t.velocity.x * d,
                         t.position.y + t.velocity.y * d,
                         t.position.z + t.velocity.z * d,
                     );
+                    (id, at)
+                });
+                let canceled_mob = hit_at.is_some_and(|(id, at)| {
                     let from = t.position;
                     self.trident_block_effects(&mut t, from, at);
                     self.native_trident_impact(t.id, t.guest, Some(id), [0; 3], [0; 3], at)
                 });
                 if canceled_mob {
                     // No damage, sound or deflection: it flies on.
-                } else if let Some((id, d)) = hit_mob {
+                } else if let Some((id, at)) = hit_at {
                     // The trident stops where it met the box.
-                    let at = Vec3::new(
-                        t.position.x + t.velocity.x * d,
-                        t.position.y + t.velocity.y * d,
-                        t.position.z + t.velocity.z * d,
-                    );
                     t.position = at;
                     // `Breeze.deflection`: a trident is not a wind charge, so
                     // `PROJECTILE_DEFLECTION` turns it around. `onHit` does not
@@ -815,6 +841,13 @@ impl Game<'_> {
                             is_direct: true,
                             damage_type: Some("minecraft:trident"),
                             items: None,
+                            // `Enchantment.damageContext`: ORIGIN is the
+                            // victim's position, where it is a mob here.
+                            origin: self
+                                .mobs
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| [m.position.x, m.position.y, m.position.z]),
                             ..Default::default()
                         };
                         let attacker = self
@@ -829,6 +862,7 @@ impl Game<'_> {
                         attack.projectile = Some(t.id as i32);
                         attack.projectile_is_arrow = true;
                         Self::set_projectile_weapon(&mut attack, Some(&t.stack));
+                        let mut hurt_events = Vec::new();
                         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                             let from = Some([t.position.x, t.position.y, t.position.z]);
                             let hurt = m.damage_projectile(
@@ -839,14 +873,28 @@ impl Game<'_> {
                                     attacker: Some(Who::Player),
                                     from,
                                     attacker_species: None,
+                                    direct: true,
+                                    // `SulfurCube.hurtServer`: a thrown
+                                    // trident on fire lights an explosive
+                                    // cube inside the hurt.
+                                    direct_on_fire: t.fire_ticks > 0,
                                 },
                                 aim,
                                 [t.velocity.x, t.velocity.z],
+                                false,
                             );
                             if hurt {
                                 hurt_at = Some([m.position.x, m.position.y, m.position.z]);
                             }
+                            // The hurt's own sounds and events (a primed
+                            // cube's `entity.tnt.primed` and `PRIME_FUSE`)
+                            // go out now, inside the hurt: this tick runs
+                            // before the mobs', so waiting for the mob-tick
+                            // outbox drain would sound them after this
+                            // trident's hit sound, reversing vanilla's order.
+                            hurt_events = std::mem::take(&mut m.outbox);
                         }
+                        let _ = self.handle_mob_events(hurt_events);
                         self.settle_dealt_stats_of(t.guest);
                         // ThrownTrident.onHitEntity on a boat or minecart:
                         // VehicleEntity.hurtServer takes the damage; an item
@@ -856,6 +904,9 @@ impl Game<'_> {
                             |conn| self.command_guest(conn),
                             self.creative,
                         );
+                        // `ThrownTrident.onHitEntity`: the source's entity is
+                        // the thrower (or the guest whose trident it is).
+                        let cause = Some(t.guest.map_or(Target::Player, Target::Guest));
                         let causing = match t.guest {
                             Some(conn) => self.command_guest(conn).map_or(0, |g| g.entity_id),
                             None => self.own_entity_id(),
@@ -878,8 +929,7 @@ impl Game<'_> {
                                 )
                             {
                                 // `damageSources().trident(this, owner)` names its thrower.
-                                let by = t.guest.map_or(Target::Player, Target::Guest);
-                                self.hurt_boat_by(i, damage, creative, Some(by));
+                                self.hurt_boat_by(i, damage, creative, cause);
                             }
                         } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
                             let kind = self.carts[i].kind.id();
@@ -903,7 +953,7 @@ impl Game<'_> {
                             self.command_damage_stand(id, "minecraft:trident", Some(by));
                         } else {
                             // ItemFrame.hurtServer: the item comes out, or the frame breaks.
-                            self.projectile_hurts_frame(id, true, creative);
+                            self.projectile_hurts_frame_from(id, cause, creative);
                         }
                         // ThrownTrident.onHitEntity on another player.
                         if let Some(conn) = self.trident_guest_conn(id) {
@@ -928,9 +978,10 @@ impl Game<'_> {
                             self.thrower_hit(t.guest, &victim, direct, damage);
                         }
                         // Projectile.onHit: the landing is heard, at the hit.
-                        self.projectile_landed_event(
+                        self.projectile_landed_by(
                             t.id,
                             Some(Who::Player),
+                            t.guest,
                             [t.position.x, t.position.y, t.position.z],
                         );
                         // `ThrownTrident.onHitEntity`: `playSound(TRIDENT_HIT, 1, 1)`
@@ -995,9 +1046,10 @@ impl Game<'_> {
                     } else if let Some((stop, block, _)) = clip {
                         // Projectile.onHit on a block: PROJECTILE_LAND at the
                         // block's centre.
-                        self.projectile_landed_event(
+                        self.projectile_landed_by(
                             t.id,
                             Some(Who::Player),
+                            t.guest,
                             [
                                 f64::from(block.x) + 0.5,
                                 f64::from(block.y) + 0.5,
@@ -1013,6 +1065,8 @@ impl Game<'_> {
                         t.in_ground = true;
                         t.last_state = Some(self.world.block(block.x, block.y, block.z));
                         t.shake = 7;
+                        // `AbstractArrow.onHitBlock`: `setCritArrow(false)`.
+                        t.critical = false;
                         let sound = t.hit_ground_sound();
                         self.audio
                             .play(&sound, Some([stop.x, stop.y, stop.z]), 1.0, 1.0);
@@ -1266,6 +1320,58 @@ mod tests {
         });
     }
 
+    /// `ThrownTrident.onHitEntity` into `SulfurCube.hurtServer`: a burning
+    /// player-thrown trident primes an explosive cube inside the hurt, so
+    /// `entity.tnt.primed` sounds before the trident's own hit sound, and
+    /// before the knockback's hit sound (still pending its mob tick, after
+    /// the priming). `tick_tridents` runs before the mobs tick, so the
+    /// hurt drains the cube's outbox itself instead of leaving the priming
+    /// to the deferred mob-tick drain.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_thrown_trident_primes_a_sulfur_cube_before_its_hit_sound() {
+        use crate::game::native_projectiles::impact_probe::{Action, with_probe};
+        use horizon_client::mobs::{Mob, sulfur_cube};
+        use horizon_core::geometry::Vec3;
+        with_probe(Action::Allow, true, |game, _observed| {
+            sulfur_cube::set_tnt_explodes(true);
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            let mut mob = Mob::new(101, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            mob.extra.set_body(Some("minecraft:tnt".into()));
+            mob.extra.armor_attributes =
+                game.motion.attributes.create(&mob.kind.id).map(Box::new);
+            sulfur_cube::adopt_body(&mut mob);
+            game.mobs.push(mob);
+            let mut t = super::ThrownTrident::remote(102, Vec3::new(0.5, 64.9, 3.5), 0.0, 0.0);
+            t.velocity = Vec3::new(0.0, 0.0, -3.0);
+            t.fire_ticks = 100;
+            game.tridents.push(t);
+            game.audio.capture = Some(Vec::new());
+            game.tick_tridents();
+            let heard = game.audio.capture.take().unwrap_or_default();
+            let cube = game.mobs.iter().find(|m| m.id == 101).expect("the cube");
+            assert!(sulfur_cube::primed(cube), "lit inside the hurt: {heard:?}");
+            assert!(
+                cube.outbox.is_empty(),
+                "drained in the hurt, not at the mob tick: {:?}",
+                cube.outbox
+            );
+            let at = |name: &str| heard.iter().position(|s| s.event.contains(name));
+            let primed_at = at("entity.tnt.primed").expect("the primed sound plays in the hurt");
+            let hit_at = at("item.trident.hit").expect("the trident's hit sound plays");
+            assert!(primed_at < hit_at, "primed before the hit sound: {heard:?}");
+            assert!(
+                at("sulfur_cube.explosive.hit").is_none() && cube.extra.scratch[1] & 2 == 2,
+                "the knockback hit sound waits for the mob tick, after the priming: {heard:?}"
+            );
+        });
+    }
+
     /// A guest's trident hits with that guest's abilities, whatever the
     /// server's own state (`local`) holds: a creative guest's trident discards
     /// the boat it breaks and knocks a framed item loose without a drop.
@@ -1433,6 +1539,69 @@ mod tests {
                 .filter(|p| matches!(p, C::PlayerPosition(_)))
                 .count();
             assert_eq!(teleports, 0, "the lift was sent back as a teleport");
+        });
+    }
+
+    /// An ominous item spawner's trident is one item of its stack, and of two it has no ID of
+    /// its own. A guest who takes it is seen taking it: the ledger gives it an ID in the
+    /// guest's inventory at once, and nothing raises an alert.
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_a_guest_takes_a_spawners_trident_into_the_ledger() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{Actor, Loaded, Query, StackId};
+
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            game.ominous_spawners.clear();
+            game.tridents.clear();
+            let (tag, _) = horizon_core::nbt::parse_snbt(
+                "{Pos:[0.5d,80d,0.5d],item:{id:\"minecraft:trident\",count:2},spawn_item_after_ticks:1L}",
+            )
+            .unwrap();
+            game.load_ominous_item_spawner(tag);
+            let source = StackId::from_raw(sink.reserve(1).start);
+            game.ominous_spawners
+                .for_each_mut(|s| s.item.stack_id = source);
+            game.tick_ominous_item_spawners();
+            assert_eq!(game.tridents.len(), 1);
+            assert_eq!(game.tridents[0].stack.count, 1);
+            assert!(!game.tridents[0].stack.stack_id.is_tracked());
+
+            // As `tick_tridents` does: the trident leaves the list, then the guest takes it.
+            let catchers = game.trident_catchers();
+            let by = catchers.iter().find(|c| c.guest == Some(12)).unwrap();
+            let t = game.tridents.remove(0);
+            assert!(game.trident_taken(&t, by));
+            let hub = &game.lan.as_ref().unwrap().hub;
+            let inventory = &hub.guest(12).unwrap().inventory;
+            let taken = inventory
+                .iter()
+                .flatten()
+                .find(|s| &*s.item == "minecraft:trident")
+                .unwrap();
+            assert!(taken.stack_id.is_tracked());
+            assert!(!taken.stack_id.same_id(source));
+            let trace = sink
+                .query_as(0, &Query::Trace(taken.stack_id), 1, Actor::Server)
+                .lines;
+            assert!(
+                trace
+                    .iter()
+                    .any(|l| l.contains(" home=PlayerSlot(12, ") && l.contains(" missing=None ")),
+                "{trace:#?}"
+            );
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
         });
     }
 }
