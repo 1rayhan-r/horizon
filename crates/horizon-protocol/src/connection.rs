@@ -9,7 +9,7 @@
 use crate::{Error, Result, buf::Reader, crypto::Cfb8, frame};
 use std::{
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -46,6 +46,18 @@ impl Stream {
                 Ok(())
             }
             Self::Detached => Ok(()),
+        }
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            Self::Memory(_) | Self::Detached => Ok(()),
+        }
+    }
+    fn write_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Self::Tcp(s) => s.write_timeout(),
+            Self::Memory(_) | Self::Detached => Ok(None),
         }
     }
     fn shutdown(&self) {
@@ -185,10 +197,7 @@ fn configure_stream(stream: &TcpStream) -> Result<()> {
 
 impl Connection {
     pub fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self> {
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| Error::unknown_host(host, Some(&e)))?
-            .collect();
+        let addrs = crate::resolver::resolve_addresses(host, port)?;
         Self::connect_addresses(host, addrs, timeout)
     }
     /// Connect through Minecraft's SRV redirect. Status requests still use the
@@ -867,6 +876,12 @@ impl ConnWriter {
         self.counters
             .bytes_out
             .fetch_add((out.len() - at) as i64, Ordering::Relaxed);
+    }
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        Ok(self.stream.set_write_timeout(timeout)?)
+    }
+    pub fn write_timeout(&self) -> Result<Option<Duration>> {
+        Ok(self.stream.write_timeout()?)
     }
     pub fn shutdown(&self) {
         self.stream.shutdown();

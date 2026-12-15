@@ -2474,6 +2474,14 @@ fn client_handles_reach_a_custom_level() {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         use horizon_world::dimension_type::DimensionFacts;
+        let _facts_lock = crate::game::world_loading::dimension_facts_test_lock();
+        struct ResetLevelFacts;
+        impl Drop for ResetLevelFacts {
+            fn drop(&mut self) {
+                DimensionFacts::set_levels(Vec::new());
+            }
+        }
+        let _reset_facts = ResetLevelFacts;
         let stale_key = horizon_core::LevelKey::parse("test:stale_guest_facts").unwrap();
         let mut stale = DimensionFacts::overworld().clone();
         stale.coordinate_scale = 19.0;
@@ -2625,7 +2633,6 @@ fn client_handles_reach_a_custom_level() {
         game.connect_local(client, "SecondFactsSession").unwrap();
         let key = horizon_core::LevelKey::parse("test:pocket").unwrap();
         assert_eq!(game.dimension_facts_for(key).coordinate_scale, 1.0);
-        DimensionFacts::set_levels(Vec::new());
     });
 }
 
@@ -3155,6 +3162,15 @@ fn client_camera_entity_returns_to_player_after_removal() {
         .unwrap();
         game.remote_set_camera(31);
         assert!(!game.controls_camera());
+        assert!(!game.camera_is_local_player());
+        // The spectated entity expiring locally (no removal packet yet):
+        // `Minecraft.cameraEntity` keeps the object, so the retained view is
+        // still the selected camera and the fog follows it, not the local player.
+        let creeper_mob = game.mobs.iter().find(|m| m.id == 31).unwrap().clone();
+        game.mobs.retain(|m| m.id != 31);
+        assert!(!game.camera_is_local_player());
+        assert!(!game.controls_camera(), "the stored camera id is still set");
+        game.mobs.push(creeper_mob);
         game.view.detached = true;
         assert!(
             !game.hides_as_camera(31),
@@ -6283,6 +6299,60 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
             )],
         );
         assert_eq!(mannequin(game).extra.description, D::Default);
+    });
+}
+
+/// `Entity.DATA_NO_GRAVITY_ID` on a dropped item reaches the client's copy
+/// (`ItemEntity.noGravity`), so it stays suspended instead of falling: on
+/// the spawn packet (flag before the stack), in a flag-only packet, and
+/// cleared again by the next flag packet.
+#[test]
+#[ignore = "daily"]
+fn dropped_item_no_gravity_metadata_reaches_the_client() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::{
+        entity_data::{Value, serializer},
+        item::Stack,
+        packets::play::{self, Clientbound as C},
+    };
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "item-no-gravity-client").unwrap();
+        game.remote
+            .as_mut()
+            .unwrap()
+            .pending_items
+            .insert(67, ([0.5, 10.0, 0.5], Vec3::ZERO));
+        let stone = Stack::new(game.item_id("minecraft:stone"), 1);
+        let data = |game: &mut Game<'_>, values: Vec<(u8, i32, Value)>| {
+            game.handle_packet(C::SetEntityData(play::SetEntityData { id: 67, values }))
+                .unwrap();
+        };
+        let item = |game: &Game<'_>| game.dropped.iter().find(|d| d.id == 67).unwrap().clone();
+
+        // Spawn: the no-gravity flag arrives before the stack in one packet.
+        data(
+            game,
+            vec![
+                (5, serializer::BOOLEAN, Value::Bool(true)),
+                (8, serializer::ITEM_STACK, Value::Item(Some(stone))),
+            ],
+        );
+        assert!(item(game).no_gravity, "the spawn flag is kept");
+        assert_eq!(&*item(game).stack.item, "minecraft:stone");
+
+        // A flag-only packet clears it; the stack is untouched.
+        data(
+            game,
+            vec![(5, serializer::BOOLEAN, Value::Bool(false))],
+        );
+        assert!(!item(game).no_gravity, "the clear reaches the client");
+
+        // And a later flag-only packet sets it again.
+        data(game, vec![(5, serializer::BOOLEAN, Value::Bool(true))]);
+        assert!(item(game).no_gravity, "the set reaches the client");
     });
 }
 #[test]

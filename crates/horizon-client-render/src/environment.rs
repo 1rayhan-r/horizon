@@ -40,6 +40,13 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub sky_light_factor: f32,
+    /// Light palette inputs independent of the vanilla formula. Older scene captures omit them.
+    #[serde(default)]
+    pub lightmap_world: i32,
+    #[serde(default)]
+    pub lightmap_weather: (f32, f32),
+    #[serde(default)]
+    pub lightning_flash: bool,
     pub sky_light_color: [f32; 3],
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
@@ -298,7 +305,7 @@ fn as_number(value: &Value) -> f64 {
         Value::Argb([r, g, b, a]) => {
             f64::from((byte(*a) << 24 | byte(*r) << 16 | byte(*g) << 8 | byte(*b)) as i32)
         }
-        Value::Other(_) => 0.0,
+        Value::Other(_) | Value::TriState(_) => 0.0,
     }
 }
 
@@ -1175,6 +1182,11 @@ impl Environment {
         }
     }
 
+    /// Whether a timeline layer evaluates this attribute (`addDynamicLayers`).
+    pub fn has_timeline_layer(&self, id: &str) -> bool {
+        attribute(id).is_some_and(|a| self.system.has_timeline_layer(a))
+    }
+
     /// `EnvironmentAttributeSystem.getValue(attribute, pos)` with no interpolator: the biome
     /// layer reads one biome, `full` for an attribute with full-resolution biomes
     /// (`BiomeManager.getBiome`), `noise` for the others (`getNoiseBiomeAtPosition`). Each
@@ -1219,6 +1231,9 @@ impl Environment {
             sky_color: rgb("visual/sky_color"),
             fog_color: rgb("visual/fog_color"),
             sky_light_factor: float("visual/sky_light_factor"),
+            lightmap_world: 0,
+            lightmap_weather: (at.rain, at.thunder),
+            lightning_flash: false,
             sky_light_color: rgb("visual/sky_light_color"),
             block_light_tint: rgb("visual/block_light_tint"),
             ambient_light_color: rgb("visual/ambient_light_color"),

@@ -1073,6 +1073,7 @@ pub fn build_overlay(vanilla: &Path, packs: &[Pack], out: &Path) -> io::Result<(
 
 struct ResolvedPacks {
     files: BTreeMap<String, (usize, Provided)>,
+    shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>>,
     stacks: BTreeMap<String, Vec<(usize, Provided)>>,
     hidden: BTreeSet<String>,
 }
@@ -1084,11 +1085,14 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
         .collect::<io::Result<_>>()?;
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
+    // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
+    let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
     for (i, (p, source)) in packs.iter().zip(&sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+        shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         for (name, provided) in pack_files(p, source)? {
             if merge_kind(&name).is_some() {
@@ -1097,7 +1101,17 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
                     .or_default()
                     .push((i, provided.clone()));
             }
-            files.insert(name, (i, provided));
+            if let Some((_, (_, prev_source, prev_inner))) =
+                files.insert(name.clone(), (i, provided))
+            {
+                shadowed
+                    .entry(name)
+                    .or_default()
+                    .push(crate::resource_source::Resource::file(
+                        prev_source,
+                        prev_inner,
+                    ));
+            }
         }
     }
     // FallbackResourceManager: a file's `.mcmeta` counts only from the pack that
@@ -1134,9 +1148,11 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
     }
     for name in &hidden {
         files.remove(name);
+        shadowed.remove(name);
     }
     Ok(ResolvedPacks {
         files,
+        shadowed,
         stacks,
         hidden,
     })
@@ -1155,6 +1171,7 @@ pub fn resources(
     }
     let ResolvedPacks {
         mut files,
+        shadowed,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1180,7 +1197,7 @@ pub fn resources(
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
-    Ok(ResourceSource::layered(index, base))
+    Ok(ResourceSource::layered_stack(index, shadowed, base))
 }
 
 fn merged_resources(
@@ -1234,6 +1251,7 @@ fn build_overlay_uncached(
     fs::create_dir_all(out)?;
     let ResolvedPacks {
         mut files,
+        shadowed: _,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1540,6 +1558,7 @@ fn unpack_budget(packs: &[Pack]) -> u64 {
 enum Merge {
     /// `ClientLanguage.appendFrom`: later packs override keys.
     Lang,
+    Deprecated,
     /// `SoundManager.Preparations.handleRegistration`: sounds add up unless
     /// an event says `replace`.
     Sounds,
@@ -1563,6 +1582,9 @@ pub fn merge_stacks(name: &str) -> bool {
 
 fn merge_kind(name: &str) -> Option<Merge> {
     let (_, rest) = name.strip_prefix("assets/")?.split_once('/')?;
+    if name == "assets/minecraft/lang/deprecated.json" {
+        return Some(Merge::Deprecated);
+    }
     if rest == "sounds.json" {
         return Some(Merge::Sounds);
     }
@@ -1578,29 +1600,17 @@ fn merge_kind(name: &str) -> Option<Merge> {
 /// One file with the effect of loading `layers` (bottom first) as vanilla
 /// does. Layers that do not parse are skipped, as vanilla logs and skips them.
 fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if kind == Merge::Lang {
+        return horizon_client_core::lang::merge_lang_file(layers);
+    }
     use serde_json::{Map, Value};
     let mut parsed: Vec<Map<String, Value>> = layers
         .iter()
         // SoundManager skips a sounds.json Gson rejects, whole.
         .filter(|b| kind != Merge::Sounds || crate::sound_events::is_valid_file(b))
-        .filter_map(|b| {
-            match serde_json::from_slice(b) {
-                Ok(Value::Object(m)) => Some(m),
-                // `Language.loadFromJson` reads with Gson's lenient reader, so
-                // a lang file with `#` comments still counts; a file that
-                // strict JSON accepts keeps its bytes as they are.
-                _ if kind == Merge::Lang => {
-                    let mut strings = std::collections::HashMap::new();
-                    horizon_client_core::lang::read_lang_file(b, &mut strings);
-                    Some(
-                        strings
-                            .into_iter()
-                            .map(|(k, v)| (k, Value::String(v)))
-                            .collect(),
-                    )
-                }
-                _ => None,
-            }
+        .filter_map(|b| match serde_json::from_slice(b) {
+            Ok(Value::Object(m)) => Some(m),
+            _ => None,
         })
         .collect();
     let list = |key: &str, layers: &mut dyn Iterator<Item = &Map<String, Value>>| {
@@ -1612,7 +1622,8 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         Value::Object(Map::from_iter([(key.to_owned(), Value::Array(items))]))
     };
     let out = match kind {
-        Merge::Lang => Value::Object(parsed.into_iter().flatten().collect()),
+        Merge::Lang => unreachable!("handled above"),
+        Merge::Deprecated => Value::Object(parsed.into_iter().flatten().collect()),
         Merge::Sounds => {
             let mut events = Map::new();
             for (event, def) in parsed.into_iter().flatten() {
@@ -1969,6 +1980,19 @@ impl SelectionModel {
         let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
         player_pack_ids(self.rebuild(&ids).into_iter().map(|p| p.id))
     }
+    /// `Options.updateResourcePacks`' second list: the committed selection's
+    /// non-fixed packs that are not compatible, in the same order `commit`
+    /// writes them. Vanilla keeps a selected incompatible pack only while it
+    /// is listed here, and drops it from `resourcePacks` at startup otherwise.
+    pub fn incompatible_committed(&self) -> Vec<String> {
+        let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
+        player_pack_ids(
+            self.rebuild(&ids)
+                .into_iter()
+                .filter(|p| !p.fixed && !p.compatible)
+                .map(|p| p.id),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2216,6 +2240,38 @@ mod tests {
         );
         assert!(is_downloaded_pack_id(server));
         assert!(!is_downloaded_pack_id("file/Mine"));
+    }
+
+    /// `updateResourcePacks`: an incompatible pack the player confirmed stays
+    /// in `resourcePacks` and is also listed in `incompatibleResourcePacks`;
+    /// a fixed downloaded one is in neither.
+    #[test]
+    fn an_incompatible_selection_is_committed_beside_the_compatible_ones() {
+        let server = "server/00000000000000000000000000000001/hash.zip";
+        let available = vec![
+            Selectable::optional("file/Old", false),
+            Selectable::optional("file/New", true),
+            Selectable::downloaded(server, false),
+            Selectable::vanilla(),
+        ];
+        let model = SelectionModel::new(available, &["file/Old".into(), "file/New".into()]);
+        assert_eq!(
+            model.commit(),
+            vec![
+                "vanilla".to_owned(),
+                "file/Old".to_owned(),
+                "file/New".to_owned()
+            ]
+        );
+        assert_eq!(model.incompatible_committed(), ["file/Old"]);
+        // The saved file carries the list (and keeps it across a round-trip).
+        let mut s = crate::settings::Settings::default();
+        s.file.set(
+            "incompatibleResourcePacks",
+            crate::options_file::V::List(model.incompatible_committed()),
+        );
+        let back = crate::settings::Settings::parse(&s.serialize());
+        assert_eq!(back.file.list("incompatibleResourcePacks"), ["file/Old"]);
     }
 
     #[test]
@@ -2513,6 +2569,18 @@ mod tests {
             parse(lenient.unwrap()),
             serde_json::json!({"a":"pack a","b":"pack b"})
         );
+        // Pack over mod: lenient values and `%d` -> `%s` rewriting are preserved.
+        let pack_over_mod = merge(
+            Merge::Lang,
+            &[
+                json("// mod lang\n{\"item.mod.gem\": \"Mod %d\", \"item.mod.rank\": 5}"),
+                json("# pack lang\n{\"item.mod.gem\": \"Pack %d\"}"),
+            ],
+        );
+        assert_eq!(
+            parse(pack_over_mod.unwrap()),
+            serde_json::json!({"item.mod.gem":"Pack %s","item.mod.rank":"5"})
+        );
         // SoundManager: sounds add up; `replace` starts the event over.
         let sounds = merge(
             Merge::Sounds,
@@ -2611,6 +2679,12 @@ mod tests {
         assert_eq!(
             parse(alone.unwrap()),
             serde_json::json!({"variants":{"":{"model":"p"}}})
+        );
+        let metadata = json(r#"{"removed":["old"],"renamed":{"before":"after"}}"#);
+        let kind = merge_kind("assets/minecraft/lang/deprecated.json").unwrap();
+        assert_eq!(
+            parse(merge(kind, &[metadata, json("{}")]).unwrap()),
+            serde_json::json!({"removed":["old"],"renamed":{"before":"after"}})
         );
         assert_eq!(
             merge_kind("assets/minecraft/blockstates/oak_fence_gate.json"),

@@ -918,7 +918,7 @@ impl Game<'_> {
         ordered
     }
 
-    /// The entities of the level in place a selector can find: one walk over
+    /// `EntitySelector.addEntities`: candidates in the level in place. One walk over
     /// the entity lists (a kind added there joins `@e` once it names its
     /// `Target`), then the kinds that are not on the walk. An
     /// unsorted selector lists them in that order.
@@ -945,6 +945,13 @@ impl Game<'_> {
                 .iter()
                 .filter(|c| c.id != 0)
                 .map(|c| Target::Cloud(c.id)),
+        );
+        // Cast hooks live with their players. The acting player's slot survives
+        // a level switch, so only include its hook in its resident level.
+        candidates.extend(
+            self.fishing_hooks_here()
+                .map(|(hook, _)| Target::Hook(hook.id()))
+                .filter(|&target| self.level_holds(target)),
         );
         candidates.extend(self.natural_knot_ids().into_iter().map(Target::Knot));
         // `isRemoved` from a mod's call on, though the sweep has not taken it out.
@@ -1576,6 +1583,32 @@ impl Game<'_> {
                 e.velocity_mut().y = 0.0;
                 e.set_on_ground(true);
             });
+            // `Entity.setOnGround` runs `checkSupportingBlock(onGround, null)`
+            // before it returns, so a mob's supporting block is settled at its
+            // new feet this tick (a piston's carry reads it), not left as the
+            // one under where it stood before the teleport — with vanilla's
+            // retain rule for the null movement: a miss stores the empty
+            // result only when `onGroundNoBlocks` was already set, and keeps
+            // the previous block (setting the flag) on a first miss. The trait
+            // write above carries no world, so the refresh is done here, its
+            // only caller.
+            if let Target::Mob(id) = t
+                && let Some((area, from)) = g
+                    .mobs
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.supporting_query())
+            {
+                let found = g
+                    .mob_world_base_without_teams(&[])
+                    .supporting_block(area, from);
+                if let Some(m) = g.mobs.iter_mut().find(|m| m.id == id) {
+                    if found.is_some() || m.on_ground_no_blocks {
+                        m.supporting = found;
+                    }
+                    m.on_ground_no_blocks = found.is_none();
+                }
+            }
         });
     }
     /// Writes `rotation` to the saved compound of an entity whose model has no slot for it (a cloud, a
@@ -1724,11 +1757,11 @@ impl Game<'_> {
                 }
             }
             Target::Mob(id) => {
-                // Entity.teleport: stopRiding() before the entity is placed,
-                // which a command's transition always does (a command's
-                // transition is never asPassenger). A rider moved without this
-                // is seated again by the next sync, so nothing moves.
+                // Entity.teleport: stopRiding() before the entity is placed (a
+                // command's transition is never asPassenger; a rider moved without
+                // it is seated again by the next sync), and no distance is walked.
                 self.dismount_mob(id);
+                self.sculk_mob_teleported(id, v);
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                     m.ai.nav.stop();
                     m.velocity = teleport_velocity(m.velocity, relative, m.extra.fall_flying);
@@ -2519,11 +2552,7 @@ impl Game<'_> {
                     self.remove_dropped(i);
                 }
             }
-            Target::Orb(id) => {
-                if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id) {
-                    o.age = u32::MAX / 2;
-                }
-            }
+            Target::Orb(id) => self.orbs.retain(|o| o.id != id),
             Target::Projectile(id) => self.remove_projectile(id),
             Target::Stand(id) => self.armor_stands.retain(|a| a.id != id),
             Target::Frame(id) => {
@@ -2558,8 +2587,6 @@ impl Game<'_> {
             // No command names a part, and `kill` on one would not stop its dragon.
             Target::DragonPart(_) => {}
         }
-        // The orbs marked for removal are gone (Entity.kill removes them).
-        self.orbs.retain(|o| o.age < u32::MAX / 2);
         if let Some(at) = died {
             self.post_game_event("minecraft:entity_die", at, context);
         }
@@ -3828,6 +3855,8 @@ impl Game<'_> {
         let old = self.level.world_spawn.replace(pos);
         self.level.world_spawn_angle = rot;
         self.level.world_spawn_dimension = Some(level.id().to_string());
+        // The acting body's spawn square follows the spawn it just moved.
+        self.player_spawn_protection();
         // MinecraftServer.setRespawnData compares the whole RespawnData, its
         // dimension too.
         if previous_point != pos
@@ -4358,6 +4387,32 @@ impl Game<'_> {
         ));
         Ok(count as i32)
     }
+    /// The player UUID for `chat_recipient` on a command source's broadcast:
+    /// the executing player's UUID when the source is a player (guest or host),
+    /// or `0` (nil) when the source is not a player (console, command block, function).
+    fn source_chat_sender(&mut self) -> u128 {
+        match self.command_source {
+            Some(source) => match source.entity {
+                Some(Target::Guest(conn)) => {
+                    self.command_guest(conn).map_or(0, |guest| guest.uuid)
+                }
+                Some(Target::Player) => self.acting_chat_sender(),
+                _ => 0,
+            },
+            None => self.acting_chat_sender(),
+        }
+    }
+
+    fn acting_chat_sender(&mut self) -> u128 {
+        if let Some(uuid) = self.lan_acting_uuid {
+            uuid
+        } else if self.player.is_some() {
+            horizon_client::lan::playerdata::ints_uuid(self.level.ensure_player_uuid())
+        } else {
+            0
+        }
+    }
+
     /// `SayCommand.register`: resolve the source name and broadcast unsigned announcements.
     /// `/me` and `/msg` go through it too; `say.rs` has the lines they send.
     fn cmd_say(&mut self, id: &str, ctx: &Context) -> R<i32> {
@@ -4380,22 +4435,11 @@ impl Game<'_> {
             .italic();
             self.feedback_unbroadcast(outgoing);
         }
-        let connections: Vec<u32> = targets
+        let guests: Vec<usize> = targets
             .iter()
-            .filter_map(|t| match t {
-                Target::Guest(conn) => Some(*conn),
-                _ => None,
-            })
+            .filter_map(|&t| self.target_guest(t))
             .collect();
         if let Some(host) = &self.lan {
-            let guests: Vec<usize> = host
-                .hub
-                .guests
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| connections.contains(&g.conn))
-                .map(|(k, _)| k)
-                .collect();
             host.hub.whisper_from_source(
                 &guests,
                 horizon_client::lan::data::component_nbt(&name.component()),
@@ -4403,6 +4447,15 @@ impl Game<'_> {
             );
         }
         targets.len() as i32
+    }
+    /// The guest a player target is: another player by connection, or the player in place while a
+    /// guest's command runs as them. None for the host's own player and anything else.
+    fn target_guest(&self, target: Target) -> Option<usize> {
+        match target {
+            Target::Guest(conn) => self.guest_index(conn),
+            Target::Player => self.guest_index(self.lan_acting?),
+            _ => None,
+        }
     }
     /// MessageArgument: `@p`-style selectors in a message become names.
     pub(in crate::game) fn expand_selectors(&mut self, raw: &str) -> Text {
@@ -4515,6 +4568,8 @@ mod untranslated_item_name_tests;
 mod air_filter_tests;
 #[cfg(test)]
 mod enchant_player_tests;
+#[cfg(test)]
+mod fishing_bobber_selector_tests;
 #[cfg(test)]
 mod teleport_pitch_tests {
     #[test]

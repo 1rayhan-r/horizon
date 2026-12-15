@@ -20,8 +20,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Content files per mod, bytes per file and bytes per mod.
-pub const MAX_FILES: usize = 65_536;
+/// Content files per mod, bytes per file and bytes per mod. A big decoration mod carries
+/// more than 65,536 files (about 87,000 in about 200 MiB), so the file count is
+/// 2^18 and the bytes stay what bounds a mod.
+pub const MAX_FILES: usize = 1 << 18;
 pub const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 512 << 20;
 
@@ -834,8 +836,27 @@ pub enum EffectCategory {
     Neutral,
 }
 
+/// One attribute modifier entry on a content mod's [`MobEffect`]
+/// (`MobEffect.addAttributeModifier`), scaled by `amplifier + 1` while active.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EffectAttributeModifier {
+    /// Target attribute registry id (`minecraft:movement_speed` or `<mod>:<path>`).
+    pub attribute: String,
+    /// Namespaced modifier id (`<mod>:<path>`).
+    pub id: String,
+    /// Modifier amount at amplifier 0 (multiplied by `amplifier + 1`).
+    pub amount: f64,
+    /// Vanilla operation name: `"add_value"`, `"add_multiplied_base"`, or `"add_multiplied_total"`.
+    pub operation: String,
+}
+
+/// Valid `AttributeModifier.Operation` serialized names.
+pub const ATTRIBUTE_MODIFIER_OPERATIONS: [&str; 3] =
+    ["add_value", "add_multiplied_base", "add_multiplied_total"];
+
 /// A mob effect the mod adds: what `new MobEffect(category, color)` takes.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MobEffect {
     /// `<mod id>:<path>`.
@@ -849,6 +870,10 @@ pub struct MobEffect {
     /// compares the colour, which it is when absent.
     #[serde(default)]
     pub sort_order: Option<i32>,
+    /// Attribute modifiers attached to this effect (`MobEffect.addAttributeModifier`),
+    /// scaled by `amplifier + 1` while active.
+    #[serde(default)]
+    pub attribute_modifiers: Vec<EffectAttributeModifier>,
 }
 
 /// Vanilla's `DyeColor` names, by id.
@@ -1478,6 +1503,39 @@ impl Content {
             if file.color > 0xFF_FFFF {
                 return Err(format!("{name}: color is RGB, 0 to 16777215 (0xFFFFFF)"));
             }
+            let mut seen_modifier_ids = BTreeSet::new();
+            for m in &file.attribute_modifiers {
+                if !namespaced_id(&m.attribute) {
+                    return Err(format!(
+                        "{name}: attribute_modifiers attribute {:?} must be a namespaced id",
+                        m.attribute
+                    ));
+                }
+                if !namespaced_id(&m.id) {
+                    return Err(format!(
+                        "{name}: attribute_modifiers id {:?} must be a namespaced id",
+                        m.id
+                    ));
+                }
+                if !m.amount.is_finite() {
+                    return Err(format!(
+                        "{name}: attribute_modifiers {:?} amount must be finite",
+                        m.id
+                    ));
+                }
+                if !ATTRIBUTE_MODIFIER_OPERATIONS.contains(&m.operation.as_str()) {
+                    return Err(format!(
+                        "{name}: attribute_modifiers {:?} unknown operation {:?} (expected one of add_value, add_multiplied_base, add_multiplied_total)",
+                        m.id, m.operation
+                    ));
+                }
+                if !seen_modifier_ids.insert(m.id.as_str()) {
+                    return Err(format!(
+                        "{name}: duplicate attribute_modifiers id {:?}",
+                        m.id
+                    ));
+                }
+            }
             self.effects.push(MobEffect { id: effect, ..file });
         }
         // After every item, so a remainder may be declared in a later file.
@@ -1696,9 +1754,10 @@ impl Content {
             self.menu_types.push(MenuType { id: menu, ..file });
         }
         // After every menu, so a block may name one declared in a later file.
+        let menu_ids: BTreeSet<&str> = self.menu_types.iter().map(|m| m.id.as_str()).collect();
         for block in &self.blocks {
             if let Some(menu) = &block.menu
-                && !self.menu_types.iter().any(|m| &m.id == menu)
+                && !menu_ids.contains(menu.as_str())
             {
                 return Err(format!(
                     "{}: menu {menu:?} is not one of this mod's menu/ declarations",
@@ -2064,6 +2123,11 @@ fn check_growing_plant_pairs(blocks: &[&Block], namespaces: &[String]) -> Result
 /// A wall form is owned by exactly one block item in the same mod. A wall form
 /// cannot itself be a primary form, so chains and cycles are invalid.
 fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
+    // First block of each id, as `iter().find` would return it.
+    let mut by_id: BTreeMap<&str, &Block> = BTreeMap::new();
+    for block in blocks {
+        by_id.entry(block.id.as_str()).or_insert(*block);
+    }
     let mut paired = BTreeMap::new();
     for primary in blocks {
         let Some(wall) = &primary.wall_block else {
@@ -2073,7 +2137,7 @@ fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
         if id == wall {
             return Err(format!("{id}: wall_block must be a distinct block"));
         }
-        let Some(block) = blocks.iter().find(|b| b.id == *wall) else {
+        let Some(block) = by_id.get(wall.as_str()).copied() else {
             return Err(format!(
                 "{id}: wall_block {wall} is not one of this mod's blocks"
             ));
@@ -2354,6 +2418,17 @@ capabilities = ["registries"]
         let collision = block.collision_shapes.as_ref().unwrap();
         assert_eq!(collision.property_names(), ["axis"]);
         assert!(collision.values["x"].is_empty());
+    }
+
+    /// A mod of more than 65,536 small files loads.
+    #[test]
+    fn a_mod_may_hold_more_than_65536_files() {
+        let names: Vec<String> = (0..70_000)
+            .map(|i| format!("assets/ruby/textures/block/t{i}.png"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let content = hmod("many-files", MANIFEST_TEXT, &files).unwrap();
+        assert_eq!(content.files.len(), 70_000);
     }
 
     pub(super) fn hmod(
@@ -2767,12 +2842,76 @@ capabilities = ["registries"]
                 r#"{"category": "neutral"}"#,
                 "missing field",
             ),
+            (
+                "effect-bad-op",
+                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "multiply"}]}"#,
+                "unknown operation",
+            ),
+            (
+                "effect-dup-mod-id",
+                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "add_multiplied_total"}, {"attribute": "minecraft:attack_damage", "id": "ruby:slow", "amount": -1.0, "operation": "add_value"}]}"#,
+                "duplicate attribute_modifiers id",
+            ),
+            (
+                "effect-bad-attr-id",
+                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "movement_speed", "id": "ruby:slow", "amount": -0.2, "operation": "add_value"}]}"#,
+                "must be a namespaced id",
+            ),
+            (
+                "effect-bad-mod-id",
+                r#"{"category": "harmful", "color": 1, "attribute_modifiers": [{"attribute": "minecraft:movement_speed", "id": "slow", "amount": -0.2, "operation": "add_value"}]}"#,
+                "must be a namespaced id",
+            ),
         ] {
             let files: &[(&str, &[u8])] =
                 &[("data/ruby/horizon/mob_effect/a.json", file.as_bytes())];
             let e = hmod(case, MANIFEST_TEXT, files).unwrap_err();
             assert!(e.contains(why), "{case}: {e}");
         }
+    }
+
+    #[test]
+    fn mob_effects_parse_attribute_modifiers() {
+        let files: &[(&str, &[u8])] = &[(
+            "data/ruby/horizon/mob_effect/bind.json",
+            br#"{
+                "category": "harmful",
+                "color": 3355443,
+                "attribute_modifiers": [
+                    {
+                        "attribute": "minecraft:movement_speed",
+                        "id": "ruby:effect.bind_speed",
+                        "amount": -0.3,
+                        "operation": "add_multiplied_total"
+                    },
+                    {
+                        "attribute": "minecraft:attack_damage",
+                        "id": "ruby:effect.bind_damage",
+                        "amount": -2.0,
+                        "operation": "add_value"
+                    }
+                ]
+            }"#,
+        )];
+        let content = hmod("effect-modifiers", MANIFEST_TEXT, files).unwrap();
+        assert_eq!(content.effects.len(), 1);
+        assert_eq!(
+            content.effects[0].attribute_modifiers,
+            vec![
+                EffectAttributeModifier {
+                    attribute: "minecraft:movement_speed".into(),
+                    id: "ruby:effect.bind_speed".into(),
+                    amount: -0.3,
+                    operation: "add_multiplied_total".into(),
+                },
+                EffectAttributeModifier {
+                    attribute: "minecraft:attack_damage".into(),
+                    id: "ruby:effect.bind_damage".into(),
+                    amount: -2.0,
+                    operation: "add_value".into(),
+                },
+            ]
+        );
     }
 
     #[test]

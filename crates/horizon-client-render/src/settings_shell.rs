@@ -313,10 +313,8 @@ pub(crate) fn search_field(
         h,
     ];
     search.frame = Some(frame);
-    search.draw(batch, atlas, None);
-    if ui::hovered(cursor, x, y, frame[2], h) {
-        crate::widgets::text_cursor(true, true);
-    }
+    let hovered = search.hovered_at(cursor);
+    search.draw_hovered(batch, atlas, None, hovered);
     if search.value.is_empty() && !focused {
         let hint = Text::literal(search.message.clone());
         batch.text_styled(atlas, &hint, x + 5.0, search.y, style::muted(), true);
@@ -1126,7 +1124,8 @@ pub(crate) enum Capture {
     /// A key or a mouse button, as on Key Binds (`OptionsUi::selected_key`): Escape unbinds.
     Key(&'static str),
     /// A controller button for a gameplay action (`OptionsUi::selected_pad_action`): the game binds
-    /// the next button pressed, Start cancels, and the keyboard's Escape unbinds, as on Key Binds.
+    /// the next button pressed (Start included, so it stays remappable); a click or another key
+    /// ends the wait without binding, and Escape unbinds, as on Key Binds.
     Pad(&'static str),
 }
 
@@ -1135,9 +1134,9 @@ pub(crate) enum Capture {
 pub(crate) enum Shown {
     /// The key's name, as Key Binds shows it.
     Key(String),
-    /// The controller button's glyph, drawn as its art; `None` while nothing is bound. `cancel`
-    /// is the button that cancels the wait (`MenuJob::Start`), named in the strip meanwhile.
-    Pad { glyph: Option<Glyph>, cancel: Glyph },
+    /// The controller button's glyph, drawn as its art; `None` while nothing is bound. No pad
+    /// button is reserved to cancel the wait, so every button stays bindable.
+    Pad { glyph: Option<Glyph> },
 }
 
 /// A binding row's value ([`Value::Binding`]). The screen says what it binds and what it is bound
@@ -1197,7 +1196,7 @@ impl Binding {
     /// button; `None` leaves the row's own description.
     fn note(&self, waiting: bool) -> Option<String> {
         match (&self.shown, waiting) {
-            (Shown::Pad { cancel, .. }, true) => Some(lang::tr(WAITING_PAD, &[&cancel.text()])),
+            (Shown::Pad { .. }, true) => Some(lang::get(WAITING_PAD)),
             (Shown::Pad { glyph: None, .. }, false) => Some(lang::get(UNBOUND)),
             _ if !self.shared.is_empty() => Some(lang::tr(SHARED, &[&self.shared.join(", ")])),
             _ => None,
@@ -1206,8 +1205,8 @@ impl Binding {
 }
 /// Vanilla's word for a key bound to nothing.
 const NOT_BOUND: &str = "key.keyboard.unknown";
-/// The strip while a controller button is awaited, naming the one that cancels.
-const WAITING_PAD: &str = "Press the button for this. %s cancels.";
+/// The strip while a controller button is awaited: how the wait ends without binding.
+const WAITING_PAD: &str = "Press the button for this. A click or a key cancels it.";
 /// The strip over a binding with no button.
 const UNBOUND: &str = "Not bound: press this row, then the button that should do it.";
 /// The strip over a binding whose button does other things too.

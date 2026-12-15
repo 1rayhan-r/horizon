@@ -545,7 +545,9 @@ pub(super) fn mob_effect_meta(m: &Mob, hub: &Hub) -> Vec<(u8, i32, Value)> {
 
 /// [`mob_meta`] from the synced tables alone, so the tick's helper threads can build it
 /// (`mob_states.rs`). `effects` is [`mob_effect_meta`]: the hub's particles need the hub, so the
-/// server thread makes them.
+/// server thread makes them. `TamableAnimal.defineSynchedData`'s flags and
+/// owner follow AgeableMob's two entries for every tamable kind, the
+/// nautili included.
 pub(super) fn mob_meta_sync(
     m: &Mob,
     sync: &SyncData,
@@ -686,8 +688,8 @@ pub(super) fn mob_meta_sync(
         }
         // Bat.DATA_ID_FLAGS: resting in bit 0, flying by default.
         "minecraft:bat" => {
-            if e.flag {
-                meta.push((16, serializer::BYTE, Value::Byte(1)));
+            if e.bat_flags != 0 {
+                meta.push((16, serializer::BYTE, Value::Byte(e.bat_flags)));
             }
             defaults.push((16, serializer::BYTE, Value::Byte(0)));
         }
@@ -739,6 +741,17 @@ pub(super) fn mob_meta_sync(
             defaults.push((19, serializer::BYTE, Value::Byte(0)));
         }
         "minecraft:parrot" => {
+            tame_owner_meta(e.owner, meta, defaults);
+            // TamableAnimal.DATA_FLAGS_ID: in the sitting pose 1, tame 4.
+            let flags = i8::from(e.sitting_pose) | if e.tame { 4 } else { 0 };
+            if flags != 0 {
+                meta.push((18, serializer::BYTE, Value::Byte(flags)));
+            }
+            defaults.push((18, serializer::BYTE, Value::Byte(0)));
+        }
+        // AbstractNautilus extends TamableAnimal, so its flags and owner take
+        // the same entries (its DASH follows at 20, the zombie's variant at 21).
+        "minecraft:nautilus" | "minecraft:zombie_nautilus" => {
             tame_owner_meta(e.owner, meta, defaults);
             // TamableAnimal.DATA_FLAGS_ID: in the sitting pose 1, tame 4.
             let flags = i8::from(e.sitting_pose) | if e.tame { 4 } else { 0 };
@@ -1206,7 +1219,7 @@ pub(super) fn mob_meta_sync(
 }
 
 /// `TamableAnimal.DATA_OWNERUUID_ID`: the owner reference follows the flags
-/// for parrots, cats and wolves and defaults to an empty optional value.
+/// for parrots, cats, wolves and nautili and defaults to an empty optional.
 fn tame_owner_meta(
     owner: Option<[i32; 4]>,
     meta: &mut Vec<(u8, i32, Value)>,
@@ -2333,7 +2346,7 @@ impl Game<'_> {
             let idle = idle_at(d.position);
             let place = super::lan_idle::Place {
                 position: [d.position.x, d.position.y, d.position.z],
-                rotation: (0.0, 0.0, 0.0),
+                rotation: (d.rotation[0], d.rotation[1], d.rotation[0]),
                 on_ground: d.on_ground,
                 velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
             };
@@ -2343,6 +2356,7 @@ impl Game<'_> {
                 && !d.needs_sync;
             let e = out.add(d.id as i32, entity_uuid(d.id), "minecraft:item");
             e.position = place.position;
+            (e.yaw, e.pitch, e.head_yaw) = place.rotation;
             e.on_ground = place.on_ground;
             e.velocity = place.velocity;
             (e.idle, e.bare) = (idle, bare);
@@ -2364,6 +2378,12 @@ impl Game<'_> {
             if self.tracked_entity_glowing(d.id) {
                 e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
             }
+            // Entity.DATA_NO_GRAVITY.
+            if d.no_gravity {
+                e.meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            e.defaults
+                .push((5, serializer::BOOLEAN, Value::Bool(false)));
             e.meta.push((8, serializer::ITEM_STACK, Value::Item(stack)));
         }
         for o in self.orbs.iter().filter(|o| o.id > after) {
@@ -2682,7 +2702,9 @@ impl Game<'_> {
                     self.lan_guest_joined(conn, entities, spawn);
                     // PlayerList.placeNewPlayer: the joined player is added
                     // to the nameToIdCache (and the file saved), on an
-                    // integrated server's joins as on a dedicated one's.
+                    // integrated server's joins as on a dedicated one's, so
+                    // a legacy owner of theirs converts to their UUID before
+                    // the offline fallback (`convertMobOwnerIfNecessary`).
                     if let Some((uuid, name)) = self
                         .lan
                         .as_ref()
@@ -2690,6 +2712,7 @@ impl Game<'_> {
                         .map(|g| (g.uuid, g.name.clone()))
                     {
                         super::dedicated::player_joined(uuid, &name);
+                        horizon_client::save::note_known_player(&name, uuid);
                     }
                     let host = self.lan.as_ref()?;
                     if self.is_dedicated_server()
@@ -4258,6 +4281,15 @@ fn equipment_slot_name(slot: horizon_core::equipment_slot::EquipmentSlot) -> &'s
 #[cfg(test)]
 use level_event_targets::level_event_except;
 
+/// `HumanoidArm.BY_ID`: 1 is right, anything else (including 0) is left.
+pub(in crate::game) fn main_hand(id: i32) -> mod_api::MainHand {
+    if id == 1 {
+        mod_api::MainHand::Right
+    } else {
+        mod_api::MainHand::Left
+    }
+}
+
 /// A client's settings as the mod API names them.
 pub(in crate::game) fn client_info(
     i: &horizon_protocol::packets::configuration::ClientInformation,
@@ -4272,11 +4304,7 @@ pub(in crate::game) fn client_info(
         },
         chat_colors: i.chat_colors,
         model_customisation: i.model_customisation,
-        main_hand: if i.main_hand == 1 {
-            mod_api::MainHand::Right
-        } else {
-            mod_api::MainHand::Left
-        },
+        main_hand: main_hand(i.main_hand),
         text_filtering: i.text_filtering,
         allows_listing: i.allows_listing,
         particle_status: match i.particle_status.rem_euclid(3) {
@@ -4691,6 +4719,62 @@ mod tests {
         assert!(packet.entries[id as usize].data.is_some());
     }
 
+    /// `TagLoader` binds a world's biome tags against that world's biome
+    /// registry: a tag naming a biome its pack adds loads on the first lazy
+    /// wire load, rather than failing against the built-in biomes alone.
+    #[test]
+    #[ignore = "daily"]
+    fn pack_biome_tags_bind_against_the_worlds_biomes() {
+        use super::sync::{SyncCache, cached_sync_data, initialize_world_sync_data};
+        use horizon_client::lan::data::BIOME_REGISTRY;
+        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
+        use std::{path::Path, sync::Arc};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        let item_data = sync_test_items(&root);
+        let damage = Catalog::load(&root, &PackOverlay::NONE).unwrap();
+        let oasis = serde_json::json!({
+            "has_precipitation": true, "temperature": 0.8, "downfall": 0.4,
+            "effects": {"water_color": 4159204}, "spawners": {}, "spawn_costs": {},
+            "carvers": [], "features": []
+        });
+        let files = vec![
+            (
+                "worldgen/biome/demo:oasis".into(),
+                vec![oasis.to_string().into_bytes()],
+            ),
+            (
+                "tags/demo:worldgen/biome/wet".into(),
+                vec![br#"{"values":["demo:oasis","minecraft:plains"]}"#.to_vec()],
+            ),
+        ];
+        let overlay = PackOverlay::new(&files);
+        let builtin = horizon_client::biome::Biomes::load(
+            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        )
+        .unwrap();
+        let world = Arc::new(builtin.with_packs([("demo:oasis", &oasis)]));
+        let mut cache = SyncCache {
+            biomes: Some(world.clone()),
+            ..Default::default()
+        };
+        initialize_world_sync_data(&mut cache, &root, &overlay, &damage, &item_data).unwrap();
+        let sync = cached_sync_data(&mut cache, &root, &overlay, &item_data).unwrap();
+        let biome_tags = sync
+            .tags
+            .registries
+            .iter()
+            .find(|r| r.registry == BIOME_REGISTRY)
+            .expect("biome tags are synced");
+        let wet = biome_tags
+            .tags
+            .iter()
+            .find(|t| t.name == "demo:wet")
+            .expect("the pack's tag naming its own biome loads");
+        assert_eq!(wet.ids.len(), 2);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn datapack_damage_unrelated_packs_do_not_load_sync_data_at_open() {
@@ -5085,7 +5169,13 @@ mod tests {
         let hub = meta_hub("TamableOwnerMetaTest");
         let owner = [1, 2, 3, 4];
         let expected = Value::OptUuid(Some(0x00000001000000020000000300000004));
-        for kind in ["minecraft:parrot", "minecraft:cat", "minecraft:wolf"] {
+        for kind in [
+            "minecraft:parrot",
+            "minecraft:cat",
+            "minecraft:wolf",
+            "minecraft:nautilus",
+            "minecraft:zombie_nautilus",
+        ] {
             let mut mob =
                 mob_of(kind).unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
             mob.extra.tame = true;
@@ -7161,8 +7251,8 @@ mod connected_statistics_save_exclusion_tests {
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
         let _rx = super::world_spawn_sync_tests::host_for(&mut game);
-        game.world_root = std::env::current_dir().unwrap().join("stats-excluded");
-        std::fs::create_dir_all(&game.world_root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        game.world_root = dir.path().to_path_buf();
         let path = super::super::stats::player_json(&game.world_root, "stats", [0, 0, 0, 1]);
         let mut host = game.lan.take().unwrap();
         host.play
@@ -7183,13 +7273,48 @@ mod connected_statistics_save_exclusion_tests {
         assert!(!path.exists(), "no play record: no invented statistics");
         host.play.insert(1, play);
         game.lan = Some(host);
+        // `PlayerList.saveAll` on an integrated server saves its LAN
+        // guests' records with the world, not only on a dedicated server
+        // and not only when a guest leaves.
         game.options.dedicated = None;
+        game.options.execution_role =
+            crate::game::execution_role::ExecutionRole::IntegratedServer;
+        game.advancement_tree();
+        assert!(game.adv.tree.get("minecraft:story/root").is_some());
+        let granted = game
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| {
+                guest.advancements.grant(
+                    "minecraft:story/root",
+                    "crafting_table",
+                    "2026-11-05 00:00:00 +0000",
+                )
+            });
+        assert!(granted);
+        let advancements_path =
+            super::super::stats::player_json(&game.world_root, "advancements", [0, 0, 0, 1]);
         game.save_game_metadata().unwrap();
-        assert!(!path.exists(), "the existing dedicated gate is preserved");
+        assert!(path.exists(), "integrated save writes the guest's statistics");
+        let saved_advancements: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&advancements_path).unwrap()).unwrap();
+        assert_eq!(
+            saved_advancements["minecraft:story/root"]["done"], true,
+            "integrated save writes the guest's advancements"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&advancements_path).unwrap();
         game.options.dedicated = Some(Vec::new());
         game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
         game.save_game_metadata().unwrap();
-        assert!(!path.exists(), "the existing nonclient gate is preserved");
+        assert!(!path.exists(), "a client save writes no guest statistics");
+        assert!(
+            !advancements_path.exists(),
+            "a client save writes no guest advancements"
+        );
         game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
         let host = game.lan.take().unwrap();
         game.save_game_metadata().unwrap();

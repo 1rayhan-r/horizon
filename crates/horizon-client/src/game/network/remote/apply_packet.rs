@@ -451,6 +451,10 @@ impl Game<'_> {
                 } else {
                     Holder::Entity(p.id as u32)
                 };
+                let previous_kind = self
+                    .entity_initialization
+                    .constructing_kind
+                    .replace((p.id as u32, kind.clone()));
                 self.initialize_entity(holder, &kind);
                 let replace = self.tracks_remote_entity(p.id);
                 self.spawn_entity(p.id, p.uuid, &kind, p.position, rotation);
@@ -477,6 +481,7 @@ impl Game<'_> {
                 }
                 self.move_remote_text_display(p.id, p.position, Some((rotation[0], rotation[1])));
                 self.move_remote_interaction(p.id, p.position);
+                self.entity_initialization.constructing_kind = previous_kind;
             }
             C::RemoveEntities(p) => {
                 for &id in &p.ids {
@@ -800,7 +805,7 @@ impl Game<'_> {
                                         self.previous_position = at;
                                     }
                                     self.pitch = 0.0;
-                                    self.snap_player_model_pitch();
+                                    self.snap_player_model_rotation();
                                 }
                             }
                             // Entity.DATA_SHARED_FLAGS_ID's sprinting bit: the
@@ -935,11 +940,27 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Entity.DATA_NO_GRAVITY_ID for a dropped item: read before
+                // the loop so a spawn carrying both the stack and the flag
+                // keeps the flag whatever order they arrive in.
+                let item_no_gravity = p.values.iter().find_map(|(index, _, value)| {
+                    (*index == 5)
+                        .then_some(value)
+                        .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })
+                });
                 for (index, _, value) in &p.values {
                     if *index == ITEM_ENTITY_ITEM
                         && let Value::Item(stack) = value
                     {
-                        self.remote_item_data(p.id, stack);
+                        self.remote_item_data(p.id, stack, item_no_gravity);
+                    }
+                    // A flag-only packet for an item that already spawned.
+                    if *index == 5
+                        && let Value::Bool(no_gravity) = value
+                        && let Some(item) =
+                            self.dropped.iter_mut().find(|d| d.id == p.id as u32)
+                    {
+                        item.no_gravity = *no_gravity;
                     }
                     // ExperienceOrb.DATA_VALUE (the icon's size).
                     if *index == 8
@@ -1131,7 +1152,7 @@ impl Game<'_> {
                     });
                     let by = p
                         .cause
-                        .and_then(|id| u32::try_from(id).ok())
+                        .map(super::super::wire_entity_id_to_u32)
                         .and_then(|id| {
                             self.mob_index
                                 .get(&self.mobs, id)
@@ -1952,16 +1973,13 @@ impl Game<'_> {
                                         Signature::Unsigned,
                                         skins::texture_uris(),
                                     );
-                                    r.skin_textures
-                                        .entry(e.uuid)
-                                        .or_insert(super::StoredTextures {
+                                    r.skin_textures.entry(e.uuid).or_insert(
+                                        super::StoredTextures {
                                             textures,
-                                            property: Some((
-                                                t.value.clone(),
-                                                t.signature.clone(),
-                                            )),
+                                            property: Some((t.value.clone(), t.signature.clone())),
                                             verified: false,
-                                        });
+                                        },
+                                    );
                                 }
                             }
                         }
