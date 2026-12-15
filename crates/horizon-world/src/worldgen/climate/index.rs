@@ -104,13 +104,21 @@ struct Node {
 struct SearchSpace {
     coordinates: [Parameter; 6],
     offset: i64,
+    /// First child node in [`ClimateIndex::spaces`], or the entry index for
+    /// a leaf. Kept beside the box so a search reads one record per child
+    /// instead of probing a second array (with its own bounds check).
+    first: u32,
+    /// Child count, or 0 for a leaf.
+    count: u32,
 }
 impl SearchSpace {
-    fn new(space: &[Parameter; 7]) -> Self {
+    fn new(space: &[Parameter; 7], first: u32, count: u32) -> Self {
         let offset = space[6].distance(0);
         Self {
             coordinates: AXES.map(|axis| space[axis]),
             offset: offset.wrapping_mul(offset),
+            first,
+            count,
         }
     }
     /// Vanilla's `Node.distance`: the sum of the seven squared distances, in
@@ -257,11 +265,11 @@ pub struct ClimateIndex<T> {
     entries: Vec<(ParameterPoint, T)>,
     /// The built tree renumbered breadth first, root at 0, so each branch's
     /// children are one contiguous run and a search walks memory in order.
+    /// Each record also carries its first child (or entry, for a leaf) and
+    /// child count (0 for a leaf).
     spaces: Vec<SearchSpace>,
     /// Every bound of every box, offsets included, is bounded.
     bounded: bool,
-    /// Per node: its first child and child count, or its entry and 0 for a leaf.
-    links: Vec<(u32, u32)>,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -315,10 +323,12 @@ impl<T> ClimateIndex<T> {
             entries,
             spaces: order
                 .iter()
-                .map(|id| SearchSpace::new(&nodes[*id].space))
+                .zip(&links)
+                .map(|(id, &(first, count))| {
+                    SearchSpace::new(&nodes[*id].space, first, count)
+                })
                 .collect(),
             bounded,
-            links,
         })
     }
     pub fn entries(&self) -> &[(ParameterPoint, T)] {
@@ -346,18 +356,18 @@ impl<T> ClimateIndex<T> {
     }
     /// Preorder leaf entry indices expose stable tree layout for comparison.
     pub fn leaf_order(&self) -> Vec<usize> {
-        fn walk(links: &[(u32, u32)], id: usize, out: &mut Vec<usize>) {
-            match links[id] {
-                (entry, 0) => out.push(entry as usize),
-                (first, count) => {
-                    for child in first..first + count {
-                        walk(links, child as usize, out);
-                    }
+        fn walk(spaces: &[SearchSpace], id: usize, out: &mut Vec<usize>) {
+            let node = &spaces[id];
+            if node.count == 0 {
+                out.push(node.first as usize);
+            } else {
+                for child in node.first..node.first + node.count {
+                    walk(spaces, child as usize, out);
                 }
             }
         }
         let mut result = Vec::with_capacity(self.entries.len());
-        walk(&self.links, 0, &mut result);
+        walk(&self.spaces, 0, &mut result);
         result
     }
     /// Vanilla's `SubTree.search` below `id` for bounded trees and targets:
@@ -371,12 +381,15 @@ impl<T> ClimateIndex<T> {
         mut best: Option<usize>,
         mut fitness: i64,
     ) -> Result<(usize, i64), IndexError> {
-        let (first, count) = self.links[id];
-        let children = first as usize..(first + count) as usize;
+        let (first, count) = {
+            let node = &self.spaces[id];
+            (node.first as usize, node.count as usize)
+        };
+        let children = first..first + count;
         for (child, space) in children.clone().zip(&self.spaces[children]) {
             let lower = space.distance_until(values, fitness);
             if fitness > lower {
-                let (result, next) = if self.links[child].1 == 0 {
+                let (result, next) = if space.count == 0 {
                     (child, lower)
                 } else {
                     self.search_bounded(child, values, best, fitness)?
@@ -400,12 +413,15 @@ impl<T> ClimateIndex<T> {
         mut best: Option<usize>,
         mut fitness: i64,
     ) -> Result<(usize, i64), IndexError> {
-        let (first, count) = self.links[id];
-        let children = first as usize..(first + count) as usize;
+        let (first, count) = {
+            let node = &self.spaces[id];
+            (node.first as usize, node.count as usize)
+        };
+        let children = first..first + count;
         for (child, space) in children.clone().zip(&self.spaces[children]) {
             let lower = space.distance(values);
             if fitness > lower {
-                let (result, next) = if self.links[child].1 == 0 {
+                let (result, next) = if space.count == 0 {
                     (child, lower)
                 } else {
                     self.search_unbounded(child, values, best, fitness)?
@@ -428,7 +444,7 @@ impl<'a, T> ClimateSearch<'a, T> {
     pub fn find(&mut self, target: TargetPoint) -> Result<&'a T, IndexError> {
         let parameters = target.parameters();
         let values = AXES.map(|axis| parameters[axis]);
-        let result = if self.index.links[0].1 == 0 {
+        let result = if self.index.spaces[0].count == 0 {
             0
         } else {
             let bounded = self.index.bounded && values.iter().all(|value| bounded(*value));
@@ -448,10 +464,11 @@ impl<'a, T> ClimateSearch<'a, T> {
             }
         };
         self.last = Some(result);
-        let (entry, 0) = self.index.links[result] else {
+        let leaf = &self.index.spaces[result];
+        if leaf.count != 0 {
             unreachable!("search returns a leaf");
-        };
-        Ok(&self.index.entries[entry as usize].1)
+        }
+        Ok(&self.index.entries[leaf.first as usize].1)
     }
 }
 
