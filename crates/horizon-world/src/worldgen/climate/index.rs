@@ -339,9 +339,7 @@ impl<T> ClimateIndex<T> {
             spaces: order
                 .iter()
                 .zip(&links)
-                .map(|(id, &(first, count))| {
-                    SearchSpace::new(&nodes[*id].space, first, count)
-                })
+                .map(|(id, &(first, count))| SearchSpace::new(&nodes[*id].space, first, count))
                 .collect(),
             bounded,
         })
