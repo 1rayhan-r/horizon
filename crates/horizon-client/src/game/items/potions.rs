@@ -1956,7 +1956,7 @@ impl Game<'_> {
     /// the first block, mob or player the step meets
     /// (`ProjectileUtil.getHitResultOnMoveVector`), where the potion splashes
     /// (`Projectile.onHit`). Its thrower is not met until it has left them
-    /// (`Projectile.leftOwner`, checked before the move like `Projectile.tick`),
+    /// (`Projectile.leftOwner`, rechecked after the move by `Projectile.tick`),
     /// nor anything else in their vehicle tree.
     fn tick_thrown_potions(&mut self) {
         let mut thrown = std::mem::take(&mut self.potions.thrown);
@@ -1975,13 +1975,16 @@ impl Game<'_> {
                 return true;
             }
             t.age += 1;
-            // Projectile.tick: whether it has left its thrower's vehicle tree,
-            // before it moves.
+            // `ThrowableProjectile.tick` hit-searches with the `leftOwner`
+            // the previous tick's `Projectile.tick` left behind, then checks
+            // departure again after the move (below). The tree is only
+            // gathered while the potion has not left it yet.
             let owner = self.shooter_who(t.thrower, t.guest);
-            let (ridden, vehicle, boxes) = self.thrown_ridden(owner, &players);
-            if !t.left_owner {
-                t.left_owner = thrown_left_owner(&boxes, t.position, t.velocity);
-            }
+            let (ridden, _vehicle, boxes) = if t.left_owner {
+                (Vec::new(), None, Vec::new())
+            } else {
+                self.thrown_ridden(owner, &players)
+            };
             let skip: &[Who] = if t.left_owner { &[] } else { &ridden };
             t.previous = t.position;
             self.thrown_potion_motion(t);
@@ -2008,7 +2011,7 @@ impl Game<'_> {
                         .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
                 let mob = self.mobs.iter().find(|m| {
                     m.alive()
-                        && (t.left_owner || Some(m.id) != vehicle)
+                        && (t.left_owner || !ridden.contains(&Who::Mob(m.id)))
                         && (m.position.x - p.x).abs() < m.kind.width / 2.0 + 0.125
                         && (m.position.z - p.z).abs() < m.kind.width / 2.0 + 0.125
                         && p.y >= m.position.y
@@ -2072,9 +2075,19 @@ impl Game<'_> {
                 return false;
             }
             if deflect_stop {
+                // `Projectile.tick` after the deflection's setPos: departure
+                // is judged from the hit position with the reversed motion.
+                if !t.left_owner {
+                    t.left_owner = thrown_left_owner(&boxes, t.position, t.velocity);
+                }
                 return t.age < 1200 && t.position.y >= self.world.below_world_y();
             }
             t.position = next;
+            // `Projectile.tick` after the move: departure from the end box
+            // grown by the motion (the anchor vanilla checks).
+            if !t.left_owner {
+                t.left_owner = thrown_left_owner(&boxes, t.position, t.velocity);
+            }
             let bounds = Aabb::new(
                 next.add_vector(Vec3::new(-0.125, 0.0, -0.125)),
                 next.add_vector(Vec3::new(0.125, 0.25, 0.125)),

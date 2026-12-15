@@ -1453,14 +1453,33 @@ impl Projectile {
     /// `ShulkerBullet.tick`.
     fn tick_bullet(&mut self, w: &impl ProjectileWorld, impact: bool) -> (bool, Hit) {
         let target = self.target_box(w);
-        let ProjectileKind::ShulkerBullet { delta, .. } = &mut self.kind else {
+        let ProjectileKind::ShulkerBullet { delta, .. } = &self.kind else {
             return (false, Hit::None);
         };
+        let mut delta = *delta;
+        // `ShulkerBullet.tick` runs `Projectile.tick` first: departure is
+        // judged from the tick-start box swept by the tick-start motion,
+        // before steering, and the hit search below already uses it.
+        if !self.left_owner {
+            let swept = self
+                .bounds()
+                .expand_towards(self.velocity)
+                .inflate(Vec3::new(1.0, 1.0, 1.0));
+            let owner_box = w
+                .targets()
+                .iter()
+                .find(|(who, _)| Some(*who) == self.collision_owner())
+                .map(|(_, b)| *b);
+            self.left_owner = owner_box.is_none_or(|b| !swept.intersects(b));
+        }
         if target.is_some() {
             for d in delta.iter_mut() {
                 *d = (*d * 1.025).clamp(-1.0, 1.0);
             }
-            let dl = *delta;
+            let dl = delta;
+            if let ProjectileKind::ShulkerBullet { delta: stored, .. } = &mut self.kind {
+                *stored = dl;
+            }
             let v = self.velocity;
             self.velocity = Vec3::new(
                 v.x + (dl[0] - v.x) * 0.2,
@@ -1487,20 +1506,6 @@ impl Projectile {
                     best = Some((*who, at, d));
                 }
             }
-        }
-        if !self.left_owner {
-            // `Projectile.isOutsideOwnerCollisionRange`: the box swept by
-            // the motion and grown by 1 clear of the owner's box.
-            let swept = self
-                .bounds()
-                .expand_towards(self.velocity)
-                .inflate(Vec3::new(1.0, 1.0, 1.0));
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner = owner_box.is_none_or(|b| !swept.intersects(b));
         }
         if impact && let Some((who, at, _)) = best {
             self.position = at;
@@ -1873,6 +1878,21 @@ impl Projectile {
         if self.turns_with_update_rotation() {
             self.turn_towards_movement();
         }
+        // `LlamaSpit.tick` runs `Projectile.tick` before its hit search:
+        // departure is judged from the tick-start box swept by the motion,
+        // and this tick's search already uses the result.
+        if self.kind == ProjectileKind::LlamaSpit && !self.left_owner {
+            let swept = self
+                .bounds()
+                .expand_towards(self.velocity)
+                .inflate(Vec3::new(1.0, 1.0, 1.0));
+            let owner_box = w
+                .targets()
+                .iter()
+                .find(|(who, _)| Some(*who) == self.collision_owner())
+                .map(|(_, b)| *b);
+            self.left_owner = owner_box.is_none_or(|b| !swept.intersects(b));
+        }
         let from = self.position;
         let to = Vec3::new(
             from.x + self.velocity.x,
@@ -1896,12 +1916,22 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            // `Projectile.isOutsideOwnerCollisionRange`: leave the owner
-            // once our box, swept by the motion and grown by 1, no longer
-            // touches the owner's box.
+        if !self.left_owner && self.kind != ProjectileKind::LlamaSpit {
+            // `Projectile.isOutsideOwnerCollisionRange` after the move:
+            // `ThrowableProjectile`/`AbstractHurtingProjectile` setPos to
+            // the hit location (or the free end) before `Projectile.tick`,
+            // so the box swept by the motion and grown by 1 starts there.
+            let mut end_at = to;
+            if impact {
+                if let Some((_, at, _)) = best {
+                    end_at = at;
+                } else if let Some((at, _, _)) = block {
+                    end_at = at;
+                }
+            }
             let swept = self
                 .bounds()
+                .move_by(end_at.subtract(self.position))
                 .expand_towards(self.velocity)
                 .inflate(Vec3::new(1.0, 1.0, 1.0));
             let owner_box = w
@@ -2546,11 +2576,16 @@ mod tests {
     /// (`tick_inner`, `tick_bullet`): the owner is left only once the box
     /// swept by this tick's motion, grown by 1, clears the owner's box —
     /// a position already outside it (the old point test) is not enough.
+    /// The anchors differ by kind, as in vanilla: a throwable checks after
+    /// its move (end box swept onward by the motion, reaching x≈7.6 here,
+    /// so the x=8 box is clear and the x=4 one is not), while a shulker
+    /// bullet checks before steering (start box swept to x≈4.6, inside
+    /// the same two outcomes at these boxes).
     #[test]
     fn a_thrown_or_bullet_projectile_leaves_its_owner_by_the_swept_box() {
         let owner = Who::Mob(7);
         let near = Aabb::new(Vec3::new(4.0, 59.0, 0.0), Vec3::new(4.6, 61.0, 1.0));
-        let clear = Aabb::new(Vec3::new(5.0, 59.0, 0.0), Vec3::new(5.6, 61.0, 1.0));
+        let clear = Aabb::new(Vec3::new(8.0, 59.0, 0.0), Vec3::new(8.6, 61.0, 1.0));
         let shot = |kind: ProjectileKind| {
             let mut p = Projectile::new(kind, Vec3::new(0.5, 60.0, 0.5), Some(owner));
             p.velocity = Vec3::new(3.0, 0.0, 0.0);

@@ -649,8 +649,12 @@ impl Game<'_> {
             let stuck_tick = t.in_ground && !t.no_physics;
             // AbstractArrow.tick checks this before moving, and only its
             // flight branch reaches Projectile.tick (a stuck arrow does not).
+            // `AbstractArrow.canHitEntity`: the owner's whole vehicle tree
+            // is refused until the trident has left it, as the arrows are.
+            let mut owner_tree: Vec<Who> = Vec::new();
             if !stuck_tick && !t.left_owner {
-                let (_, _, owner_boxes) = self.thrown_ridden(owner_who, &targets);
+                let (tree, _, owner_boxes) = self.thrown_ridden(owner_who, &targets);
+                owner_tree = tree;
                 let swept = Aabb::new(
                     t.position.add_vector(Vec3::new(-HALF, 0.0, -HALF)),
                     t.position.add_vector(Vec3::new(HALF, 0.5, HALF)),
@@ -704,6 +708,9 @@ impl Game<'_> {
                 let grow = Vec3::new(margin, margin, margin);
                 if !t.dealt_damage {
                     for m in self.mobs.iter().filter(|m| m.alive()) {
+                        if !t.left_owner && owner_tree.contains(&Who::Mob(m.id)) {
+                            continue;
+                        }
                         if let Some(d) =
                             segment_box(t.position, t.velocity, m.bounds().inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
@@ -720,6 +727,7 @@ impl Game<'_> {
                             && self
                                 .trident_guest_conn(id)
                                 .is_some_and(|c| Some(c) != t.guest)
+                            && (t.left_owner || !owner_tree.contains(&who))
                             && let Some(d) = segment_box(t.position, t.velocity, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
@@ -742,6 +750,7 @@ impl Game<'_> {
                         )
                     {
                         if let Who::Mob(id) = who
+                            && (t.left_owner || !owner_tree.contains(&who))
                             && let Some(d) = segment_box(t.position, t.velocity, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
