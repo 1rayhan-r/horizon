@@ -422,6 +422,16 @@ impl PlayerRead<'_> {
         }
     }
 
+    pub(super) fn instabuild(&self) -> bool {
+        match self {
+            Self::Acting {
+                abilities: Some(a), ..
+            } => a.instabuild,
+            Self::Guest(guest) => guest.abilities.instabuild,
+            Self::Acting { mode, .. } => *mode == 1,
+        }
+    }
+
     fn body(&self) -> Option<&PlayerMotion> {
         match self {
             Self::Acting { body, .. } => *body,
@@ -727,7 +737,7 @@ impl Game<'_> {
     ) -> Result<ActionOutcome, ActionRefused> {
         let acting = Acting::start(&self.fake_action);
         let failed = std::mem::replace(&mut self.use_failed, false);
-        let consumed = (|| match action {
+        let consumed = match action {
             PlayerAction::UseOn { hand, pos, hit } => {
                 let hit = super::Hit {
                     pos,
@@ -743,15 +753,15 @@ impl Game<'_> {
                 target,
                 location,
             } => {
-                let id = i32::try_from(target.id()).map_err(|_| ActionRefused::InvalidTarget)?;
+                let id = super::entity_id_to_wire(target.id());
                 self.guest_interact(conn, gi, id, hand, location)
             }
             PlayerAction::Attack { target } => {
-                let id = i32::try_from(target.id()).map_err(|_| ActionRefused::InvalidTarget)?;
+                let id = super::entity_id_to_wire(target.id());
                 self.guest_attack(conn, gi, id)
             }
             PlayerAction::BreakBlock { pos } => self.guest_break_block(conn, gi, pos),
-        })();
+        };
         // FAIL ends the click, but is not a consuming InteractionResult.
         let consumed = consumed.map(|used| used && !self.use_failed);
         self.use_failed = failed;
@@ -809,7 +819,7 @@ impl Game<'_> {
             .filter(|r| r.logged_in && r.profile == uuid)
         {
             return Some(mod_api::__private::game::player_ref(
-                mod_api::EntityRef::new(epoch, u32::try_from(remote.entity_id).ok()?),
+                mod_api::EntityRef::new(epoch, super::wire_entity_id_to_u32(remote.entity_id)),
                 uuid,
             ));
         }
@@ -846,9 +856,7 @@ impl Game<'_> {
                 continue;
             };
             for watch in run.watches {
-                let Ok(id) = u32::try_from(watch.entity_id) else {
-                    continue;
-                };
+                let id = super::wire_entity_id_to_u32(watch.entity_id);
                 let player = mod_api::__private::game::player_ref(
                     mod_api::EntityRef::new(epoch, id),
                     watch.uuid,
@@ -2049,7 +2057,11 @@ impl Game<'_> {
         };
         orb.value = value.unwrap_or(orb.value);
         orb.count = count.unwrap_or(orb.count);
-        orb.age = age.unwrap_or(orb.age);
+        if let Some(age) = age {
+            // Keep an expired unsigned age expired even if a save or /data
+            // reload narrows it to a signed short before the next tick.
+            orb.age = age.min(i16::MAX as u32) as i32;
+        }
         true
     }
     pub(super) fn native_as_player_handle(
