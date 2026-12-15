@@ -28,7 +28,8 @@ pub(in crate::game) struct SaveIndex {
     /// For each mounted-on id: the unremoved mobs riding it, as
     /// `(vehicle_order, id, object)` sorted by that pair (the order
     /// `mob_passenger_objects`' walk sorts them into; the driver-first move
-    /// stays at the call site).
+    /// stays at the call site). Presence in this map is also the
+    /// formerly-separate mounted set.
     riders_by_mount: FxHashMap<u32, Vec<(i64, u32, MobObject)>>,
     /// For each live rider in a passenger slot: the vehicles whose slots hold it, in `passenger_slots`' order.
     slot_vehicles: FxHashMap<u32, Vec<u32>>,
