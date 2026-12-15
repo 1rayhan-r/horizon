@@ -1423,6 +1423,27 @@ impl Hub {
             e.sender.send(body.to_vec());
         }
     }
+    /// The names of the players in other hubs that `viewer` may see, for command completion: the server's players
+    /// are all of them, not only those this hub holds.
+    pub fn roster_player_names(&self, viewer: &Guest) -> Vec<String> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .filter(|e| self.sees_from(viewer, e.uuid))
+            .filter_map(|e| e.info.name)
+            .collect()
+    }
+    /// The players in other hubs: the receivers of a line that this hub's players said, which `chat_recipient`
+    /// is asked about as it is for this hub's own.
+    pub fn roster_other_uuids(&self) -> Vec<u128> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .map(|e| e.uuid)
+            .collect()
+    }
     /// The roster entries of the players in other hubs, as list entries for a newcomer (those it may see).
     fn roster_infos(&self, permission: u8, except_uuid: u128) -> Vec<play::PlayerInfo> {
         self.lan
@@ -1880,6 +1901,33 @@ impl Hub {
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
+    /// A system message for the placed guests `to` picks and remote-region players `remote` picks.
+    pub fn system_message_to_guests(
+        &self,
+        content: Tag,
+        to: impl FnMut(&Guest) -> bool,
+        remote: impl FnMut(&super::RosterEntry) -> bool,
+    ) {
+        self.send_system(content, to, remote);
+    }
+    /// A system message about `actor` (advancements, deaths): when `actor` is hidden via
+    /// `player_hide` / `player_hide_node`, delivery is scoped to `actor` and viewers who can see
+    /// `actor` (`sees_from` locally, `sees` across regions) in addition to `hears`. When `actor`
+    /// is not hidden, identical to [`Self::system_message_to`].
+    pub fn system_message_about(&self, actor: u128, content: Tag, hears: impl Fn(&str) -> bool) {
+        if self.hidden.contains_key(&actor) {
+            self.system_message_to_guests(
+                content,
+                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |e| {
+                    (e.uuid == actor || self.sees(e.permission, actor))
+                        && e.info.name.as_deref().is_some_and(&hears)
+                },
+            );
+        } else {
+            self.system_message_to(content, hears);
+        }
+    }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
         self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
@@ -1891,8 +1939,8 @@ impl Hub {
     fn send_system(
         &self,
         content: Tag,
-        to: impl Fn(&Guest) -> bool,
-        remote: impl Fn(&super::RosterEntry) -> bool,
+        mut to: impl FnMut(&Guest) -> bool,
+        mut remote: impl FnMut(&super::RosterEntry) -> bool,
     ) {
         let body = super::Body::shared(
             C::SystemChat(play::SystemChat {
@@ -2137,6 +2185,12 @@ impl Hub {
     pub fn sees_from(&self, viewer: &Guest, uuid: u128) -> bool {
         self.sees(viewer.permission, uuid)
             || (viewer.tracker.sees_hidden(uuid) && !self.is_refreshing(uuid))
+    }
+
+    /// Whether `viewer` can see `target` as a live entity (neither hidden by vanish level/node
+    /// without a grant nor hidden per-viewer via `entity_set_visible_to`).
+    pub fn viewer_sees_guest(&self, viewer: &Guest, target: &Guest) -> bool {
+        self.sees_from(viewer, target.uuid) && !viewer.tracker.entity_hidden(target.uuid)
     }
 
     /// Whether the player `uuid` is being sent again (`refresh_player`), out of everyone's sight.

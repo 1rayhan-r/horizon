@@ -38,6 +38,7 @@ pub mod level_mods;
 mod respawn;
 mod section_nbt;
 mod writes;
+pub use writes::WriteFenced;
 use writes::{Outstanding, Writer};
 
 use crate::{
@@ -934,6 +935,12 @@ fn normalize_block_entity_component_map(
     known_holder: &dyn Fn(&str, &str) -> bool,
     mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
 ) {
+    // Most saved block entities carry no components map; the `Tag::get` check
+    // reuses a thread-local key, so the allocating key below is built only
+    // when the mutable lookup can succeed.
+    if tag.get("components").is_none() {
+        return;
+    }
     let Tag::Compound(tag) = tag else { return };
     let Some(input) = tag.get_mut(&"components".into()) else {
         return;
@@ -1151,16 +1158,34 @@ fn decode_mod_block_entity(id: String, tag: &Tag) -> Option<crate::containers::M
         },
     ))
 }
+/// Whether a compound key is `key_text`, compared unit-wise so a walk over a
+/// saved tag allocates no key string per entry.
+fn key_is(key: &JavaString, key_text: &str) -> bool {
+    if key_text.is_ascii() {
+        key.0.len() == key_text.len()
+            && key
+                .0
+                .iter()
+                .zip(key_text.bytes())
+                .all(|(&unit, byte)| unit == u16::from(byte))
+    } else {
+        key.0.iter().copied().eq(key_text.encode_utf16())
+    }
+}
 // The raw block-entity overlay can reach /data and chunk packets.
 #[doc(hidden)]
 pub fn strip_provenance(tag: &mut Tag) {
+    // The id check reads through `Tag::get`, which reuses a thread-local key,
+    // and the removal retains rather than building the stack-id key string.
+    if matches!(tag.get("id"), Some(Tag::String(_)))
+        && let Tag::Compound(map) = tag
+    {
+        map.retain(|key, _| !key_is(key, horizon_items::item_nbt::STACK_ID_NBT_KEY));
+    }
     match tag {
         Tag::Compound(map) => {
-            if matches!(map.get(&"id".into()), Some(Tag::String(_))) {
-                map.remove(&horizon_items::item_nbt::STACK_ID_NBT_KEY.into());
-            }
             for (key, value) in map {
-                if key != &"minecraft:custom_data".into() {
+                if !key_is(key, "minecraft:custom_data") {
                     strip_provenance(value);
                 }
             }
@@ -1286,8 +1311,8 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Furnace(f) => {
-            let items = decode_items(tag.get("Items"), 3);
-            f.items = [items[0].clone(), items[1].clone(), items[2].clone()];
+            let mut items = decode_items(tag.get("Items"), 3);
+            f.items = [items[0].take(), items[1].take(), items[2].take()];
             f.lit_remaining = int("lit_time_remaining").unwrap_or(0);
             f.lit_total = int("lit_total_time").unwrap_or(0);
             f.cooking_timer = int("cooking_time_spent").unwrap_or(0);
@@ -1310,13 +1335,13 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Brewing(b) => {
-            let items = decode_items(tag.get("Items"), 5);
+            let mut items = decode_items(tag.get("Items"), 5);
             b.items = [
-                items[0].clone(),
-                items[1].clone(),
-                items[2].clone(),
-                items[3].clone(),
-                items[4].clone(),
+                items[0].take(),
+                items[1].take(),
+                items[2].take(),
+                items[3].take(),
+                items[4].take(),
             ];
             b.brew_time = int("BrewTime").unwrap_or(0);
             b.total_brew_time = int("total_brew_time").unwrap_or(400);
@@ -1806,23 +1831,25 @@ fn fresh_encode_is_canonical(
     }
     match name {
         None | Some(Tag::String(_)) | Some(Tag::List(_)) => {}
-        Some(Tag::Compound(c))
-            if !(c.len() == 1 && matches!(c.get(&"text".into()), Some(Tag::String(_)))) => {}
+        Some(tag @ Tag::Compound(c))
+            if !(c.len() == 1 && matches!(tag.get("text"), Some(Tag::String(_)))) => {}
         Some(_) => return false,
     }
     let Some(Tag::List(items)) = current.get("Items") else {
         return false;
     };
     items.iter().all(|entry| {
+        // `Tag::get` reuses a thread-local key buffer; looking the fields up
+        // on the entry builds no key strings per item.
+        let present = [
+            entry.get("Slot"),
+            entry.get("id"),
+            entry.get("count"),
+            entry.get("components"),
+        ];
         let Tag::Compound(map) = entry else {
             return false;
         };
-        let present = [
-            map.get(&"Slot".into()),
-            map.get(&"id".into()),
-            map.get(&"count".into()),
-            map.get(&"components".into()),
-        ];
         if map.len() != present.iter().filter(|v| v.is_some()).count() {
             return false;
         }
@@ -2391,8 +2418,7 @@ pub(crate) fn retain_entity_metadata(
     let mut source = entry;
     strip_provenance(&mut source);
     if randomizable && let Tag::Compound(map) = &mut source {
-        map.remove(&"LootTable".into());
-        map.remove(&"LootTableSeed".into());
+        map.retain(|key, _| !key_is(key, "LootTable") && !key_is(key, "LootTableSeed"));
     }
     extras.block_entity_sources.push((be.0, source));
 }
@@ -2686,18 +2712,50 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
         return;
     };
     let mut layers: Vec<(Option<&[u8]>, Option<&[u8]>)> = vec![(None, None); chunk.sections.len()];
+    // One pass over each section's entries instead of a `Tag::get` per key:
+    // `get` rebuilds the key in a thread-local buffer and searches the
+    // section's map, three times over for the same handful of entries. The
+    // three keys have distinct lengths, so length picks the candidate and
+    // the units only have to match that one key's bytes.
+    let key_is = |units: &[u16], key: &str| {
+        units.len() == key.len()
+            && units
+                .iter()
+                .zip(key.bytes())
+                .all(|(&unit, byte)| unit == u16::from(byte))
+    };
     for section in sections {
-        let Some(y) = number(section.get("Y")) else {
+        let Tag::Compound(entries) = section else {
+            continue;
+        };
+        let (mut y, mut sky, mut block) = (None, None, None);
+        for (key, value) in entries {
+            match key.0.len() {
+                1 if key_is(&key.0, "Y") => y = number(Some(value)),
+                8 if key_is(&key.0, "SkyLight") => {
+                    if let Tag::ByteArray(a) = value
+                        && a.len() == 2048
+                    {
+                        sky = Some(&a[..]);
+                    }
+                }
+                10 if key_is(&key.0, "BlockLight") => {
+                    if let Tag::ByteArray(a) = value
+                        && a.len() == 2048
+                    {
+                        block = Some(&a[..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(y) = y else {
             continue;
         };
         let Some(si) = chunk.section_index(y as i32 * 16) else {
             continue;
         };
-        let layer = |name: &str| match section.get(name) {
-            Some(Tag::ByteArray(a)) if a.len() == 2048 => Some(&a[..]),
-            _ => None,
-        };
-        layers[si] = (layer("SkyLight"), layer("BlockLight"));
+        layers[si] = (sky, block);
     }
     // A saved layer is already the resident `Light::Sky`/`Light::Block`
     // layer: byte `i` holds block `2i` in its low nibble and `2i + 1` in its
@@ -2705,7 +2763,17 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
     // uniform; only then is the whole section one value.
     let uniform_layer = |layer: &[u8]| {
         let first = layer[0];
-        (first & 15 == first >> 4 && layer.iter().all(|&v| v == first)).then_some(first & 15)
+        if first & 15 != first >> 4 {
+            return None;
+        }
+        // Eight bytes at a time against the first byte repeated: a uniform
+        // layer (the common case) scans 256 words instead of 2048 bytes.
+        let pattern = u64::from_ne_bytes([first; 8]);
+        let (words, _) = layer.as_chunks::<8>();
+        words
+            .iter()
+            .all(|&w| u64::from_ne_bytes(w) == pattern)
+            .then_some(first & 15)
     };
     let copy_layer = |layer: &[u8]| {
         let mut out = Box::new([0u8; 2048]);
@@ -4620,6 +4688,14 @@ impl SaveDir {
         Err(error)
     }
     fn save_poi(&self, chunks: &[Arc<Chunk>], wait: bool) -> Result<()> {
+        self.save_poi_fenced(chunks, wait, None)
+    }
+    fn save_poi_fenced(
+        &self,
+        chunks: &[Arc<Chunk>],
+        wait: bool,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let Some(tables) = self.tables.get() else {
             return Ok(());
         };
@@ -4647,7 +4723,7 @@ impl SaveDir {
                 )
             })
             .collect();
-        self.queue(Folder::Poi, records, wait)
+        self.queue_fenced(Folder::Poi, records, wait, fence)
     }
     /// `save` on the writer thread: returns before the files are written;
     /// loads see the chunks meanwhile.
@@ -4656,6 +4732,17 @@ impl SaveDir {
         chunks: &[Arc<Chunk>],
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
+    ) -> Result<usize> {
+        self.save_later_fenced(chunks, registry, biomes, None)
+    }
+    /// `save_later` gated by an optional region-abandonment fence checked atomically right before
+    /// registering pending records.
+    pub fn save_later_fenced(
+        &self,
+        chunks: &[Arc<Chunk>],
+        registry: &'static BlockRegistry,
+        biomes: &Arc<Biomes>,
+        fence: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<usize> {
         let encoding = self.encoding_for_save_later(chunks, registry, biomes)?;
         let records = chunks
@@ -4668,13 +4755,13 @@ impl SaveDir {
                 )
             })
             .collect();
-        self.queue(Folder::Region, records, false)?;
-        self.save_poi(chunks, false)?;
+        self.queue_fenced(Folder::Region, records, false, fence)?;
+        self.save_poi_fenced(chunks, false, fence)?;
         Ok(chunks.len())
     }
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
     pub fn save_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
-        self.write_entities(chunks, true)
+        self.write_entities(chunks, true, None)
     }
     /// Erase the saved chunks `chunks` from the region, entity and point-of-interest files, on the
     /// writer thread: returns before the files change, and loads see the chunks gone meanwhile (the
@@ -4794,9 +4881,23 @@ impl SaveDir {
     }
     /// `save_entities` on the writer thread.
     pub fn save_entities_later(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
-        self.write_entities(chunks, false)
+        self.write_entities(chunks, false, None)
     }
-    fn write_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>, wait: bool) -> Result<()> {
+    /// `save_entities` / `save_entities_later` gated by an optional region-abandonment fence.
+    pub fn save_entities_fenced(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        wait: bool,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        self.write_entities(chunks, wait, fence)
+    }
+    fn write_entities(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        wait: bool,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         // A chunk whose entity read failed keeps its stored record: writing
         // its list here (empty, since nothing was read) would delete the very
         // record that could not be read. Healthy chunks in the same batch
@@ -4822,9 +4923,9 @@ impl SaveDir {
                 })
                 .collect()
         };
-        // The lock is released here: `write_records` waits for the disk when
+        // The lock is released here: `write_records_fenced` waits for the disk when
         // `wait`, and chunk loaders reading entities must not stall behind it.
-        self.write_records("entities", records, wait)
+        self.write_records_fenced("entities", records, wait, fence)
     }
 }
 
@@ -7922,6 +8023,18 @@ mod fresh_encode_canonical_tests {
             Some(&Tag::String("Box".into())),
             "canonical rewrites the lone-text compound to a plain string"
         );
+        // An item entry carrying a key the encoder never writes is not the
+        // tag canonical rebuilds, so the entry check refuses the skip.
+        let with_extra = {
+            let mut tag = fresh_tag(pos, &chest, "minecraft:chest", None);
+            if let Some(Tag::List(items)) = tag.get_mut("Items")
+                && let Some(Tag::Compound(entry)) = items.first_mut()
+            {
+                entry.insert("Damage".into(), Tag::Int(1));
+            }
+            tag
+        };
+        assert!(!fresh_encode_is_canonical(&chest, &with_extra, None));
         let mut furnace = crate::containers::BlockEntity::for_block("minecraft:furnace").unwrap();
         if let crate::containers::BlockEntity::Furnace(f) = &mut furnace {
             f.items[0] = Some(stack(3));

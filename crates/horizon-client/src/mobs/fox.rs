@@ -897,6 +897,7 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
         p.alive
             && !p.creative
             && !p.spectator
+            && !p.hidden
             && !p.sneaking
             && (p.position.y - y).abs() <= 6.0
             && {

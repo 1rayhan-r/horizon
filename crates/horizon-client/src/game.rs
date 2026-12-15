@@ -392,6 +392,7 @@ struct GameLevel<'w> {
     client_random: &'w mut horizon_core::random::LegacyRandom,
     command_block_transition: Option<command_blocks::CommandBlockTransition>,
     redstone_experiments: bool,
+    exploits: horizon_server_files::exploits::Exploits,
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
@@ -401,7 +402,7 @@ struct GameLevel<'w> {
     environment: &'w Environment,
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
     /// for the level's timeline environment attributes.
-    clock_times: std::collections::HashMap<String, i64>,
+    clock_times: Vec<(&'w str, i64)>,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -1027,6 +1028,8 @@ impl FallingVertexCache {
 struct Game<'a> {
     /// What ticking by regions keeps (`regions.rs`).
     regions: regions::RegionState,
+    /// Opt-in `[exploits]` toggles from `server.toml` (all `true` by default for 1:1 vanilla parity).
+    pub(in crate::game) exploits: horizon_server_files::exploits::Exploits,
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
     res: Arc<Resources>,
     rest_loader: Option<WorldRestLoader>,
@@ -3429,8 +3432,8 @@ impl Game<'_> {
                 (b.min_position().components(), b.max_position().components())
             })
             .collect();
-        let guest_boxes = if players {
-            self.lan_block_trigger_boxes()
+        let (guest_boxes, guest_fire, guest_hooks, guest_containers) = if players {
+            self.lan_level_guests()
         } else {
             Default::default()
         };
@@ -3443,22 +3446,14 @@ impl Game<'_> {
             .iter()
             .filter(|_| !spectator)
             .map(|p| [p.position.x, p.position.y, p.position.z])
-            .chain(self.lan.iter().filter(|_| players).flat_map(|h| {
-                h.hub
-                    .guests
-                    .simulation_iter()
-                    .filter(|g| h.hub.here(g) && !g.spectator())
-                    .map(|g| g.position)
-            }))
+            .chain(guest_fire)
             .collect();
         let mut trigger_hooks: Vec<(Aabb, bool)> = self
             .hook
             .iter()
             .map(|h| (h.bounds(), h.applies_block_effects()))
             .collect();
-        if players {
-            self.lan_hook_triggers(&mut trigger_hooks);
-        }
+        trigger_hooks.extend(guest_hooks);
         // EntityType.LIGHTNING_BOLT: 0 x 0.
         let trigger_extras: Vec<Aabb> = self
             .bolts
@@ -3473,18 +3468,12 @@ impl Game<'_> {
         // double chest answers for both halves (`ChestBlockEntity$1` takes a
         // `CompoundContainer`), and a spectator's menu counts for nothing.
         let mut open_containers: Vec<(i32, i32, i32)> = Vec::new();
-        for key in self.container.into_iter().filter(|_| !spectator).chain(
-            self.lan
-                .iter()
-                .filter(|_| players)
-                .flat_map(|h| {
-                    h.hub
-                        .guests
-                        .simulation_iter()
-                        .filter(|g| h.hub.here(g) && !g.spectator())
-                })
-                .filter_map(|g| g.menu.as_ref().and_then(|m| m.pos)),
-        ) {
+        for key in self
+            .container
+            .into_iter()
+            .filter(|_| !spectator)
+            .chain(guest_containers)
+        {
             open_containers.push(key);
             if let Some(other) = self.chest_other_half(key) {
                 open_containers.push(other);
@@ -3500,17 +3489,21 @@ impl Game<'_> {
         let environment = self.res.environment_of(&self.dimension_type().id);
         // The clocks a timeline layer may read: the active and End clocks and
         // every clock this world has met, at this tick's totals.
-        let mut clock_times: std::collections::HashMap<String, i64> = Default::default();
-        for name in [
-            self.active_clock().to_owned(),
-            "minecraft:the_end".to_owned(),
-        ] {
-            let total = self.named_clock_time(&name);
-            clock_times.insert(name, total);
-        }
+        let mut clock_times: Vec<(&str, i64)> =
+            Vec::with_capacity(self.ui.command_clocks.len() + 2);
+        let active = if self.ui.active_clock.is_empty() {
+            // `OVERWORLD_CLOCK` (game/interface/chat.rs).
+            "minecraft:overworld"
+        } else {
+            &self.ui.active_clock
+        };
+        clock_times.push((active, self.named_clock_time(active)));
+        clock_times.push((
+            "minecraft:the_end",
+            self.named_clock_time("minecraft:the_end"),
+        ));
         for name in self.ui.command_clocks.keys() {
-            let total = self.named_clock_time(name);
-            clock_times.insert(name.clone(), total);
+            clock_times.push((name, self.named_clock_time(name)));
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let mut level = GameLevel {
@@ -3530,6 +3523,7 @@ impl Game<'_> {
                 .enabled_features
                 .iter()
                 .any(|feature| feature == "minecraft:redstone_experiments"),
+            exploits: self.exploits,
             cart_boxes,
             item_frames: &self.item_frames,
             carts: &mut self.carts,
@@ -11404,6 +11398,7 @@ impl<'a> Game<'a> {
         );
         let resource_source = pack.source.clone();
         let mut game = Game {
+            exploits: Default::default(),
             structure_spawns: horizon_client::mobs::spawn_selection::StructureSpawns::load(
                 &options.resources,
             ),
