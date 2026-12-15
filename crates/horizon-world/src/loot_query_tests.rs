@@ -10,6 +10,7 @@ fn data(tables: Vec<(&str, Value)>) -> LootData {
         int_providers: HashMap::new(),
         float_providers: HashMap::new(),
         items: HashMap::new(),
+        default_modifiers: HashMap::new(),
         enchantments: vec![],
         tags: HashMap::new(),
         smelting: vec![],

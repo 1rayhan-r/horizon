@@ -110,7 +110,8 @@ mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
 pub use fluids::{
-    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_water, water_clip,
+    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_fluids_with_budget,
+    update_entity_water, water_clip,
 };
 pub use item_merge::{ItemCells, merge_with_neighbours};
 pub use obstacles::ObstacleGrid;
@@ -5675,6 +5676,11 @@ impl crate::join_seq::Joined for ItemEntity {
     fn set_join_seq(&mut self, join: crate::join_seq::JoinSeq) {
         self.join = join;
         self.enter_section();
+    }
+    /// Dropped items are found by box through their list's cell grid (`join_seq/grid.rs`): a blast's drops can
+    /// number in the tens of thousands.
+    fn grid_point(&self) -> Option<[f64; 3]> {
+        Some([self.position.x, self.position.y, self.position.z])
     }
 }
 horizon_mod_runtime::impl_attachment_lifetime!(
