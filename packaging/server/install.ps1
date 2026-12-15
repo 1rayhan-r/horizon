@@ -133,7 +133,7 @@ try {
         foreach ($Candidate in @($List.tags)) {
             if ($Candidate.tag -cmatch '^v(\d+)\.(\d+)\.(\d+)$' -and (& $Pick $Candidate)) {
                 $Major = [int]$Matches[1]; $Minor = [int]$Matches[2]; $Patch = [int]$Matches[3]
-                if ($Major -gt 0 -or ($Major -eq 0 -and $Minor -gt 2)) {
+                if ($Major -lt 1000 -and ($Major -gt 0 -or ($Major -eq 0 -and $Minor -gt 2))) {
                     $Key = @($Major, $Minor, $Patch)
                     if (-not $CurrentEntry -or $Key[0] -gt $BestCurrent[0] -or ($Key[0] -eq $BestCurrent[0] -and ($Key[1] -gt $BestCurrent[1] -or ($Key[1] -eq $BestCurrent[1] -and $Key[2] -gt $BestCurrent[2])))) {
                         $CurrentEntry = $Candidate; $BestCurrent = $Key

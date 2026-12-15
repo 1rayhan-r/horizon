@@ -126,7 +126,7 @@ publish() {  # payload-maker args... : signs the list with the good key onto the
 mkdir -p "$W/home" "$W/hosts/one.test/dist"
 
 OLD=nightly-2026-12-05-0123456; NEW=nightly-2026-12-06-89abcde; LATER=nightly-2026-12-06-fedcba9; MAC=nightly-2026-12-07-aaaaaaa
-for t in v0.2.97 v0.2.98 $OLD $NEW $LATER v0.3.0 v0.3.1 v0.3.2-rc.1; do archive one.test "$t"; done
+for t in v0.2.97 v0.2.98 $OLD $NEW $LATER v0.3.0 v0.3.1 v0.3.2-rc.1 v2026.10.19; do archive one.test "$t"; done
 # A later-dated tag that isn't a Nightly ("preview-" is as long as "nightly-") is never the newest Nightly.
 archive one.test preview-2099-01-01-0000000
 publish v0.2.97:$SERVER v0.2.98:$SERVER $OLD:$SERVER $NEW:$SERVER $LATER:$SERVER $MAC:horizon-macos-arm64.zip "sdk-0123:$SERVER" \
@@ -140,7 +140,7 @@ run nightly "$P" --version nightly; verdict nightly "--version nightly is the ne
 
 # 1b. A numbered release of a line after 0.2 offered is newer than every Nightly (a pre-release of one is
 # not, and neither is the 0.2 line's next patch): the newest numbered release installs.
-publish v0.2.98:$SERVER $LATER:$SERVER v0.3.2-rc.1:$SERVER v0.3.0:$SERVER v0.3.1:$SERVER
+publish v0.2.98:$SERVER $LATER:$SERVER v0.3.2-rc.1:$SERVER v0.3.0:$SERVER v0.3.1:$SERVER v2026.10.19:$SERVER
 run numbered "$P"; verdict numbered "the newest numbered release installs over every Nightly" 0 "Downloading Horizon v0.3.1 "
 [ "$(installed numbered)" = "v0.3.1" ] || { echo "FAIL installed $(installed numbered), not v0.3.1"; fails=$((fails+1)); }
 publish v0.2.97:$SERVER v0.2.98:$SERVER $OLD:$SERVER $NEW:$SERVER $LATER:$SERVER $MAC:horizon-macos-arm64.zip "sdk-0123:$SERVER" \

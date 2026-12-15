@@ -157,7 +157,7 @@ try {
     Set-Installer $Good
     $Old = "nightly-2026-12-05-0123456"; $New = "nightly-2026-12-06-89abcde"; $Later = "nightly-2026-12-06-fedcba9"
     # A later-dated tag that is not a Nightly ("preview-" is as long as "nightly-") is never the newest Nightly.
-    foreach ($Tag in "v0.2.97", "v0.2.98", $Old, $New, $Later, "preview-2099-01-01-0000000", "v0.3.0", "v0.3.1", "v0.3.2-rc.1") { New-Archive "one.test" $Tag }
+    foreach ($Tag in "v0.2.97", "v0.2.98", $Old, $New, $Later, "preview-2099-01-01-0000000", "v0.3.0", "v0.3.1", "v0.3.2-rc.1", "v2026.10.19") { New-Archive "one.test" $Tag }
 
     # 1. The newest listed Nightly: of one day's two the later; never a 0.2-line release tag.
     Publish @("v0.2.97", "v0.2.98", $Old, $New, $Later, "preview-2099-01-01-0000000")
@@ -166,7 +166,7 @@ try {
 
     # 1b. A numbered release of a line after 0.2 offered is newer than every Nightly (a pre-release of one
     # is not, and neither is the 0.2 line's next patch): the newest numbered release installs.
-    Publish @("v0.2.98", $Later, "v0.3.2-rc.1", "v0.3.0", "v0.3.1")
+    Publish @("v0.2.98", $Later, "v0.3.2-rc.1", "v0.3.0", "v0.3.1", "v2026.10.19")
     $r = Invoke-Case "numbered" $P; Test-Case "the newest numbered release installs over every Nightly" $true "Downloading Horizon v0.3.1 " $r
     Test-That "installed $(Get-Installed $r), not v0.3.1" ((Get-Installed $r) -eq "v0.3.1")
     Publish @("v0.2.97", "v0.2.98", $Old, $New, $Later, "preview-2099-01-01-0000000")

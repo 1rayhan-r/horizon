@@ -116,7 +116,7 @@ else
   case "$VERSION" in
     latest|nightly)
       TAG=$(awk -v assets=" $ASSETS " 'index(assets, " " $2 " ") && $1 ~ /^nightly-[0-9-]+-[0-9a-f]+$/ && substr($1, 9, 10) >= best { best = substr($1, 9, 10); tag = $1 } END { print tag }' "$TMP/files")
-      CURRENT=$(awk -v assets=" $ASSETS " 'index(assets, " " $2 " ") && $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { n = split(substr($1, 2), p, "."); if (p[1] + 0 > 0 || (p[1] + 0 == 0 && p[2] + 0 > 2)) printf "%09d %09d %09d %s\n", p[1], p[2], p[3], $1 }' "$TMP/files" | sort -r | head -n 1 | awk '{print $4}')
+      CURRENT=$(awk -v assets=" $ASSETS " 'index(assets, " " $2 " ") && $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { n = split(substr($1, 2), p, "."); if (p[1] + 0 < 1000 && (p[1] + 0 > 0 || (p[1] + 0 == 0 && p[2] + 0 > 2))) printf "%09d %09d %09d %s\n", p[1], p[2], p[3], $1 }' "$TMP/files" | sort -r | head -n 1 | awk '{print $4}')
       [ -z "$CURRENT" ] || TAG=$CURRENT ;;
     *) TAG=$VERSION ;;
   esac
