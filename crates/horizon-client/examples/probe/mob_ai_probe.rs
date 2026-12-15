@@ -421,7 +421,7 @@ fn villager_events(
                     continue;
                 };
                 villager::ext_mut(&mut mobs[b]).eat_and_digest(items);
-                let Some((bed, variant)) = child else {
+                let Some((bed, inherited_from)) = child else {
                     continue;
                 };
                 mobs[b].extra.age = 6000;
@@ -431,7 +431,12 @@ fn villager_events(
                 let mut child = Mob::new(100_000 + index as u32, Arc::new(kind.clone()), p, 0.0);
                 child.persistent = true;
                 // The flat world is all plains (type 0).
-                child.extra.variant = variant.unwrap_or(0);
+                if let Some(id) = inherited_from {
+                    horizon_client::mobs::villager_types::VillagerType::of(
+                        &mobs[if id == partner { b } else { a }],
+                    )
+                    .apply(&mut child);
+                }
                 child.extra.profession = Default::default();
                 child.extra.age = -24000;
                 child.extra.bed = Some(bed);
@@ -439,6 +444,23 @@ fn villager_events(
                 child.random.set_seed(seed);
                 horizon_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
                 born.push(child);
+            }
+            MobEvent::VillagerYieldJobSite {
+                from,
+                pos,
+                speed,
+                ref candidates,
+            } => {
+                let candidates = candidates.clone();
+                events.remove(i);
+                horizon_client::mobs::villager_brain::apply_yield_job_site(
+                    mobs,
+                    w,
+                    from,
+                    pos,
+                    speed,
+                    &candidates,
+                );
             }
             _ => i += 1,
         }
@@ -1203,6 +1225,7 @@ pub fn main() -> horizon_client::Result<()> {
                 armor_cover: 0.0,
                 invisible: false,
                 spectator: false,
+                hidden: false,
                 on_climbable: false,
                 gold_armor: false,
                 hurt_by: None,

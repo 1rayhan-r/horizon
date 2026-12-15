@@ -3182,6 +3182,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         was_touching_water: false,
         // The caller gives it the own random that drew its UUID and bobOffs.
         random: horizon_core::random::EntityRandom::own(LegacyRandom::new(0)),
+        size_answer: None,
     })
 }
 
@@ -3291,6 +3292,7 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         // ExperienceOrb's followingPlayer is transient: never saved, so a
         // loaded orb starts without one.
         following: None,
+        size_answer: None,
     };
     vec![orb]
 }
@@ -4048,6 +4050,7 @@ pub fn cushion_from_nbt(tag: &Tag, id: u32) -> Option<Cushion> {
         color,
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
+        size_answer: None,
     })
 }
 
@@ -4128,6 +4131,7 @@ pub fn item_frame_from_nbt(tag: &Tag, id: u32) -> Option<ItemFrame> {
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
         random: horizon_core::random::EntityRandom::own(crate::random_source::entity()),
+        size_answer: None,
     })
 }
 /// ArmorStand.addAdditionalSaveData with LivingEntity's `equipment`.
@@ -4275,6 +4279,7 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
     a.pitch = normalize_pitch(rot[1]);
+    a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // AttributeMap.load makes an instance for each saved attribute.
     a.speed_instance = matches!(tag.get("attributes"), Some(Tag::List(list))
@@ -4533,12 +4538,8 @@ fn put_memories(map: &mut Compound, m: &Mob) {
     );
 }
 fn read_villager(m: &mut Mob, tag: &Tag) {
-    use crate::{merchant::Trader, mobs::render::VILLAGER_TYPES};
+    use crate::merchant::Trader;
     if let Some(data @ Tag::Compound(_)) = tag.get("VillagerData") {
-        let name = |key| text(data.get(key)).map(|s| s.trim_start_matches("minecraft:").to_owned());
-        if let Some(t) = name("type").and_then(|t| VILLAGER_TYPES.iter().position(|v| *v == t)) {
-            m.extra.variant = t as u8;
-        }
         crate::mobs::villager::professions::save::read_identity(m, data);
         m.extra.villager_level = number(data.get("level"))
             .unwrap_or(1)

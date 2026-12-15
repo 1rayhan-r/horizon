@@ -305,6 +305,7 @@ impl Game<'_> {
                     self.res.facts().get(state).name.ends_with("anvil"),
                 ),
                 saved: Some(Box::new((uuid, tag.clone()))),
+                size_answer: None,
             });
         }
     }
@@ -418,6 +419,7 @@ impl Game<'_> {
                 block_state: tag
                     .get("block_state")
                     .and_then(|v| entity_nbt::state_from_nbt(self.pack.assets.registry, v)),
+                size_answer: None,
             });
             // `Entity.load`: the `PortalCooldown` of one that just came through,
             // which `handlePortal` counts down every tick.
@@ -459,6 +461,7 @@ impl Game<'_> {
             b.fire_ticks = crate::game::boats::saved_fire(&tag);
             b.ticks_frozen = crate::game::boats::saved_ticks_frozen(&tag);
             b.pitch = entity_nbt::rotation(&tag)[1];
+            b.previous_pitch = b.pitch;
             // Entity.load: OnGround and fall_distance, as saved.
             (b.on_ground, b.fall_distance) = entity_nbt::ground_from_nbt(&tag);
             if chest {
