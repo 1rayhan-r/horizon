@@ -735,15 +735,21 @@ impl Mob {
         if let Some(v) = self.ai.seen_cache.iter().find(|(k, _)| *k == who) {
             return v.1;
         }
-        let Some(t) = w.target_info(who).filter(|_| !super::ravager::blind(self)) else {
-            return false;
+        // Vanilla caches both outcomes for the tick (seen/unseen sets,
+        // cleared by Sensing.tick, mirrored by the seen_cache clear in the
+        // mob tick): an absent target and a blind ravager cache false here
+        // too, instead of re-resolving the target on every call.
+        let v = match w.target_info(who).filter(|_| !super::ravager::blind(self)) {
+            Some(t) => {
+                let eye = Vec3::new(self.position.x, self.eye_y(), self.position.z);
+                w.line_of_sight_for(
+                    Some(self.position.y),
+                    eye,
+                    Vec3::new(t.position.x, t.eye_y, t.position.z),
+                )
+            }
+            None => false,
         };
-        let eye = Vec3::new(self.position.x, self.eye_y(), self.position.z);
-        let v = w.line_of_sight_for(
-            Some(self.position.y),
-            eye,
-            Vec3::new(t.position.x, t.eye_y, t.position.z),
-        );
         self.ai.seen_cache.push((who, v));
         v
     }
@@ -969,8 +975,8 @@ impl Mob {
         if self.spares_players(w) {
             return false;
         }
-        // TargetingConditions.isCombat: never an ally.
-        if p.creative || p.allies.contains(&self.id) {
+        // TargetingConditions.isCombat: never an ally or a hidden player.
+        if p.creative || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, true)
@@ -995,7 +1001,7 @@ impl Mob {
         if self.spares_players(w) {
             return false;
         }
-        if p.creative || p.allies.contains(&self.id) {
+        if p.creative || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, false)
@@ -1028,7 +1034,7 @@ impl Mob {
         let Some(p) = w.selected_player() else {
             return false;
         };
-        if !p.alive || p.spectator {
+        if !p.alive || p.spectator || p.hidden {
             return false;
         }
         // LivingEntity.getVisibilityPercent
@@ -1462,7 +1468,13 @@ impl Goal for MeleeAttack {
         ];
         m.ai.home
             .is_none_or(|(center, radius)| within_home(center, radius, target_block))
-            && !(t.is_player && (t.creative || cx.w.selected_player().is_some_and(|p| p.spectator)))
+            && !(t.is_player
+                && (t.creative
+                    || !t.can_be_seen_as_enemy
+                    || cx
+                        .w
+                        .selected_player()
+                        .is_some_and(|p| p.spectator || p.hidden)))
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         let path = m.ai.pending_path.take();
@@ -1475,7 +1487,7 @@ impl Goal for MeleeAttack {
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(t) = m.target_info(cx.w)
             && t.is_player
-            && t.creative
+            && (t.creative || !t.can_be_seen_as_enemy)
         {
             m.set_ai_target(cx.w, None);
         }

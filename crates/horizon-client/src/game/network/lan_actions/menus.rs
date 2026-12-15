@@ -282,6 +282,7 @@ impl Game<'_> {
         };
         host.hub
             .open_container(conn, menu, mod_type, title, pos, slots, items, extra);
+        host.hub.set_menu_block_entity_generation(conn, generation);
         if !hidden.is_empty() {
             host.hub.hide_menu_slots(conn, hidden);
         }
@@ -552,7 +553,7 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g))
+            .filter(|g| host.hub.here(g) && !self.player_tick_canceled(g.conn))
             .filter(|g| {
                 (g.dead && super::super::native_menus::open_menu_of(host, g.conn).is_some())
                     || !self.container_menu_valid(g)
@@ -573,11 +574,24 @@ impl Game<'_> {
         g.menu.as_ref().is_none_or(|m| {
             m.slots.valid(&self.world)
                 && m.still_valid(&host.hub.loop_context, &self.world, g)
+                && !self.ender_chest_missing(m)
                 && !m.pos.is_some_and(|k| {
                     k.1 == crate::game::minecarts::CART_KEY_Y
                         && !self.chest_vehicle_still_valid(k.2, g)
                 })
         })
+    }
+
+    /// A physical ender chest menu opened with no recorded block-entity
+    /// generation falls back to checking that the block is still an ender chest.
+    fn ender_chest_missing(&self, m: &horizon_client::lan::menu::Menu) -> bool {
+        if m.slots != Slots::Ender || m.block_entity_generation.is_some() {
+            return false;
+        }
+        let Some(k) = m.pos.filter(|k| k.1 != crate::game::minecarts::CART_KEY_Y) else {
+            return false;
+        };
+        &*self.res.facts().get(self.world.block(k.0, k.1, k.2)).name != "minecraft:ender_chest"
     }
 
     /// `AbstractContainerMenu.stillValid` of whatever menu the guest has open

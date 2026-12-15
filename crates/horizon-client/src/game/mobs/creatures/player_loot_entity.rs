@@ -228,7 +228,7 @@ impl Game<'_> {
                 return own(self, profile, nbt);
             }
             if self.lan_acting.is_none()
-                && let Some(entity) = self.as_guest(conn, |g| {
+                && let Some(entity) = self.as_guest_here(conn, |g| {
                     let name = g.options.player_name();
                     let properties = g.own_profile_properties(&name);
                     let nbt = g.player.is_some().then(|| {

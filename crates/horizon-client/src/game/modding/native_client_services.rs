@@ -18,7 +18,19 @@ impl Game<'_> {
         draws: &[GuiDraw],
         translation: [f32; 2],
     ) {
-        horizon_client::hud_layout::paint_translated(batch, &self.gui.atlas, draws, translation);
+        struct Faces<'a, 'g>(&'a Game<'g>);
+        impl horizon_client::hud_layout::GuiFaces for Faces<'_, '_> {
+            fn face_skin(&mut self, uuid: u128) -> String {
+                self.0.player_face_skin(uuid)
+            }
+        }
+        horizon_client::hud_layout::paint_translated_with_faces(
+            batch,
+            &self.gui.atlas,
+            draws,
+            translation,
+            &mut Faces(self),
+        );
     }
     /// `GuiGraphics.fillGradient` for [`mod_api::DrawContext::fill_gradient`]: `rect` is
     /// `[x, y, w, h]` and `top` / `bottom` are ARGB at `y` / `y + h`. Zero area,
@@ -41,6 +53,38 @@ impl Game<'_> {
         };
         let abgr = horizon_client::hud_layout::abgr;
         batch.fill_gradient(&self.gui.atlas, (x, y, w, h), abgr(top), abgr(bottom));
+    }
+    /// Coloured triangles for [`mod_api::DrawContext::triangles`]: each corner carries its own
+    /// straight-alpha ARGB colour, translated by `translation`. Any non-finite corner before or
+    /// after translation refuses the whole call without drawing partial geometry.
+    pub(super) fn native_triangles(
+        &self,
+        batch: &mut HudBatch,
+        triangles: &[[mod_api::GuiVertex; 3]],
+        [dx, dy]: [f32; 2],
+    ) {
+        if triangles.is_empty() || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let all_finite = triangles.iter().all(|tri| {
+            tri.iter().all(|v| {
+                let [x, y] = v.pos;
+                x.is_finite() && y.is_finite() && (x + dx).is_finite() && (y + dy).is_finite()
+            })
+        });
+        if !all_finite {
+            return;
+        }
+        let abgr = horizon_client::hud_layout::abgr;
+        for tri in triangles {
+            let corners = [
+                [tri[0].pos[0] + dx, tri[0].pos[1] + dy],
+                [tri[1].pos[0] + dx, tri[1].pos[1] + dy],
+                [tri[2].pos[0] + dx, tri[2].pos[1] + dy],
+            ];
+            let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+            batch.fill_triangle_shaded(&self.gui.atlas, corners, colors);
+        }
     }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     pub(super) fn native_gui_nine_slice(
