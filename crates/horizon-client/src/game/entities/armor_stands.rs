@@ -712,16 +712,19 @@ impl Game<'_> {
         // `entity_data` merged over the stand; `ArmorStandItem.useOn` then snaps it
         // to the placement yaw with pitch 0.
         let own = horizon_client::entity_nbt::armor_stand_to_nbt(&stand, [0; 4], None);
-        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity_by(
             stack,
+            world_items!(self).get(&stack.item),
             "minecraft:armor_stand",
             &own,
+            false,
         );
         if let Some(mut loaded) = horizon_client::entity_nbt::armor_stand_from_nbt(&raw, stand.id) {
             loaded.first_tick = stand.first_tick;
             loaded.yaw = stand.yaw;
             loaded.previous_yaw = stand.previous_yaw;
             loaded.pitch = 0.0;
+            loaded.previous_pitch = 0.0;
             loaded.previous = loaded.position;
             stand = loaded;
         }
@@ -767,8 +770,8 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, a) in self.armor_stands.iter().enumerate() {
-            // Minecraft.pick never hits the camera entity it looks from.
-            if a.marker || self.remote_camera_id() == Some(a.id) {
+            // Minecraft.pick never hits the camera entity or its vehicle chain.
+            if a.marker || self.same_camera_vehicle_chain(a.id) {
                 continue;
             }
             let b = a.bounds();
@@ -1013,6 +1016,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_armor_stand(i)
+    }
+
+    pub(super) fn strike_armor_stand(&mut self, i: usize) -> bool {
         // Quarantine keeps a held stack on the stand, which a second punch would break.
         let mut worn = self.armor_stands[i].equipment.iter().flatten();
         if worn.any(|stack| self.quarantine_holds(stack)) {
@@ -1278,6 +1285,7 @@ impl Game<'_> {
         &mut self,
         mut take: impl FnMut(&ArmorStand) -> bool,
     ) -> Result<Vec<u32>> {
+        self.native_armor_stand_sizes();
         // `LivingEntity.getDefaultGravity` reads the gravity attribute: a
         // stand whose saved gravity no map holds yet builds its map before
         // any stand falls, so its first tick already reads it.
@@ -1407,6 +1415,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
+                || a.effects.iter().any(|e| e.duration > 0)
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1420,6 +1429,18 @@ impl Game<'_> {
                 }
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
+                }
+                // `LivingEntity.tickEffects`: durations count down (an
+                // infinite -1 never expires) and spent effects drop out.
+                if a.effects.iter().any(|e| e.duration > 0) {
+                    for e in &mut a.effects {
+                        if e.duration > 0 {
+                            e.duration -= 1;
+                        }
+                    }
+                    a.effects.retain(|e| e.duration != 0);
+                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
+                    a.hidden_effects.retain(|h| live.contains(h));
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1459,6 +1480,7 @@ impl Game<'_> {
                     let a = &mut self.armor_stands[i];
                     a.previous = a.position;
                     a.previous_yaw = a.yaw;
+                    a.previous_pitch = a.pitch;
                     a.speed_instance = true;
                 }
             }
@@ -1472,6 +1494,7 @@ impl Game<'_> {
         let a = &mut self.armor_stands[i];
         a.previous = a.position;
         a.previous_yaw = a.yaw;
+        a.previous_pitch = a.pitch;
         // aiStep's freezing step (removeFrost) makes the speed instance.
         a.speed_instance = true;
         // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
@@ -2533,6 +2556,8 @@ impl Game<'_> {
         // WingsLayer: ArmorStandRenderer adds it after the armour layers. A stand
         // never crouches or glides, so its wings rest folded.
         self.wings_geometry(
+            None,
+            1.0,
             a.equipment[4].as_ref().map(|s| &*s.item),
             a.equipment[4].as_ref(),
             None,
