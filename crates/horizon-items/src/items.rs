@@ -145,10 +145,12 @@ pub fn parse_consume_effect(effect: &serde_json::Value) -> Option<ConsumeEffect>
                 .get("probability")
                 .and_then(|p| p.as_f64())
                 .map_or(1.0, |p| p as f32);
-            let mut specs = Vec::new();
-            if let Some(list) = effect.get("effects").and_then(|l| l.as_array()) {
-                specs.extend(list.iter().filter_map(consume_effect_spec));
-            }
+            let specs = effect
+                .get("effects")?
+                .as_array()?
+                .iter()
+                .map(consume_effect_spec)
+                .collect::<Option<Vec<_>>>()?;
             Some(ConsumeEffect::ApplyEffects {
                 effects: specs,
                 probability,
@@ -284,18 +286,14 @@ pub struct ItemInfo {
     pub block_transformer: Option<String>,
     /// Has a default `bundle_contents` (the bundles, `BundleItem`).
     pub bundle: bool,
-    /// The ids of the item's default components (its prototype's keys).
     pub components: Vec<String>,
+    /// Default `minecraft:entity_data` from the item prototype (`items.json`).
+    pub entity_data: Option<horizon_core::nbt::Tag>,
     /// Opaque native component defaults, keyed by their registered name.
     pub custom_components: std::collections::BTreeMap<String, horizon_core::nbt::Tag>,
-    /// A content mod's item: the vanilla item it copies (its `template`), whose
-    /// behaviour it has where Horizon follows the template (`ItemInfo::is`).
-    /// None for vanilla's items.
+    /// A content mod's item: the vanilla `template` it copies (`ItemInfo::is`).
     pub template: Option<Arc<str>>,
-    /// `Item.requiredFeatures`: the feature flags the item needs a level to
-    /// enable (`ItemStack.isItemEnabled`). Empty is vanilla's default set,
-    /// `FeatureFlags.VANILLA_SET` (`minecraft:vanilla`), which every item the
-    /// resource tables load declares.
+    /// `Item.requiredFeatures` (`ItemStack.isItemEnabled`); empty is vanilla default.
     pub required_features: Vec<String>,
 }
 impl ItemInfo {
@@ -555,6 +553,8 @@ pub struct Items {
     pub items: Arc<HashMap<Arc<str>, ItemInfo>>,
     /// Shared Block.getItem snapshot, including blocks sharing another block's item.
     pub block_items: Arc<HashMap<String, String>>,
+    /// Resolved `SuspiciousEffectHolder` lookup (vanilla flowers + mod blocks).
+    pub stew_holders: Arc<crate::flowers::SuspiciousStewHolders>,
     /// Registry snapshot used to validate ingredient component payloads.
     pub component_registry: Arc<horizon_client_core::registries::Registries>,
     /// Loaded component prototypes for concrete ingredient predicates.
@@ -1274,6 +1274,10 @@ impl Items {
                         .as_object()
                         .map(|c| c.keys().cloned().collect())
                         .unwrap_or_default(),
+                    entity_data: c
+                        .get("minecraft:entity_data")
+                        .filter(|v| v.is_object())
+                        .map(horizon_client_core::scoreboard::json_to_tag),
                     custom_components: c
                         .as_object()
                         .into_iter()
@@ -1292,8 +1296,7 @@ impl Items {
                         .map(|(_, rest)| (*rest).to_owned())
                         .or_else(|| mod_remainders.get(name).cloned()),
                     template: mod_templates.get(name).map(|t| Arc::from(t.as_str())),
-                    // The resource tables record no required features: every
-                    // loaded item declares vanilla's default set when empty.
+                    // Resource tables record no required features (vanilla default when empty).
                     required_features: Vec::new(),
                     villager_food: c["minecraft:villager_food"]["nutrition"]
                         .as_i64()
@@ -1371,9 +1374,11 @@ impl Items {
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
         )?);
+        let stew_holders = Arc::new(crate::flowers::SuspiciousStewHolders::load(root)?);
         Ok(Self {
             items: Arc::new(items),
             block_items: Default::default(),
+            stew_holders,
             component_registry: ingredient_defaults::component_registry(
                 root,
                 &enchantments,
@@ -1407,6 +1412,11 @@ impl Items {
 
     pub fn get(&self, id: &str) -> Option<&ItemInfo> {
         self.items.get(id)
+    }
+    /// `SuspiciousEffectHolder.tryGet(item)`: the suspicious stew effects
+    /// supplied by `item`'s bound block (vanilla flowers and mod blocks).
+    pub fn stew_effects(&self, item: &str) -> Option<&[(Arc<str>, i32)]> {
+        self.stew_holders.get(item)
     }
     /// `item`'s `villager_food` nutrition (`DataComponents.VILLAGER_FOOD`) in
     /// this registry: 0 for an item without the component, `None` for an item
@@ -1448,6 +1458,7 @@ impl Items {
         Self {
             items: Default::default(),
             block_items: Default::default(),
+            stew_holders: Arc::new(crate::flowers::SuspiciousStewHolders::vanilla()),
             component_registry: Default::default(),
             component_defaults: Default::default(),
             mob_visibility: HashMap::new(),
