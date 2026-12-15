@@ -7,6 +7,12 @@ use super::{
 };
 use horizon_core::geometry::Vec3;
 
+enum FoundPath {
+    None,
+    ReuseCurrent,
+    New(Path),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NavKind {
     #[default]
@@ -330,24 +336,24 @@ impl Mob {
         }
         q
     }
-    pub(super) fn create_path_raw(
+    fn create_path_raw_found(
         &mut self,
         w: &MobWorld,
         targets: &[[i32; 3]],
         reach: i32,
         max_len: f32,
-    ) -> Option<Path> {
+    ) -> FoundPath {
         if targets.is_empty()
             || self.navigation_position().y < f64::from(w.world.bottom_y())
             || !self.can_update_path()
         {
-            return None;
+            return FoundPath::None;
         }
         if let (Some(path), Some(tp)) = (&self.ai.nav.path, self.ai.nav.target_pos)
             && !path.is_done()
             && targets.contains(&tp)
         {
-            return Some(path.clone());
+            return FoundPath::ReuseCurrent;
         }
         let pm = self.path_mob(w.attributes, w.difficulty.id);
         let max_visited =
@@ -362,14 +368,29 @@ impl Mob {
             self.ai.nav.reach_range = reach;
             self.ai.nav.reset_stuck_timeout();
         }
-        path
+        match path {
+            Some(p) => FoundPath::New(p),
+            None => FoundPath::None,
+        }
     }
-    /// PathNavigation.createPath(BlockPos, reach) with the ground surface search.
-    pub fn create_path_to(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> Option<Path> {
+    pub(super) fn create_path_raw(
+        &mut self,
+        w: &MobWorld,
+        targets: &[[i32; 3]],
+        reach: i32,
+        max_len: f32,
+    ) -> Option<Path> {
+        match self.create_path_raw_found(w, targets, reach, max_len) {
+            FoundPath::None => None,
+            FoundPath::ReuseCurrent => self.ai.nav.path.clone(),
+            FoundPath::New(p) => Some(p),
+        }
+    }
+    fn create_path_to_found(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> FoundPath {
         match self.ai.nav.kind {
             NavKind::Ground | NavKind::WallClimber => {
                 if !w.world.loaded(p[0], p[2]) {
-                    return None;
+                    return FoundPath::None;
                 }
                 if self.ai.nav.kind == NavKind::WallClimber {
                     self.ai.nav.climb_to = Some(p);
@@ -381,7 +402,15 @@ impl Mob {
             _ => {}
         }
         let max = self.max_path_length();
-        self.create_path_raw(w, &[p], reach, max)
+        self.create_path_raw_found(w, &[p], reach, max)
+    }
+    /// PathNavigation.createPath(BlockPos, reach) with the ground surface search.
+    pub fn create_path_to(&mut self, w: &MobWorld, p: [i32; 3], reach: i32) -> Option<Path> {
+        match self.create_path_to_found(w, p, reach) {
+            FoundPath::None => None,
+            FoundPath::ReuseCurrent => self.ai.nav.path.clone(),
+            FoundPath::New(p) => Some(p),
+        }
     }
     /// PathNavigation.createPath(Set<BlockPos>, reach): the nearest of
     /// several targets, without the ground surface search.
@@ -408,15 +437,18 @@ impl Mob {
         ];
         self.create_path_to(w, p, reach)
     }
-    /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
-    /// node count is checked, so a path the trim empties is refused.
-    pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
-        let Some(path) = path else {
-            self.ai.nav.path = None;
-            return false;
-        };
-        if !path.same_as(self.ai.nav.path.as_ref()) {
-            self.ai.nav.path = Some(path);
+    fn nav_apply_found_path(&mut self, w: &MobWorld, found: FoundPath, speed: f64) -> bool {
+        match found {
+            FoundPath::None => {
+                self.ai.nav.path = None;
+                return false;
+            }
+            FoundPath::ReuseCurrent => {}
+            FoundPath::New(path) => {
+                if !path.same_as(self.ai.nav.path.as_ref()) {
+                    self.ai.nav.path = Some(path);
+                }
+            }
         }
         if self.ai.nav.is_done() {
             return false;
@@ -431,6 +463,18 @@ impl Mob {
         // for the first stuck sample and is refreshed 100 ticks later.
         self.ai.nav.last_stuck_pos = self.navigation_position();
         true
+    }
+    /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
+    /// node count is checked, so a path the trim empties is refused.
+    pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
+        self.nav_apply_found_path(
+            w,
+            match path {
+                Some(p) => FoundPath::New(p),
+                None => FoundPath::None,
+            },
+            speed,
+        )
     }
     /// `PathNavigation.moveTo(Path, speed)` for a path a mod computed
     /// (`MobRef::move_to_path`): each position is floored to its block and
@@ -493,8 +537,8 @@ impl Mob {
             at[1].floor() as i32,
             at[2].floor() as i32,
         ];
-        let path = self.create_path_to(w, p, 1);
-        self.nav_move_to_path(w, path, speed)
+        let found = self.create_path_to_found(w, p, 1);
+        self.nav_apply_found_path(w, found, speed)
     }
     pub fn nav_move_to_entity(
         &mut self,
@@ -503,18 +547,19 @@ impl Mob {
         reach: i32,
         speed: f64,
     ) -> bool {
-        let path = self.create_path_to_entity(w, at, reach);
-        if self.ai.nav.kind == NavKind::WallClimber && path.is_none() {
+        let p = [
+            at[0].floor() as i32,
+            at[1].floor() as i32,
+            at[2].floor() as i32,
+        ];
+        let found = self.create_path_to_found(w, p, reach);
+        if self.ai.nav.kind == NavKind::WallClimber && matches!(found, FoundPath::None) {
             // WallClimberNavigation.moveTo(Entity): climb straight towards it.
-            self.ai.nav.climb_to = Some([
-                at[0].floor() as i32,
-                at[1].floor() as i32,
-                at[2].floor() as i32,
-            ]);
+            self.ai.nav.climb_to = Some(p);
             self.ai.nav.speed_modifier = speed;
             return true;
         }
-        path.is_some() && self.nav_move_to_path(w, path, speed)
+        !matches!(found, FoundPath::None) && self.nav_apply_found_path(w, found, speed)
     }
     pub fn nav_stop(&mut self) {
         self.ai.nav.path = None;
@@ -544,9 +589,24 @@ impl Mob {
     /// `GroundPathNavigation.trimPath` with `avoidSun`: a mob that is out of the
     /// sun keeps only the nodes before the first one the sky sees.
     fn trim_path(&mut self, w: &MobWorld) {
-        if let Some(path) = &mut self.ai.nav.path {
+        // `PathNavigation.trimPath` asks the cauldrons tag about every node.
+        // The tag lookup is done once here and a state's answer remembered
+        // for the call (the world does not change during it): most nodes
+        // stand in the same state, usually air, so this avoids a string
+        // hash per node. Without the tag nothing is raised.
+        if let Some(cauldrons) = w.block_tags.get("minecraft:cauldrons")
+            && let Some(path) = &mut self.ai.nav.path
+        {
+            let mut seen: [(u32, bool); 4] = [(u32::MAX, false); 4];
             path.raise_cauldron_nodes(|x, y, z| {
-                w.has_tag("minecraft:cauldrons", w.block_name(x, y, z))
+                let state = w.world.block(x, y, z);
+                if let Some(&(_, hit)) = seen.iter().find(|(s, _)| *s == state.0) {
+                    return hit;
+                }
+                let hit = cauldrons.contains(&*w.facts.get(state).name);
+                seen.copy_within(0..3, 1);
+                seen[0] = (state.0, hit);
+                hit
             });
         }
         if !self.ai.nav.avoid_sun
@@ -643,13 +703,16 @@ impl Mob {
         if self.ai.nav.is_done() {
             return;
         }
+        // The box width cannot change during this tick: following and the
+        // wanted-position read below share the one computation.
+        let width = self.width();
         if self.can_update_path() {
-            self.follow_the_path(w);
+            self.follow_the_path(w, width);
         } else if let Some(path) = &self.ai.nav.path
             && !path.is_done()
         {
             let mob = self.temp_mob_pos(w);
-            let pos = path.entity_pos_at(path.next, self.width());
+            let pos = path.entity_pos_at(path.next, width);
             let advance = match self.ai.nav.kind {
                 NavKind::Flying => {
                     self.position.x.floor() == pos.x.floor()
@@ -670,7 +733,7 @@ impl Mob {
         if let Some(path) = &self.ai.nav.path
             && !path.is_done()
         {
-            let target = path.entity_pos_at(path.next, self.width());
+            let target = path.entity_pos_at(path.next, width);
             let y = match self.ai.nav.kind {
                 NavKind::Ground | NavKind::WallClimber => {
                     let (bx, by, bz) = (
@@ -678,10 +741,15 @@ impl Mob {
                         target.y.floor() as i32,
                         target.z.floor() as i32,
                     );
-                    if w.facts.is_air(w.world.block(bx, by.saturating_sub(1), bz)) {
+                    // The block below the node, read once for both the air
+                    // test and its floor height (`WalkNodeEvaluator
+                    // .getFloorLevel` reads the same block).
+                    let below = by.saturating_sub(1);
+                    let state = w.world.block(bx, below, bz);
+                    if w.facts.is_air(state) {
                         target.y
                     } else {
-                        w.floor_level(bx, by, bz)
+                        f64::from(below) + f64::from(w.data.state(state).top)
                     }
                 }
                 _ => target.y,
@@ -690,9 +758,8 @@ impl Mob {
             self.ai.mov.set_wanted(target.x, y, target.z, speed);
         }
     }
-    fn follow_the_path(&mut self, w: &MobWorld) {
+    fn follow_the_path(&mut self, w: &MobWorld, width: f32) {
         let mob_pos = self.temp_mob_pos(w);
-        let width = self.width();
         self.ai.nav.max_distance_to_waypoint = if width > 0.75 {
             width / 2.0
         } else {
@@ -711,7 +778,9 @@ impl Mob {
         let zd = (self.position.z - (f64::from(n.z) + 0.5)).abs();
         let max = f64::from(self.ai.nav.max_distance_to_waypoint);
         let close = xd < max && zd < max && yd < vertical;
-        if (close || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(w, mob_pos))
+        if (close
+            || Navigation::can_cut_corner(n.kind)
+                && self.should_target_next_node(w, mob_pos, width))
             && let Some(p) = &mut self.ai.nav.path
         {
             p.advance();
@@ -720,7 +789,7 @@ impl Mob {
     }
     // Vanilla's NaN-sensitive `!(a < b)` form.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn should_target_next_node(&self, w: &MobWorld, mob: Vec3) -> bool {
+    fn should_target_next_node(&self, w: &MobWorld, mob: Vec3, width: f32) -> bool {
         let Some(path) = &self.ai.nav.path else {
             return false;
         };
@@ -733,7 +802,7 @@ impl Mob {
         if d(mob, current) >= 4.0 {
             return false;
         }
-        if self.can_move_directly(w, mob, path.entity_pos_at(path.next, self.width())) {
+        if self.can_move_directly(w, mob, path.entity_pos_at(path.next, width)) {
             return true;
         }
         let m = path.nodes[path.next + 1];
@@ -743,6 +812,22 @@ impl Mob {
         let (cs, ns) = (to_current.length_squared(), to_next.length_squared());
         if !(ns < cs) && !(cs < 0.5) {
             return false;
+        }
+        // The sign of the normalized dot product is the sign of the plain
+        // dot product (both lengths are positive here), and the two forms
+        // can only disagree within a few ulps of the term sum: when the
+        // plain dot is clear of that by a wide margin its sign is the
+        // normalized sign, bit for bit. Near zero, and for the lengths
+        // `normalize` sends to the zero vector, keep the original form.
+        let (px, py, pz) = (
+            to_current.x * to_next.x,
+            to_current.y * to_next.y,
+            to_current.z * to_next.z,
+        );
+        let dot = px + py + pz;
+        let terms = px.abs() + py.abs() + pz.abs();
+        if cs > 4.0e-10 && ns > 4.0e-10 && dot.abs() > 1.0e-12 * terms {
+            return dot < 0.0;
         }
         let a = to_current.normalize();
         let b = to_next.normalize();

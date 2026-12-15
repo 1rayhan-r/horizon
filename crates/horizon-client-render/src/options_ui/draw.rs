@@ -368,7 +368,7 @@ impl OptionsUi {
             // does not: the description goes when the mouse leaves, like
             // vanilla's.
             let tip_hover = pointer_over || (is_focused && self.focus_from_keyboard);
-            if tip_hover && let Some(tip) = tooltip_text(s, wd) {
+            if tip_hover && let Some(tip) = tooltip_text(self, s, wd) {
                 tooltip = Some(match &wd.kind {
                     // The duplicate keybinds tooltip keeps its own lines.
                     WKind::Button {
@@ -397,7 +397,7 @@ impl OptionsUi {
                         button_id(page, act),
                     );
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Slider { label, value, opt } => {
@@ -419,7 +419,7 @@ impl OptionsUi {
                         opt.agent_id(),
                     );
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Text {
@@ -456,6 +456,41 @@ impl OptionsUi {
                     } else {
                         batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
                     }
+                }
+                WKind::Header { text } => {
+                    // `FocusableTextWidget`: the text centred in a widget
+                    // padded by 4; focused, a black fill with a white border
+                    // (`BackgroundFill.ON_FOCUS`, `alwaysShowBorder(false)`).
+                    let tw = atlas.font.width_text(text);
+                    let tx = wd.x + ((wd.w - tw) / 2.0).floor();
+                    let rect = [tx - 4.0, wd.y, tw + 8.0, wd.h];
+                    crate::widgets::narratable(|| {
+                        crate::widgets::Narratable::text(text.plain(), rect)
+                            .key(crate::widgets::key_of(&(list_key, wd.row)))
+                            .child_of(list_key, wd.row)
+                    });
+                    // The registering helper, not narration alone: the
+                    // keyboard/controller focus (`key_focus::drawn_targets`)
+                    // tabs through registered targets, so a header it never
+                    // registered is skipped whenever the screen's own keys
+                    // never run. A press on it is a click `OptionsUi::click`
+                    // focuses, with no activation.
+                    crate::widgets::target_as(rect, crate::widgets::Kind::Button);
+                    // `hover` carries both focus paths: this screen's own
+                    // Tab sets `is_focused`, the shared keyboard/pad focus
+                    // moves the pointer onto the target instead.
+                    if hover {
+                        batch.fill(atlas, rect[0], rect[1], rect[2], rect[3], u32::MAX);
+                        batch.fill(
+                            atlas,
+                            rect[0] + 1.0,
+                            rect[1] + 1.0,
+                            rect[2] - 2.0,
+                            rect[3] - 2.0,
+                            rgba(0, 0, 0, 255),
+                        );
+                    }
+                    batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
                 }
                 WKind::LanguageRow {
                     label, selected, ..
@@ -515,7 +550,8 @@ impl OptionsUi {
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            let hovered = search.hovered_at(cursor);
+            search.draw_hovered(batch, atlas, None, hovered);
             // LanguageSelectScreen's header search box (no message), added
             // before the list.
             crate::widgets::last_narratable(|n| n.order = -1);
@@ -539,7 +575,8 @@ impl OptionsUi {
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            let hovered = search.hovered_at(cursor);
+            search.draw_hovered(batch, atlas, None, hovered);
             let hint = match self.page() {
                 Page::ModBrowser => "horizon.mods.browse.search",
                 _ => "horizon.options.search",

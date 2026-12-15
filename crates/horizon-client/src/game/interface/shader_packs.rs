@@ -9,7 +9,7 @@ use horizon_client::gfx::pack_uniforms::{PackInputs, PlayerStatus};
 use horizon_client::mod_list::ModList;
 use horizon_client::shader_options::ShaderOptions;
 use horizon_client::text::Text;
-use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named, load_post};
+use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named};
 
 use super::native_shaders::{fingerprint, outcome, refused, remember};
 use super::{Dim, Game};
@@ -329,7 +329,19 @@ fn resolve_block_tags(
         &horizon_protocol::registry::Dynamic,
     )>,
 ) -> BlockIds {
-    let tags = synced.and_then(|(builtin, dynamic)| {
+    let tags = synced_block_tags(synced);
+    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+}
+
+/// The world's block tags as a connection synced them, by name; `None` without a connection or
+/// its block tags (the world's own, `fallback` above, then hold).
+pub(in crate::game) fn synced_block_tags(
+    synced: Option<(
+        &horizon_protocol::registry::Builtin,
+        &horizon_protocol::registry::Dynamic,
+    )>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    synced.and_then(|(builtin, dynamic)| {
         let names = builtin.get("minecraft:block")?;
         let tags = dynamic.tags.get("minecraft:block")?;
         Some(
@@ -346,8 +358,7 @@ fn resolve_block_tags(
                 })
                 .collect(),
         )
-    });
-    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+    })
 }
 
 #[cfg(test)]
@@ -427,14 +438,19 @@ pub(super) struct PackIds {
 }
 
 impl Game<'_> {
-    /// Loads the pack for the current dimension when it changed, and returns this frame's
-    /// inputs to the pack's uniforms.
-    pub(super) fn shader_pack_inputs(
-        &mut self,
-        camera: glam::DVec3,
-        partial: f32,
-        sky: &horizon_client::environment::Sky,
-    ) -> PackInputs {
+    /// Starts or polls the selected pack while the world is still covered by its loading screen.
+    ///
+    /// The first gameplay frame used to be the first place that called
+    /// `shader_pack_inputs`, which let an unshaded world frame appear while the driver's
+    /// pipelines were compiling. Only the pack's own setup runs here; per-frame input
+    /// collection (and the mod hooks it asks) stays in [`Self::shader_pack_inputs`].
+    pub(super) fn tick_shader_pack_loading(&mut self) {
+        let _ = self.tick_shader_pack();
+    }
+
+    /// Loads or polls the pack for the current dimension when it changed, returning whether a
+    /// pack is picked and its inputs should be collected this frame.
+    fn tick_shader_pack(&mut self) -> bool {
         // A `shaders/` pack lights the faces itself unless `oldLighting=true`: sections mesh
         // without the game's face shading (the pack loaded or dropped below shows next frame).
         let pack_lighting = self.pack_ids.as_ref().is_some_and(|ids| !ids.old_lighting);
@@ -470,7 +486,7 @@ impl Game<'_> {
         }
         let selected = picked_pack(&self.settings).to_owned();
         let path = self.native_shaders.resolve_path(
-            &Self::shader_packs_dir(),
+            Self::shader_packs_dir,
             &selected,
             dev_pack().is_some(),
         );
@@ -539,7 +555,7 @@ impl Game<'_> {
                 horizon_client::sprites::set_labpbr_maps(false);
                 self.reload_packs();
             }
-            return PackInputs::default();
+            return false;
         }
         let native = (dev_pack().is_none() && selected.starts_with("horizon:"))
             || horizon_shader_api::package::is_pack(&path);
@@ -595,11 +611,12 @@ impl Game<'_> {
                         );
                         let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
                         // Without room in video memory for its block atlas it is not loaded.
-                        let inputs = renderer.pack_inputs().map_err(|refused| {
-                            no_room = refused.is_no_room();
-                            refused.reason
-                        })?;
-                        let mut post = load_post(&pack, &folder, &properties, &macros, &inputs);
+                        let mut post = renderer
+                            .translate_pack(&pack, &folder, &properties, &macros)
+                            .map_err(|refused| {
+                                no_room = refused.is_no_room();
+                                refused.reason
+                            })?;
                         // Textures that name one of the game's: from the resource packs over
                         // the game's own resources.
                         let resources = self.pack.source.clone();
@@ -731,8 +748,23 @@ impl Game<'_> {
                 // maps, rather than drawing a material shader with temporary stand-ins.
                 let _ = renderer.set_shader_pack(dimension, None, &[]);
                 self.reload_packs();
-                return PackInputs::default();
+                return false;
             }
+        }
+        true
+    }
+
+    /// Returns this frame's inputs to the picked pack's uniforms. The pack's own setup ran in
+    /// [`Self::tick_shader_pack`] (already this frame during level loading), so the per-frame
+    /// values and mod hooks here run once.
+    pub(super) fn shader_pack_inputs(
+        &mut self,
+        camera: glam::DVec3,
+        partial: f32,
+        sky: &horizon_client::environment::Sky,
+    ) -> PackInputs {
+        if !self.tick_shader_pack() {
+            return PackInputs::default();
         }
         let lerp = |(old, new): (f32, f32)| old + (new - old) * partial;
         let at = camera.floor().as_ivec3();
@@ -743,6 +775,7 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
@@ -808,6 +841,10 @@ impl Game<'_> {
                 Dim::Extra(_) => 2,
             },
             mood: self.ambience.moodiness,
+            boss_battle: self.boss_overlay.boss_battle(),
+            lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
+                camera, &bolts,
+            ),
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
         }
@@ -864,6 +901,15 @@ impl Game<'_> {
     /// Tag-dependent ID tables and cached block entity IDs must be rebuilt after a
     /// world's data packs or a remote server replace their tags.
     pub(super) fn invalidate_tagged_shader_ids(&mut self) {
+        // A Horizon pack whose `[[materials]] blocks` name a tag is built again with the new tags,
+        // one still building too: the new build cancels the one that took the old tags.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_name().is_some() || r.native_pack_loading())
+        {
+            self.native_shaders.retag();
+        }
         if self
             .pack_ids
             .as_ref()

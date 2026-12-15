@@ -3,6 +3,7 @@
 //! babies, calling iron golems and the prices they ask.
 use crate::{item_areas::ItemAreas, mob_level::MobLevel, villager_level::VillagerLevel};
 use horizon_client::{
+    entities::ItemEntity,
     gossip::{self, GossipType},
     items::{ItemStack, Items},
     mobs::{Mob, Species, spawning, villager, villager_brain},
@@ -59,13 +60,21 @@ pub fn villager_bonemeal<L: VillagerLevel + ?Sized>(l: &mut L, id: u32, pos: Blo
         }
     }
     if grown {
-        villager_brain::bonemeal_grown(m, p.world.game_time);
+        // Vanilla's tick order: the level event, then the repick over the
+        // grown level, then the target and the next work cycle.
+        let now = p.world.game_time;
         l.level_event(horizon_world::level::LevelEvent::LevelEvent {
             id: 1505,
             pos,
             data: 15,
             source: None,
         });
+        let crop = l.bonemeal_pick(id);
+        let Some(i) = l.villager_index(id) else {
+            return;
+        };
+        let p = l.parts();
+        villager_brain::bonemeal_grown(&mut p.mobs[i], now, crop);
     }
 }
 
@@ -119,7 +128,7 @@ pub fn villager_throw<L: VillagerLevel + ?Sized>(
     let k = f64::from(0.3_f32);
     let at = [from.x, eye - k, from.z];
     let d = Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z).normalize();
-    l.spawn_item(stack, at, [d.x * k, d.y * k, d.z * k], 10);
+    l.spawn_item(stack, at, [d.x * k, d.y * k, d.z * k], 10, None);
 }
 
 /// `TradeWithVillager.tick` for one pair: gossip (at most once in 1200
@@ -267,7 +276,15 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     // Reuse the existing item-cell index only for large, spread-out item
     // sets with many due sensors. Small and clustered scenes retain the
     // original full scan without building an index.
-    let mut nearby = ItemAreas::worthwhile(l.dropped(), due.len()).then(ItemAreas::default);
+    let indexed = ItemAreas::worthwhile(l.dropped(), due.len());
+    // The level's retained cells, taken out for this pass (`mob_world` below
+    // borrows the level shared, so the scans cannot reach them through
+    // `parts`) and put back after: rebuilt from the items as they lie now.
+    let mut retained = indexed.then(|| {
+        let p = l.parts();
+        p.item_areas.invalidate();
+        std::mem::take(&mut *p.item_areas)
+    });
     let next_entity = l.parts().next_entity;
     let w = l.mob_world();
     let mut found = Vec::new();
@@ -278,7 +295,7 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
         let requested = villager::requested_items(m, &professions);
         let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
         let mut best: Option<(f64, Vec3)> = None;
-        let mut scan = nearby
+        let mut scan = retained
             .as_mut()
             .map(|index| index.scan(l.dropped(), next_entity, area));
         let mut j = 0;
@@ -301,12 +318,19 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
                 || requested.iter().any(|key| key == &**item);
             let fits = villager::ext(m).is_none_or(|x| x.can_add(&e.stack, l.item_max_stack(item)));
             // ItemEntity's eye height is 0.2125.
-            let at = Vec3::new(e.position.x, e.position.y + 0.2125, e.position.z);
+            let at = Vec3::new(
+                e.position.x,
+                e.position.y + ItemEntity::EYE_HEIGHT,
+                e.position.z,
+            );
             if wants && fits && w.line_of_sight(eye, at) {
                 best = Some((d, e.position));
             }
         }
         found.push((i, best.map(|(_, p)| [p.x, p.y, p.z])));
+    }
+    if let Some(areas) = retained.take() {
+        *l.parts().item_areas = areas;
     }
     for (i, at) in found {
         villager_brain::set_wanted_item(&mut l.parts().mobs[i], at);
@@ -325,7 +349,8 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     // the items of the cells it meets as before, testing the cheap reach
     // first: a server's villagers and dropped items each run into the
     // hundreds or thousands.
-    let mut near_items = ItemAreas::default();
+    // The level's retained cells, rebuilt from the items as they lie now.
+    l.parts().item_areas.invalidate();
     for i in 0..l.mobs().len() {
         let p = l.parts();
         let m = &p.mobs[i];
@@ -341,8 +366,10 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
             Vec3::new(pos.x + half, pos.y + top, pos.z + half),
         );
-        let next_entity = l.parts().next_entity;
-        let mut scan = near_items.scan(l.dropped(), next_entity, reach);
+        let mut scan = {
+            let p = l.parts();
+            p.item_areas.scan(p.dropped, p.next_entity, reach)
+        };
         if scan.is_empty() {
             continue;
         }

@@ -110,125 +110,36 @@ fn vehicle_id(t: Target) -> Option<u32> {
 mod teleport_cross_tests;
 
 impl Game<'_> {
-    /// `AbstractMinecart.getDismountLocationForPassenger` for a standing mob.
-    pub(super) fn cart_dismount_point(&self, vehicle: u32, rider: u32) -> Option<Vec3> {
-        self.cart_dismount_point_from(self.cart_object(vehicle)?, self.mob_object(rider)?)
-    }
-
     pub(super) fn cart_dismount_mob(
         &self,
         vehicle: u32,
         rider: &horizon_client::mobs::Mob,
     ) -> Option<Vec3> {
         self.cart_dismount_point_from(self.cart_object(vehicle)?, rider)
+            .map(|(at, _)| at)
     }
 
     /// The live tick snapshot may have moved beyond the cart's owning slot.
+    /// The spot, and the pose the rider takes there: standing when the
+    /// search beside the cart finds room, standing on top of it too when it
+    /// fits under the ceiling there (`findCeilingFrom`, as the player
+    /// search checks), unchanged when it does not.
     pub(super) fn cart_dismount_point_from(
         &self,
         cart: &super::minecarts::Minecart,
         rider: &horizon_client::mobs::Mob,
-    ) -> Option<Vec3> {
-        use horizon_core::geometry::Aabb;
-        let direction =
-            (f64::from(cart.yaw) / 90.0 + 0.5).floor() as i32 + if cart.flipped { 3 } else { 1 };
-        let (fx, fz) = [(0, 1), (-1, 0), (0, -1), (1, 0)][(direction & 3) as usize];
-        let (rx, rz) = (-fz, fx);
-        let offsets = [
-            (rx, rz),
-            (-rx, -rz),
-            (rx - fx, rz - fz),
-            (-rx - fx, -rz - fz),
-            (fx + rx, fz + rz),
-            (fx - rx, fz - rz),
-            (-fx, -fz),
-            (fx, fz),
-        ];
-        let [bx, by, bz] =
-            [cart.position.x, cart.position.y, cart.position.z].map(|v| v.floor() as i32);
-        let half = f64::from(rider.width().min(1.0) / 2.0);
-        for dy in [0, 1, -1] {
-            for (dx, dz) in offsets {
-                let p = [bx + dx, by + dy, bz + dz];
-                let shape = self.block_collision_shape(p);
-                let below = self.block_collision_shape([p[0], p[1] - 1, p[2]]);
-                let floor = horizon_core::geometry::block_floor_height(&shape, || &below);
-                if !floor.is_infinite() && floor < 1.0 {
-                    let at = Vec3::new(
-                        f64::from(p[0]) + 0.5,
-                        f64::from(p[1]) + floor,
-                        f64::from(p[2]) + 0.5,
-                    );
-                    let bounds = Aabb::new(
-                        Vec3::new(at.x - half, at.y, at.z - half),
-                        Vec3::new(at.x + half, at.y + f64::from(rider.height()), at.z + half),
-                    );
-                    if self.can_dismount_to(bounds) {
-                        return Some(at);
-                    }
-                }
-            }
-        }
-        Some(Vec3::new(
-            cart.position.x,
-            cart.position.y + super::minecarts::HEIGHT,
-            cart.position.z,
-        ))
-    }
-
-    /// `AbstractHorse.getDismountLocationForPassenger`: try either side
-    /// through the mount's height, then fall back to its feet.
-    pub(super) fn horse_dismount_point(&self, vehicle: u32, rider: u32) -> Option<Vec3> {
-        self.horse_dismount_mobs(self.mob_object(vehicle)?, self.mob_object(rider)?)
-    }
-
-    /// The horse search for a mount and rider currently lent out of the mob list.
-    pub(super) fn horse_dismount_mobs(
-        &self,
-        mount: &horizon_client::mobs::Mob,
-        rider: &horizon_client::mobs::Mob,
-    ) -> Option<Vec3> {
-        use horizon_core::geometry::{Aabb, trig};
-        if !is_horse(mount.species()) {
-            return None;
-        }
-        let turn = if rider.main_arm_left() { -90.0 } else { 90.0 };
-        let reach =
-            (f64::from(mount.width()) + f64::from(rider.width()) + f64::from(1e-5_f32)) / 2.0;
-        let limit = mount.bounds().max_position().y + 0.75;
-        for turn in [turn, -turn] {
-            let radians = f64::from((mount.yaw + turn) * 0.017_453_292);
-            let (dx, dz) = (-trig::sin(radians), trig::cos(radians));
-            let scale = f64::from(dx.abs().max(dz.abs()));
-            let x = mount.position.x + f64::from(dx) * reach / scale;
-            let z = mount.position.z + f64::from(dz) * reach / scale;
-            let mut y = mount.position.y.floor() as i32;
-            loop {
-                let p = [x.floor() as i32, y, z.floor() as i32];
-                let shape = self.block_collision_shape(p);
-                let below = self.block_collision_shape([p[0], p[1] - 1, p[2]]);
-                let floor = horizon_core::geometry::block_floor_height(&shape, || &below);
-                if f64::from(y) + floor > limit {
-                    break;
-                }
-                if !floor.is_infinite() && floor < 1.0 {
-                    let at = Vec3::new(x, f64::from(y) + floor, z);
-                    let half = f64::from(rider.width()) / 2.0;
-                    let bounds = Aabb::new(
-                        Vec3::new(x - half, at.y, z - half),
-                        Vec3::new(x + half, at.y + f64::from(rider.height()), z + half),
-                    );
-                    if self.can_dismount_to(bounds) {
-                        return Some(at);
-                    }
-                }
-                y += 1;
-                if f64::from(y) >= limit {
-                    break;
-                }
-            }
-        }
-        Some(mount.position)
+    ) -> Option<(Vec3, Option<crate::pose::Pose>)> {
+        // The search returns the standing pose, so a candidate must fit the
+        // standing box, not the rider's current-pose box.
+        let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
+        let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
+            cart,
+            stand_width,
+            stand_height,
+            |pos| self.block_collision_shape(pos),
+            |bounds| self.can_dismount_to(bounds),
+        );
+        Some((position, standing.then_some(crate::pose::Pose::Standing)))
     }
 
     /// `Entity.teleportCrossDimension` retains its ordered passenger list before
@@ -592,9 +503,11 @@ impl Game<'_> {
                     .push(super::server_travel::LevelTeleport {
                         conn,
                         dim: destination,
+                        from: None,
                         at,
                         rotation: Some(rotation),
                         vehicle: restored_objects.by_source.get(&mount).copied(),
+                        hurt: None,
                     });
             }
             game.native_joins_flush(false, 0);
@@ -732,6 +645,8 @@ impl Game<'_> {
             // Each rider's `teleportSetPosition` is a position update of its own.
             if let Some((from, to)) = carried {
                 self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+                // `Entity.teleport` walks no distance for a carried rider either.
+                self.sculk_mob_teleported(id, to);
             }
             self.move_riders(id, old, new, rotation);
         }
@@ -870,6 +785,9 @@ impl Game<'_> {
             Target::Stand(id) if yaw.is_finite() => {
                 if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
                     a.yaw = yaw;
+                    if let Some(pitch) = pitch {
+                        a.pitch = pitch;
+                    }
                 }
             }
             Target::Boat(id) if yaw.is_finite() => {
@@ -888,6 +806,18 @@ impl Game<'_> {
                         c.yaw = yaw;
                         if let Some(pitch) = pitch {
                             c.pitch = pitch;
+                        }
+                    });
+                }
+            }
+            Target::Item(id) if yaw.is_finite() => {
+                if let Some(i) = self.dropped.iter().position(|e| e.id == id) {
+                    self.dropped.update(i, |item| {
+                        if yaw.is_finite() {
+                            item.rotation[0] = yaw;
+                        }
+                        if let Some(pitch) = pitch {
+                            item.rotation[1] = pitch;
                         }
                     });
                 }

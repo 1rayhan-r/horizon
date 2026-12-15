@@ -32,6 +32,14 @@ impl OptionsUi {
     pub fn layout_changed(&mut self) {
         self.relayout();
     }
+    /// Splitscreen: the first player's sound output, from the game's every frame.
+    pub fn set_split_output(&mut self, device: &str, directional: bool) {
+        if self.split_output != device || self.split_directional != directional {
+            device.clone_into(&mut self.split_output);
+            self.split_directional = directional;
+            self.relayout();
+        }
+    }
     /// The Agent page's status lines and recording flag, from the game's
     /// poll: the page lays out again only when one of them changed.
     pub fn set_agent_status(&mut self, status: Vec<String>, recording: bool) {
@@ -293,16 +301,17 @@ impl OptionsUi {
                                     underlined: Some(true),
                                     ..Style::default()
                                 });
+                        // `KeyBindsList.CategoryEntry`: a FocusableTextWidget
+                        // bottom-aligned in its entry's content box
+                        // (`getContentBottom()` is entryY+18 for the 20-tall
+                        // entry), so the 17-tall widget sits at y+1 (text 4
+                        // down, at y+5).
                         out.push(Widget {
                             x: 0.0,
-                            y: y + 7.0,
+                            y: y + 1.0,
                             w,
-                            h: 9.0,
-                            kind: WKind::Text {
-                                text: label,
-                                color: u32::MAX,
-                                centered: true,
-                            },
+                            h: 17.0,
+                            kind: WKind::Header { text: label },
                             list: false,
                             row: 0,
                         });
@@ -466,13 +475,43 @@ impl OptionsUi {
                 }
                 content = y + self.scroll - top + 2.0;
                 out[list_start..].iter_mut().for_each(|w| w.list = true);
-                out.push(button(
+                // `KeyBindsScreen.extractRenderState`/`addFooter`: Reset All is
+                // active only while some mapping differs from its default.
+                // Its handler also clears the native mods' bindings, so an
+                // effective mod binding (key or modifiers) differing from its
+                // registered default counts too — the same comparison each
+                // mod row's own Reset uses.
+                let mut any_changed = s.keys.changed_from_defaults();
+                if !any_changed {
+                    'outer: for m in &s.mods.installed {
+                        let Some(page) = m.native.as_ref() else {
+                            continue;
+                        };
+                        for mapping in &page.mappings {
+                            let (key, modifiers) = s.mods.binding(
+                                &m.id,
+                                &mapping.id,
+                                (mapping.key.as_str(), mapping.modifiers),
+                            );
+                            if key != mapping.key || modifiers != mapping.modifiers {
+                                any_changed = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                let reset_all = button(
                     cx - 154.0,
                     h - 27.0,
                     150.0,
                     tr("controls.resetAll"),
                     Act::ResetKeys,
-                ));
+                );
+                out.push(if any_changed {
+                    reset_all
+                } else {
+                    inactive(reset_all)
+                });
                 out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
             }
             Page::Language => {
@@ -607,13 +646,28 @@ impl OptionsUi {
                             y += 16.0;
                         }
                         Row::Big(opt) => {
-                            out.push(option_widget(s, opt, cx - 155.0, y + 2.0, 310.0));
+                            let at = (cx - 155.0, y + 2.0);
+                            out.push(if self.split_guest && opt == Opt::SoundDevice {
+                                // The output is P1's, whatever this player's profile keeps.
+                                let mut shown = s.clone();
+                                shown.sound_device.clone_from(&self.split_output);
+                                inactive(option_widget(&shown, opt, at.0, at.1, 310.0))
+                            } else {
+                                option_widget(s, opt, at.0, at.1, 310.0)
+                            });
                             y += 25.0;
                         }
                         Row::Pair(a, b) => {
                             out.push(option_widget(s, a, cx - 155.0, y + 2.0, 150.0));
                             if let Some(b) = b {
-                                out.push(option_widget(s, b, cx + 5.0, y + 2.0, 150.0));
+                                let at = (cx + 5.0, y + 2.0);
+                                out.push(if self.split_guest && b == Opt::DirectionalAudio {
+                                    let label =
+                                        generic(b.caption(), on_off(self.split_directional));
+                                    inactive(button(at.0, at.1, 150.0, label, Act::Cycle(b)))
+                                } else {
+                                    option_widget(s, b, at.0, at.1, 150.0)
+                                });
                             }
                             y += 25.0;
                         }
@@ -669,6 +723,37 @@ impl OptionsUi {
             .into_iter()
             .map(|band| band.map(|y| y + previous_scroll - self.scroll))
             .collect();
+        // Drop stale focus or slider drag targeting a native mod setting that is no longer in
+        // this layout (for example, hidden by a visibility rule), while leaving unrelated focus
+        // (such as the separately drawn search box) intact.
+        if let Some(focus) = &self.focus
+            && matches!(
+                focus,
+                FocusId::Act(Act::NativeSetting(..)) | FocusId::Slider(Opt::ModSetting(..))
+            )
+            && !out
+                .iter()
+                .enumerate()
+                .any(|(idx, wd)| matches_focus(focus, idx, wd))
+        {
+            self.focus = None;
+            self.focus_from_keyboard = false;
+            self.can_change_value = false;
+        }
+        if let Some(opt @ Opt::ModSetting(..)) = self.dragging
+            && !out
+                .iter()
+                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
+        {
+            self.dragging = None;
+        }
+        if let Some((opt @ Opt::ModSetting(..), _, _)) = self.slider_value
+            && !out
+                .iter()
+                .any(|wd| matches!(wd.kind, WKind::Slider { opt: o, .. } if o == opt))
+        {
+            self.slider_value = None;
+        }
         (out, top, bottom, content)
     }
 }

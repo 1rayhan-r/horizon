@@ -545,7 +545,7 @@ impl Game<'_> {
             self.use_instrument(&stack);
             return Ok(true);
         }
-        if !on_block && &*stack.item == "minecraft:bow" {
+        if !on_block && info.is("minecraft:bow") {
             // BowItem.use: ArrowNockEvent, then FAIL without ammunition.
             let found_projectile = self.get_projectile(&stack).is_some();
             let has_ammo = found_projectile || self.creative;
@@ -687,7 +687,12 @@ impl Game<'_> {
             Some(BlockEntity::StructureBlock(_)) => self.structure_block_placed(key),
             Some(BlockEntity::TestBlock(_)) => self.test_block_placed(key),
             Some(BlockEntity::Jukebox(_)) => self.jukebox_placed(target, &stack),
-            Some(BlockEntity::Sign(sign)) if !sign.waxed && sign.front.has_editable_text() => {
+            Some(BlockEntity::Sign(sign))
+                if !sign.waxed
+                    && sign
+                        .front
+                        .has_editable_text(self.acting_player_text_filtering()) =>
+            {
                 self.open_text_edit(key, true)
             }
             _ => {}
@@ -856,7 +861,17 @@ impl Game<'_> {
                     Some(living) => self.entity_sound_source(living.entity())?,
                     None => mod_api::SoundSource::Players,
                 };
-                self.native_queue_sound(level, sound, at, source, 1.0, 1.0, None)?;
+                if !self.native_queue_sound(
+                    level,
+                    sound,
+                    at,
+                    source,
+                    1.0,
+                    1.0,
+                    super::native_level_effects::SoundBinding::default(),
+                ) {
+                    return None;
+                }
                 true
             }
             ConsumeEffect::Native { kind, data } => {
@@ -971,7 +986,7 @@ impl Game<'_> {
             .map_or(eye, |pl| [pl.position.x, pl.position.y, pl.position.z]);
         self.audio
             .play("minecraft:entity.arrow.shoot", Some(feet), 1.0, pitch);
-        self.award_stat("used", "minecraft:bow", 1);
+        self.award_stat("used", &stack.item, 1);
         // useAmmo takes one arrow for the first drawn projectile and none for
         // the rest, and none at all when the weapon draws none.
         if count > 0
@@ -995,6 +1010,11 @@ impl Game<'_> {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
+            // `Enchantment.entityContext`: ORIGIN is the player's position.
+            origin: self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
             ..Default::default()
         };
         let enchantments = &world_stations!(self).enchantments;

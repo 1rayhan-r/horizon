@@ -64,6 +64,7 @@ impl Game<'_> {
             r.registries = registries;
             r.resolve_clocks();
         }
+        self.sync_enchantment_registries();
         self.invalidate_tagged_shader_ids();
     }
     /// Switch to a (possibly new) dimension: a fresh client level.
@@ -155,11 +156,7 @@ impl Game<'_> {
             streaming.remote = true;
             streaming.radius = self.streaming.radius;
             self.streaming = streaming;
-            let (time, day, weather) = (
-                self.world.game_time,
-                self.world.day_time,
-                self.world.weather,
-            );
+            let (time, day) = (self.world.game_time, self.world.day_time);
             self.reset_client_world(spawn.seed);
             // Entity IDs belong to this ClientLevel, not the connection. A
             // same-level respawn keeps it; a replacement invalidates handles.
@@ -168,7 +165,6 @@ impl Game<'_> {
             self.world.shape = shape;
             self.world.game_time = time;
             self.world.day_time = day;
-            self.world.weather = weather;
             self.mobs.clear();
             self.clear_remote_objects();
             self.clear_remote_projectiles();

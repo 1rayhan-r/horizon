@@ -69,6 +69,7 @@ pub(super) struct NativeShaders {
     selection: String,
     resolved: PathBuf,
     resolved_at: Option<Instant>,
+    resolved_exists: Option<bool>,
     /// `shape`'s last reading, with the look and the outcome it was read for.
     shape: Option<(
         (Option<Instant>, Option<bool>),
@@ -97,12 +98,18 @@ impl NativeShaders {
         renderer.take_ray_only(self.ray_only.get_mut(), self.ray_runs.get_mut());
     }
 
-    pub fn resolve_path(&mut self, dir: &Path, picked: &str, filesystem: bool) -> PathBuf {
+    pub fn resolve_path(
+        &mut self,
+        dir: impl FnOnce() -> PathBuf,
+        picked: &str,
+        filesystem: bool,
+    ) -> PathBuf {
         if self.selection != picked || self.resolved_at.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {
+            let dir = dir();
             let resolved = if filesystem {
                 dir.join(picked)
             } else {
-                horizon_client::shader_pack_list::resolve(dir, picked).1
+                horizon_client::shader_pack_list::resolve(&dir, picked).1
             };
             // A manifest being edited may be temporarily invalid. Keep its path so the
             // reload reports the error.
@@ -117,8 +124,16 @@ impl NativeShaders {
             }
             self.selection = picked.to_owned();
             self.resolved_at = Some(Instant::now());
+            self.resolved_exists = None;
         }
         self.resolved.clone()
+    }
+
+    /// Whether the resolved path exists as of the current look.
+    pub fn resolved_exists(&mut self) -> bool {
+        *self
+            .resolved_exists
+            .get_or_insert_with(|| self.resolved.exists())
     }
 
     /// The pick's shape, read by `read` again only when `resolve_path` looked at the disk again,
@@ -161,6 +176,17 @@ impl NativeShaders {
     pub fn check_now(&mut self) {
         self.looked = None;
         self.shape = None;
+        self.resolved_exists = None;
+    }
+
+    /// The world's block tags changed: a pack whose `[[materials]] blocks` name one is built
+    /// again by the next scan, as an edit to its files would be.
+    pub fn retag(&mut self) {
+        if !Pack::read_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
+            return;
+        }
+        self.stamp = self.stamp.map(|s| s.wrapping_add(1));
+        self.looked = None;
     }
 
     /// Reconciles a due fingerprint scan for `path` against the last recorded stamp.
@@ -191,6 +217,22 @@ impl NativeShaders {
     }
 }
 
+/// `[[materials]] blocks` lines (`Manifest::material_blocks`) as properties, every line kept:
+/// entries may share an id, and `Properties::parse` keeps one line per key.
+fn listed_properties(listed: &str) -> horizon_shaders::Properties {
+    let entries = (listed.lines().zip(1..))
+        .filter_map(|(text, line)| {
+            let (key, value) = text.split_once('=')?;
+            let (key, value) = (key.to_owned(), value.to_owned());
+            Some(horizon_shaders::Entry { key, value, line })
+        })
+        .collect();
+    horizon_shaders::Properties {
+        entries,
+        notes: Vec::new(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanAction {
     /// Fingerprint unchanged since the last scan: keep polling any in-flight build.
@@ -204,7 +246,7 @@ enum ScanAction {
 impl Game<'_> {
     /// The pack's `[entity]` stage lights vertices `run` of the entity geometry as `kind`. A
     /// run is named once it is drawn, and with its end: what no caller names stays Horizon's
-    /// own draw (items, particles, fire, beams, ropes, text, and whatever is added without a
+    /// own draw (fire, beams, ropes, text, the hand, and whatever is added without a
     /// word here), so a run ends before any of those. Within a run, quads of another batch
     /// material (a translucent item in a hand, an energy swirl) and unlit overlays (the beam
     /// that heals the dragon, an End portal) stay Horizon's all the same: `EntityBatch` names
@@ -276,6 +318,17 @@ impl Game<'_> {
         self.lit_run(run, self.posed_vertices(), EntityKind::BlockEntity);
     }
 
+    /// Vertices `run`, and the posed ones from `posed` on, are an item: a dropped one, one in a
+    /// frame or an item display.
+    pub(super) fn lit_item(&self, run: std::ops::Range<usize>, posed: u32) {
+        self.lit_run(run, posed, EntityKind::Item);
+    }
+
+    /// Vertices `run` are particles.
+    pub(super) fn lit_particles(&self, run: std::ops::Range<usize>) {
+        self.lit_run(run, self.posed_vertices(), EntityKind::Particle);
+    }
+
     /// What `draw` adds to `out` is entities' models (`lit_entity`), on the GPU too.
     pub(super) fn lit(
         &mut self,
@@ -325,7 +378,7 @@ impl Game<'_> {
     pub(in crate::game) fn settle_native_shader_pack(&mut self) {
         let selected = super::shader_packs::picked_pack(&self.settings).to_owned();
         let path = self.native_shaders.resolve_path(
-            &Self::shader_packs_dir(),
+            Self::shader_packs_dir,
             &selected,
             super::shader_packs::dev_pack().is_some(),
         );
@@ -434,6 +487,13 @@ impl Game<'_> {
             manifest_refused: manifest_refused.clone(),
         };
         let path_owned = path.to_path_buf();
+        // `[[materials]] blocks` tags resolve against the world's tags as they are now.
+        let block_tags = super::shader_packs::synced_block_tags(
+            self.remote
+                .as_ref()
+                .map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+        )
+        .unwrap_or_else(|| world_items!(self).block_tags.clone());
         let render = self.pack.render.clone();
         let assets = self.pack.assets.clone();
         let layer_names = self.pack.layer_names.clone();
@@ -485,9 +545,10 @@ impl Game<'_> {
                 // `blocks` lists: the sprites their models draw with, where no pattern named them.
                 let listed = pack.manifest.material_blocks();
                 if !listed.is_empty() {
-                    let macros = horizon_shaders::Macros::standard();
-                    let properties = horizon_shaders::Properties::parse(&listed, &macros);
-                    let ids = horizon_shaders::BlockIds::parse(&properties);
+                    // The first entry that matches, a tag's members where the tag stands.
+                    let ids = horizon_shaders::BlockIds::parse(&listed_properties(&listed))
+                        .with_block_tags(&block_tags)
+                        .first_match();
                     let table = super::shader_packs::block_id_table_from(
                         &render,
                         &assets,
@@ -818,13 +879,13 @@ mod tests {
             "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n[[post]]\nfile = \"post.wgsl\"\n").unwrap();
         std::fs::write(pack.join("post.wgsl"), "fixture").unwrap();
         let mut state = NativeShaders::default();
-        assert_eq!(state.resolve_path(&dir, "horizon:p", false), pack);
+        assert_eq!(state.resolve_path(|| dir.clone(), "horizon:p", false), pack);
         let first = fingerprint(&pack).unwrap();
         let manifest_path = pack.join(horizon_shader_api::MANIFEST);
         let manifest = std::fs::read_to_string(&manifest_path).unwrap();
         std::fs::write(&manifest_path, "temporarily invalid").unwrap();
         state.resolved_at = Some(std::time::Instant::now() - super::LOOK_EVERY);
-        assert_eq!(state.resolve_path(&dir, "horizon:p", false), pack);
+        assert_eq!(state.resolve_path(|| dir.clone(), "horizon:p", false), pack);
         assert_ne!(fingerprint(&pack).unwrap(), first);
         std::fs::write(&manifest_path, manifest).unwrap();
         let first = fingerprint(&pack).unwrap();
@@ -836,7 +897,7 @@ mod tests {
         std::fs::rename(&pack, dir.join("renamed")).unwrap();
         state.resolved_at = None;
         assert_eq!(
-            state.resolve_path(&dir, "horizon:p", false),
+            state.resolve_path(|| dir.clone(), "horizon:p", false),
             dir.join("renamed")
         );
         let manifest_path = dir.join("renamed").join(horizon_shader_api::MANIFEST);
@@ -846,13 +907,13 @@ mod tests {
         std::fs::write(manifest_path, text).unwrap();
         state.resolved_at = Some(std::time::Instant::now() - super::LOOK_EVERY);
         assert_eq!(
-            state.resolve_path(&dir, "horizon:p", false),
+            state.resolve_path(|| dir.clone(), "horizon:p", false),
             dir.join("horizon:p"),
             "a valid different manifest ID must not replace the selected identity"
         );
         let mut override_state = NativeShaders::default();
         assert_eq!(
-            override_state.resolve_path(&dir, "native-test_mod", true),
+            override_state.resolve_path(|| dir.clone(), "native-test_mod", true),
             pack,
             "an explicit missing filesystem override must not switch to another installed pack"
         );
@@ -900,6 +961,59 @@ mod tests {
             assert!(err.contains(why), "{api} {extra}: {err}");
         }
         std::fs::remove_dir_all(pack).unwrap();
+    }
+
+    /// `[[materials]]` entries keep their file order when two share an id: `#logs` (3) before
+    /// `oak_log:axis=y` (4) gives an `axis=y` oak log 3, though a later `stone` is 3 again.
+    #[test]
+    fn materials_sharing_an_id_keep_their_order() {
+        use std::collections::{HashMap, HashSet};
+        let m = manifest(
+            "[material]\nfile = \"m.wgsl\"\n\
+             [[materials]]\nid = 3\nblocks = [\"#logs\"]\n\
+             [[materials]]\nid = 4\nblocks = [\"oak_log:axis=y\"]\n\
+             [[materials]]\nid = 3\nblocks = [\"stone\"]\n",
+        );
+        let tags = HashMap::from([(
+            "minecraft:logs".to_owned(),
+            HashSet::from(["minecraft:oak_log".to_owned()]),
+        )]);
+        let ids = horizon_shaders::BlockIds::parse(&super::listed_properties(&m.material_blocks()))
+            .with_block_tags(&tags)
+            .first_match();
+        let axis_y = |k: &str| (k == "axis").then_some("y");
+        assert_eq!(ids.id("minecraft:oak_log", axis_y), Some(3));
+        assert_eq!(ids.id("minecraft:stone", |_| None), Some(3));
+    }
+
+    /// New block tags build again a pack whose `[[materials]] blocks` name one, as an edit to
+    /// its files would (the next scan finds another stamp); any other pack is left alone.
+    #[test]
+    fn new_block_tags_rebuild_only_a_pack_that_names_one() {
+        use super::NativeShaders;
+        let root = std::env::temp_dir().join(format!("horizon-retag-{}", std::process::id()));
+        for (blocks, rebuilt) in [("\"#logs\"", true), ("\"oak_log\"", false)] {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join(horizon_shader_api::MANIFEST),
+                format!(
+                    "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                     [[post]]\nfile = \"post.wgsl\"\n[material]\nfile = \"m.wgsl\"\n\
+                     [[materials]]\nid = 3\nblocks = [{blocks}]\n"
+                ),
+            )
+            .unwrap();
+            let mut state = NativeShaders {
+                resolved: root.clone(),
+                stamp: Some(5),
+                looked: Some(std::time::Instant::now()),
+                ..NativeShaders::default()
+            };
+            state.retag();
+            assert_eq!(state.stamp != Some(5), rebuilt, "{blocks}");
+            assert_eq!(state.looked.is_none(), rebuilt, "{blocks}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -968,6 +1082,38 @@ mod tests {
     }
 
     #[test]
+    fn resolved_pack_availability_follows_the_next_look() {
+        use super::NativeShaders;
+
+        let root =
+            std::env::temp_dir().join(format!("horizon-pack-availability-{}", std::process::id()));
+        let pack = root.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let mut state = NativeShaders::default();
+        assert_eq!(state.resolve_path(|| root.clone(), "pack", true), pack);
+        assert!(state.resolved_exists());
+
+        std::fs::remove_dir(&pack).unwrap();
+        state.resolve_path(|| root.clone(), "pack", true);
+        assert!(
+            state.resolved_exists(),
+            "frames between looks reuse availability"
+        );
+
+        state.resolved_at = Some(std::time::Instant::now() - super::LOOK_EVERY);
+        state.resolve_path(|| root.clone(), "pack", true);
+        assert!(!state.resolved_exists(), "the next look notices removal");
+
+        std::fs::create_dir(&pack).unwrap();
+        state.check_now();
+        assert!(
+            state.resolved_exists(),
+            "an explicit check sees the pack return"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_picks_shape_is_read_again_only_when_its_path_is_looked_up_or_its_outcome_changes() {
         use super::NativeShaders;
         use crate::game::shader_packs::PickedPack;
@@ -983,14 +1129,14 @@ mod tests {
         };
         let traced = |shape: PickedPack| shape.ray_tracing;
         let mut state = NativeShaders::default();
-        state.resolve_path(&dir, "pack", true);
+        state.resolve_path(|| dir.clone(), "pack", true);
         assert!(traced(state.shape(None, read)));
         assert!(
             traced(state.shape(None, read)),
             "the frame after gets the same reading"
         );
         assert_eq!(reads.get(), 1, "every frame asks; the disk is read once");
-        state.resolve_path(&dir, "pack", true);
+        state.resolve_path(|| dir.clone(), "pack", true);
         assert!(traced(state.shape(None, read)));
         assert_eq!(
             reads.get(),
@@ -1003,7 +1149,7 @@ mod tests {
         );
         assert_eq!(reads.get(), 2);
         state.resolved_at = Some(std::time::Instant::now() - super::LOOK_EVERY);
-        state.resolve_path(&dir, "pack", true);
+        state.resolve_path(|| dir.clone(), "pack", true);
         assert!(
             traced(state.shape(Some(true), read)),
             "a new look reads it again"

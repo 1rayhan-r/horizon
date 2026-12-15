@@ -33,7 +33,14 @@ impl Game<'_> {
             return Vec3::ZERO;
         }
         let bounds = p.bounds();
-        let teams = self.mob_teams();
+        let order = |id: u32| r.ticked_before_player.contains(&id) == before_player;
+        // `mob_teams` rebuilds its sets over every team member; when no mob
+        // ticks in this pass none of them needs the sets.
+        let teams = if self.mobs.iter().any(|m| order(m.id)) {
+            self.mob_teams()
+        } else {
+            Default::default()
+        };
         // `Entity.getTeam` is `Scoreboard.getPlayersTeam(getScoreboardName())`:
         // a player's score holder is its profile name, every other entity's
         // its UUID text. `mob_teams` keys by UUID and names the local player
@@ -41,7 +48,6 @@ impl Game<'_> {
         let board = &self.score.board;
         let player_team = board.players_team(&r.profile_name);
         let mut push = Vec3::ZERO;
-        let order = |id: u32| r.ticked_before_player.contains(&id) == before_player;
         for m in self.mobs.iter().filter(|m| order(m.id)) {
             // Bats never push, nor passengers of one vehicle, nor a spectator; the
             // box test comes before the lookups that far mobs never need (#14053).
@@ -153,6 +159,7 @@ impl Game<'_> {
     }
     /// Humanoid held arm poses, once the tick has set equipment and use state.
     pub(super) fn tick_remote_arm_poses_body(&mut self) {
+        let items = world_items!(self);
         for i in 0..self.mobs.len() {
             let m = &self.mobs[i];
             if !horizon_client::mobs::anim::extracts_humanoid(m) {
@@ -187,6 +194,7 @@ impl Game<'_> {
                     })
             });
             self.mobs[i].extra.held_arm_pose = poses;
+            horizon_client::mobs::piglin::extract_admiration(&mut self.mobs[i], items);
             if let Some(duration) = charge_duration {
                 self.mobs[i].extra.ints[5] = duration;
             }
@@ -291,6 +299,49 @@ impl Game<'_> {
                 })
                 .chain(own)
                 .collect()
+        } else {
+            Vec::new()
+        };
+        // Guardian.aiStep's client branch: a guardian with an active attack
+        // target turns its head toward the target's eyes from this client's
+        // positions, by network entity id and eye point.
+        let guardian_aims: Vec<(i32, [f64; 3])> = if self.mobs.iter().any(|m| {
+            matches!(
+                m.species(),
+                horizon_client::mobs::Species::Guardian
+                    | horizon_client::mobs::Species::ElderGuardian
+            )
+        }) {
+            use horizon_client::mobs::Who;
+            let own = self
+                .remote
+                .as_ref()
+                .zip(self.eye_position())
+                .map(|(r, eye)| (r.entity_id, eye));
+            let mut aims = Vec::new();
+            for g in &self.mobs {
+                if !matches!(
+                    g.species(),
+                    horizon_client::mobs::Species::Guardian
+                        | horizon_client::mobs::Species::ElderGuardian
+                ) || !g.extra.flag
+                {
+                    continue;
+                }
+                let look = match g.ai.target {
+                    Some(Who::Player) => own.map(|(_, eye)| eye),
+                    Some(Who::Mob(id)) => self
+                        .mobs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| [t.position.x, t.eye_y(), t.position.z]),
+                    None => None,
+                };
+                if let Some(look) = look {
+                    aims.push((g.id as i32, look));
+                }
+            }
+            aims
         } else {
             Vec::new()
         };
@@ -517,6 +568,21 @@ impl Game<'_> {
                 .and_then(|h| h.interpolate())
             {
                 place_interpolated(m, at);
+            }
+            // Guardian.aiStep's client branch: the head turns toward the
+            // attack target's eyes (and the body yaw follows it) before the
+            // synced head rotation lerps it below.
+            if matches!(
+                m.species(),
+                horizon_client::mobs::Species::Guardian
+                    | horizon_client::mobs::Species::ElderGuardian
+            ) && m.extra.flag
+            {
+                if let Some(&(_, look)) = guardian_aims.iter().find(|(id, _)| *id == m.id as i32) {
+                    horizon_client::mobs::guardian::client_aim(m, look);
+                } else {
+                    m.yaw = m.head_yaw;
+                }
             }
             // `ClientLevel.tickNonPassenger`'s `commonTick` interpolated the
             // entity before `Player.tick`, which `Pre` precedes.

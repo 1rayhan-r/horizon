@@ -18,6 +18,7 @@ use servers_page::Field;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use theme::night;
 
 /// A turned-off jar's suffix, which the loaders don't read.
@@ -69,13 +70,45 @@ impl ModRow {
     }
 }
 
+/// How long a failed icon request waits before its ids may be asked again, so a
+/// failure plus the render it triggers cannot re-ask on every draw.
+const ICON_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 /// Modrinth projects' icon URLs by project id, kept on disk beside the image cache so the icons
-/// show offline too; each id is asked for once a session.
+/// show offline too; each id is asked for once a session unless its request failed, in which
+/// case it becomes due again after [`ICON_RETRY_DELAY`].
 #[derive(Default)]
 pub(super) struct ProjectIcons {
     urls: HashMap<String, String>,
     loaded: bool,
     asked: HashSet<String>,
+    retry_after: HashMap<String, Instant>,
+}
+
+impl ProjectIcons {
+    /// The ids worth asking for now: not cached, not already asked (or in
+    /// flight), and past any failed ask's retry deadline.
+    fn todo(&mut self, ids: Vec<String>, now: Instant) -> Vec<String> {
+        self.retry_after.retain(|_, deadline| *deadline > now);
+        ids.into_iter()
+            .filter(|id| {
+                !self.urls.contains_key(id)
+                    && !self.retry_after.contains_key(id)
+                    && self.asked.insert(id.clone())
+            })
+            .collect()
+    }
+
+    /// Unfinished ids past the completed chunks are asked again later, but
+    /// only once the retry delay passes; ids in a completed chunk stay asked
+    /// even when the project has no icon.
+    fn failed(&mut self, retry: &[String], completed: usize, now: Instant) {
+        let deadline = now + ICON_RETRY_DELAY;
+        for id in &retry[completed.min(retry.len())..] {
+            self.asked.remove(id);
+            self.retry_after.insert(id.clone(), deadline);
+        }
+    }
 }
 
 fn project_icons_file() -> PathBuf {
@@ -86,6 +119,10 @@ fn project_icons_file() -> PathBuf {
 pub(super) struct InstanceMods {
     home: Option<PathBuf>,
     pub(super) fresh: bool,
+    /// The last read's error, shown instead of an empty list. While it
+    /// stands the read is not retried on every draw; a fingerprint change
+    /// or an explicit invalidation clears it and reads again.
+    failed: Option<String>,
     reading: bool,
     // Dropping the reader on an instance switch cancels delivery from the old scan.
     reader: Option<gpui::Task<()>>,
@@ -118,6 +155,7 @@ impl InstanceMods {
 
     fn invalidate(&mut self) {
         self.fresh = false;
+        self.failed = None;
     }
 
     /// Invalidates the cached list when the native-file fingerprint changes.
@@ -143,22 +181,43 @@ impl InstanceMods {
             self.pending_names.clear();
             self.cull.reset();
             self.list = list;
+            self.failed = None;
             self.fresh = self.fingerprint == fingerprint;
+        }
+    }
+
+    /// Delivers a failed read: keeps it retryable (never fresh), remembers
+    /// the error so draws don't retry in a loop, and returns it for the
+    /// notice. A read a newer fingerprint has overtaken is just dropped.
+    fn fail_read(&mut self, home: &Path, fingerprint: &str, error: String) -> Option<String> {
+        self.reading = false;
+        if self.home.as_deref() == Some(home) && self.fingerprint == fingerprint {
+            self.pending_names.clear();
+            self.fresh = false;
+            self.failed = Some(error.clone());
+            Some(error)
+        } else {
+            None
         }
     }
 }
 
 /// The mods of the instance at `home`: a Java one's jars in `mods/` (on or off), a Horizon one's
 /// registry mods. Each jar names itself (`fabric.mod.json`, `quilt.mod.json`...), else its file.
-fn read_reporting(home: &Path, java_instance: bool, mut found: impl FnMut(&str)) -> Vec<ModRow> {
-    let entries: Vec<installed::Entry> = installed::Installed::load(home)
+fn read_reporting(
+    home: &Path,
+    java_instance: bool,
+    mut found: impl FnMut(&str),
+) -> Result<Vec<ModRow>, String> {
+    let installed = installed::Installed::load(home)?;
+    let entries: Vec<installed::Entry> = installed
         .entries
         .into_iter()
         .filter(|e| e.kind == PackKind::Mod)
         .collect();
     let mut rows: Vec<ModRow> = if java_instance {
         let Ok(dir) = std::fs::read_dir(home.join("mods")) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         dir.flatten()
             .filter_map(|f| {
@@ -261,7 +320,40 @@ fn read_reporting(home: &Path, java_instance: bool, mut found: impl FnMut(&str))
         }));
     }
     rows.sort_by_key(|r| r.name.to_lowercase());
-    rows
+    Ok(rows)
+}
+
+/// What a Java instance's rows depend on: its manifest and its jars. The
+/// Horizon fingerprint names the manifest but not a Java instance's jars,
+/// whose folder a hand install changes without any launcher action.
+fn java_fingerprint(home: &Path) -> String {
+    let mut out = format!("{}\n", home.display());
+    for path in [home.join("mod-browser.json"), home.join("horizon-mods.txt")] {
+        let meta = path.symlink_metadata().ok();
+        let time = meta.as_ref().and_then(|m| m.modified().ok());
+        out += &format!(
+            "\n{} {:?} {time:?}",
+            path.display(),
+            meta.as_ref().map(|m| m.len())
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(home.join("mods")) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| {
+                let meta = e.metadata().ok();
+                let time = meta.as_ref().and_then(|m| m.modified().ok());
+                format!(
+                    "{} {:?} {time:?}",
+                    e.file_name().to_string_lossy(),
+                    meta.map(|m| m.len())
+                )
+            })
+            .collect();
+        names.sort();
+        out += &names.join("\n");
+    }
+    out
 }
 
 /// What a missing-only removal did, for the notice.
@@ -296,9 +388,7 @@ fn forget_missing(home: &Path, rows: &[&ModRow]) -> Forgotten {
 
 /// Turns a Java instance's jar on or off by renaming it.
 fn switch_jar(home: &Path, file: &str, on: bool) -> Result<(), String> {
-    let (jar, off) = (home.join(file), home.join(format!("{file}{OFF}")));
-    let (from, to) = if on { (off, jar) } else { (jar, off) };
-    std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))
+    horizon_launcher::browser::java_instance::switch_jar(home, file, on)
 }
 
 impl Launcher {
@@ -335,12 +425,12 @@ impl Launcher {
         }
         m.was_busy = busy;
         let fingerprint = if java_instance {
-            String::new()
+            java_fingerprint(&home)
         } else {
             native_status::fingerprint(&home, None)
         };
         m.observe_fingerprint(fingerprint);
-        if m.fresh || m.reading {
+        if m.fresh || m.reading || m.failed.is_some() {
             return;
         }
         let read_fingerprint = m.begin_read();
@@ -366,17 +456,29 @@ impl Launcher {
             }
             let (home, list) = task.await;
             let _ = this.update(cx, |this, cx| {
-                let m = &mut this.instance_mods;
-                m.complete_read(&home, &read_fingerprint, list);
-                let ids = this
-                    .instance_mods
-                    .list
-                    .iter()
-                    .filter_map(|r| r.entry.as_ref())
-                    .filter(|e| e.source == SourceId::Modrinth)
-                    .map(|e| e.project.clone())
-                    .collect();
-                this.ask_project_icons(ids, cx);
+                match list {
+                    Ok(list) => {
+                        this.instance_mods
+                            .complete_read(&home, &read_fingerprint, list);
+                        let ids = this
+                            .instance_mods
+                            .list
+                            .iter()
+                            .filter_map(|r| r.entry.as_ref())
+                            .filter(|e| e.source == SourceId::Modrinth)
+                            .map(|e| e.project.clone())
+                            .collect();
+                        this.ask_project_icons(ids, cx);
+                    }
+                    Err(error) => {
+                        if let Some(error) =
+                            this.instance_mods
+                                .fail_read(&home, &read_fingerprint, error)
+                        {
+                            this.mods.message = Some(Err(error));
+                        }
+                    }
+                }
                 cx.notify();
             });
         });
@@ -393,27 +495,28 @@ impl Launcher {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
         }
-        let todo: Vec<String> = ids
-            .into_iter()
-            .filter(|id| !icons.urls.contains_key(id) && icons.asked.insert(id.clone()))
-            .collect();
+        let todo: Vec<String> = icons.todo(ids, Instant::now());
         if todo.is_empty() {
             return;
         }
+        let retry = todo.clone();
         let task = cx
             .background_executor()
             .spawn(async move { modrinth::icons(&todo) });
         cx.spawn(async move |this, cx| {
-            let Ok(found) = task.await else {
-                return;
-            };
+            let (found, completed, error) = task.await;
             let _ = this.update(cx, |this, cx| {
-                let urls = &mut this.project_icons.urls;
-                urls.extend(found);
-                if let Ok(json) = serde_json::to_vec(urls) {
+                this.project_icons.urls.extend(found);
+                if let Ok(json) = serde_json::to_vec(&this.project_icons.urls) {
                     let file = project_icons_file();
                     let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
                     let _ = std::fs::write(file, json);
+                }
+                // A failed chunk's ids are asked again after the retry delay;
+                // the chunks that succeeded stay cached instead of being
+                // thrown away, and only ids past them become due again.
+                if error.is_some() {
+                    this.project_icons.failed(&retry, completed, Instant::now());
                 }
                 cx.notify();
             });
@@ -507,7 +610,18 @@ impl Launcher {
         match &row.entry {
             Some(e) if !java_instance => self.mods_switch(e),
             _ => {
-                self.mods.message = switch_jar(&home, &row.file, !row.on).err().map(Err);
+                // switch_jar waits for the home lock, which a background
+                // install holds across its download: never block the click
+                // handler on it. Try once, like Forget missing does.
+                match horizon_launcher::browser::try_lock_home(&home) {
+                    Some(_lock) => {
+                        self.mods.message = switch_jar(&home, &row.file, !row.on).err().map(Err);
+                    }
+                    None => {
+                        self.mods.message =
+                            Some(Err(tr("Wait for the current operation to finish.").into()));
+                    }
+                }
             }
         }
         self.instance_mods.invalidate();
@@ -805,7 +919,28 @@ mod tests {
     use super::*;
 
     fn read(home: &Path, java_instance: bool) -> Vec<ModRow> {
-        read_reporting(home, java_instance, |_| {})
+        read_reporting(home, java_instance, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn failed_icon_ids_wait_out_the_retry_delay_then_become_due_again() {
+        let now = Instant::now();
+        let mut icons = ProjectIcons::default();
+        let ids = vec!["done".to_string(), "pending".to_string()];
+        assert_eq!(icons.todo(ids.clone(), now), ids);
+        // The first id's chunk completed (it may have no icon); the rest failed.
+        icons.failed(&ids, 1, now);
+        assert!(
+            icons
+                .todo(ids.clone(), now + Duration::from_secs(1))
+                .is_empty(),
+            "the render a failure triggers must not re-ask at once"
+        );
+        assert_eq!(
+            icons.todo(ids, now + ICON_RETRY_DELAY + Duration::from_secs(1)),
+            ["pending"],
+            "only the unfinished id is retried, and only after the delay"
+        );
     }
 
     struct TestHome(PathBuf);
@@ -969,7 +1104,8 @@ mod tests {
                 std::fs::write(dir.join("mod69.hmod"), b"present").unwrap();
             }
             names.push(name.to_owned());
-        });
+        })
+        .unwrap();
         assert_eq!(names.len(), 70);
         assert_eq!(rows.len(), 70);
         assert!(
@@ -1016,6 +1152,44 @@ mod tests {
             "a native change during a read must leave another read needed and deliver both files; another_read_needed={another_read_needed}, fresh={}, files={final_files:?}",
             mods.fresh
         );
+    }
+
+    #[test]
+    fn a_failed_read_is_reported_and_retried_after_invalidation() {
+        let scratch = TestHome::new();
+        let home = &scratch.0;
+        std::fs::write(home.join("mod-browser.json"), "{").unwrap();
+        let error = read_reporting(home, true, |_| {}).err().unwrap();
+        assert!(error.contains("mod-browser.json"), "{error}");
+
+        let mut mods = InstanceMods {
+            home: Some(home.clone()),
+            ..InstanceMods::default()
+        };
+        // A Java instance's fingerprint names its manifest and jars, so a
+        // repaired manifest is a change even with no launcher action.
+        mods.observe_fingerprint(java_fingerprint(home));
+        let read_fingerprint = mods.begin_read();
+        assert_eq!(
+            mods.fail_read(home, &read_fingerprint, error.clone()),
+            Some(error.clone())
+        );
+        assert!(!mods.fresh && !mods.reading);
+        assert_eq!(mods.failed.as_deref(), Some(error.as_str()));
+        assert!(mods.list.is_empty());
+
+        std::fs::write(home.join("mod-browser.json"), "{\"entries\":[]}").unwrap();
+        assert_ne!(java_fingerprint(home), mods.fingerprint);
+        mods.observe_fingerprint(java_fingerprint(home));
+        assert!(mods.failed.is_none(), "a changed fingerprint retries");
+
+        let read_fingerprint = mods.begin_read();
+        mods.complete_read(
+            home,
+            &read_fingerprint,
+            read_reporting(home, true, |_| {}).unwrap(),
+        );
+        assert!(mods.fresh && mods.failed.is_none());
     }
 
     #[test]
@@ -1150,7 +1324,7 @@ mod tests {
             (1, vec![], None)
         );
         assert_eq!(
-            installed::Installed::load(home).entries,
+            installed::Installed::load(home).unwrap().entries,
             [kept, refused.clone()]
         );
         assert_eq!(tree(home), before, "no file is written, moved or deleted");
@@ -1164,7 +1338,7 @@ mod tests {
         );
         // Another error than "not found" keeps the entry, whatever the row said.
         assert_eq!(installed::forget_missing(home, &refused), Ok(false));
-        assert_eq!(installed::Installed::load(home).entries.len(), 2);
+        assert_eq!(installed::Installed::load(home).unwrap().entries.len(), 2);
     }
 
     #[test]
@@ -1190,7 +1364,7 @@ mod tests {
             (0, vec!["back".to_string()], None)
         );
         assert_eq!(std::fs::read(mods.join("back.hmod")).unwrap(), b"back");
-        assert_eq!(installed::Installed::load(home).entries, [back]);
+        assert_eq!(installed::Installed::load(home).unwrap().entries, [back]);
     }
 
     #[test]

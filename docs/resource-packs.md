@@ -18,6 +18,23 @@ archive generation retain its open files. Prepared registry tables and disposabl
 separate filesystem locations. [The older overlay measurements](reuse-pack-overlays.md) describe the
 previous materializing loader, not the current startup path.
 
+Colour sprite sheets used by the block/item arrays are limited to 32 MiB of decoded
+RGBA per sheet; long animation strips count by their actual pixels. The loader
+prefetches at most 128 MiB of decoded work and retains up to 512 MiB of native
+colour frames. Work that does not fit prefetch still loads on demand in atlas
+order. Sprites that cannot fit the retained limit use the usual missing-texture
+handling. These are CPU budgets, not the GPU atlas size or limits for optional
+LabPBR maps.
+
+Sound effects are limited to 4 MiB encoded Ogg, 16 MiB of decoded samples, and
+90 seconds. Entries marked `stream` in `sounds.json` are limited to 24 MiB
+encoded Ogg, 384 MiB of decoded samples, and 20 minutes, including the vanilla
+End music. Each sound must meet its mode's encoded-size, decoded-size, and
+duration limits. An output admits two stream decodes at a time and holds up to
+640 MiB of stream samples across decoding and playback. A sound that exceeds a
+limit does not start; use `stream` for long music instead of buffering it as an
+ordinary effect.
+
 Vanilla 26.3's reload listeners (`Minecraft.<init>`, `Gui`, `Hud`): languages, textures, shaders, sounds, atlases,
 fonts, grass / foliage / dry foliage colour maps, models (block states, block models, item definitions), equipment
 assets, paletted textures, entity and block entity renderers, particles, the game renderer (post effects), the level
@@ -82,9 +99,10 @@ harness named checks that loader against vanilla).
 | Post effects (spectating a creeper, spider or enderman; glowing outlines) | `post_effect/`, `shaders/post/` | works | `post_chain.rs` reads `post_effect/*.json` and `post_glsl.rs` translates the `shaders/post/*.vsh`/`.fsh` with naga, with depth inputs, persistent targets and `TextureInput` |
 | Core shaders | `shaders/core/`, `shaders/include/` | partly | Translated by naga. `core/gui` draws GUI fills and text highlights; `core/position_tex_color` handles menu and container backgrounds and standalone screen blits with the original texture. GUI atlas sprites still use Horizon's native draw path. `core/position_color` draws the vanilla sunrise/sunset fan on the native non-linear sky path, not GUI fills or debug shapes. `core/text` draws text; `core/rendertype_lines` handles the block outline; `core/sky` and `core/stars` handle the overworld sky disc and stars. `core/item` runs on ordinary unenchanted baked GUI items from the item sheet; `core/entity` runs on ordinary live CPU and posed models using their original entity textures. Special items, item glint, held and dropped items, and special entity passes still draw natively (#13218, #19495). |
 | OptiFine / CIT Resewn custom item textures (`type=item`: `texture`, `model`, `texture.<name>`, `model.<name>`; `type=armor`: `texture`, `texture.<layer>` with the pre-1.21.2 layer names such as `diamond_layer_1`, `leather_layer_2_overlay`; `type=elytra`: `texture`; `type=enchantment` layers on GUI items; `useGlint=false` in `cit.properties`, which removes vanilla's glint from items) | `optifine/cit/`, `mcpatcher/cit/`, `citresewn/cit/` | partly | `item_render/cit.rs`, `cit_armor.rs`, `cit_glint.rs` and `hud/cit_glint.rs` tests; enchantment layers on held, dropped, framed and worn items, and `anim/` glints, come later; special renderers (heads, shields, banners) keep their vanilla look; only players and armour stands wear CIT armour and elytra, other mobs keep vanilla's; worn trims are unchanged; armour textures above 1024x512 (16 times vanilla's 64x32) draw vanilla |
+| [OptiFine lightmaps](https://optifine.readthedocs.io/custom_lightmaps.html): sky and torch colours by dimension, optional Overworld rain and thunder variants, and optional night vision rows. Fullbright and core lightmap shaders take priority. | `optifine/lightmap/world0.png`, `world0_rain.png`, `world0_thunder.png`, `world-1.png`, `world1.png` (also `mcpatcher/lightmap/`) | works | `gfx::lightmap_tests` |
 | GPU warn list, regional compliance | `gpu_warnlist.json`, `regional_compliancies.json` | n/a | OpenGL driver warnings and play-time notices for some regions; not used |
 
-Summary: 50 rows; 42 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
+Summary: 51 rows; 43 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
 emissive textures, CIT, GUI sprite scaling, core shaders), 1 doesn't apply. Every vanilla loader in the list above
 reads the pack; what is left is the GUI scaling types and the core shaders, plus the OptiFine-format extras.
 

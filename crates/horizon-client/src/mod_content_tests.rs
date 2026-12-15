@@ -12,6 +12,8 @@ mod block_entity_tests;
 mod block_state_properties_tests;
 #[path = "mod_content_block_state_tables_tests.rs"]
 mod block_state_tables_tests;
+#[path = "mod_content_break_experience_tests.rs"]
+mod break_experience_tests;
 #[path = "mod_content_exploration_maps_tests.rs"]
 mod exploration_maps_tests;
 #[path = "mod_content_farmland_tests.rs"]
@@ -55,10 +57,13 @@ fn a_mods_jars_layer_under_its_files_in_mod_order() {
     fs::create_dir_all(base.join("assets/minecraft/atlases")).unwrap();
     fs::write(
         base.join("assets/minecraft/atlases/blocks.json"),
-        r#"{"sources": [{"type": "directory", "source": "block"}]}"#,
+        r#"{"sources": [{"type": "directory", "source": "block", "prefix": "block/"}]}"#,
     )
     .unwrap();
-    let atlas = |source: &str| format!("{{\"sources\": [{{\"source\": \"{source}\"}}]}}");
+    // Sources the codec reads: a pack's atlas file it refuses is skipped.
+    let atlas = |source: &str| {
+        format!(r#"{{"sources": [{{"type": "directory", "source": "{source}", "prefix": ""}}]}}"#)
+    };
     // A jar in the store as the launcher names it: `<sha512>.jar`, with
     // entries in any namespace (a jar is not fenced as a mod's files are).
     let jar = |name: &str, entries: &[(&str, String)]| {
@@ -741,6 +746,24 @@ fn item_components_patch_the_template_entry() {
     }
 }
 
+/// A vanilla type no vanilla item carries by default (a mod's unbreakable tool, its item
+/// with a base colour) is still a known type.
+#[test]
+fn item_components_accept_decoded_types_no_vanilla_item_has() {
+    let J::Obj(patch) = serde_json::from_str(
+        r#"{"minecraft:unbreakable": {}, "minecraft:base_color": "red", "minecraft:dyed_color": 255}"#,
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let mut entry = J::Obj(Vec::new());
+    patch_components(&mut entry, &patch, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&entry).unwrap(),
+        r#"{"minecraft:unbreakable":{},"minecraft:base_color":"red","minecraft:dyed_color":255}"#
+    );
+}
+
 #[test]
 fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let tab = horizon_mod_package::content::CreativeTab {
@@ -852,6 +875,91 @@ fn block_items_patch_their_template_item() {
     assert_eq!(
         e.to_string(),
         "ruby:ruby_block: minecraft:fod is not a known component type"
+    );
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn a_block_item_takes_its_own_name_key_when_the_block_says_so() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-block-item-name-key-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states": [["minecraft:iron_block"]], "defaults": {"minecraft:iron_block": 0}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states": [{"item": "minecraft:iron_block"}]}"#,
+    )
+    .unwrap();
+    let items = r#"{"minecraft:iron_block": {"minecraft:max_stack_size": 64,
+        "minecraft:item_name": {"translate": "block.minecraft.iron_block"}}}"#;
+    let lang = r#"{"item.bridges.oak.log_bridge": "Oak Log Bridge",
+        "block.bridges.spruce.log_bridge": "Spruce Log Bridge"}"#;
+    let mods = [folder_mod(
+        &scratch.join("bridges"),
+        &[
+            ("horizon-mod.toml", &manifest("bridges", "")),
+            ("assets/bridges/lang/en_us.json", lang),
+            (
+                "data/bridges/horizon/block/spruce/log_bridge.json",
+                r#"{"template": "minecraft:iron_block"}"#,
+            ),
+            (
+                "data/bridges/horizon/block/birch/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": true}"#,
+            ),
+            (
+                "data/bridges/horizon/block/oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false}"#,
+            ),
+            (
+                "data/bridges/horizon/block/dark_oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"minecraft:item_name": {"translate": "custom.bridge"}}}"#,
+            ),
+            (
+                "data/bridges/horizon/block/jungle/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"!minecraft:item_name": {}}}"#,
+            ),
+        ],
+    )];
+    let mut doc: J = serde_json::from_str(items).unwrap();
+    let plan = Plan::new(&base, &mods).unwrap();
+    plan.json("items.json", &mut doc).unwrap();
+    let doc: serde_json::Value = serde_json::to_value(&doc).unwrap();
+    let key = |id: &str| {
+        doc[id]["minecraft:item_name"]["translate"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let spruce_key = key("bridges:spruce/log_bridge");
+    assert_eq!(spruce_key, "block.bridges.spruce.log_bridge");
+    assert_eq!(
+        plan.names.get(&spruce_key).map(String::as_str),
+        Some("Spruce Log Bridge")
+    );
+    assert_eq!(
+        key("bridges:birch/log_bridge"),
+        "block.bridges.birch.log_bridge"
+    );
+    let oak_key = key("bridges:oak/log_bridge");
+    assert_eq!(oak_key, "item.bridges.oak.log_bridge");
+    assert_eq!(
+        plan.names.get(&oak_key).map(String::as_str),
+        Some("Oak Log Bridge")
+    );
+    assert_eq!(key("bridges:dark_oak/log_bridge"), "custom.bridge");
+    assert!(
+        doc["bridges:jungle/log_bridge"]
+            .get("minecraft:item_name")
+            .is_none()
     );
     fs::remove_dir_all(scratch).unwrap();
 }
@@ -1789,6 +1897,7 @@ use horizon_world::registry::BlockStateId;
 #[test]
 #[ignore = "daily"]
 fn shared_behaviour_document_matches_independent_loaders() {
+    use horizon_world::level::Behaviours;
     let Some(root) = prepared() else { return };
     let assets = Assets::load(&root).expect("assets");
     let doc: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
@@ -1796,16 +1905,11 @@ fn shared_behaviour_document_matches_independent_loaders() {
     ))
     .unwrap();
     let original = BlockFacts::load(&root, assets.registry).unwrap();
-    let (shared, b) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
+    let (shared, paired) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
     let (deferred_facts, projection) =
         BlockFacts::load_with_projection(&root, assets.registry, &doc, true).unwrap();
-    let deferred = horizon_world::level::Behaviours::load_with_gameplay(
-        assets.registry,
-        &root,
-        &doc,
-        &projection,
-    )
-    .unwrap();
+    let deferred =
+        Behaviours::load_with_gameplay(assets.registry, &root, &doc, &projection).unwrap();
     assert_eq!(deferred_facts.states.len(), shared.states.len());
     assert_eq!(original.states.len(), shared.states.len());
     for (a, b) in original.states.iter().zip(&shared.states) {
@@ -1818,33 +1922,43 @@ fn shared_behaviour_document_matches_independent_loaders() {
         assert_eq!(a.sounds.volume, b.sounds.volume);
         assert_eq!(a.sounds.pitch, b.sounds.pitch);
     }
-    let a = horizon_world::level::Behaviours::load(assets.registry, &root).unwrap();
+    let loaded = Behaviours::load(assets.registry, &root).unwrap();
+    // The three loaders share a decoder. Check all of them against unprojected JSON.
+    let from_json = {
+        let gameplay: serde_json::Value =
+            horizon_world::json_file::read(&root.join("gameplay-facts.json")).unwrap();
+        Behaviours::load_with_gameplay(
+            assets.registry,
+            &root,
+            &doc,
+            gameplay["states"].as_array().unwrap(),
+        )
+        .unwrap()
+    };
     for id in 0..assets.registry.len() {
-        let state = horizon_world::registry::BlockStateId(id as u32);
-        let (a_state, b_state) = (a.facts(state), b.facts(state));
-        let deferred_state = deferred.facts(state);
-        assert_eq!(b_state.flags, deferred_state.flags);
-        assert_eq!(b_state.emission, deferred_state.emission);
-        assert_eq!(b_state.dampening, deferred_state.dampening);
-        assert_eq!(b_state.hardness, deferred_state.hardness);
-        assert_eq!(b_state.push, deferred_state.push);
-        assert_eq!(a_state.flags, b_state.flags);
-        assert_eq!(a_state.sturdy, b_state.sturdy);
-        assert_eq!(a_state.weak, b_state.weak);
-        assert_eq!(a_state.strong, b_state.strong);
-        assert_eq!(a_state.fluid, b_state.fluid);
-        assert_eq!(a_state.emission, b_state.emission);
-        assert_eq!(a_state.dampening, b_state.dampening);
-        assert_eq!(a_state.hardness, b_state.hardness);
-        assert_eq!(a_state.push, b_state.push);
-        assert_eq!(a_state.instrument, b_state.instrument);
-        assert_eq!(a_state.shape, b_state.shape);
-        let (a_sound, b_sound) = (&a.data(state).sounds, &b.data(state).sounds);
-        assert_eq!(a_sound.volume, b_sound.volume);
-        assert_eq!(a_sound.pitch, b_sound.pitch);
-        assert_eq!(a_sound.place, b_sound.place);
-        assert_eq!(a_sound.break_, b_sound.break_);
-        assert_eq!(a_sound.fall, b_sound.fall);
+        let state = BlockStateId(id as u32);
+        let expected = from_json.facts(state);
+        let sound = &from_json.data(state).sounds;
+        for tables in [&loaded, &paired, &deferred] {
+            let actual = tables.facts(state);
+            assert_eq!(actual.flags, expected.flags);
+            assert_eq!(actual.sturdy, expected.sturdy);
+            assert_eq!(actual.weak, expected.weak);
+            assert_eq!(actual.strong, expected.strong);
+            assert_eq!(actual.fluid, expected.fluid);
+            assert_eq!(actual.emission, expected.emission);
+            assert_eq!(actual.dampening, expected.dampening);
+            assert_eq!(actual.hardness, expected.hardness);
+            assert_eq!(actual.push, expected.push);
+            assert_eq!(actual.instrument, expected.instrument);
+            assert_eq!(actual.shape, expected.shape);
+            let sounds = &tables.data(state).sounds;
+            assert_eq!(sounds.volume, sound.volume);
+            assert_eq!(sounds.pitch, sound.pitch);
+            assert_eq!(sounds.place, sound.place);
+            assert_eq!(sounds.break_, sound.break_);
+            assert_eq!(sounds.fall, sound.fall);
+        }
     }
 }
 

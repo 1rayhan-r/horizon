@@ -35,6 +35,9 @@ pub const LAUNCHER_DOWNLOAD: &str = "https://playhorizon.dev/download";
 pub const MINECRAFT_WEBSITE: &str = "https://minecraft.net";
 pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";
 
+/// Microsoft's family settings page, linked when Xbox Live refuses a sign-in as a child account.
+pub const MICROSOFT_FAMILY: &str = "https://account.microsoft.com/family";
+
 /// The GitHub repository whose main branch is trusted for prebuilt native-mod base commits.
 pub const HORIZON_GITHUB_REPO: &str = "horizon-rust/horizon";
 
@@ -59,7 +62,7 @@ pub const MODPACK_DOWNLOAD_HOSTS: &[&str] = &[
 
 /// The cosmetics service: cosmetics, emotes, "Show me as a Horizon player"
 /// (`HORIZON_COSMETICS_API` overrides it).
-pub const COSMETICS_API: &str = "https://cosmetics.playhorizon.dev";
+pub const COSMETICS_API: &str = "https://cosmetics2.playhorizon.dev";
 
 /// The telemetry ingest server (`crates/horizon-telemetry-server`): opt-in telemetry, the
 /// "I'm playing" ping, benchmark uploads (`HORIZON_TELEMETRY_URL` overrides it).

@@ -84,7 +84,7 @@ MinecraftServer.buildPlayerStatus	port	crates/horizon-client/src/lan/mod.rs::Sha
 MinecraftServer.updateEffectiveRespawnData	inline	crates/horizon-client/src/game/world/initial_spawn.rs::Game::spawn_finder	gap: minor: no cached respawn data; the radius is clamped to the border when the spawn is found
 MinecraftServer.forceGameTimeSynchronization	port	crates/horizon-client/src/lan/hub.rs::Hub::sync_world	game time sent to guests with SetTime
 MinecraftServer.fillSystemReport	skip:debug		system report for crash and debug output
-MinecraftServer.setDifficulty	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_difficulty	gap: player: LAN guests are not sent ChangeDifficulty when /difficulty changes; they get it on join, respawn or dimension change
+MinecraftServer.setDifficulty	port	crates/horizon-client/src/game/administration/commands/difficulty.rs::Game::set_difficulty_forced	hardcore forces hard, the level data takes the new difficulty, rules resync, and every guest is now sent ChangeDifficulty (the old LAN gap is closed); the lock check stays with the non-forced callers
 MinecraftServer.updateMobSpawningFlags	inline	crates/horizon-client/src/game/mobs/natural_spawning.rs::Game::spawn_natural	rules are read at each spawn; no cached spawn flag
 MinecraftServer.sendDifficultyUpdate	inline	crates/horizon-client/src/lan/hub.rs::Hub::place_new_player	gap: player: sent when a guest joins, respawns or changes dimension; see setDifficulty
 MinecraftServer.enforceGameTypeForPlayers	inline	crates/horizon-client/src/game/network/lan/mod.rs::enforce_guest_game_mode	applies the default mode to online players when force game mode is enabled
@@ -93,7 +93,7 @@ MinecraftServer.reloadResources	port	crates/horizon-client/src/game/administrati
 MinecraftServer.configurePackRepository	port	crates/horizon-client/src/game/administration/functions.rs::Game::reload_datapacks	gap: minor: the enabled packs are picked and new ones added through datapack::enabled_ids, feature flags and all; a dedicated server's --safeMode selects through datapack::select_safe_mode (vanilla, forced feature and required packs) and saves with datapack::save_safe_mode_selection
 MinecraftServer.configureRepositoryWithSelection	inline	crates/horizon-client/src/game/administration/functions.rs::Game::reload_datapacks	gap: minor: sets the enabled list only; the forced feature packs come from datapack::enabled_ids
 MinecraftServer.enableForcedFeaturePacks	inline	crates/horizon-client-render/src/datapack.rs::enabled_ids	the last loop forces on every feature pack whose flags the world enables, whatever the world's selection says; a pack's flags are its pack.mcmeta features.enabled
-MinecraftServer.getSelectedPacks	port	crates/horizon-client/src/game/administration/functions.rs::Game::save_datapack_settings	gap: minor: writes the enabled and disabled lists; no feature check
+MinecraftServer.getSelectedPacks	port	crates/horizon-client/src/game/administration/functions.rs::Game::selected_packs	selected_packs returns vanilla (unless disabled) then the enabled pack ids, lowest priority first
 MinecraftServer.findRespawnDimension	inline	crates/horizon-client/src/game/world/server_travel.rs::Game::world_spawn_trip	gap: minor: always the Overworld; /setworldspawn keeps no dimension
 MinecraftServer.setRespawnData	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setworldspawn	gap: minor: the new spawn is not sent to guests here; they get it on join
 MinecraftServer.getCommandStorage	skip:java		getter for the command storage

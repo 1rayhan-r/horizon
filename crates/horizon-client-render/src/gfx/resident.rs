@@ -69,6 +69,8 @@ pub struct Resident<T> {
     /// Calls that removed sections so far: a user that keeps its own per-section state
     /// (the ray scene) sees from it whether any went.
     removals: u64,
+    /// Sections added or replaced so far: the same for a new mesh in a resident slot.
+    insertions: u64,
 }
 
 impl<T> Default for Resident<T> {
@@ -84,6 +86,7 @@ impl<T> Default for Resident<T> {
             columns: Vec::new(),
             column_index: FxHashMap::default(),
             removals: 0,
+            insertions: 0,
         }
     }
 }
@@ -172,6 +175,10 @@ impl<T> Resident<T> {
     pub fn removals(&self) -> u64 {
         self.removals
     }
+    /// Changes whenever a section was added or replaced (`insert_marked`).
+    pub fn insertions(&self) -> u64 {
+        self.insertions
+    }
     pub fn clear(&mut self) {
         self.removals += 1;
         self.items.clear();
@@ -236,6 +243,7 @@ impl<T> Resident<T> {
         bounds: Option<[Vec3; 2]>,
         marked: bool,
     ) {
+        self.insertions += 1;
         let resolved = resolve_bounds(bounds);
         if let Some(&slot) = self.slots.get(&key) {
             self.items[slot as usize].1 = value;
@@ -895,6 +903,7 @@ mod tests {
                 let view = crate::camera::view_matrix(yaw, pitch);
                 let frustum = Frustum {
                     planes: super::super::frustum(projection * view),
+                    warp: None,
                 };
                 let mut fast = Vec::new();
                 // Columns past the distance kept for distant terrain.
@@ -955,6 +964,7 @@ mod tests {
         let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
         let frustum = Frustum {
             planes: super::super::frustum(projection * crate::camera::view_matrix(0.0, 5.0)),
+            warp: None,
         };
         let inside = r
             .column_headers
@@ -1047,6 +1057,18 @@ mod tests {
         assert_ne!(two, one);
         r.clear();
         assert_ne!(r.removals(), two);
+    }
+
+    /// A new mesh in a resident slot counts as one: the Shadow Cache's key sees it.
+    #[test]
+    fn a_replacement_changes_the_insertions() {
+        let mut r = Resident::default();
+        r.insert((0, 0, 0), 1u32);
+        let once = r.insertions();
+        r.set_marked((0, 0, 0), true);
+        assert_eq!(r.insertions(), once, "a mark");
+        r.insert((0, 0, 0), 2);
+        assert_ne!(r.insertions(), once, "a replacement");
     }
 
     /// `clear_sections` empties the store: `clear` alone keeps the peak view's
@@ -1203,6 +1225,7 @@ mod tests {
         ] {
             let view = Frustum {
                 planes: super::super::frustum(projection * crate::camera::view_matrix(yaw, pitch)),
+                warp: None,
             };
             inside += r
                 .column_headers
@@ -1260,6 +1283,7 @@ mod tests {
         let projection = super::super::world_projection(70.0, 16.0 / 9.0, 1024.0);
         let frustum = Frustum {
             planes: super::super::frustum(projection * crate::camera::view_matrix(30.0, 35.0)),
+            warp: None,
         };
         let (mut old, mut new) = (Duration::MAX, Duration::MAX);
         let (mut list, mut keys) = (Vec::new(), Vec::new());
@@ -1304,6 +1328,7 @@ mod tests {
         let view = crate::camera::view_matrix(0.0, -60.0);
         let frustum = Frustum {
             planes: super::super::frustum(projection * view),
+            warp: None,
         };
 
         // Tight bounds culls the section whose geometry is entirely outside the frustum
@@ -1368,6 +1393,7 @@ mod tests {
             let view = crate::camera::view_matrix(yaw, pitch);
             let frustum = Frustum {
                 planes: super::super::frustum(projection * view),
+                warp: None,
             };
 
             let mut out_fallback = Vec::new();
