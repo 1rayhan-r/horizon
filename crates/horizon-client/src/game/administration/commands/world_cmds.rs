@@ -8,6 +8,7 @@ use horizon_client::{
     mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize, spawn_rules},
     text::{self, Text},
 };
+use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -1493,6 +1494,19 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            // `getAttributeInstance` creates the instance before
+                            // the remove fails: materialize it so a save packs it.
+                            if removed == Some(false)
+                                && let Some(base) = self.player.as_mut().and_then(|p| {
+                                    p.attributes.value(Some(key.clone()), ValueKind::Base).ok()
+                                })
+                            {
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(text_error(
                                 "commands.attribute.failed.no_modifier",
                                 &[
@@ -1680,6 +1694,18 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            if removed == Some(false) {
+                                let base = self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == mob_id)
+                                    .map_or(0.0, |m| finalize::made_base(m, attr));
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(no_modifier);
                         }
                         Ok(Some((
@@ -1771,6 +1797,36 @@ impl Game<'_> {
                 .mobs
                 .iter()
                 .any(|m| m.id == id && m.species() == horizon_client::mobs::Species::SulfurCube)
+    }
+    /// The base of `attribute` on the target's live map (the record the
+    /// save packs), for a mob or an armor stand: a loaded base there beats
+    /// the command map's supplier default. None for other targets, or when
+    /// the type has no such attribute.
+    fn live_attribute_base(&self, target: Target, attribute: &str) -> Option<f64> {
+        let catalog = self.motion.attributes.clone();
+        match target {
+            Target::Mob(id) => {
+                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
+                m.extra.live.read(
+                    &catalog,
+                    &m.kind.id,
+                    attribute,
+                    ValueKind::Base,
+                    || {
+                        crate::entity_nbt::attribute_entries(m)
+                            .into_iter()
+                            .map(|(_, entry)| entry)
+                            .collect()
+                    },
+                )
+            }
+            Target::Stand(id) => {
+                let a = self.armor_stands.iter().find(|a| a.id == id)?;
+                a.live
+                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
+            }
+            _ => None,
+        }
     }
     /// AttributeCommand on a living entity through its generic attribute map.
     fn generic_attribute(
@@ -1906,8 +1962,20 @@ impl Game<'_> {
                 )
             }
             "attribute.modifier.remove" => {
+                // The command map starts from supplier defaults; a loaded
+                // non-default base lives on the live map the save packs, so
+                // the materialized instance takes its base from there.
+                let cmd_base = map.base_value(key).unwrap_or(0.0);
+                let base = self
+                    .live_attribute_base(target, attribute)
+                    .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                if self.write_attribute(target, attribute, write) != Some(true) {
+                let removed = self.write_attribute(target, attribute, write);
+                if removed != Some(true) {
+                    if removed == Some(false) {
+                        let _ =
+                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
+                    }
                     return Err(no_modifier());
                 }
                 (
@@ -2640,11 +2708,11 @@ fn text_error(key: &str, args: &[Text]) -> horizon_client::command::CommandError
 pub(super) fn look_at(from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
     let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
     let horizontal = (dx * dx + dz * dz).sqrt();
-    // `Entity.lookAt` turns radians to degrees with the float constant
-    // `57.2957763671875`, not `Math.toDegrees`.
-    let pitch = wrap_degrees((-(dy.atan2(horizontal) * 57.295_776_367_187_5)) as f32);
-    let yaw = (dz.atan2(dx) * 57.295_776_367_187_5) as f32 - 90.0;
-    [wrap_degrees(yaw), pitch]
+    // `Entity.lookAt`: `Mth.atan2` times the folded `Mth.RAD_TO_DEG`, cast
+    // to float, then `Mth.wrapDegrees`, as `CommandSourceStack.facing` does.
+    let pitch = wrap_degrees(-trig::atan2_degrees(dy, horizontal));
+    let yaw = wrap_degrees(trig::atan2_degrees(dz, dx) - 90.0);
+    [yaw, pitch]
 }
 
 #[path = "attribute_gear.rs"]
@@ -3289,7 +3357,10 @@ mod vehicle_damage_command_tests {
 
 impl Game<'_> {
     /// `PoiTypes`: the point of interest type of a block state.
-    pub(super) fn poi_type(&self, state: horizon_world::registry::BlockStateId) -> Option<&str> {
+    pub(in crate::game) fn poi_type(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Option<&str> {
         let table = &self.stations().professions;
         let state = self.pack.assets.registry.state(state)?;
         table.pois.name(table.pois.classify(state)?)
