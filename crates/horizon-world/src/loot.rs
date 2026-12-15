@@ -3409,8 +3409,9 @@ impl<R: RandomSource> Context<'_, R> {
             // the named container component already holds
             // (`ContainerComponentManipulator.modifyItems`): no component,
             // no work; empty contents skip the modifier, each result is
-            // limited to its max stack size, and a container's slots are
-            // rewritten compactly in slot order.
+            // limited to its max stack size, and container slots keep
+            // their indices (`ItemContainerContents.fromItems`: empties
+            // are holes, only the trailing end is trimmed).
             "minecraft:modify_contents" => {
                 let component = loot_id(f["component"].as_str().unwrap_or(""));
                 if !stack.is_empty()
@@ -3452,7 +3453,8 @@ impl<R: RandomSource> Context<'_, R> {
                             slots.sort_by_key(|(slot, _)| slot.unwrap_or(i32::MAX));
                         }
                         let mut contents: Vec<LootStack> = Vec::new();
-                        for (_, mut inner) in slots {
+                        let mut tagged: Vec<Tag> = Vec::new();
+                        for (slot, mut inner) in slots {
                             if inner.is_empty() {
                                 continue;
                             }
@@ -3464,10 +3466,19 @@ impl<R: RandomSource> Context<'_, R> {
                             if inner.count > max {
                                 inner.count = max;
                             }
+                            if component == "minecraft:container" {
+                                tagged.push(Tag::compound([
+                                    ("slot", Tag::Int(slot.unwrap_or(tagged.len() as i32))),
+                                    ("item", loot_stack_template(&inner)),
+                                ]));
+                            }
                             contents.push(inner);
                         }
-                        let tag =
-                            container_contents_tag(&component, &contents, loot_stack_template);
+                        let tag = if component == "minecraft:container" {
+                            Tag::List(tagged)
+                        } else {
+                            container_contents_tag(&component, &contents, loot_stack_template)
+                        };
                         set_loot_component(&mut stack, &component, Some(tag));
                     }
                 }
@@ -5463,10 +5474,11 @@ mod native_kinds_tests {
     }
 
     /// `ModifyContainerContentsFunction` parity: no contents, no work;
-    /// container slots compact in slot order and each result is limited
-    /// to its max stack size.
+    /// container slots keep their indices (`fromItems`: empties are
+    /// holes, trailing trim only) and each result is limited to its max
+    /// stack size.
     #[test]
-    fn modify_contents_without_contents_compacts_and_limits() {
+    fn modify_contents_without_contents_preserves_slots_and_limits() {
         let data = table(
             "modify_absent",
             r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
@@ -5484,33 +5496,40 @@ mod native_kinds_tests {
             items[0].components
         );
 
-        let data = table(
-            "modify_compact",
-            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
+        let roll_slots = |name: &str, stick_count: i32| {
+            let data = table(
+                name,
+                &format!(
+                    r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:shulker_box",
                 "modifier":[
-                    {"type":"minecraft:set_components","components":{"minecraft:container":[
-                        {"slot":5,"item":{"id":"minecraft:stick","count":2}},
-                        {"slot":2,"item":{"id":"minecraft:apple","count":1}}]}},
-                    {"type":"minecraft:modify_contents","component":"minecraft:container",
-                     "modifier":{"type":"minecraft:set_count","count":200}}
-                ]}]}]}"#,
-        );
-        let mut random = LegacyRandom::new(1);
-        let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
-        let tag = items[0]
-            .components
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "minecraft:container")
-            .and_then(|(_, v)| v.clone())
-            .expect("container");
-        let Tag::List(slots) = tag else {
-            panic!("slots")
+                    {{"type":"minecraft:set_components","components":{{"minecraft:container":[
+                        {{"slot":5,"item":{{"id":"minecraft:stick","count":{stick_count}}}}},
+                        {{"slot":2,"item":{{"id":"minecraft:apple","count":1}}}}]}}}},
+                    {{"type":"minecraft:modify_contents","component":"minecraft:container",
+                     "modifier":{{"type":"minecraft:set_count","count":200}}}}
+                ]}}]}}]}}"#
+                ),
+            );
+            let mut random = LegacyRandom::new(1);
+            let items = data.roll("minecraft:test", &mut random, 0.0, None, None);
+            let tag = items[0]
+                .components
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "minecraft:container")
+                .and_then(|(_, v)| v.clone())
+                .expect("container");
+            let Tag::List(slots) = tag else {
+                panic!("slots")
+            };
+            slots
         };
+        let slots = roll_slots("modify_slots", 2);
         assert_eq!(slots.len(), 2);
-        // Slot order kept (apple was slot 2), slots renumbered, counts
-        // limited to the 64 max stack vanilla's `limitSize` applies.
-        assert_eq!(slots[0].get("slot"), Some(&Tag::Int(0)));
+        // Slot order kept and indices preserved (apple was slot 2, stick
+        // slot 5), counts limited to the 64 max stack vanilla's
+        // `limitSize` applies.
+        assert_eq!(slots[0].get("slot"), Some(&Tag::Int(2)));
         assert_eq!(
             slots[0].get("item").and_then(|item| item.get("id")),
             Some(&Tag::String("minecraft:apple".into()))
@@ -5519,11 +5538,16 @@ mod native_kinds_tests {
             slots[0].get("item").and_then(|item| item.get("count")),
             Some(&Tag::Int(64))
         );
-        assert_eq!(slots[1].get("slot"), Some(&Tag::Int(1)));
+        assert_eq!(slots[1].get("slot"), Some(&Tag::Int(5)));
         assert_eq!(
             slots[1].get("item").and_then(|item| item.get("count")),
             Some(&Tag::Int(64))
         );
+        // An empty stack at slot 5 becomes a hole: only slot 2 remains
+        // (trailing trim), at its original index.
+        let slots = roll_slots("modify_hole", 0);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].get("slot"), Some(&Tag::Int(2)));
     }
 
     /// `SetContainerLootTableFunction` and `FillPlayerHeadFunction`.

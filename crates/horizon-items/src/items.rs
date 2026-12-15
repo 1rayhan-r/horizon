@@ -3431,8 +3431,10 @@ impl<R: RandomSource> LootContext<'_, R> {
                 // stack the named container component already holds
                 // (`ContainerComponentManipulator.modifyItems`): no
                 // component, no work; empty contents skip the modifier,
-                // each result is limited to its max stack size, and a
-                // container's slots are rewritten compactly in slot order.
+                // each result is limited to its max stack size, and
+                // container slots keep their indices
+                // (`ItemContainerContents.fromItems`: empties are holes,
+                // only the trailing end is trimmed).
                 "minecraft:modify_contents" => {
                     let component = loot_namespaced(f["component"].as_str().unwrap_or(""));
                     if stack.count > 0
@@ -3445,23 +3447,34 @@ impl<R: RandomSource> LootContext<'_, R> {
                         )
                         && stack.data().is_some_and(|d| d.sets_component(&component))
                     {
-                        let held: Vec<ItemStack> = match component.as_str() {
+                        let held: Vec<(Option<u8>, ItemStack)> = match component.as_str() {
                             "minecraft:container" => {
                                 let mut held = stack
                                     .data()
                                     .map(|d| d.container.clone())
                                     .unwrap_or_default();
                                 held.sort_by_key(|(slot, _)| *slot);
-                                held.into_iter().map(|(_, s)| s).collect()
+                                held.into_iter()
+                                    .map(|(s, stack)| (Some(s), stack))
+                                    .collect()
                             }
                             "minecraft:bundle_contents" => stack
                                 .data()
                                 .map(|d| d.bundle_contents.clone())
-                                .unwrap_or_default(),
-                            _ => stack.data().map(|d| d.charged.clone()).unwrap_or_default(),
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|s| (None, s))
+                                .collect(),
+                            _ => stack
+                                .data()
+                                .map(|d| d.charged.clone())
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|s| (None, s))
+                                .collect(),
                         };
-                        let mut modified: Vec<ItemStack> = Vec::new();
-                        for mut inner in held {
+                        let mut modified: Vec<(Option<u8>, ItemStack)> = Vec::new();
+                        for (slot, mut inner) in held {
                             if inner.count == 0 || &*inner.item == "minecraft:air" {
                                 continue;
                             }
@@ -3471,22 +3484,25 @@ impl<R: RandomSource> LootContext<'_, R> {
                             }
                             let max = inner.max_stack_size(self.items);
                             inner.count = inner.count.min(max);
-                            modified.push(inner);
+                            modified.push((slot, inner));
                         }
                         match component.as_str() {
                             "minecraft:container" => {
                                 stack.data_mut().container = modified
                                     .into_iter()
-                                    .enumerate()
-                                    .filter_map(|(i, s)| u8::try_from(i).ok().map(|slot| (slot, s)))
+                                    .filter_map(|(slot, s)| slot.map(|slot| (slot, s)))
                                     .collect();
                             }
                             "minecraft:bundle_contents" => {
                                 let data = stack.data_mut();
-                                data.bundle_contents = modified;
+                                data.bundle_contents =
+                                    modified.into_iter().map(|(_, s)| s).collect();
                                 data.bundle_selected = Default::default();
                             }
-                            _ => stack.data_mut().charged = modified,
+                            _ => {
+                                stack.data_mut().charged =
+                                    modified.into_iter().map(|(_, s)| s).collect();
+                            }
                         }
                     }
                 }
@@ -6635,10 +6651,11 @@ mod tests {
     }
 
     /// `ModifyContainerContentsFunction` parity: no contents, no work;
-    /// container slots compact in slot order and each result is limited
-    /// to its max stack size.
+    /// container slots keep their indices (`fromItems`: empties are
+    /// holes, trailing trim only) and each result is limited to its max
+    /// stack size.
     #[test]
-    fn modify_contents_without_contents_compacts_and_limits() {
+    fn modify_contents_without_contents_preserves_slots_and_limits() {
         let items = Items::for_tests(HashMap::new());
         let props = horizon_world::chunk::BlockProperties::new();
         let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
@@ -6653,23 +6670,32 @@ mod tests {
             drops[0].data()
         );
 
-        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
-        "modifier":[
-            {"type":"minecraft:set_components","components":{"minecraft:container":[
-                {"slot":5,"item":{"id":"minecraft:stick","count":2}},
-                {"slot":2,"item":{"id":"minecraft:apple","count":1}}]}},
-            {"type":"minecraft:modify_contents","component":"minecraft:container",
-             "modifier":{"type":"minecraft:set_count","count":200}}
-        ]}]}]});
-        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
-        let container = &drops[0].data().expect("components").container;
+        let roll_container = |stick_count: u32| {
+            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
+            "modifier":[
+                {"type":"minecraft:set_components","components":{"minecraft:container":[
+                    {"slot":5,"item":{"id":"minecraft:stick","count":stick_count}},
+                    {"slot":2,"item":{"id":"minecraft:apple","count":1}}]}},
+                {"type":"minecraft:modify_contents","component":"minecraft:container",
+                 "modifier":{"type":"minecraft:set_count","count":200}}
+            ]}]}]});
+            let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+            drops[0].data().expect("components").container.clone()
+        };
+        let container = roll_container(2);
         assert_eq!(container.len(), 2, "{container:?}");
-        assert_eq!(container[0].0, 0);
+        assert_eq!(container[0].0, 2);
         assert_eq!(&*container[0].1.item, "minecraft:apple");
         assert_eq!(container[0].1.count, 64);
-        assert_eq!(container[1].0, 1);
+        assert_eq!(container[1].0, 5);
         assert_eq!(&*container[1].1.item, "minecraft:stick");
         assert_eq!(container[1].1.count, 64);
+        // An empty stack at slot 5 becomes a hole: only slot 2 remains
+        // (trailing trim), at its original index.
+        let container = roll_container(0);
+        assert_eq!(container.len(), 1, "{container:?}");
+        assert_eq!(container[0].0, 2);
+        assert_eq!(&*container[0].1.item, "minecraft:apple");
     }
 
     /// `SetContainerLootTableFunction`, `SetFireworksFunction` and
