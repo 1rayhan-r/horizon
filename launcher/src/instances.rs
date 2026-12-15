@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -418,8 +418,23 @@ impl Instance {
             ));
         }
         let settings = backend::Settings::load();
-        self.installed_version(&installed, settings.selected.as_deref())
-            .ok_or_else(backend::no_version_installed)
+        let mut tag = self
+            .installed_version(&installed, settings.selected.as_deref())
+            .ok_or_else(backend::no_version_installed)?;
+        // No native mod turned on any more: the resolved native build still contains the
+        // mods deleted or turned off since it was made, and there is no build to make of
+        // nothing, so play the base it was built from instead.
+        while let Some(base) = crate::native_mods::about(&tag).map(|about| about.base) {
+            if !crate::native_status::enabled(&self.home).is_empty() {
+                break;
+            }
+            let next = crate::native_status::unmodded_base(&tag, Some(&base), &installed);
+            if next == tag {
+                break;
+            }
+            tag = next.to_owned();
+        }
+        Ok(tag)
     }
 }
 
@@ -522,8 +537,189 @@ fn list_with_packs(
     }));
     out.extend(ports.into_iter().map(|pack| port_instance(store, pack)));
     out.extend(packs.into_iter().map(|pack| registry_instance(store, pack)));
-    out[1..].sort_by_key(|i| (i.group.clone(), i.name.to_lowercase()));
+    out[1..].sort_by_key(|i| {
+        (
+            i.group.as_deref().map(str::to_lowercase),
+            i.name.to_lowercase(),
+        )
+    });
     out
+}
+
+/// `path` with links in its existing part resolved, until it stops changing: folding `..`
+/// over a segment that does not exist yet can land on a link the existing prefix never
+/// named (`safe/missing/../alias`), so one pass is not enough — the result is resolved
+/// again, bounded against link loops. A link naming an instance folder is therefore judged
+/// by the folder it names, even when the folder under it has not been made yet.
+pub(crate) fn resolved_path(path: &Path) -> PathBuf {
+    let mut resolved = resolved_once(path);
+    for _ in 0..40 {
+        let again = resolved_once(&resolved);
+        if again == resolved {
+            break;
+        }
+        resolved = again;
+    }
+    resolved
+}
+
+fn resolved_once(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |dir| dir.join(path))
+    };
+    let mut existing = absolute.as_path();
+    let (prefix, real) = loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            break (existing.to_path_buf(), backend::plain(real));
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return backend::plain(absolute),
+        }
+    };
+    let Ok(rest) = absolute.strip_prefix(&prefix) else {
+        return real;
+    };
+    let mut resolved = real;
+    for component in rest.components() {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    resolved
+}
+
+/// Whether two folder names are the same: exact, or (Windows) differing only in case,
+/// where the filesystem folds case but `Path::starts_with` does not.
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || (cfg!(windows) && a.to_lowercase() == b.to_lowercase())
+}
+
+/// `path` without the `prefix` it starts with, component by component under [`same_name`].
+fn strip_component_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut rest = path.components();
+    for part in prefix.components() {
+        let got = rest.next()?;
+        let (got, part) = (
+            got.as_os_str().to_string_lossy(),
+            part.as_os_str().to_string_lossy(),
+        );
+        if !same_name(&got, &part) {
+            return None;
+        }
+    }
+    Some(rest.collect())
+}
+
+/// Whether `path` is `parent` or inside it, component by component under [`same_name`]:
+/// a sibling (`horizon-server` beside `horizon`) is never inside.
+fn is_within(path: &Path, parent: &Path) -> bool {
+    strip_component_prefix(path, parent).is_some()
+}
+
+/// The instance folder a game-home-relative path names `instances/<slug>`, or a pack profile's
+/// `home/`, by folder name: for a folder no listed instance has yet (it does not exist).
+fn structural_instance(relative: &Path) -> Option<String> {
+    let mut parts = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        });
+    let first = parts.next()?;
+    if same_name(&first, OWN) {
+        parts.next()
+    } else if same_name(&first, "ports") || same_name(&first, "horizon-packs") {
+        let pack = parts.next()?;
+        parts
+            .next()
+            .is_some_and(|next| same_name(&next, "home"))
+            .then_some(pack)
+    } else {
+        None
+    }
+}
+
+/// The name of the instance whose folder `resolved` is or is inside: the deepest listed
+/// instance it is under, or (`homes` empty for the structural check) the instance folder it
+/// names under the game home, the default instance's own. Component-wise, so a sibling
+/// (`horizon-server` beside `horizon`) is never inside.
+fn colliding_instance(
+    resolved: &Path,
+    game_home: &Path,
+    homes: &[(String, PathBuf)],
+) -> Option<String> {
+    let listed = homes
+        .iter()
+        .filter(|(_, home)| is_within(resolved, home))
+        .map(|(name, home)| (name.as_str(), home.components().count()))
+        .max_by_key(|&(_, depth)| depth);
+    if let Some(name) = strip_component_prefix(resolved, game_home)
+        .and_then(|relative| structural_instance(&relative))
+    {
+        let deeper_listed = listed.is_some_and(|(_, depth)| depth > game_home.components().count());
+        if !deeper_listed {
+            return Some(name);
+        }
+    }
+    // No listed instance matched: the game home itself is the default instance's folder.
+    if listed.is_none() && is_within(resolved, game_home) {
+        return Some("Horizon".into());
+    }
+    listed.map(|(name, _)| name.to_string())
+}
+
+fn refuse_paths_with(
+    paths: &[&Path],
+    game_home: &Path,
+    homes: &[(String, PathBuf)],
+) -> Result<(), String> {
+    for path in paths {
+        if let Some(instance) = colliding_instance(&resolved_path(path), game_home, homes) {
+            return Err(crate::i18n::trf(
+                "{path} is inside the {instance} instance folder, so a dedicated server cannot use it. Choose a path outside your Horizon instances.",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("instance", &instance),
+                ],
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn refuse_server_paths_in(paths: &[&Path], game_home: &Path, data: &Path) -> Result<(), String> {
+    let homes: Vec<(String, PathBuf)> = list_in(game_home, data)
+        .iter()
+        .map(|instance| (instance.name.clone(), resolved_path(&instance.home)))
+        .collect();
+    refuse_paths_with(paths, &resolved_path(game_home), &homes)
+}
+
+/// Refuses each `path` that is an instance's game folder or inside one (links resolved).
+pub(crate) fn refuse_server_paths(paths: &[&Path]) -> Result<(), String> {
+    refuse_server_paths_in(paths, &backend::game_home(), &backend::data_dir())
+}
+
+/// [`refuse_server_paths`] for one path, in the game home and data folder given.
+pub(crate) fn refuse_server_path_in(
+    path: &Path,
+    game_home: &Path,
+    data: &Path,
+) -> Result<(), String> {
+    refuse_server_paths_in(&[path], game_home, data)
+}
+
+/// [`refuse_server_paths`] judging only the game home's own layout, without reading the
+/// instance list: for `horizon-server` commands, which the window asks often.
+pub(crate) fn refuse_server_path_structural(path: &Path) -> Result<(), String> {
+    refuse_paths_with(&[path], &resolved_path(&backend::game_home()), &[])
 }
 
 fn port_instance(store: &Store, pack: modpacks::Listed) -> Instance {
@@ -658,12 +854,20 @@ fn launch_instances() -> Result<Vec<Instance>, String> {
     ))
 }
 
+/// Whether two display names are the same ignoring case, with Unicode
+/// folding (as the lists sort them): `CAFÉ` matches `café`.
+fn folded_name_eq(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 fn find_in(all: &[Instance], query: &str) -> Result<Instance, String> {
     let q = query.trim();
     let bare = |id: &str| id.split_once(':').map_or(id, |(_, rest)| rest).to_string();
     all.iter()
         .find(|i| i.id == q)
-        .or_else(|| all.iter().find(|i| i.name.eq_ignore_ascii_case(q)))
+        .or_else(|| all.iter().find(|i| folded_name_eq(&i.name, q)))
         .or_else(|| all.iter().find(|i| bare(&i.id) == q))
         .cloned()
         .ok_or_else(|| format!("No instance {q}: horizon-launcher instance list shows them"))
@@ -673,36 +877,60 @@ fn find_in(all: &[Instance], query: &str) -> Result<Instance, String> {
 /// and forgets it: its choices, and the selection when Play started it. Horizon's own instance,
 /// the game's home, stays.
 pub fn delete(query: &str) -> Result<Instance, String> {
-    let (gone, saved) = delete_with_selection(query)?;
-    saved?;
+    let (gone, store_saved, selection_saved) = delete_with_selection(query)?;
+    // The deletion stands either way: failed follow-up saves are reported,
+    // not turned into a failed removal.
+    if let Err(e) = store_saved {
+        eprintln!(
+            "Deleted {}, but the instance list could not be saved: {e}",
+            gone.name
+        );
+    }
+    if let Err(e) = selection_saved {
+        eprintln!(
+            "Deleted {}, but the selection could not be saved: {e}",
+            gone.name
+        );
+    }
     Ok(gone)
 }
 
-/// A completed deletion stays completed even if saving the new selection fails.
-pub fn delete_with_selection(query: &str) -> Result<(Instance, Result<(), String>), String> {
-    let gone = delete_in(
+/// A completed deletion stays completed even if a follow-up save fails: both
+/// the store save and the selection save are reported separately (the GUI
+/// shows the store one after its own settings save, whose outcome the
+/// selection save's is already covered by).
+/// A completed deletion and how its follow-up saves went: the store save's
+/// outcome, then the selection save's.
+pub type DeleteOutcome = (Instance, Result<(), String>, Result<(), String>);
+
+pub fn delete_with_selection(query: &str) -> Result<DeleteOutcome, String> {
+    let (gone, store_saved) = delete_in(
         &backend::game_home(),
         &backend::data_dir(),
         query,
         &crate::desktop_seams::to_trash,
     )?;
     let mut settings = backend::Settings::load();
-    let saved = if settings.instance.as_ref() == Some(&gone.id) {
+    let selection_saved = if settings.instance.as_ref() == Some(&gone.id) {
         settings.instance = None;
         settings.save()
     } else {
         Ok(())
     };
     crate::storage::eviction::request_cleanup();
-    Ok((gone, saved))
+    Ok((gone, store_saved, selection_saved))
 }
 
+/// Deletes the instance's folder to the Trash, then forgets it in the store. The
+/// store save's outcome rides along separately: the folder is already gone when
+/// it runs, so its failure must not report the deletion itself as failed (the
+/// caller decides how to surface it, as `delete_with_selection` does).
 fn delete_in(
     game_home: &Path,
     data: &Path,
     query: &str,
     trash: &dyn Fn(&Path) -> Result<(), String>,
-) -> Result<Instance, String> {
+) -> Result<(Instance, Result<(), String>), String> {
     let _lock = lock_store(data)?;
     let mut store = Store::load(data)?;
     let own = own_folders(game_home)?.unwrap_or_default();
@@ -715,10 +943,12 @@ fn delete_in(
     }
     trash(&instance.work)
         .map_err(|e| format!("{} could not go to the Trash: {e}", instance.name))?;
-    if store.instances.remove(&instance.id).is_some() {
-        store.save(data)?;
-    }
-    Ok(instance)
+    let saved = if store.instances.remove(&instance.id).is_some() {
+        store.save(data)
+    } else {
+        Ok(())
+    };
+    Ok((instance, saved))
 }
 
 /// The instance Play starts: the one picked in the launcher, else Horizon.
@@ -1115,7 +1345,7 @@ fn create_checked_in(
         store.forget_missing(own);
     }
     let all = list_with_store(game_home, own.unwrap_or_default(), &store);
-    if all.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
+    if all.iter().any(|i| folded_name_eq(&i.name, name)) {
         return Err(name_taken(name));
     }
     if let Some(from) = from.filter(|f| matches!(f.kind, Kind::Port | Kind::Pack)) {
@@ -1140,6 +1370,15 @@ fn create_checked_in(
     meta.name = (name != slug).then(|| name.to_string());
     meta.icon = from.and_then(|f| f.icon.clone());
     meta.group = from.and_then(|f| f.group.clone());
+    // The copy is the same instance for its worlds: the build it plays, the
+    // profile, and what runs around it come along, or it would open them in
+    // another build.
+    meta.version = from.and_then(|f| f.version.clone());
+    meta.channel = from.map(|f| f.channel);
+    meta.native_profile = from.map(|f| f.native_profile);
+    if let Some(f) = from {
+        meta.launch = f.launch.clone();
+    }
     meta.java = from.and_then(|f| f.java.clone()).or_else(|| {
         minecraft.map(|v| JavaGame {
             minecraft: v.to_string(),
@@ -1165,16 +1404,28 @@ fn create_checked_in(
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("Could not make {}: {e}", dir.display()));
     }
-    crate::run_leases::publish(&dir).map_err(crate::native_mods::cache_error)?;
-    store.save(data)?;
-    find_in(
-        &list_with_store(
-            game_home,
-            own_folders(game_home)?.unwrap_or_default(),
-            &store,
-        ),
-        &slug,
-    )
+    // Past the copy, a failure must not leave the new folder behind either:
+    // listing builds instances from the folders that exist, so a leftover
+    // would reappear as a real instance (named by its slug, with no pin).
+    // A meta that did get saved is forgotten by `forget_missing` on the next
+    // list once its folder is gone.
+    let finished = (|| {
+        crate::run_leases::publish(&dir).map_err(crate::native_mods::cache_error)?;
+        store.save(data)?;
+        find_in(
+            &list_with_store(
+                game_home,
+                own_folders(game_home)?.unwrap_or_default(),
+                &store,
+            ),
+            &slug,
+        )
+    })();
+    if let Err(e) = finished {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    finished
 }
 
 fn copy_home(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1189,9 +1440,51 @@ fn copy_home(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            copy_dir(&path, &to.join(&name))?;
+            if name == "saves" {
+                copy_saves(&path, &to.join(&name))?;
+            } else {
+                copy_dir(&path, &to.join(&name))?;
+            }
         } else {
             fs::copy(&path, to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies each world, holding its `session.lock` while it is read: a game
+/// playing this instance writes the world it has open, so the copy would
+/// otherwise catch a half-written `level.dat` or region. The lock file itself
+/// stays out of the copy.
+fn copy_saves(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if !entry.file_type()?.is_dir() {
+            fs::copy(entry.path(), target)?;
+            continue;
+        }
+        let path = entry.path();
+        let _lock = crate::worlds::lock_world(&path)
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+        copy_dir_without_lock(&path, &target)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_without_lock(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name() == "session.lock" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
         }
     }
     Ok(())
@@ -1292,11 +1585,13 @@ fn edit_checked_in(
         }
         // Only a new name is checked: an import can share a name, and changing anything
         // else about it must still work.
-        let renamed = !name.eq_ignore_ascii_case(&instance.name);
+        // A case-only change still counts as a rename here: the duplicate
+        // check below folds case, so it must run for `CAFÉ` -> `café` too.
+        let renamed = name != &instance.name;
         if renamed
             && all
                 .iter()
-                .any(|i| i.id != instance.id && i.name.eq_ignore_ascii_case(name))
+                .any(|i| i.id != instance.id && folded_name_eq(&i.name, name))
         {
             return Err(name_taken(name));
         }

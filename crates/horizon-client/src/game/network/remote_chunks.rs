@@ -14,7 +14,7 @@ use horizon_core::paletted::{PalettedContainer, Strategy, storage_len};
 use horizon_mod_runtime::attachments::Holder;
 use horizon_protocol::{
     buf::{Reader, bit},
-    chunk::{LightData, Paletted, SectionLight},
+    chunk::{LightData, Paletted, SectionLight, storage_get},
     packets::play::{self, Clientbound as C},
     registry::DimensionType,
 };
@@ -513,6 +513,28 @@ impl ChunkFormat {
         self.column_with_scratch(p, &mut scratch)
     }
 
+    /// One packet heightmap of `kind` (1 `WORLD_SURFACE`, 4 `MOTION_BLOCKING` -- the two
+    /// this client column keeps) as absolute heights, from its `SimpleBitStorage` longs
+    /// (`Heightmap.setRawData`: bits for the dimension's height, values offset from its
+    /// minimum Y). A map of the wrong length is ignored, so the column primes it from its
+    /// sections as vanilla does.
+    fn packet_heightmap(&self, heightmaps: &[(i32, Vec<i64>)], kind: i32) -> Option<[i16; 256]> {
+        let raw = &heightmaps.iter().find(|(t, _)| *t == kind)?.1;
+        let height = self.sections as i32 * 16;
+        let mut bits = 0u8;
+        while (1i64 << bits) < i64::from(height) + 1 {
+            bits += 1;
+        }
+        if bits == 0 || raw.len() != storage_len(bits, 256) {
+            return None;
+        }
+        let mut heights = [0i16; 256];
+        for (i, height) in heights.iter_mut().enumerate() {
+            *height = (self.min_y + storage_get(raw, bits, i) as i32) as i16;
+        }
+        Some(heights)
+    }
+
     fn column_with_scratch(
         &self,
         p: &play::LevelChunkWithLight,
@@ -591,6 +613,14 @@ impl ChunkFormat {
             self.column,
             &mut scratch.sections,
             generation,
+        );
+        // LevelChunk.replaceWithPacketData: the packet's heightmaps are installed
+        // (`ChunkAccess.setHeightmap`) on a new column and a resent one alike -- both
+        // reach `remote_chunk` as this decoded column.
+        chunk.install_packet_heightmaps(
+            self.packet_heightmap(&p.chunk.heightmaps, 1),
+            self.packet_heightmap(&p.chunk.heightmaps, 4),
+            self.min_y,
         );
         chunk.lit = true;
         chunk.light_loaded = true;
@@ -799,6 +829,38 @@ struct Retirement {
     done: mpsc::Receiver<WorkResult>,
 }
 
+/// Between ticks, do only ready work. At a tick boundary the client must
+/// retire the entire captured turn before it can simulate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ingress {
+    Frame,
+    Tick,
+}
+
+impl Retirement {
+    /// Wait only for submitted work, never for another network packet. Keep
+    /// out-of-order results until their slot reaches the front.
+    fn take(&mut self, seq: u64, phase: Ingress) -> Option<Decoded> {
+        if let Some(decoded) = self.ready.remove(&seq) {
+            return Some(decoded);
+        }
+        if seq >= self.next_submit {
+            return None;
+        }
+        loop {
+            let result = match phase {
+                Ingress::Frame => self.done.try_recv().ok()?,
+                Ingress::Tick => self.done.recv().ok()?,
+            };
+            let decoded = (result.packet, result.column);
+            if result.seq == seq {
+                return Some(decoded);
+            }
+            self.ready.insert(result.seq, decoded);
+        }
+    }
+}
+
 /// Worker threads that decode chunk packets in parallel while returning
 /// results strictly in the order they arrived, one per `submit`.
 pub(super) struct ChunkDecoder {
@@ -934,46 +996,43 @@ impl ChunkDecoder {
         None
     }
 
-    /// The oldest submitted packet and its column, unless it is still
-    /// decoding: a frame never waits for the decoder.
-    pub(super) fn next(&self) -> Next {
+    /// The oldest submitted packet and its column, in submission order.
+    pub(super) fn next(&self, phase: Ingress) -> Next {
         let mut ret = match self.retirement.lock() {
             Ok(r) => r,
             Err(_) => return Next::Lost,
         };
-        while let Ok(res) = ret.done.try_recv() {
-            ret.ready.insert(res.seq, (res.packet, res.column));
-        }
-        let next_deliver = ret.next_deliver;
-        if let Some(decoded) = ret.ready.remove(&next_deliver) {
+        let seq = ret.next_deliver;
+        if let Some(decoded) = ret.take(seq, phase) {
             ret.next_deliver += 1;
             return Next::Ready(decoded);
         }
         if self.workers_alive.load(Ordering::Relaxed) == 0 {
+            ret.next_deliver += u64::from(seq < ret.next_submit);
             return Next::Lost;
         }
         Next::Decoding
     }
 
-    /// How many of the next `required` submitted packets would deliver now,
-    /// in order, without waiting. A bundle asks for its own chunk count only,
-    /// so it never scans a whole decoded run; a bundle without chunks asks
-    /// for none and returns before touching the retirement lock.
-    pub(super) fn ready_run(&self, required: usize) -> usize {
+    /// Check only a closed bundle's own chunk slots before releasing any
+    /// of its members. A bundle without chunks never touches the lock.
+    pub(super) fn ready_run(&self, required: usize, phase: Ingress) -> usize {
         if required == 0 {
             return 0;
         }
         let mut ret = match self.retirement.lock() {
             Ok(r) => r,
-            Err(_) => return 0,
+            Err(_) => return usize::MAX,
         };
-        while let Ok(res) = ret.done.try_recv() {
-            ret.ready.insert(res.seq, (res.packet, res.column));
-        }
-        let mut seq = ret.next_deliver;
         let mut ready = 0;
-        while ready < required && ret.ready.contains_key(&seq) {
-            seq += 1;
+        while ready < required {
+            let seq = ret.next_deliver + ready as u64;
+            if !ret.ready.contains_key(&seq) {
+                let Some(decoded) = ret.take(seq, phase) else {
+                    break;
+                };
+                ret.ready.insert(seq, decoded);
+            }
             ready += 1;
         }
         // A dead decoder cannot make progress. Let the bundle through; `next`
@@ -1227,6 +1286,125 @@ mod tests {
         }))
     }
 
+    /// Hold a frame's real decoder results until the tick submits the bundled
+    /// column. A newer time update arrives during that wait, after capture.
+    #[test]
+    #[ignore = "daily"]
+    fn client_tick_retires_only_the_captured_packets_in_order() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_client::net::Event;
+        use std::time::Duration;
+
+        let time = |game_time| {
+            Event::Packet(Box::new(C::SetTime(play::SetTime {
+                game_time,
+                clocks: Vec::new(),
+            })))
+        };
+        let fixture = std::env::var_os("HORIZON_INGRESS_FIXTURE").map(std::path::PathBuf::from);
+        let chunk = |x, state| {
+            let packet = packet(x, state);
+            if let Some(dir) = &fixture {
+                std::fs::write(dir.join(format!("column{state}")), packet.encode()).unwrap();
+            }
+            Event::Packet(packet)
+        };
+        let snapshot = |game: &Game<'_>| {
+            // Compare the delivered time, before the running level advanced it one tick.
+            (
+                game.world.chunks[&(0, -3)].get(0, 0, 0),
+                game.world.chunks[&(1, -3)].get(0, 0, 0),
+                game.world.game_time - 1,
+            )
+        };
+        with_client_game(|game| {
+            game.init_remote_for_replay().unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            let send = remote.session.ingress_for_test();
+            let (release, held) = mpsc::channel();
+            let done =
+                std::mem::replace(&mut remote.decoder.retirement.get_mut().unwrap().done, held);
+
+            send.send(chunk(0, 1)).unwrap();
+            send.send(chunk(0, 2)).unwrap();
+            game.poll_remote().unwrap();
+            assert!(!game.world.chunks.contains_key(&(0, -3)));
+            let bundle = [chunk(1, 3), time(42)];
+            send.send(Event::Bundle(Box::new(bundle))).unwrap();
+            send.send(time(77)).unwrap();
+
+            let late = send.clone();
+            let delivery = std::thread::spawn(move || {
+                let mut results = (0..3)
+                    .map(|_| done.recv_timeout(Duration::from_secs(10)).unwrap())
+                    .collect::<Vec<_>>();
+                results.sort_unstable_by_key(|result| std::cmp::Reverse(result.seq));
+                late.send(time(300)).unwrap();
+                for result in results {
+                    release.send(result).unwrap();
+                }
+            });
+            game.client_tick_steps(1, None).unwrap();
+            delivery.join().unwrap();
+            let first = snapshot(game);
+            assert_eq!(first, (2, 3, 77));
+            assert_eq!(send.stats().queued_items, 1);
+
+            game.client_tick_steps(1, None).unwrap();
+            let second = snapshot(game);
+            assert_eq!(second, (2, 3, 300));
+            assert_eq!(send.stats().reserved_bytes, 0);
+            if let Some(dir) = &fixture {
+                let rows = [first, second].map(|(a, b, time)| format!("{a} {b} {time}\n"));
+                std::fs::write(dir.join("rust.txt"), rows.concat()).unwrap();
+            }
+        });
+    }
+
+    /// `SimpleBitStorage` longs for one heightmap of the Overworld dimension (384 high,
+    /// 9 bits, 7 values a long) holding `height` in every column, values offset from -64.
+    fn packed_heightmap(height: i32) -> Vec<i64> {
+        let mut longs = vec![0i64; 37];
+        for i in 0..256 {
+            longs[i / 7] |= i64::from(height + 64) << ((i % 7) * 9);
+        }
+        longs
+    }
+
+    /// `LevelChunk.replaceWithPacketData`: the packet's heightmaps stand on the adopted
+    /// column over the sections' own heights (its sections are state 1 throughout, so the
+    /// derived surface would be 320), a write above them moves them by `Heightmap.update`,
+    /// and a heightmap of the wrong length is dropped for a primed one.
+    #[test]
+    fn packet_heightmaps_are_installed_on_adoption() {
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = ChunkFormat::new(&overworld, vec![0, 7, 9], 2);
+        let mut boxed = packet(0, 1);
+        let C::LevelChunkWithLight(p) = &mut *boxed else {
+            panic!("not a chunk packet");
+        };
+        p.chunk.heightmaps = vec![(1, packed_heightmap(100)), (4, packed_heightmap(90))];
+        let mut chunk = format.column(p).unwrap();
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 100);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 90);
+
+        // Air above both heights moves neither; a counting block there raises both to 151.
+        chunk.set(5, 150, 5, 0);
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 100);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 90);
+        chunk.set(5, 150, 5, 1);
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 151);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 151);
+
+        let mut boxed = packet(0, 1);
+        let C::LevelChunkWithLight(p) = &mut *boxed else {
+            panic!("not a chunk packet");
+        };
+        p.chunk.heightmaps = vec![(1, vec![7])];
+        let chunk = format.column(p).unwrap();
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 320);
+    }
+
     /// Columns come back one per packet, in the order the packets went in,
     /// as the frame would have decoded them itself.
     #[test]
@@ -1238,12 +1416,8 @@ mod tests {
             assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
         }
         for x in 0..20 {
-            let (packet, column) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
+            let Next::Ready((packet, column)) = decoder.next(Ingress::Tick) else {
+                panic!("the decoder stopped");
             };
             let C::LevelChunkWithLight(p) = *packet else {
                 panic!("not a chunk packet");
@@ -1257,7 +1431,7 @@ mod tests {
                 assert_eq!(column.biome(cx, y, cz), 7);
             }
         }
-        assert!(matches!(decoder.next(), Next::Decoding));
+        assert!(matches!(decoder.next(Ingress::Frame), Next::Decoding));
     }
 
     /// Large bursts of chunk packets (e.g. 128 columns arriving together)
@@ -1271,12 +1445,8 @@ mod tests {
             assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
         }
         for x in 0..128 {
-            let (packet, column) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
+            let Next::Ready((packet, column)) = decoder.next(Ingress::Tick) else {
+                panic!("the decoder stopped");
             };
             let C::LevelChunkWithLight(p) = *packet else {
                 panic!("not a chunk packet");
@@ -1285,7 +1455,7 @@ mod tests {
             let column = column.unwrap();
             assert_eq!((column.x, column.z), (x, -3));
         }
-        assert!(matches!(decoder.next(), Next::Decoding));
+        assert!(matches!(decoder.next(Ingress::Frame), Next::Decoding));
     }
 
     /// `ready_run` stops once the caller's count is reached: a bundle asks
@@ -1295,23 +1465,16 @@ mod tests {
         let overworld = DimensionType::vanilla("minecraft:overworld");
         let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
         let decoder = ChunkDecoder::new();
-        assert_eq!(decoder.ready_run(0), 0);
+        assert_eq!(decoder.ready_run(0, Ingress::Tick), 0);
         for x in 0..4 {
             assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
         }
-        let start = std::time::Instant::now();
-        while decoder.ready_run(4) < 4 {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
-                "the decoder stopped"
-            );
-            std::thread::yield_now();
-        }
-        assert_eq!(decoder.ready_run(0), 0);
-        assert_eq!(decoder.ready_run(1), 1);
-        assert_eq!(decoder.ready_run(2), 2);
-        assert_eq!(decoder.ready_run(4), 4);
-        assert_eq!(decoder.ready_run(5), 4);
+        assert_eq!(decoder.ready_run(4, Ingress::Tick), 4);
+        assert_eq!(decoder.ready_run(0, Ingress::Frame), 0);
+        assert_eq!(decoder.ready_run(1, Ingress::Frame), 1);
+        assert_eq!(decoder.ready_run(2, Ingress::Frame), 2);
+        assert_eq!(decoder.ready_run(4, Ingress::Frame), 4);
+        assert_eq!(decoder.ready_run(5, Ingress::Frame), 4);
     }
 
     /// `LevelChunk.replaceBiomes`: the packet's containers go to the
@@ -1392,12 +1555,8 @@ mod tests {
 
         let mut results = Vec::new();
         for _ in 0..3 {
-            let (pkt, col) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
+            let Next::Ready((pkt, col)) = decoder.next(Ingress::Tick) else {
+                panic!("the decoder stopped");
             };
             let C::LevelChunkWithLight(p) = *pkt else {
                 panic!("not a chunk packet");

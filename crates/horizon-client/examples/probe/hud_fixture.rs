@@ -87,6 +87,17 @@ fn encode(draws: &[GuiDraw]) -> Vec<Value> {
                 stack.pop();
                 continue;
             }
+            GuiDraw::Triangles(tris) => {
+                let verts: Vec<_> = tris
+                    .iter()
+                    .map(|tri| {
+                        tri.iter()
+                            .map(|v| json!({"pos": v.pos, "argb": v.argb as i32}))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                json!({"type": "triangles", "triangles": verts})
+            }
             GuiDraw::Sprite {
                 sprite,
                 x,
@@ -123,6 +134,7 @@ fn encode(draws: &[GuiDraw]) -> Vec<Value> {
             } => json!({
                 "type": "blit", "texture": format!("textures/{texture}.png"), "pipeline": blend.pipeline(),
                 "x": x, "y": y, "w": w, "h": h, "uv": uv, "src": src, "tex": tex, "color": *color as i32}),
+            GuiDraw::Texture { .. } => unreachable!("HUD layout never emits Texture"),
             GuiDraw::Fill {
                 x0,
                 y0,

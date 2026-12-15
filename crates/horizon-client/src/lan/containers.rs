@@ -14,11 +14,12 @@ use horizon_core::{
     provenance::{Actor, Cause, Held, Location, Transaction},
 };
 use horizon_protocol::{
-    item::Hashed,
+    item::{Hashed, WirePatch},
     packets::{
         configuration::CustomPayload,
         play::{self, Clientbound as C},
     },
+    registry::SyncedNames,
 };
 use std::collections::HashMap;
 
@@ -102,7 +103,7 @@ pub struct ObservedClick {
 impl ObservedClick {
     pub fn mark_reidentified_chunks(&self, world: &mut World) {
         for &chunk in &self.reidentified_chunks {
-            world.modified.insert(chunk);
+            world.mark_dirty(chunk);
         }
     }
 
@@ -259,6 +260,7 @@ impl Hub {
             sound.position,
             range,
             emitter,
+            except,
             || packet.encode(),
         );
     }
@@ -279,7 +281,9 @@ impl Hub {
         let packet = self.sound_packet(name, at, volume, pitch, source, seed);
         let range = f64::from(volume.max(1.0)) * 16.0;
         self.broadcast_near(at, range, &packet, except);
-        self.send_viewed_sound(&self.config.dimension, at, range, None, || packet.encode());
+        self.send_viewed_sound(&self.config.dimension, at, range, None, except, || {
+            packet.encode()
+        });
     }
 
     /// ClientboundLevelEventPacket (block break particles and sounds ...); wrapped, to the
@@ -432,31 +436,57 @@ impl Hub {
         );
     }
 
-    /// Open a block container for a guest (ServerPlayer.openMenu). `extra`,
-    /// for a mod menu type, goes first in a `horizon:menu_extra` payload with
-    /// the window and `pos` (`openMenu` with an extra-data writer).
+    /// Open a block container for a guest (ServerPlayer.openMenu). `mod_type`
+    /// is the caller's explicit choice: the resolved mod menu type for a mod
+    /// block's open, `None` for a stock or vehicle menu — never a registry
+    /// lookup by `menu_kind`, whose id may collide with a mod menu type.
+    /// `extra`, for a mod menu type, goes first in a `horizon:menu_extra`
+    /// payload with the window and `pos` (`openMenu` with an extra-data writer).
     #[allow(clippy::too_many_arguments)]
     pub fn open_container(
         &mut self,
         conn: u32,
         menu_kind: &str,
+        mod_type: Option<&'static crate::containers::ModMenuType>,
         title: Tag,
         pos: (i32, i32, i32),
         slots: Slots,
         items: Vec<Option<ItemStack>>,
         extra: Option<Vec<u8>>,
     ) {
-        self.open_menu_window(conn, menu_kind, title, Some(pos), slots, items, extra);
+        self.open_menu_window(
+            conn,
+            menu_kind,
+            mod_type,
+            title,
+            Some(pos),
+            slots,
+            items,
+            extra,
+        );
+    }
+
+    /// Record the backing block-entity generation of `conn`'s open menu.
+    pub fn set_menu_block_entity_generation(&mut self, conn: u32, generation: Option<u64>) {
+        let _ = self.update_guest(conn, |g| {
+            if let Some(m) = g.menu.as_mut() {
+                m.block_entity_generation = generation;
+            }
+        });
     }
 
     /// Open menu type `menu_kind` for a guest, of a block at `pos` or of none:
-    /// its window id, None for an unknown type or guest. A [`Slots::Native`]
-    /// menu's items are the guest's `native_menu`, as `open_native_menu` keeps.
+    /// its window id, None for an unknown type or guest. `mod_type` is the
+    /// caller's explicit choice (see [`Hub::open_container`]): the menu's
+    /// `asks_still_valid` answer and its data-slot count key off it alone.
+    /// A [`Slots::Native`] menu's items are the guest's `native_menu`, as
+    /// `open_native_menu` keeps.
     #[allow(clippy::too_many_arguments)]
     pub fn open_menu_window(
         &mut self,
         conn: u32,
         menu_kind: &str,
+        mod_type: Option<&'static crate::containers::ModMenuType>,
         title: Tag,
         pos: Option<(i32, i32, i32)>,
         slots: Slots,
@@ -501,7 +531,6 @@ impl Hub {
                 menu: kind,
                 title,
             }));
-            let mod_type = crate::containers::mod_menu_type(menu_kind);
             g.menu = Some(Menu {
                 window,
                 kind,
@@ -518,6 +547,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: super::menu::asks_still_valid(mod_type, menu_kind),
+                block_entity_generation: None,
             });
             window
         });
@@ -580,6 +610,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: false,
+                block_entity_generation: None,
             });
             window
         });
@@ -759,6 +790,38 @@ impl Hub {
         }
     }
 
+    /// `RemoteSlot.matches`: the client's hash of a stack, components included, is the hash of
+    /// the server's. A component that has no hash here can't be compared, so a stack holding one
+    /// never matches.
+    pub fn claim_matches(&mut self, claimed: &Option<Hashed>, mine: &Option<ItemStack>) -> bool {
+        let (claimed, mine) = match (claimed, self.stack(mine)) {
+            (None, None) => return true,
+            (Some(claimed), Some(mine)) => (claimed, mine),
+            _ => return false,
+        };
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let mut hashed = Hashed::create(&mine, &names);
+        let components = mine
+            .wire
+            .0
+            .as_deref()
+            .and_then(|patch| WirePatch::decode(patch).ok())
+            .map_or(mine.added.len(), |(added, _)| added.len());
+        if hashed.added.len() != components {
+            return false;
+        }
+        // HashedPatchMap holds a map and a set: their order says nothing.
+        let mut claimed = claimed.clone();
+        for stack in [&mut claimed, &mut hashed] {
+            stack.added.sort_unstable();
+            stack.removed.sort_unstable();
+        }
+        claimed == hashed
+    }
+
     /// The slot's stack as the menu holds it: borrowed where its storage can
     /// lend it, so a tick's comparison copies nothing.
     fn view_slot_ref<'a>(&'a self, i: usize, world: &'a World, slot: usize) -> SlotRef<'a> {
@@ -807,11 +870,16 @@ impl Hub {
     ) -> Option<PreparedClick> {
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         let in_menu = p.container != 0;
-        let window_ok = !in_menu
-            || self.guests[i]
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.window == p.container);
+        // handleContainerClick acts only on the player's current menu: the open
+        // container's window, or the inventory (window 0) while none is open. A
+        // click on the inventory behind an open chest changes nothing. The hub sees
+        // only `Guest::menu`; the windows the game runs (a table, a station, a
+        // lectern, a trade, a mount) are refused before a click gets here, by the
+        // game's `open_windows` list.
+        let window_ok = match self.guests[i].menu.as_ref() {
+            Some(m) => m.window == p.container,
+            None => !in_menu,
+        };
         if !window_ok {
             return None;
         }
@@ -934,9 +1002,12 @@ impl Hub {
         world: &World,
         vehicle_uuid: impl Fn(u32) -> Option<u128>,
     ) -> ((Vec<ItemStack>, Vec<usize>), Option<ObservedClick>) {
-        let Some(observer) = self.provenance.as_ref() else {
+        let Some(shared) = self.provenance.clone() else {
             return (self.run_click(prepared, p, rules), None);
         };
+        let observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
             return (self.run_click(prepared, p, rules), None);
         }
@@ -996,17 +1067,19 @@ impl Hub {
 
         let mut outcome = self.run_click(prepared, p, rules);
         if outcome.0.is_empty() && outcome.1.is_empty() {
-            let mut unchanged = self.provenance.as_ref().unwrap().snapshot(&max);
+            let mut unchanged = observer.snapshot(&max);
             self.guests
                 .update(prepared.i, |g| visit(&mut unchanged, g, prepared));
             if provenance::same_view(&before, &unchanged.finish()) {
                 return (outcome, None);
             }
         }
-        let observer = self
-            .provenance
-            .as_mut()
-            .expect("click observer cannot change during run_click");
+        drop(observer);
+        // The same shared host as `observer` above (the server's, also a region's): hygiene mints
+        // and rekeys here, under its lock, and the view borrows it until `finish` below.
+        let mut observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut after = observer.hygiene_and_collect(&max);
         self.guests
             .update(prepared.i, |g| visit(&mut after, g, prepared));

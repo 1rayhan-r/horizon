@@ -90,6 +90,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::creatures::mob_islands::tests::cloud_doses_keep_the_join_order_on_islands",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "reason": "needs the upstream-parallel-mobs feature and prepared resources",
+    "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::creatures::mob_islands::tests::foreign_lookup_observes_serial_visibility_and_unwind",
     "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
@@ -1318,5 +1326,13 @@
     "path": "crates/horizon-client/src/lan/hub/tests/provenance_tests.rs",
     "reason": "runs 56000 clean clicks and repeated durable census cycles",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-antidupe.txt: runs 56000 clean clicks and repeated durable census cycles. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client-lib",
+    "target": "lib",
+    "test": "mobs::path_bench_tests::finder_bench",
+    "path": "crates/horizon-client/src/mobs/path_bench_tests.rs",
+    "reason": "times 60 path searches per scene and prints a digest of the paths",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-path-finder.txt: times 60 path searches per scene and prints a digest of the paths. Not selected by daily shards."
   }
 ]

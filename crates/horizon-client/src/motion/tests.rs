@@ -317,6 +317,66 @@ fn attribute_bases_survive_a_save_and_reload() {
     assert_eq!(back.health.health(), 40.0);
 }
 
+/// `ServerPlayer.readAdditionalSaveData`: the saved
+/// `spawn_extra_particles_on_fall` comes back on the live body at login, so
+/// an explosion launch saved mid-flight still throws its extra particles;
+/// absent, it reads false, and a later respawn does not restore it again.
+/// `getBooleanOr` tests the byte value: an int 256 reads false, 257 true,
+/// both through `read_player` and through the raw-tag fallback on the body.
+#[test]
+#[ignore = "daily"]
+fn saved_spawn_extra_particles_on_fall_restores_the_live_flag() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        eprintln!("skipped: prepared resources unavailable");
+        return;
+    };
+    let resources = &v.motion;
+    use horizon_core::nbt::Tag;
+    let cases: [(Option<Tag>, bool, &str); 5] = [
+        (Some(Tag::Byte(1)), true, "byte 1"),
+        (Some(Tag::Byte(0)), false, "byte 0"),
+        (Some(Tag::Int(256)), false, "int 256"),
+        (Some(Tag::Int(257)), true, "int 257"),
+        (None, false, "absent"),
+    ];
+    for (saved, expected, label) in &cases {
+        let mut entries = Vec::new();
+        if let Some(b) = saved {
+            entries.push(("spawn_extra_particles_on_fall", b.clone()));
+        }
+        let tag = Tag::compound(entries);
+        let mut level = crate::save::Level::default();
+        level.read_player(&tag);
+        level.player_extra = Some(tag.clone());
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}"
+        );
+        body.spawn_extra_particles_on_fall = !expected;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, !expected,
+            "saved={label}: login only"
+        );
+        // The raw-tag fallback (`player_fall_particles` never spoken): the
+        // same byte-value read straight from the saved compound.
+        let raw = crate::save::Level {
+            player_extra: Some(tag.clone()),
+            ..Default::default()
+        };
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &raw).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}: raw fallback"
+        );
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn auto_jump_detects_collidable_entities() {
@@ -1051,7 +1111,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     assert_eq!(roses(&away), 0);
 }
 
-/// #8156: a window's own player carried by a boat does not travel, but it still freezes
+/// #8156: a window's own player carried by a boat still freezes
 /// in powder snow and thaws out of it (`LivingEntity.aiStep`), or the frostbite overlay,
 /// which reads `ticks_frozen`, never shows.
 #[test]
@@ -1072,7 +1132,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     let mut player = PlayerMotion::new(resources, in_snow).unwrap();
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
-        MotionWorld {
+        let mut motion = MotionWorld {
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1084,9 +1144,9 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
             collision_binding: binding,
             resources,
             health: &resources.health,
-        }
-        .passenger_block_effects_tick()
-        .unwrap();
+        };
+        motion.begin_passenger_tick(Default::default()).unwrap();
+        motion.passenger_movement_tick(Default::default()).unwrap();
     };
     // One tick of frost for each tick in powder snow, up to the 140 that freeze fully.
     for expected in 1..=5 {
@@ -1970,6 +2030,64 @@ fn a_spectator_entering_water_makes_no_splash() {
         assert_eq!(w.player.events.is_empty(), spectator);
     }
 }
+/// `Entity.random` supplies a splash, then a swim sound and the amethyst
+/// chime underfoot. The client level still owes the first sound its seed.
+#[test]
+#[ignore = "daily"]
+fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
+    scene.random.set_seed(42);
+    let next_seed = scene.random.clone().next_long();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    player.client_side = true;
+    player.random.set_seed(71);
+    let mut expected = player.random.clone();
+    let loop_context =
+        crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: &loop_context,
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets: &v.assets,
+        collision_binding: &v.collision,
+        resources: &v.motion,
+        health: &v.motion.health,
+    };
+    horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w).unwrap();
+    let splash = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    assert!(matches!(w.player.events[0], MotionEvent::Splash { pitch, .. } if pitch == splash));
+    // Width 0.6: 13 bubbles (x, z, vy) followed by 13 splashes (x, z).
+    for _ in 0..13 * 5 {
+        expected.next_double();
+    }
+    w.player.events.clear();
+    w.player.fluids.was_touching_water = true;
+    w.player.health.tick_count = 20;
+    let amethyst = v
+        .assets
+        .registry
+        .default_state("minecraft:amethyst_block")
+        .unwrap();
+    w.walking_step_sound(BlockPos::new(20, 3, 20), amethyst)
+        .unwrap();
+    let swim = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    let chime = 0.5 + 0.07 * expected.next_float() * 1.2;
+    assert!(matches!(
+        w.player.events.as_slice(),
+        [MotionEvent::Swim { pitch, .. }, MotionEvent::Emission { muffled: true, .. }, MotionEvent::Chime { pitch: last, .. }]
+            if *pitch == swim && *last == chime
+    ));
+    assert_eq!(w.player.random.next_long(), expected.next_long());
+    assert_eq!(w.scene.random.next_long(), next_seed);
+}
+
 /// A client's own fall (multiplayer, a LAN guest, single player on its
 /// server thread) plays its landing but never hurts it: only the server
 /// does (`Entity.hurt` on a client), so a server that cancels fall damage
@@ -2157,6 +2275,55 @@ fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
     assert_eq!(w.player.dimensions.width, 0.6 * 0.1);
     assert_eq!(w.player.dimensions.height, 1.8 * 0.1);
     assert_eq!(w.player.dimensions.eye_height, 1.62 * 0.1);
+}
+/// `Player.updatePlayerPose` tests each pose with `getDimensions(pose)`, which is final in
+/// `LivingEntity` (the pose's vanilla box at the scale), so an `entity_size` answer that
+/// would not fit beside a wall does not push a standing player into another pose: he stays
+/// standing, in the answer's box.
+#[test]
+#[ignore = "daily"]
+fn a_size_answer_does_not_decide_whether_a_pose_fits() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    // A wall whose east face is at x = 20, beside a player standing on the floor (top y = 4)
+    // with his feet at x = 20.5: his vanilla box (0.6 wide) clears it by 0.2.
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    for y in 4..8 {
+        for z in 19..22 {
+            scene.set(19, y, z, stone).unwrap();
+        }
+    }
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    // A listener asked for standing at scale 1 answered 1.8 wide, 0.6 high, eyes at 0.3:
+    // that box reaches x = 19.6, into the wall.
+    player.size_answer = Some(crate::pose::SizeAnswer {
+        pose: mod_api::Pose::Standing,
+        vanilla: [0.6, 1.8, 1.62],
+        size: Some([1.8, 0.6, 0.3]),
+    });
+    player.refresh_dimensions().unwrap();
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    for _ in 0..3 {
+        w.update_player_pose().unwrap();
+        assert_eq!(w.player.pose, crate::pose::Pose::Standing);
+        assert_eq!(w.player.dimensions.width, 1.8);
+        assert_eq!(w.player.dimensions.height, 0.6);
+    }
 }
 /// #3308: a swimmer who boards a boat stops swimming
 /// (`Entity.updateSwimming` needs `!isPassenger()`) and `updatePlayerPose`
@@ -3465,20 +3632,17 @@ fn a_glider_wears_on_the_twentieth_glide_tick() {
     );
     assert_eq!(w.player.fall_fly_ticks, 20);
 }
-/// #9817: `LivingEntity.travelInAir`: a client (`level.isClientSide()`) whose
-/// chunk below is not loaded skips gravity and falls at 0.1 a tick
-/// (above `getMinY`), before the 0.98 vertical drag.
+/// `ClientLevel.hasChunk` always returns `true`, so `LivingEntity.travelInAir`
+/// applies normal gravity on both client and server over an unloaded chunk.
 #[test]
 #[ignore = "daily"]
-fn a_client_over_an_unloaded_chunk_falls_at_a_tenth() {
+fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
     let Some(v) = crate::test_fixtures::vanilla() else {
         return;
     };
     let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
-    for (client_side, want) in [
-        (true, -0.1 * f64::from(0.98_f32)),
-        (false, -0.0784000015258789),
-    ] {
+    let want = -0.0784000015258789;
+    for client_side in [true, false] {
         let mut scene = World::test_scene(assets, render, 2).unwrap();
         // Far outside the test scene's chunks.
         let at = Vec3::new(10_000.5, 20.0, 10_000.5);

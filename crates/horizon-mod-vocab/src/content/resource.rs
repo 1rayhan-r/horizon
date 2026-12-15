@@ -336,6 +336,20 @@ impl ItemResource {
         backend_of(host)
             .is_some_and(|backend| backend.item_has_enchantment_effect(&self.0, effect.as_str()))
     }
+    /// `EnchantmentHelper.modifyDurabilityToRepairFromXp`: the durability points this item's
+    /// `minecraft:repair_with_xp` enchantment effects would repair for `points` of experience,
+    /// using the world's loaded enchantment definitions (data packs included) and the active
+    /// server level's random source, floored at 0.
+    ///
+    /// Does not apply the item's `xp_repair_ratio` hook. As in vanilla, a stack without a
+    /// `minecraft:repair_with_xp` effect returns `points` unchanged; check
+    /// [`Self::has_enchantment_effect`] first to filter to repairable stacks as vanilla's
+    /// experience orb does.
+    pub fn durability_to_repair_from_xp(&self, host: &mut dyn ServerHost, points: u32) -> u32 {
+        crate::backend_mut_of(host).map_or(0, |backend| {
+            backend.item_durability_to_repair_from_xp(&self.0, points)
+        })
+    }
     /// The slot this item is equipped to (`Equippable.slot`): `head`, `chest`, `legs`, `feet`,
     /// `body`, `mainhand`, `offhand` or `saddle`, by its `equippable` component after the stack's
     /// own patch; none where it is not equippable. Whether a given entity may wear it is another
@@ -497,6 +511,15 @@ pub trait ResourceHandler<R> {
         _limit: u32,
     ) -> bool {
         false
+    }
+
+    /// Canonical backing-slot identity for index `index`, when this handler is backed by a
+    /// block-entity container slot. Defaults to `None` (never synthesized from the queried
+    /// position). The game's [`ITEMS`](crate::ITEMS) handler resolves through the container view
+    /// so shared furnace sides and double-chest halves report the same [`StorageSlot`], while
+    /// transient containers such as composters return `None`.
+    fn backing(&self, _host: &mut dyn ServerHost, _index: usize) -> Option<crate::StorageSlot> {
+        None
     }
 
     /// How many indices it has.

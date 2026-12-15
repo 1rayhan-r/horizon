@@ -598,21 +598,28 @@ impl MobWorld<'_> {
     pub fn collision_bounds(&self, p: [i32; 3]) -> Option<horizon_core::geometry::Aabb> {
         self.collision_bounds_of(self.world.block(p[0], p[1], p[2]), p)
     }
+    /// The collision shape of `state` standing at `p`, relative to the block:
+    /// `BlockState.getCollisionShape(level, pos)`. `None` when the shape
+    /// cannot be resolved.
+    pub fn collision_shape_of(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+        p: [i32; 3],
+    ) -> Option<VoxelShape> {
+        let mut scene = SceneCollisions {
+            world: self.world,
+            binding: self.collision,
+            subject: None,
+        };
+        self.collision.collision_shape(&mut scene, state, p).ok()
+    }
     /// The same for `state` standing at `p` (a block that was there).
     pub fn collision_bounds_of(
         &self,
         state: horizon_world::registry::BlockStateId,
         p: [i32; 3],
     ) -> Option<horizon_core::geometry::Aabb> {
-        let mut scene = SceneCollisions {
-            world: self.world,
-            binding: self.collision,
-            subject: None,
-        };
-        self.collision
-            .collision_shape(&mut scene, state, p)
-            .ok()?
-            .bounds()
+        self.collision_shape_of(state, p)?.bounds()
     }
     /// `Block.isFaceFull(state.getCollisionShape(level, pos), Direction.UP)`:
     /// the state at `p` covers its whole top face, as a full block does, as a
@@ -1218,6 +1225,7 @@ fn run_test_world(
         biomes,
         mob_griefing,
         universal_anger: false,
+        pvp: false,
         mob_drops,
         max_entity_cramming: 24,
         difficulty: super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
@@ -1268,6 +1276,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         gold_armor: false,
         hurt_by: None,
         last_hurt: None,
+        team: None,
         velocity: Vec3::ZERO,
         yaw: 0.0,
         sprinting: false,

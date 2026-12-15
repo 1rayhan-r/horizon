@@ -354,8 +354,7 @@ pub(super) fn gameplay_tables(
             // Stamps of the sources before they are read, so the background
             // snapshot store can skip its write if they change under the
             // load (metadata only; the hash stays on the store's thread).
-            let stamps_before =
-                horizon_world::level::data::snapshots::source_stamps(root).ok();
+            let stamps_before = horizon_world::level::data::snapshots::source_stamps(root).ok();
             // Read whole, then parsed from the buffer: `serde_json::from_reader`
             // pulls through a `BufReader` and is measurably slower on a file this
             // size than one read plus `from_slice`, which is how `BlockFacts` next
@@ -766,6 +765,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        item_data.defaults(),
         !headless,
     );
     pack.additional_data = additional_data.into();
@@ -872,15 +872,19 @@ pub(super) fn load_resources(
     let prepared_at = Instant::now();
     let (game_cpu, renderer_cpu) = if menu {
         let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
-            let textures = Step::spawn(scope, parallel, "textures", || {
-                startup::time("handoff.renderer_textures", || {
-                    prepare_renderer_textures(&pack)
+            // A role with no window never uploads these textures (a server
+            // prepares none); `build_renderer` prepares its own when handed none.
+            let textures = (!headless).then(|| {
+                Step::spawn(scope, parallel, "textures", || {
+                    startup::time("handoff.renderer_textures", || {
+                        prepare_renderer_textures(&pack)
+                    })
                 })
             });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
             });
-            (game_cpu, textures.join())
+            (game_cpu, textures.map(|textures| textures.join()))
         });
         let game_cpu = match game_cpu {
             Ok(game_cpu) => game_cpu,
@@ -895,7 +899,7 @@ pub(super) fn load_resources(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), Some(renderer_cpu))
+        (Some(game_cpu), renderer_cpu)
     } else {
         (None, None)
     };
@@ -976,8 +980,9 @@ pub(super) fn prepare_caches(
     vanilla_root: PathBuf,
     started: Instant,
 ) -> Result<()> {
-    let selected_root = packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
-        .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
+    let selected_root =
+        packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
+            .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
     let loaded = load_resources(
         selected_root,
         pack_finders::data_packs(&options.mods),

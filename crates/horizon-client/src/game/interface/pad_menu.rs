@@ -20,6 +20,12 @@ mod keys;
 #[cfg(test)]
 #[path = "pad_menu/mod_screen_tests.rs"]
 mod mod_screen_tests;
+#[cfg(test)]
+#[path = "pad_menu/mods_list_keyboard_tests.rs"]
+mod mods_list_keyboard_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[path = "pad_menu/tab_drop_tests.rs"]
+mod tab_drop_tests;
 
 use super::event_loop::EventLoopCtl;
 use super::{Game, Screen, books::BookScreen, editor_overlay::EditorOverlay, key_focus};
@@ -203,6 +209,8 @@ pub(super) struct MenuCursor {
     /// new screen's first drawn frame.
     key_screen: u64,
     key_restart: Option<u64>,
+    /// A keyboard focus move that shared its key with a hovered-slot action.
+    key_preserves_pointer: bool,
     /// The pad's focus on each screen it left (`Game::key_screen`), so coming
     /// back lands where it was, as vanilla keeps a screen's focused widget.
     remembered: std::collections::HashMap<u64, Remembered>,
@@ -237,6 +245,7 @@ impl MenuCursor {
     /// is kept for the next Tab (`ComponentPath.applyFocus(false)`).
     fn clear_focus(&mut self) {
         self.focus = None;
+        self.key_preserves_pointer = false;
         self.origin = None;
         self.slider_edit = false;
         self.pending = None;
@@ -282,6 +291,19 @@ fn beside(rect: Rect, targets: &[Rect]) -> Option<usize> {
                 .total_cmp(&(centre(b) - from).abs())
         })
         .map(|(i, _)| i)
+}
+
+/// The side of an inventory slot (GUI pixels).
+const SLOT_SIZE: f32 = 16.0;
+
+/// Where the focus starts on the chat: Leave Bed in a bed (`leave_bed`, its bounds), else the
+/// chat box. The log's links are targets above both.
+fn chat_first_target(targets: &[Target], leave_bed: Option<Rect>) -> Option<Target> {
+    let same = |a: Rect, b: Rect| a.iter().zip(b).all(|(a, b)| (a - b).abs() < SAME_RECT);
+    leave_bed
+        .and_then(|bed| targets.iter().find(|t| same(t.rect, bed)))
+        .or_else(|| targets.iter().find(|t| t.kind == Kind::Field))
+        .copied()
 }
 
 /// Where letting go of A clicks: the armed button, if the focus is still on it. A row scrolled
@@ -448,7 +470,7 @@ impl Game<'_> {
             return targets;
         };
         let slot = |x: f32, y: f32| Target {
-            rect: [x, y, 16.0, 16.0],
+            rect: [x, y, SLOT_SIZE, SLOT_SIZE],
             kind: Kind::Slot,
         };
         match self.screen {
@@ -475,6 +497,8 @@ impl Game<'_> {
                         let (x, y) = self.slot_position(i);
                         slot(ox + x, oy + y)
                     }));
+                    // Destroy Item is no slot of the menu, and is clicked like one.
+                    targets.extend(self.pad_destroy_slot());
                 } else {
                     for r in 0..5 {
                         for c in 0..9 {
@@ -505,10 +529,34 @@ impl Game<'_> {
         targets
     }
 
+    /// The creative inventory's Destroy Item slot, while its tab is open: A empties the hand
+    /// there and Y, a Shift click, the whole inventory, as the mouse does.
+    fn pad_destroy_slot(&self) -> Option<Target> {
+        let batch = self
+            .gui_batch()
+            .filter(|_| self.creative_inventory_open())?;
+        let (ox, oy) = Self::creative_origin(&batch);
+        let (x, y) = Creative::TRASH_POSITION;
+        Some(Target {
+            rect: [ox + x, oy + y, SLOT_SIZE, SLOT_SIZE],
+            kind: Kind::Slot,
+        })
+    }
+
     /// Where focus starts when a menu opens: the held hotbar slot in an
     /// inventory, else the first button, else the first target that isn't
     /// a tab.
     fn pad_first_target(&self, targets: &[Target]) -> Option<Target> {
+        // The chat opens on its own controls (`ChatScreen.setInitialFocus` on its box), for the
+        // keyboard too and wherever the pad left it last: a link of the log comes first in
+        // reading order and would take the first press.
+        if self.title.is_none()
+            && self.screen == Screen::Chat
+            && !self.prompt_open()
+            && let Some(own) = chat_first_target(targets, self.leave_bed_rect())
+        {
+            return Some(own);
+        }
         if self.pad.menu.keyboard {
             // Screen.setInitialFocus: a forward Tab from nothing.
             return key_focus::tab_step(targets, None, true).map(|i| targets[i]);
@@ -858,23 +906,22 @@ impl Game<'_> {
         }
         // A prompt over the screen answers first; no press reaches both.
         let prompt = self.prompt_open();
-        // Bindings, or the radial menu's opener row, waiting for a button: this one (Start
-        // cancels).
+        // A pad-action binding accepts the button that was pressed. Escape or the UI's cancel
+        // control cancels without reserving any controller button.
         if !prompt
             && self.screen == Screen::Options
             && let Some(action) = self.ui.options.selected_pad_action.take()
         {
-            // Start cancels, and so does a button the action can't take (the radial menu's
-            // opener under the selecting thumb or on B, `gamepad::opener_refused`): the binding
-            // stays.
-            if button != Button::Start && self.settings.controller.can_bind(action, button) {
+            // A button the action can't take (the radial menu's opener under the selecting thumb
+            // or on B, `gamepad::opener_refused`) leaves the binding unchanged.
+            if self.settings.controller.can_bind(action, button) {
                 self.settings.controller.bind(action, Some(button));
             }
             return self.handle_option_events(vec![Event::Changed]);
         }
         // A key row waiting for its key takes a mouse button: anything that clicks would bind it.
-        // B or Start is Escape, which unbinds (`pad_back`).
-        if self.pad_binding() && !matches!(button, Button::East | Button::Start) {
+        // B is Escape, which unbinds (`pad_back`).
+        if self.pad_binding() && button != Button::East {
             return Ok(());
         }
         // Splitscreen Setup: A picks up the focused player's tile, then left/right (or LB/RB)
@@ -1115,14 +1162,18 @@ impl Game<'_> {
         }
         // With A held over slots, the drag goes on to the next slot (a stack
         // spreads); on anything else (a slider grabbed), the D-pad nudges.
+        // Destroy Item is never reached by a held direction, nor by a drag.
+        let destroy = self.pad_destroy_slot();
         if self.pad.menu.held[0] {
             let slots: Vec<Target> = self
                 .pad_targets()
                 .into_iter()
                 .filter(|t| matches!(t.kind, Kind::Slot))
                 .collect();
-            let centres: Vec<(f32, f32)> = slots.iter().map(Target::center).collect();
-            if snap::nearest(self.cursor, &centres, 0.5).is_some() {
+            let on_slot = slots.iter().map(Target::center).collect::<Vec<_>>();
+            if snap::nearest(self.cursor, &on_slot, 0.5).is_some() {
+                let spread = slots.iter().filter(|t| Some(**t) != destroy);
+                let centres: Vec<(f32, f32)> = spread.map(Target::center).collect();
                 if let Some(i) = gamepad::focus_step(self.cursor, button, &centres)
                     && (self.pad.menu.repeats == 0
                         || !gamepad::repeat_crosses_slots(self.cursor, centres[i], true))
@@ -1160,9 +1211,11 @@ impl Game<'_> {
                 && (t.center().0 - from.0).abs() <= 0.5
                 && (t.center().1 - from.1).abs() <= 0.5
         });
+        // Destroy Item sits a slot's step past the hotbar: a held direction stops before it too.
+        let to_slot = targets[i].kind == Kind::Slot && Some(targets[i]) != destroy;
         if self.pad.menu.repeats > 0
             && on_slot
-            && gamepad::repeat_crosses_slots(from, centres[i], targets[i].kind == Kind::Slot)
+            && gamepad::repeat_crosses_slots(from, centres[i], to_slot)
         {
             return;
         }
@@ -1319,13 +1372,31 @@ impl Game<'_> {
 
     /// `AbstractSelectionList.setFocused`, on the lists where selecting does no more.
     fn pad_focus_selects_row(&mut self, target: Target) {
-        if target.kind != Kind::Row {
+        if target.kind != Kind::Row || self.pad_focus_selects_mod(target) {
             return;
         }
         let size = self.gui_size();
+        let (x, y) = target.center();
         if let Some(title) = self.title.as_mut().filter(|t| t.focus_selects_row()) {
-            title.focus_world_row(target.center(), size);
+            title.focus_world_row((x, y), size);
         }
+    }
+
+    /// On the Mods screen, the panel beside the list shows the mod the focus is on, the
+    /// controller's or the keyboard's. Whether that screen is open.
+    pub(super) fn pad_focus_selects_mod(&mut self, target: Target) -> bool {
+        if self.screen != Screen::Options || self.ui.options.page() != Page::Mods {
+            return false;
+        }
+        if target.kind == Kind::Row
+            && let Some(mods) = self.ui.options.mods_screen.as_mut()
+        {
+            // Where the last frame drew the row: a scroll since moves it in the next one.
+            let drawn = list_amount(&widgets::last_scroll_areas(), &target.rect).unwrap_or(0.0);
+            let (x, y) = target.center();
+            mods.focus_row(x.into(), y.into(), drawn.into());
+        }
+        true
     }
 
     /// `AbstractSelectionList.setSelected`: a settings row the focus lands on, or presses, while
@@ -1344,7 +1415,12 @@ impl Game<'_> {
     }
 
     fn pad_focus_on(&mut self, event_loop: &dyn EventLoopCtl, target: Target) {
+        self.focus_on(event_loop, target, true);
+    }
+
+    fn focus_on(&mut self, event_loop: &dyn EventLoopCtl, target: Target, move_pointer: bool) {
         let target = self.pad_reveal(target);
+        self.pad.menu.key_preserves_pointer = !move_pointer;
         self.pad.menu.shortcut_focus = None;
         let left = self.pad.menu.focus.replace(target);
         if left.is_some_and(|l| l.rect != target.rect) {
@@ -1353,7 +1429,7 @@ impl Game<'_> {
         }
         self.pad.menu.pending = None;
         self.pad.menu.nudge = None;
-        if !self.pad.menu.held[0] {
+        if move_pointer && !self.pad.menu.held[0] {
             self.pad_pointer_to(event_loop, target.center());
         }
         if self.pad.menu.keyboard {
@@ -1638,8 +1714,14 @@ impl Game<'_> {
                 // Let go: the snapping engine picks where it settles.
                 self.pad.menu.moving = false;
                 let start = self.pad.menu.gesture.take().unwrap_or(self.cursor);
-                let centres: Vec<(f32, f32)> =
-                    self.pad_targets().iter().map(Target::center).collect();
+                // A drag (A held) never settles on Destroy Item, as the D-pad's never reaches it.
+                let destroy = self.pad_destroy_slot().filter(|_| self.pad.menu.held[0]);
+                let centres: Vec<(f32, f32)> = self
+                    .pad_targets()
+                    .iter()
+                    .filter(|t| Some(**t) != destroy)
+                    .map(Target::center)
+                    .collect();
                 if let Some(i) = snap::settle(start, self.cursor, &centres, tuning) {
                     self.pad_glide_to(centres[i]);
                 }
@@ -1982,7 +2064,7 @@ impl Game<'_> {
                         && let Some(first) = first
                     {
                         // Screen.setInitialFocus after a keyboard press.
-                        self.pad_focus_on(event_loop, first);
+                        self.focus_on(event_loop, first, !self.pad.menu.key_preserves_pointer);
                     } else {
                         self.pad.menu.focus = first;
                     }
@@ -1995,6 +2077,12 @@ impl Game<'_> {
                 } else {
                     gamepad::nearest(self.cursor, &centres, f32::INFINITY).map(|i| targets[i])
                 };
+            }
+            // The stick can scroll the focused mod's row away, and the focus goes to another.
+            if self.pad.menu.pos.is_some()
+                && let Some(focus) = self.pad.menu.focus
+            {
+                self.pad_focus_selects_mod(focus);
             }
         }
         self.pad.menu.focus_name = self.pad.menu.focus.and_then(|focus| {
@@ -2012,7 +2100,10 @@ impl Game<'_> {
         {
             title.missing_mods_pad_focus();
         }
-        if self.pad.menu.pos.is_none() || self.pad.menu.held.iter().any(|h| *h) {
+        if (self.pad.menu.keyboard && self.pad.menu.key_preserves_pointer)
+            || self.pad.menu.pos.is_none()
+            || self.pad.menu.held.iter().any(|h| *h)
+        {
             return;
         }
         let at = match self.pad.menu.nudge {
@@ -2581,6 +2672,29 @@ mod tests {
         assert_eq!(armed_click(Some(rect), moved), None);
         assert_eq!(armed_click(Some(rect), None), None);
         assert_eq!(armed_click(None, focus), None);
+    }
+
+    #[test]
+    fn the_chat_opens_on_its_box_or_on_leave_bed_not_on_a_link_above() {
+        let t = |rect, kind| Target { rect, kind };
+        // A link of the log, Leave Bed and the chat box, as a 427x240 screen draws them.
+        let link = t([28.0, 191.0, 42.0, 9.0], Kind::Row);
+        let bed = t([113.0, 200.0, 200.0, 20.0], Kind::Button);
+        let field = t([4.0, 228.0, 419.0, 12.0], Kind::Field);
+        // Reading order starts on the link, where the first A would press it.
+        let order = key_focus::tab_step(&[link, field], None, true);
+        assert_eq!(order, Some(0));
+        assert_eq!(chat_first_target(&[link, field], None), Some(field));
+        assert_eq!(
+            chat_first_target(&[link, bed, field], Some(bed.rect)),
+            Some(bed)
+        );
+        // Leave Bed not drawn yet: the box.
+        assert_eq!(
+            chat_first_target(&[link, field], Some(bed.rect)),
+            Some(field)
+        );
+        assert_eq!(chat_first_target(&[link], None), None);
     }
 
     #[test]

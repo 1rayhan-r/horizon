@@ -2,7 +2,7 @@
 //! breezes shoot, and the burst they make (`ServerExplosion` with
 //! `TRIGGER_BLOCK`: no damage, only knockback and the blocks that react).
 use super::Game;
-use super::entity::{Blast, Entity as _, for_each_entity_mut};
+use super::entity::{Blast, Entity as _, finite_velocity_add, for_each_entity_mut};
 use horizon_client::advancements::EntityView;
 use horizon_client::chunk::LevelShape;
 use horizon_client::join_seq::Joined as _;
@@ -264,7 +264,13 @@ impl Game<'_> {
                 .dragon
                 .as_ref()
                 .map(|d| [d.position.x, d.position.y, d.position.z]);
-            self.post_attack_bursts(&held, "minecraft:ender_dragon", origin);
+            self.post_attack_bursts(
+                &held,
+                "minecraft:ender_dragon",
+                origin,
+                Some("minecraft:player"),
+                "minecraft:player",
+            );
         }
     }
 
@@ -295,12 +301,13 @@ impl Game<'_> {
             *component *= f64::from(multiplier);
         }
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
-        if let Some(d) = self.dragon.as_mut() {
-            d.velocity = Vec3::new(
-                d.velocity.x + push[0],
-                d.velocity.y + push[1],
-                d.velocity.z + push[2],
-            );
+        // As in `explosion_hits_special`: the dragon is stored apart from
+        // the mobs, so the finite gate is applied here whole or not at all.
+        if let Some(d) = self.dragon.as_mut()
+            && let Some(summed) =
+                finite_velocity_add(d.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            d.velocity = summed;
         }
     }
 
@@ -484,6 +491,7 @@ impl Game<'_> {
                     from: Some([p.previous.x, p.previous.y, p.previous.z]),
                     attacker_species: owner_breeze.then_some(Species::Breeze),
                     direct: true,
+                    direct_on_fire: false,
                 };
                 let mut hurt = false;
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -496,12 +504,18 @@ impl Game<'_> {
                     if horizon_client::mobs::wither::armor_refuses(m, &p.kind) {
                         return;
                     }
-                    hurt = m.damage(
+                    // `Mob.damage_by`: the charge itself is the direct
+                    // entity (`windCharge(this, owner)`), which the source
+                    // cannot carry, so a killing blow records it —
+                    // Blowback reads it (#20394).
+                    hurt = m.damage_by(
                         crate::game::entity::damage_level_of!(self, scoped),
                         1.0,
                         source,
+                        p.kind.id(),
                     );
                 }
+                self.settle_creaking_hurt(id);
                 if p.owner == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
                 }
@@ -856,11 +870,15 @@ impl Game<'_> {
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
         let p = self.player.as_mut()?;
-        p.velocity = Vec3::new(
-            p.velocity.x + push[0],
-            p.velocity.y + push[1],
-            p.velocity.z + push[2],
-        );
+        // A rejected (non-finite) push leaves the velocity standing and is
+        // not reported in the packet; the burst still reaches the player.
+        let applied = match finite_velocity_add(p.velocity, Vec3::new(push[0], push[1], push[2])) {
+            Some(summed) => {
+                p.velocity = summed;
+                true
+            }
+            None => false,
+        };
         // ServerPlayer.onExplosionHit: a wind charge's burst cancels the
         // fall; any other burst ends the grace of the last impulse.
         let at = p.position;
@@ -880,7 +898,7 @@ impl Game<'_> {
             ..EntityView::default()
         });
         self.adv.marks.blast = Some(([at.x, at.y, at.z], cause));
-        (!flying).then_some(push)
+        (!flying && applied).then_some(push)
     }
     /// The burst: knockback, the blocks that react, the gust and the sound.
     pub(super) fn wind_burst(
@@ -1229,6 +1247,7 @@ mod tests {
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
         let tnt = crate::game::tnt::PrimedTnt {
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             id: 1,

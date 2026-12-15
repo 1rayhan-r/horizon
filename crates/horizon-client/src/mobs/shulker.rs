@@ -64,9 +64,11 @@ pub fn finalize_spawn(m: &mut Mob) {
     }
 }
 
-/// `Shulker.registerGoals`, with the shell's spawn defaults.
+/// `Shulker.registerGoals`, with the shell's spawn defaults. The constructor
+/// never sets no-gravity (`Shulker.getDeltaMovement` is always zero, so a
+/// shell does not fall without the flag): a fresh shell saves no
+/// `NoGravity`, like vanilla's.
 pub fn register(m: &mut Mob) {
-    m.no_gravity = true;
     m.body_yaw = 0.0;
     m.previous_body_yaw = 0.0;
     if m.extra.color == 0 && m.extra.variant == 0 {
@@ -170,6 +172,19 @@ pub fn bounds_at(m: &Mob, position: Vec3) -> Aabb {
         -1.0,
         lift,
         position,
+        m.model_scale(),
+    )
+}
+/// Every box this shell or its sweeping lid can occupy: [`bounds_at`] grown
+/// to a fully open lid, which contains each opening step's swept box
+/// (`peek_push`'s area). The reach within which a stand that joined after
+/// this shulker ticks behind it (`Game::late_armor_stand_joins`).
+pub fn lid_reach(m: &Mob) -> Aabb {
+    progress_aabb(
+        opposite(m.extra.variant3),
+        -1.0,
+        1.0,
+        m.position,
         m.model_scale(),
     )
 }
@@ -652,6 +667,18 @@ pub fn client_tick(m: &mut Mob) {
     ease_peek(m);
     m.body_yaw = 0.0;
 }
+/// `Shulker.setPos`'s centre snap, for a server write that is not a move
+/// packet: a rider a vehicle has just let out is no longer a passenger, so
+/// its dismount point lands on the block centre (x/z centred, y at the base
+/// of the block row `floor(y + 0.5)` picks). A rider still aboard and every
+/// other species keep the raw point.
+pub fn server_dismount_pos(m: &Mob, at: Vec3) -> Vec3 {
+    if m.species() == Species::Shulker && !m.extra.passenger {
+        Vec3::new(at.x.floor() + 0.5, (at.y + 0.5).floor(), at.z.floor() + 0.5)
+    } else {
+        at
+    }
+}
 /// `Shulker.setPos`. A shulker's interpolation handler is `NO_OP`, so a move
 /// packet lands here instead of being stepped. Not a passenger: the position
 /// snaps to the block centre. A block change after the first tick closes the
@@ -660,11 +687,7 @@ pub fn client_tick(m: &mut Mob) {
 /// packet and snaps `previous` so ordinary interpolation does not also run.
 pub fn client_set_pos(m: &mut Mob, x: f64, y: f64, z: f64) {
     let old = block_pos(m);
-    m.position = if m.extra.passenger {
-        Vec3::new(x, y, z)
-    } else {
-        Vec3::new(x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5)
-    };
+    m.position = server_dismount_pos(m, Vec3::new(x, y, z));
     // `setPos` sees `tickCount == 0` and starts nothing.
     if m.age == 0 {
         return;
@@ -766,6 +789,21 @@ pub fn ai_step(
 ) {
     run_pending_teleports(m, w, level_random, events);
 }
+/// The colour byte of the baby a bullet-hit shell leaves behind
+/// (`baby.setVariant(this.getVariant())` in vanilla): `getColor` reads the
+/// saved byte signed — 16 and above are undyed ([`NO_COLOR`]), a negative
+/// byte goes through `DyeColor.byId`'s `OutOfBoundsStrategy.ZERO` to white
+/// (0), and 0..=15 is the dye itself.
+fn baby_color(color: u8) -> u8 {
+    let color = color as i8;
+    if color < 0 {
+        0
+    } else if color <= 15 {
+        color as u8
+    } else {
+        NO_COLOR
+    }
+}
 /// `Shulker.hitByShulkerBullet` (only queued by an open shulker): it
 /// teleports, and leaves a new one of its colour behind unless shulkers
 /// crowd the place (one in five fewer chances for every other shulker
@@ -795,7 +833,7 @@ fn hit_by_shulker_bullet(
         return;
     }
     let mut baby = Mob::new(0, m.kind.clone(), old_position, 0.0);
-    baby.extra.color = m.extra.color;
+    baby.extra.color = baby_color(m.extra.color);
     events.push(MobEvent::Spawn(Box::new(baby)));
 }
 /// A ProjectileWorld over the mob world, for aiming a new bullet.
@@ -1176,6 +1214,65 @@ mod tests {
         assert!(modifiers(&loaded, &catalog()).is_empty());
     }
 
+    /// The clone baby's colour: `baby.setVariant(this.getVariant())` — the
+    /// parent's signed colour byte through `DyeColor.byId` (a negative byte
+    /// takes white, `OutOfBoundsStrategy.ZERO`), undyed from 16 up.
+    #[test]
+    fn a_clone_baby_takes_its_parents_colour_as_vanilla_reads_it() {
+        for (parent, baby) in [
+            (0u8, 0u8),
+            (4, 4),
+            (15, 15),
+            (16, 16),
+            (17, 16),
+            (127, 16),
+            (128, 0),
+            (255, 0),
+        ] {
+            assert_eq!(baby_color(parent), baby, "parent colour byte {parent}");
+        }
+    }
+
+    /// A shell's constructor never sets no-gravity: a fresh one saves no
+    /// `NoGravity`, however it was made (summoned, spawned, or cloned).
+    #[test]
+    fn a_fresh_shulker_saves_no_no_gravity() {
+        let m = shulker();
+        assert!(!m.no_gravity);
+        let tag = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
+        assert!(tag.get("NoGravity").is_none());
+    }
+
+    /// `AttributeMap.pack` lists the instances construction made in
+    /// attribute order: the movement_speed a ticked shell made comes before
+    /// the armor its peek amount made, not after it.
+    #[test]
+    fn saved_attributes_list_the_made_movement_speed_before_armor() {
+        let mut m = shulker();
+        m.age = 1;
+        set_peek(&mut m, 100, &mut Vec::new(), &catalog());
+        let tag = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
+        let ids: Vec<String> = match tag.get("attributes") {
+            Some(Tag::List(list)) => list
+                .iter()
+                .filter_map(|t| match t.get("id") {
+                    Some(Tag::String(s)) => Some(String::from_utf16_lossy(&s.0)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let movement = ids
+            .iter()
+            .position(|id| id == "minecraft:movement_speed")
+            .expect("movement_speed saved");
+        let armor = ids
+            .iter()
+            .position(|id| id == "minecraft:armor")
+            .expect("armor saved");
+        assert!(movement < armor, "{ids:?}");
+    }
+
     #[test]
     fn opening_forgets_a_removed_transient_covered() {
         let catalog = catalog();
@@ -1212,6 +1309,24 @@ mod tests {
         assert_eq!(m.position, Vec3::new(0.5, 3.0, 0.5));
         client_set_pos(&mut m, 2.9, 3.0, -0.2);
         assert_eq!(m.position, Vec3::new(2.5, 3.0, -0.5));
+    }
+
+    /// A server dismount write (`setPos` off the vehicle) centres a shulker
+    /// that is no longer riding; a riding shulker and a pig keep the raw point.
+    #[test]
+    fn a_dismounted_shulker_is_centred_but_a_riding_one_and_a_pig_are_not() {
+        let at = Vec3::new(2.9, 3.49, -0.2);
+        let mut m = shulker();
+        assert_eq!(server_dismount_pos(&m, at), Vec3::new(2.5, 3.0, -0.5));
+        assert_eq!(
+            server_dismount_pos(&m, Vec3::new(2.9, 3.5, -0.2)),
+            Vec3::new(2.5, 4.0, -0.5)
+        );
+        m.extra.passenger = true;
+        assert_eq!(server_dismount_pos(&m, at), at);
+        let mut pig = shulker();
+        Arc::make_mut(&mut pig.kind).species = Species::Pig;
+        assert_eq!(server_dismount_pos(&pig, at), at);
     }
 
     /// `Mth.clamp` saturates when the target is below the floor: a negative
@@ -1340,13 +1455,13 @@ mod tests {
             closed.extra.counter = 0;
             let health = closed.health;
             assert!(
-                !closed.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0]),
+                !closed.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0], false),
                 "a closed shell rejects {kind:?}"
             );
             assert_eq!(closed.health, health);
             let mut open = shulker();
             open.extra.counter = 30;
-            assert!(open.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0]));
+            assert!(open.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0], false));
             assert!(open.health < health);
         }
     }

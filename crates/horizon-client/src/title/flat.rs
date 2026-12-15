@@ -503,6 +503,7 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         y,
         w,
         label: lang::get_or(key, fallback),
+        label_key: None,
         enabled,
         id,
         agent_id: None,
@@ -878,13 +879,15 @@ fn draw_presets(
     );
     // The share box: EditBox at 50,40, width - 100 by 20.
     let field = share_field((w, h));
-    title.caret.borrow_mut().draw(
+    let hovered = ui::hovered(cursor, field[0], field[1], field[2], field[3]);
+    title.caret.borrow_mut().draw_hovered(
         batch,
         atlas,
         (super::FLAT_SHARE, &state.share, 1230),
         field,
         state.share_focused,
         title.started,
+        hovered,
     );
     crate::widgets::name_last_edit_box(|| {
         Text::translate("createWorld.customize.presets.share", &[]).plain()

@@ -20,6 +20,13 @@ pub enum CustomArgumentKind {
     Greedy,
     /// One token: every character up to the next space or the end of the line, at least one.
     Token,
+    /// One word or one quoted phrase (`"..."` / `'...'`), as Brigadier's `string()`
+    /// (`QUOTABLE_PHRASE`).
+    Quotable,
+    /// One vanilla identifier (`minecraft:resource_location`): lowercase ASCII letters and digits,
+    /// and `_ - . : /`, stopping at the first other character. The parser receives the original
+    /// spelling as written.
+    Id,
 }
 
 /// One completion a registered custom argument offers.
@@ -1970,6 +1977,11 @@ impl ArgType {
                             ));
                         }
                         token
+                    }
+                    CustomArgumentKind::Quotable => reader.read_string()?,
+                    CustomArgumentKind::Id => {
+                        read_identifier(reader)?;
+                        reader.string[start..reader.cursor].to_owned()
                     }
                 };
                 match (custom.parse)(&text) {

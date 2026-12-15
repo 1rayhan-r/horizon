@@ -63,6 +63,97 @@ fn native_registry_entries_are_mods_that_say_they_run_native_code() {
 }
 
 #[test]
+fn build_filter_checks_the_install_target_before_paging() {
+    let mut index = sample();
+    let mut native = index.projects[0].clone();
+    native.kind = index::Kind::NativeMod;
+    native.id = "zoom".into();
+    native.downloads = 1_000_000;
+    native.versions[0].api = format!("native-1/{}/{}", "a".repeat(40), "b".repeat(40));
+    index.projects.push(native);
+
+    let mut q = Query::new("", Kind::Mod);
+    q.limit = 1;
+    // Without an installed build the pin is still useful.
+    let found = search(&index, &q);
+    assert_eq!(found[0].built_for.as_deref(), Some("Built for aaaaaaa"));
+    q.plays = Some(crate::native_fit::Plays {
+        revision: "a".repeat(40),
+    });
+    assert_eq!(search(&index, &q)[0].id, "zoom");
+    q.plays = Some(crate::native_fit::Plays {
+        revision: "c".repeat(40),
+    });
+    let found = search(&index, &q);
+    assert_eq!(found[0].id, "coords_hud");
+    assert_eq!(found[0].built_for.as_deref(), Some("Mod API 0.2"));
+    q.filters.works_on = false;
+    assert_eq!(search(&index, &q)[0].id, "zoom");
+}
+
+#[test]
+fn unfiltered_shaders_show_their_api_without_allowing_an_incompatible_install() {
+    with_game(&["0.2"], || {
+        let mut index = sample();
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        let mut newer = glow.versions[0].clone();
+        newer.api = "0.1".into();
+        glow.versions.insert(0, newer);
+        let mut q = Query::new("", Kind::Shader);
+        assert_eq!(
+            search(&index, &q)[0].built_for.as_deref(),
+            Some("Shader API 0.2")
+        );
+        index
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .versions
+            .truncate(1);
+        assert!(search(&index, &q).is_empty());
+        q.filters.works_on = false;
+        let found = search(&index, &q);
+        assert_eq!(found[0].built_for.as_deref(), Some("Shader API 0.1"));
+        assert!(!found[0].support().installable());
+    });
+}
+
+#[test]
+fn unfiltered_shaders_skip_revoked_versions_across_api_lines() {
+    with_game(&["0.2"], || {
+        let mut index = sample();
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        glow.versions[0].api = "0.3".into();
+        let mut revoked = glow.versions[0].clone();
+        revoked.api = "0.1".into();
+        revoked.file.sha256 = "1".repeat(64);
+        index.revoked.push(index::Revoked {
+            id: glow.id.clone(),
+            sha256: Some(revoked.file.sha256.clone()),
+            reason: "Test.".into(),
+            date: String::new(),
+        });
+        glow.versions.insert(0, revoked);
+        let mut unknown = glow.versions[1].clone();
+        unknown.api = "0.4".into();
+        unknown.capabilities = vec!["game-read".to_string()].into();
+        glow.versions.insert(1, unknown);
+        let mut q = Query::new("", Kind::Shader);
+        assert!(search(&index, &q).is_empty());
+        q.filters.works_on = false;
+        let found = search(&index, &q);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].built_for.as_deref(), Some("Shader API 0.3"));
+        assert!(!found[0].support().installable());
+        assert!(found[0].blocked.as_deref().unwrap().contains("0.3"));
+
+        index.revoked.last_mut().unwrap().sha256 = None;
+        assert!(search(&index, &q).is_empty());
+    });
+}
+
+#[test]
 fn only_horizons_own_projects_go_without_the_not_endorsed_line() {
     let mut p = sample().projects[0].clone();
     p.authors = vec!["Horizon".into()];
@@ -595,6 +686,7 @@ fn versions_of(index: &Index, id: &str) -> Vec<Version> {
 /// A shader pack whose every version is for a shader API the installed game doesn't serve is
 /// marked, and neither picked nor downloaded (#17245).
 #[test]
+#[ignore = "daily"]
 fn shader_packs_for_another_shader_api_are_marked_and_not_installed() {
     with_game(&["0.2"], marked_and_not_installed);
 }
@@ -684,6 +776,7 @@ fn install_passes_over_a_newer_version_this_horizon_cant_load() {
 /// A newer version for a shader API the installed game doesn't serve above one for a line it
 /// does: the one that runs is picked, installed and updated to.
 #[test]
+#[ignore = "daily"]
 fn a_shader_pack_offers_its_newest_version_for_this_shader_api() {
     with_game(&["0.2"], offers_its_newest_version_for_the_games_shader_api);
 }
@@ -791,6 +884,7 @@ fn glow_taken(index: &Index, name: &str) -> Result<String, String> {
 /// #15886), and the Nightly of 2026-11-13, whose `--launch-api` says 0.1. The 0.1 file goes
 /// through the index's checks although this launcher's own checker can't read it.
 #[test]
+#[ignore = "daily"]
 fn shader_packs_are_offered_for_the_shader_api_the_installed_game_serves() {
     let dir = scratch("shader-api-game");
     let only_0_2 = sample();
@@ -2010,6 +2104,50 @@ fn a_warm_index_follows_the_store_at_the_next_operation() {
     assert!(operation(&two).is_err());
     assert!(slot.lock().unwrap().is_none());
     assert!(index::record::read(home, None).is_err());
+}
+
+/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                panic!("deliberately poisoned lock");
+            });
+            let _ = thread.join();
+        });
+    }));
+    assert!(lock.lock().is_err(), "the lock is poisoned");
+}
+
+#[test]
+fn a_poisoned_index_slot_recovers_for_the_next_operation() {
+    let slot = Mutex::new(None);
+    let text = String::from("{\"schema\": 1, \"projects\": []}");
+    let first = from_list(&slot, Ok(verified_list(1, &text)), |_| Ok(text.clone())).unwrap();
+    assert!(Arc::ptr_eq(
+        &first.index,
+        &known_index_in(&slot).expect("the index just loaded")
+    ));
+    assert!(!listed_image_in(&slot, "https://example.invalid/icon.png"));
+    poison_lock(&slot);
+    // Still pinned by the same list: the kept index is read back through the recovered lock,
+    // by the readers that never ask the network as well as by the next operation.
+    assert!(Arc::ptr_eq(
+        &first.index,
+        &known_index_in(&slot).expect("the kept index survives the poison")
+    ));
+    let again = from_list(&slot, Ok(verified_list(1, &text)), |_| {
+        panic!("must not refetch")
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&first.index, &again.index));
+    // A new list refetches and replaces the slot through the recovered lock too.
+    let next = from_list(&slot, Ok(verified_list(2, &text)), |_| Ok(text.clone())).unwrap();
+    assert!(!Arc::ptr_eq(&first.index, &next.index));
+    // And a failed operation empties it instead of crashing.
+    assert!(from_list(&slot, Err("no list".into()), |_| unreachable!()).is_err());
+    assert!(slot.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 }
 
 /// `before_play`'s copy: every game folder the launcher starts gets the verified pin and index, from the launcher's

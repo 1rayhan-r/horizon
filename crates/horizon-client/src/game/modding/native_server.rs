@@ -31,7 +31,7 @@ use crate::game::level_control_hooks::LevelControl;
 pub(super) use argument_kinds::{CommandArguments, command_arguments};
 use argument_kinds::{
     TOKEN, UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type,
-    parser, positional_value, resource_parser,
+    parser, positional_value, resource_or_tag_parser, resource_or_tag_value, resource_parser,
 };
 use mod_api::__private::game::*;
 pub(super) use registered_commands::{NativeCommandState, command_overrides};
@@ -115,6 +115,11 @@ fn usage_nodes(
         let resource = kind
             .strip_prefix("resource:")
             .map(|registry| resource_parser(registry).map_err(|e| format!("`{usage}`: {e}")))
+            .or_else(|| {
+                kind.strip_prefix("resource_or_tag:").map(|registry| {
+                    resource_or_tag_parser(registry).map_err(|e| format!("`{usage}`: {e}"))
+                })
+            })
             .transpose()?;
         let builtin =
             resource.or_else(|| parser(kind).map(|(parser, properties, _)| (parser, properties)));
@@ -131,11 +136,10 @@ fn usage_nodes(
                 let Some(argument) = custom.get(kind) else {
                     return Err(format!("`{usage}`: unknown kind `{kind}`"));
                 };
-                let (properties, greedy) = match std::panic::catch_unwind(
-                    std::panic::AssertUnwindSafe(|| argument.kind()),
-                )
-                .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?
-                {
+                let argument_kind =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| argument.kind()))
+                        .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?;
+                let (properties, greedy) = match argument_kind {
                     // The wire says `word`: a client that does not know the type parses one
                     // word, and the node's `token` marker (below) makes the server read a token.
                     mod_api::CommandArgumentKind::Word => {
@@ -148,13 +152,32 @@ fn usage_nodes(
                         ));
                     }
                     mod_api::CommandArgumentKind::Greedy => (json!({"type": "greedy"}), true),
+                    mod_api::CommandArgumentKind::Quotable if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes a quoted phrase"
+                        ));
+                    }
+                    mod_api::CommandArgumentKind::Quotable => (json!({"type": "phrase"}), false),
+                    mod_api::CommandArgumentKind::Id if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes an identifier"
+                        ));
+                    }
+                    mod_api::CommandArgumentKind::Id => (Value::Null, false),
                     _ => {
                         return Err(format!(
                             "`{usage}`: argument type `{kind}` uses a kind this build cannot read"
                         ));
                     }
                 };
-                ("brigadier:string", properties, greedy, Some(kind))
+                // An `Id` type goes out as vanilla's identifier parser; every other kind
+                // degrades to a Brigadier string an unmodded client can read.
+                let parser = if matches!(argument_kind, mod_api::CommandArgumentKind::Id) {
+                    "minecraft:resource_location"
+                } else {
+                    "brigadier:string"
+                };
+                (parser, properties, greedy, Some(kind))
             }
         };
         optional_seen |= optional;
@@ -416,6 +439,16 @@ impl PlayerRead<'_> {
         }
     }
 
+    pub(super) fn instabuild(&self) -> bool {
+        match self {
+            Self::Acting {
+                abilities: Some(a), ..
+            } => a.instabuild,
+            Self::Guest(guest) => guest.abilities.instabuild,
+            Self::Acting { mode, .. } => *mode == 1,
+        }
+    }
+
     fn body(&self) -> Option<&PlayerMotion> {
         match self {
             Self::Acting { body, .. } => *body,
@@ -516,7 +549,7 @@ impl Game<'_> {
             ));
         }
         let id = self.next_entity.checked_add(1)?;
-        let entity_id = i32::try_from(id).ok()?;
+        let entity_id = id as i32;
         let motion = PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
@@ -721,7 +754,7 @@ impl Game<'_> {
     ) -> Result<ActionOutcome, ActionRefused> {
         let acting = Acting::start(&self.fake_action);
         let failed = std::mem::replace(&mut self.use_failed, false);
-        let consumed = (|| match action {
+        let consumed = match action {
             PlayerAction::UseOn { hand, pos, hit } => {
                 let hit = super::Hit {
                     pos,
@@ -737,15 +770,15 @@ impl Game<'_> {
                 target,
                 location,
             } => {
-                let id = i32::try_from(target.id()).map_err(|_| ActionRefused::InvalidTarget)?;
+                let id = super::entity_id_to_wire(target.id());
                 self.guest_interact(conn, gi, id, hand, location)
             }
             PlayerAction::Attack { target } => {
-                let id = i32::try_from(target.id()).map_err(|_| ActionRefused::InvalidTarget)?;
+                let id = super::entity_id_to_wire(target.id());
                 self.guest_attack(conn, gi, id)
             }
             PlayerAction::BreakBlock { pos } => self.guest_break_block(conn, gi, pos),
-        })();
+        };
         // FAIL ends the click, but is not a consuming InteractionResult.
         let consumed = consumed.map(|used| used && !self.use_failed);
         self.use_failed = failed;
@@ -803,11 +836,14 @@ impl Game<'_> {
             .filter(|r| r.logged_in && r.profile == uuid)
         {
             return Some(mod_api::__private::game::player_ref(
-                mod_api::EntityRef::new(epoch, u32::try_from(remote.entity_id).ok()?),
+                mod_api::EntityRef::new(epoch, super::wire_entity_id_to_u32(remote.entity_id)),
                 uuid,
             ));
         }
-        let (_, id) = self.player_lookup(uuid)?;
+        let Some((_, id)) = self.player_lookup(uuid) else {
+            // A player another region holds (native_far_players.rs).
+            return self.far_player_ref(&self.far_player(uuid)?);
+        };
         Some(mod_api::__private::game::player_ref(
             mod_api::EntityRef::new(epoch, id),
             uuid,
@@ -837,9 +873,7 @@ impl Game<'_> {
                 continue;
             };
             for watch in run.watches {
-                let Ok(id) = u32::try_from(watch.entity_id) else {
-                    continue;
-                };
+                let id = super::wire_entity_id_to_u32(watch.entity_id);
                 let player = mod_api::__private::game::player_ref(
                     mod_api::EntityRef::new(epoch, id),
                     watch.uuid,
@@ -880,48 +914,49 @@ impl Game<'_> {
         }
     }
 
-    fn player_lookup(&self, uuid: u128) -> Option<(PlayerRead<'_>, u32)> {
-        if self.lan_acting_uuid == Some(uuid) && !self.lan_acting_fake {
-            return Some((
-                PlayerRead::Acting {
-                    mode: self.mode_id(),
-                    body: self.player.as_ref(),
-                    abilities: self.acting_abilities,
-                    last_death: self.level.last_death.as_ref(),
-                },
-                self.lan_acting_entity?,
-            ));
+    /// The identity in place on the server, including a fake during its turn.
+    /// An incomplete actor must not fall through to the integrated host.
+    pub(super) fn server_body_identity(&self) -> Option<(u128, u32)> {
+        if let Some(uuid) = self.lan_acting_uuid {
+            return Some((uuid, self.lan_acting_entity?));
         }
-        if let Some(guest) = self.lan.as_ref().and_then(|host| {
-            host.hub.guests.simulation_iter().find(|guest| {
-                guest.placed
-                    && guest.participates_online()
-                    && guest.uuid == uuid
-                    && !self.lan_guest_swaps.contains(&guest.conn)
+        if self.lan_acting_fake || self.serving.is_none() {
+            return None;
+        }
+        Some((
+            horizon_client::lan::playerdata::ints_uuid(self.level.player_uuid?),
+            u32::try_from(self.player.as_ref()?.entity_id).ok()?,
+        ))
+    }
+
+    fn player_lookup(&self, uuid: u128) -> Option<(PlayerRead<'_>, u32)> {
+        // The real actor takes precedence over its swapped-out record. Otherwise
+        // prefer an online guest to the integrated host; never find a fake by UUID.
+        if (self.lan_acting_uuid != Some(uuid) || self.lan_acting_fake)
+            && let Some(guest) = self.lan.as_ref().and_then(|host| {
+                host.hub.guests.simulation_iter().find(|guest| {
+                    guest.placed
+                        && guest.participates_online()
+                        && guest.uuid == uuid
+                        && !self.lan_guest_swaps.contains(&guest.conn)
+                })
             })
-        }) {
+        {
             return Some((PlayerRead::Guest(guest), guest.entity_id as u32));
         }
-        if self.lan_acting_uuid.is_none()
-            && self.serving.is_some()
-            && self
-                .level
-                .player_uuid
-                .map(horizon_client::lan::playerdata::ints_uuid)
-                == Some(uuid)
-        {
-            let body = self.player.as_ref()?;
-            return Some((
-                PlayerRead::Acting {
-                    mode: self.mode_id(),
-                    body: Some(body),
-                    abilities: self.acting_abilities,
-                    last_death: self.level.last_death.as_ref(),
-                },
-                body.entity_id as u32,
-            ));
+        let (actor, id) = self.server_body_identity()?;
+        if self.lan_acting_fake || actor != uuid {
+            return None;
         }
-        None
+        Some((
+            PlayerRead::Acting {
+                mode: self.mode_id(),
+                body: self.player.as_ref(),
+                abilities: self.acting_abilities,
+                last_death: self.level.last_death.as_ref(),
+            },
+            id,
+        ))
     }
 
     /// The dimension id and block of the player's last death, through the
@@ -1007,7 +1042,10 @@ impl Game<'_> {
     /// `ServerPlayerGameMode.getGameModeForPlayer`; Paper `HumanEntity#getGameMode`.
     /// None for stale, offline or unavailable players (including displaced outer players).
     pub(super) fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode> {
-        match self.player_read_both(player)? {
+        let Some(read) = self.player_read_both(player) else {
+            return GameMode::from_id(self.far_of(player)?.place?.game_mode);
+        };
+        match read {
             PlayerRead::Acting { .. } => Some(self.mode),
             PlayerRead::Guest(guest) => GameMode::from_id(guest.game_mode),
         }
@@ -1199,18 +1237,26 @@ impl Game<'_> {
                     g.uuid,
                 )
             })
+            // The players other regions hold, and with regions on the server's own when this is a region.
+            .chain(host.hub.far_players().into_iter().map(|player| {
+                mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(epoch, player.entity_id),
+                    player.uuid,
+                )
+            }))
             .collect()
     }
 
     /// Find a connected player by their account name, case-insensitively.
     pub(super) fn native_player_by_name(&self, name: &str) -> Option<PlayerRef> {
         let epoch = self.native_lifecycle.epoch()?;
-        let player = self
-            .lan
-            .as_ref()?
-            .hub
+        let hub = &self.lan.as_ref()?.hub;
+        let Some(player) = hub
             .online_players()
-            .find(|player| player.name.eq_ignore_ascii_case(name))?;
+            .find(|player| player.name.eq_ignore_ascii_case(name))
+        else {
+            return self.far_player_ref(&hub.far_player_named(name)?);
+        };
         Some(mod_api::__private::game::player_ref(
             mod_api::EntityRef::new(epoch, player.entity_id as u32),
             player.uuid,
@@ -1233,7 +1279,10 @@ impl Game<'_> {
         if self.native_acting_player() == Some(player) {
             return self.lan_acting_name.clone();
         }
-        Some(self.online_player_record(player)?.name.clone())
+        match self.online_player_record(player) {
+            Some(guest) => Some(guest.name.clone()),
+            None => Some(self.far_of(player)?.name),
+        }
     }
 
     /// The dimension key of an online player (`ServerPlayer.level().dimension()`):
@@ -1258,6 +1307,9 @@ impl Game<'_> {
         }
         if let Some(guest) = self.online_player_record(player) {
             return Some(Dim::from_name(guest.dimension).key());
+        }
+        if let Some(far) = self.far_of(player) {
+            return Some(Dim::from_id(&far.place?.dimension).key());
         }
         if self.serving.is_some()
             && self.player(player.uuid()) == Some(player)
@@ -1331,8 +1383,10 @@ impl Game<'_> {
     /// Validate identity without requiring a live body: sending to an online
     /// displaced player still works, as it did through the UUID send path.
     pub(super) fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
-        (self.native_acting_player() == Some(player) || self.online_player_record(player).is_some())
-            .then_some(player.uuid())
+        (self.native_acting_player() == Some(player)
+            || self.online_player_record(player).is_some()
+            || self.far_of(player).is_some())
+        .then_some(player.uuid())
     }
     /// A system line in that player's chat, also inside a player's hook for
     /// the acting player; false when they aren't on.
@@ -1354,6 +1408,55 @@ impl Game<'_> {
         });
         self.native_send(uuid, packet)
     }
+    /// The big title in the middle of that player's screen, as `/title <player> title` sends
+    /// it; false when they aren't on.
+    pub(super) fn player_title(&mut self, player: PlayerRef, title: Text) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetTitleText(play::Text {
+            text: component_nbt(&title.component()),
+        });
+        self.native_send(uuid, packet)
+    }
+    /// The line shown under that player's next title, as `/title <player> subtitle` sends it;
+    /// false when they aren't on.
+    pub(super) fn player_subtitle(&mut self, player: PlayerRef, subtitle: Text) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetSubtitleText(play::Text {
+            text: component_nbt(&subtitle.component()),
+        });
+        self.native_send(uuid, packet)
+    }
+    /// That player's title fade-in, stay and fade-out ticks, as `/title <player> times` sends
+    /// them (a negative one keeps that timing on the client); false when they aren't on.
+    pub(super) fn player_title_times(
+        &mut self,
+        player: PlayerRef,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    ) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetTitlesAnimation(play::TitlesAnimation {
+            fade_in,
+            stay,
+            fade_out,
+        });
+        self.native_send(uuid, packet)
+    }
+    /// Clears that player's title and subtitle, as `/title <player> clear` does, and with
+    /// `reset` also their timings, as `/title <player> reset`; false when they aren't on.
+    pub(super) fn player_clear_title(&mut self, player: PlayerRef, reset: bool) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        self.native_send(uuid, C::ClearTitles(play::Bool1 { value: reset }))
+    }
     /// Sends `packet` to that player, also when they are the acting player
     /// (their packets then go after the hook); false when they aren't on.
     pub(super) fn native_send(&mut self, uuid: u128, packet: C) -> bool {
@@ -1368,7 +1471,16 @@ impl Game<'_> {
             return false;
         };
         let Some(g) = host.hub.online_players().find(|g| g.uuid == uuid) else {
-            return false;
+            if self.away_server_players().any(|p| p.uuid == uuid) {
+                for packet in packets {
+                    self.queue_for_away(uuid, packet, false);
+                }
+                return true;
+            }
+            // A player another region holds: their region sends it at its next tick, after its own packets.
+            return self.forward_to_far_player(uuid, move |game| {
+                game.native_send_all(uuid, packets);
+            });
         };
         for packet in &packets {
             host.hub.send_to(g.conn, packet);
@@ -1761,10 +1873,8 @@ impl Game<'_> {
         let Some(host) = &mut self.lan else {
             return false;
         };
-        match level {
-            Some(level) => host.hub.hidden.insert(uuid, level),
-            None => host.hub.hidden.remove(&uuid),
-        };
+        // Every hub of the server takes it (with regions on, the other regions at their next tick).
+        host.hub.set_hidden(uuid, level);
         // A level replaces a hide by a permission node (`player_hide_node`).
         if self.node_hidden.remove(&uuid).is_some() {
             self.refresh_node_sight();
@@ -1790,7 +1900,8 @@ impl Game<'_> {
         let Some(host) = &mut self.lan else {
             return false;
         };
-        if !host.hub.online_players().any(|g| g.uuid == uuid) {
+        if !host.hub.online_players().any(|g| g.uuid == uuid) && host.hub.far_player(uuid).is_none()
+        {
             return false;
         }
         host.hub.set_nickname(uuid, nickname.map(str::to_owned));
@@ -1801,12 +1912,7 @@ impl Game<'_> {
     /// mod's to filter.
     pub(super) fn native_text_allowed(&self, text: &str) -> Option<bool> {
         let host = self.lan.as_ref()?;
-        Some(
-            host.hub
-                .chat_filter
-                .as_ref()
-                .is_none_or(|g| !g.matches(text)),
-        )
+        Some(!host.hub.chat_filter_matches(text))
     }
     /// A system line in every player's chat and the server's log.
     pub(super) fn native_broadcast(&self, mut line: Text) {
@@ -1844,14 +1950,12 @@ impl Game<'_> {
     /// A command's success feedback, routed to its originating source using
     /// vanilla's silence, send-command-feedback and block/cart track-output rules.
     pub(super) fn native_feedback(&mut self, line: Text) {
-        let source = self.command_source.unwrap_or_else(|| self.player_source());
-        self.with_source(
-            super::commands::execute::Source {
-                dimension: source.origin_dimension,
-                ..source
-            },
-            |game| game.feedback_unbroadcast(line),
-        );
+        self.send_success(line, false);
+    }
+    /// A command's success feedback, routed to its originating source and broadcast
+    /// to other operators and the server log (`CommandSourceStack.sendSuccess(..., true)`).
+    pub(super) fn native_feedback_broadcast(&mut self, line: Text) {
+        self.send_success(line, true);
     }
     /// The player whose action or command a hook hears, as their state is
     /// swapped in (`native_run_mod_command`, `native_right_click_block`,
@@ -1898,9 +2002,17 @@ impl Game<'_> {
         let outer = self.command_source.replace(server);
         let filter = std::mem::replace(&mut self.native_command_filter, true);
         let outer_capture = capture.then(|| self.chat_capture.replace(Vec::new()));
+        // With regions on, a command whose targets another region holds is sent there (region_scatter.rs) and
+        // runs at its next tick: it ran, though it found nothing here. What it tells there is not captured.
+        let outer_scatter = self.take_scattered();
+        let outer_routed = std::mem::take(&mut self.regions.routed_away);
         let result = self.as_console(|game| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| game.run_command(line)))
         });
+        let sent = !self.take_scattered().is_empty() || self.regions.routed_away;
+        self.regions.scatter_rx = outer_scatter;
+        self.regions.routed_away = outer_routed;
+        let result = result.map(|ran| ran || sent);
         let lines = match outer_capture {
             Some(outer_capture) => {
                 std::mem::replace(&mut self.chat_capture, outer_capture).unwrap_or_default()
@@ -2012,7 +2124,11 @@ impl Game<'_> {
         };
         orb.value = value.unwrap_or(orb.value);
         orb.count = count.unwrap_or(orb.count);
-        orb.age = age.unwrap_or(orb.age);
+        if let Some(age) = age {
+            // Keep an expired unsigned age expired even if a save or /data
+            // reload narrows it to a signed short before the next tick.
+            orb.age = age.min(i16::MAX as u32) as i32;
+        }
         true
     }
     pub(super) fn native_as_player_handle(
@@ -2020,19 +2136,30 @@ impl Game<'_> {
         player: PlayerRef,
         f: impl FnOnce(&mut Self),
     ) -> bool {
+        self.native_as_player_handle_with(player, false, f)
+    }
+
+    /// `native_as_player_handle`, which with `allow_dead` also runs for a dead player (a grave
+    /// takes what a keep-inventory death left them).
+    pub(super) fn native_as_player_handle_with(
+        &mut self,
+        player: PlayerRef,
+        allow_dead: bool,
+        f: impl FnOnce(&mut Self),
+    ) -> bool {
         let Some(read) = self.player_handle_read(player) else {
             return false;
         };
         let conn = match read {
             PlayerRead::Acting { .. } => None,
-            PlayerRead::Guest(g) if !g.dead => Some(g.conn),
+            PlayerRead::Guest(g) if allow_dead || !g.dead => Some(g.conn),
             PlayerRead::Guest(_) => return false,
         };
         let Some(conn) = conn else {
             if self
                 .player
                 .as_ref()
-                .is_none_or(|p| p.health.health() <= 0.0)
+                .is_none_or(|p| !allow_dead && p.health.health() <= 0.0)
             {
                 return false;
             }
@@ -2047,6 +2174,25 @@ impl Game<'_> {
     /// guest's through `as_guest`, including within another guest's turn.
     /// False when it didn't run: no such player here, or dead.
     pub(super) fn native_as_player(&mut self, uuid: u128, f: impl FnOnce(&mut Self)) -> bool {
+        self.native_as_player_with(uuid, false, f)
+    }
+
+    /// `native_as_player` for a restore: a dead player's journaled inventory goes back too
+    /// (a take from a dead player inside a transaction journals through `slot_set`).
+    pub(super) fn native_as_player_allowing_dead(
+        &mut self,
+        uuid: u128,
+        f: impl FnOnce(&mut Self),
+    ) -> bool {
+        self.native_as_player_with(uuid, true, f)
+    }
+
+    fn native_as_player_with(
+        &mut self,
+        uuid: u128,
+        allow_dead: bool,
+        f: impl FnOnce(&mut Self),
+    ) -> bool {
         // A server's player is in place for their own turn only. Outside it (a payload handler,
         // a server tick) they are their guest record, the single-player owner as well, whose
         // UUID is `native_acting_id`'s fallback all the same (`player_lookup`'s order).
@@ -2056,13 +2202,13 @@ impl Game<'_> {
                 Some((guest.conn, guest.dead))
             })
         {
-            return !dead && self.as_guest(conn, f).is_some();
+            return (allow_dead || !dead) && self.as_guest(conn, f).is_some();
         }
         if uuid == self.native_acting_id() {
             if self
                 .player
                 .as_ref()
-                .is_none_or(|p| p.health.health() <= 0.0)
+                .is_none_or(|p| !allow_dead && p.health.health() <= 0.0)
             {
                 return false;
             }
@@ -2427,6 +2573,7 @@ impl Game<'_> {
         let origin = self.native_command_origin(self.ui.registries.permission)?;
         let mut ran = false;
         let outer = std::mem::replace(&mut self.exec.native_command_raw, raw);
+        let outer_failure = std::mem::take(&mut self.exec.native_command_failure);
         // A vanilla root a mod took over runs in that mod only.
         let owner = command
             .literals
@@ -2438,15 +2585,21 @@ impl Game<'_> {
             })
         }));
         self.exec.native_command_raw = outer;
+        let failure = std::mem::replace(&mut self.exec.native_command_failure, outer_failure);
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if ran {
+        if let Some(message) = failure {
+            Err(horizon_client::command::CommandError::new(message))
+        } else if ran {
             Ok(1)
         } else {
             Err(err("command.unknown.command", &[]))
         }
     }
 
-    fn native_command_player_target(&self, target: super::commands::Target) -> Option<PlayerRef> {
+    pub(super) fn native_command_player_target(
+        &self,
+        target: super::commands::Target,
+    ) -> Option<PlayerRef> {
         use super::commands::Target;
         match target {
             Target::Player => self.native_acting_player(),
@@ -2566,6 +2719,9 @@ impl Game<'_> {
                 Arg::Resource(id) if matches!(ty, Some(ArgType::Dimension)) => {
                     dimension_value(&id, |dimension| self.level(dimension))?
                 }
+                Arg::Resource(id) if matches!(ty, Some(ArgType::ResOrTagKey(_))) => {
+                    resource_or_tag_value(&id)?
+                }
                 Arg::Resource(id) => Value::Id(
                     mod_api::Identifier::parse(&id).map_err(|_| err("command.failed", &[]))?,
                 ),
@@ -2583,6 +2739,24 @@ impl Game<'_> {
         mod_api::content::crash::current_native_call()
             .filter(|call| call.hook == "run_mod_command")?;
         self.exec.native_command_raw.clone()
+    }
+
+    /// `ServerHost::mod_command_fail`: record the failure `run_native_command`
+    /// reports for the running mod command. The first failure for a command
+    /// wins; false outside a `run_mod_command` listener, or when one is
+    /// already recorded.
+    pub(super) fn mod_command_fail(&mut self, message: Text) -> bool {
+        if mod_api::content::crash::current_native_call()
+            .filter(|call| call.hook == "run_mod_command")
+            .is_none()
+        {
+            return false;
+        }
+        if self.exec.native_command_failure.is_some() {
+            return false;
+        }
+        self.exec.native_command_failure = Some(message);
+        true
     }
 
     /// Dispatch raw input before parsing a registered player command.
@@ -2782,13 +2956,18 @@ impl ScopedPlayerState {
 #[derive(Default)]
 pub(super) struct FakeAction {
     acting: AtomicBool,
+    suppress_swing: AtomicBool,
     /// The first effect stopped since the action started.
     blocked: Mutex<Option<FakeEffect>>,
 }
 impl FakeAction {
-    /// Whether a fake player's action is running.
+    /// Whether a fake player's action or mod-initiated attack is running.
     pub(super) fn acting(&self) -> bool {
         self.acting.load(Ordering::Relaxed)
+    }
+    /// Whether arm swings are suppressed for the current mod-initiated attack.
+    pub(super) fn suppress_swing(&self) -> bool {
+        self.suppress_swing.load(Ordering::Relaxed)
     }
     fn block(&self, effect: FakeEffect) {
         // The first effect stopped is the one the action answers.
@@ -2798,14 +2977,25 @@ impl FakeAction {
             .get_or_insert(effect);
     }
 }
-/// Marks a fake player's action as running until it drops.
-struct Acting(Arc<FakeAction>);
+/// Marks a fake player's action or mod-initiated attack as running until it drops.
+pub(super) struct Acting(Arc<FakeAction>);
 impl Acting {
-    fn start(action: &Arc<FakeAction>) -> Self {
+    pub(super) fn start(action: &Arc<FakeAction>) -> Self {
         *action
             .blocked
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        action.suppress_swing.store(false, Ordering::Relaxed);
+        action.acting.store(true, Ordering::Relaxed);
+        Self(Arc::clone(action))
+    }
+    /// Marks a mod-initiated attack as running while suppressing `swing_arm` until dropped.
+    pub(super) fn start_unswung(action: &Arc<FakeAction>) -> Self {
+        *action
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        action.suppress_swing.store(true, Ordering::Relaxed);
         action.acting.store(true, Ordering::Relaxed);
         Self(Arc::clone(action))
     }
@@ -2820,6 +3010,7 @@ impl Acting {
 }
 impl Drop for Acting {
     fn drop(&mut self) {
+        self.0.suppress_swing.store(false, Ordering::Relaxed);
         self.0.acting.store(false, Ordering::Relaxed);
     }
 }
@@ -3235,14 +3426,33 @@ mod tests {
         // A damaged sword never joins another stack: the first free slot.
         let mut sword = stack("minecraft:iron_sword", 1).unwrap();
         sword.damage = 40;
-        assert!(!inventory_add(&mut inv, &mut off, 5, 1, &mut sword));
+        let mut hotbar_pop = [0; 10];
+        assert!(!inventory_add(
+            &mut inv,
+            &mut off,
+            5,
+            1,
+            false,
+            true,
+            &mut hotbar_pop,
+            &mut sword
+        ));
         assert_eq!(inv[7].as_ref().unwrap().damage, 40, "its damage is kept");
         assert_eq!(inv[2].as_ref().unwrap().damage, 5);
 
         // Arrows: the selected slot, then the off hand, then a free slot,
         // and what is left over comes back.
         let mut arrows = stack("minecraft:arrow", 80).unwrap();
-        assert!(inventory_add(&mut inv, &mut off, 5, 64, &mut arrows));
+        assert!(inventory_add(
+            &mut inv,
+            &mut off,
+            5,
+            64,
+            false,
+            false,
+            &mut hotbar_pop,
+            &mut arrows
+        ));
         assert_eq!(inv[5].as_ref().unwrap().count, 64);
         assert_eq!(off.as_ref().unwrap().count, 64);
         assert_eq!(inv[20].as_ref().unwrap().count, 64);
@@ -3251,7 +3461,16 @@ mod tests {
         // A full inventory with an empty off hand takes nothing.
         let mut off = None;
         let mut apple = stack("minecraft:apple", 3).unwrap();
-        assert!(inventory_add(&mut inv, &mut off, 0, 64, &mut apple));
+        assert!(inventory_add(
+            &mut inv,
+            &mut off,
+            0,
+            64,
+            false,
+            false,
+            &mut hotbar_pop,
+            &mut apple
+        ));
         assert!(off.is_none(), "never into an empty off hand (getFreeSlot)");
         assert_eq!(apple.count, 3);
     }
@@ -3779,6 +3998,309 @@ mod tests {
         assert_eq!(suggestions[0].apply(typed), "replace dirt");
     }
 
+    struct QuestObjectArgument;
+
+    impl mod_api::CommandArgumentType for QuestObjectArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Quotable
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            prefix: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            let typed = prefix.trim_start_matches(['"', '\'']);
+            if "Getting Started".starts_with(typed) {
+                vec![mod_api::CommandSuggestion::new("\"Getting Started\"")]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn a_string_usage_and_a_quotable_type_read_a_quoted_phrase_before_the_next_argument() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:quest".into(),
+            Arc::new(QuestObjectArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[
+                mod_api::Command::new("saytitle <title:string> <count:integer>"),
+                mod_api::Command::new("quests open <object:test:quest> <count:integer>"),
+            ],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let title_node = &tree["children"]["saytitle"]["children"]["title"];
+        assert_eq!(title_node["parser"], "brigadier:string");
+        assert_eq!(title_node["properties"], json!({"type": "phrase"}));
+        assert!(title_node.get("suggestions").is_none());
+
+        let object_node = &tree["children"]["quests"]["children"]["open"]["children"]["object"];
+        assert_eq!(object_node["parser"], "brigadier:string");
+        assert_eq!(object_node["properties"], json!({"type": "phrase"}));
+        assert_eq!(object_node["suggestions"], "minecraft:ask_server");
+
+        // `token:<id>` requires a Word type, not Quotable.
+        let (_, _, bad_problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "quests bad <object:token:test:quest>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert_eq!(bad_problems.len(), 1);
+
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+
+        for (line, expected) in [
+            ("saytitle hello 3", "hello"),
+            (r#"saytitle "Some Title" 3"#, "Some Title"),
+            (r#"saytitle "a \"b\" \\ c" 3"#, r#"a "b" \ c"#),
+            (r#"saytitle "" 3"#, ""),
+        ] {
+            let parsed = dispatcher.parse(line, &registries);
+            let (ctx, _) = parsed.executable().unwrap();
+            assert_eq!(ctx.get("title"), Some(&Arg::Str(expected.into())), "{line}");
+            assert_eq!(ctx.get("count"), Some(&Arg::Int(3)), "{line}");
+        }
+
+        for (line, expected) in [
+            ("quests open 0A1B 4", "0A1B"),
+            (r##"quests open "#chapter_one" 4"##, "#chapter_one"),
+            (r#"quests open 'say "hi"' 4"#, r#"say "hi""#),
+            (r#"quests open "" 4"#, ""),
+        ] {
+            let parsed = dispatcher.parse(line, &registries);
+            let (ctx, _) = parsed.executable().unwrap();
+            assert_eq!(
+                ctx.get("object"),
+                Some(&Arg::Custom {
+                    kind: "test:quest".into(),
+                    value: expected.into(),
+                }),
+                "{line}"
+            );
+            assert_eq!(ctx.get("count"), Some(&Arg::Int(4)), "{line}");
+        }
+
+        let err = dispatcher
+            .parse(r#"quests open "unclosed"#, &registries)
+            .executable()
+            .unwrap_err();
+        assert_eq!(
+            err.message.translation_key(),
+            Some("parsing.quote.expected.end")
+        );
+        assert_eq!(err.cursor, r#"quests open "unclosed"#.len());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_command_feedback_broadcast_reaches_operators_and_respects_silence() {
+        use super::super::commands::execute::Source;
+        use horizon_client::chunk::block_entity::BlockEntity;
+        use horizon_client::gamerules::Value as RuleValue;
+        struct BroadcastMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for BroadcastMod {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.extend([
+                    mod_api::Command::new("announce"),
+                    mod_api::Command::new("announce_quietly"),
+                ]);
+            }
+            fn run_mod_command(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                match event.command.literals.first().map(String::as_str) {
+                    Some("announce") => {
+                        host.commands()
+                            .feedback_broadcast(mod_api::Text::literal("Disbanded team"))
+                            .unwrap();
+                        mod_api::Flow::Cancel
+                    }
+                    Some("announce_quietly") => {
+                        host.commands()
+                            .feedback(mod_api::Text::literal("Quiet line"))
+                            .unwrap();
+                        mod_api::Flow::Cancel
+                    }
+                    _ => mod_api::Flow::Continue,
+                }
+            }
+        }
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("broadcast", Box::new(BroadcastMod))].into(),
+            || {
+                with_command_sources(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+
+                    // Quiet feedback queues no admin broadcast.
+                    game.admin_feedback.clear();
+                    game.as_guest(12, |game| {
+                        assert!(game.run_command("announce_quietly"));
+                    })
+                    .unwrap();
+                    assert!(game.admin_feedback.is_empty());
+
+                    // Broadcast feedback queues an admin line for operators.
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("send_command_feedback", RuleValue::Bool(true))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("log_admin_commands", RuleValue::Bool(true))
+                    );
+                    game.admin_feedback.clear();
+                    game.as_guest(12, |game| {
+                        assert!(game.run_command("announce"));
+                    })
+                    .unwrap();
+                    assert_eq!(game.admin_feedback.len(), 1);
+                    let (ref line, to_ops, _) = game.admin_feedback[0];
+                    assert!(to_ops);
+                    assert_eq!(line.translation_key(), Some("chat.type.admin"));
+
+                    // Silent source suppresses both source feedback and admin broadcast.
+                    game.admin_feedback.clear();
+                    game.chat_capture = Some(Vec::new());
+                    let silent = Source {
+                        silent: true,
+                        ..game.player_source()
+                    };
+                    game.with_source(silent, |game| {
+                        game.native_feedback_broadcast(Text::literal("hidden"));
+                    });
+                    assert!(game.chat_capture.take().unwrap().is_empty());
+                    assert!(game.admin_feedback.is_empty());
+
+                    // Command block with send_command_feedback off still honours
+                    // command_block_output and log_admin_commands independently.
+                    game.admin_feedback.clear();
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("send_command_feedback", RuleValue::Bool(false))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("command_block_output", RuleValue::Bool(true))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("log_admin_commands", RuleValue::Bool(true))
+                    );
+                    if let Some(BlockEntity::CommandBlock(block)) =
+                        game.world.block_entities.get_mut(&(1, 64, 1))
+                    {
+                        block.track_output = true;
+                        block.last_output = None;
+                    }
+                    let block_source = Source {
+                        block: Some((1, 64, 1)),
+                        silent: false,
+                        ..game.server_source()
+                    };
+                    game.with_source(block_source, |game| {
+                        game.native_feedback_broadcast(Text::literal("Block announced"));
+                    });
+                    if let Some(BlockEntity::CommandBlock(block)) =
+                        game.world.block_entities.get(&(1, 64, 1))
+                    {
+                        assert!(
+                            block.last_output.is_none(),
+                            "send_command_feedback off suppresses block last_output"
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_command_invocation_reports_executor_entity_rotation_and_player() {
+        type Heard = Arc<std::sync::Mutex<Vec<mod_api::CommandInvocation>>>;
+        struct Probe(Heard);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Probe {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.extend([mod_api::Command::new("execprobe")]);
+            }
+            fn run_mod_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.command.literals.first().map(String::as_str) == Some("execprobe") {
+                    self.0.lock().unwrap().push(event.command.clone());
+                    return mod_api::Flow::Cancel;
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let heard: Heard = Arc::default();
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "execprobe",
+                Box::new(Probe(heard.clone())),
+            )]
+            .into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+
+                    // Console starts with no entity and zero rotation.
+                    assert!(game.native_run_command("execprobe"));
+                    // `execute as <player> rotated <yaw> <pitch>` sets entity, player, and rotation.
+                    assert!(
+                        game.native_run_command("execute as guest12 rotated 45 -15 run execprobe")
+                    );
+
+                    let guest12 = game.player(12).unwrap();
+                    let heard = heard.lock().unwrap();
+                    assert_eq!(heard.len(), 2);
+
+                    assert_eq!(heard[0].entity, None);
+                    assert_eq!(heard[0].player(), None);
+                    assert_eq!(heard[0].rotation, [0.0, 0.0]);
+
+                    assert_eq!(heard[1].entity, Some(guest12.entity()));
+                    assert_eq!(heard[1].player(), Some(guest12));
+                    assert_eq!(heard[1].rotation, [45.0, -15.0]);
+                });
+            },
+        );
+    }
+
     /// A test mod's account argument: one token, so `*` and `**` are taken as typed.
     struct TokenArgument;
 
@@ -3837,6 +4359,89 @@ mod tests {
                 kind: "test:account".into(),
                 value: "**".into(),
             })
+        );
+    }
+
+    /// A test mod's identifier-shaped argument: accepts vanilla identifiers mid-command.
+    struct ModifierIdArgument;
+
+    impl mod_api::CommandArgumentType for ModifierIdArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Id
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            prefix: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(mod_api::CommandSuggestion::new)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_id_custom_argument_sends_resource_location_parser_and_completes_mid_command() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:modifier".into(),
+            Arc::new(ModifierIdArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "modifier apply <mod:test:modifier> <level:integer>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let node = &tree["children"]["modifier"]["children"]["apply"]["children"]["mod"];
+        assert_eq!(node["parser"], "minecraft:resource_location");
+        assert!(node["properties"].is_null());
+        assert_eq!(node["custom_argument"], "test:modifier");
+        assert_eq!(node["suggestions"], "minecraft:ask_server");
+
+        // `token:` only applies to Word types.
+        let (_, _, token_problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "modifier apply <mod:token:test:modifier>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert_eq!(token_problems.len(), 1);
+        assert!(token_problems[0].contains("needs a Word type"));
+
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+        let parsed = dispatcher.parse("modifier apply tconstruct:haste 2", &registries);
+        let (context, _) = parsed.executable().unwrap();
+        assert_eq!(
+            context.get("mod"),
+            Some(&Arg::Custom {
+                kind: "test:modifier".into(),
+                value: "tconstruct:haste".into(),
+            })
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)));
+
+        let typed = "modifier apply tconstruct:h";
+        let parse = dispatcher.parse(typed, &registries);
+        let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+        assert_eq!(range, ("modifier apply ".len(), typed.len()));
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            ["tconstruct:haste"]
         );
     }
 
@@ -3959,6 +4564,196 @@ mod tests {
             custom_value(&kind, value),
             mod_api::CommandArgumentValue::String("demo".into()),
             "a loaded mod id reaches the mod as its plain string"
+        );
+    }
+
+    #[test]
+    fn resource_or_tag_argument_parses_completes_and_delivers_entered_form() {
+        let (tree, _, problems) = tree(&[
+            mod_api::Command::new("biome <target:resource_or_tag:minecraft:worldgen/biome>"),
+            mod_api::Command::new("bad_rot <target:resource_or_tag:NotARegistry>"),
+        ]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("is not a `namespace:path` resource location"),
+            "{problems:?}"
+        );
+        assert!(tree["children"].get("bad_rot").is_none());
+        let target = &tree["children"]["biome"]["children"]["target"];
+        assert_eq!(target["parser"], "minecraft:resource_or_tag_key");
+        assert_eq!(
+            target["properties"],
+            json!({"registry": "minecraft:worldgen/biome"})
+        );
+
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(
+            &mut dispatcher,
+            &tree,
+            "native_mod_command",
+            &HashMap::new(),
+        );
+        let registries = horizon_client::command::Registries::from_export(&json!({
+            "by_registry": {
+                "minecraft:worldgen/biome": {
+                    "ids": ["minecraft:plains", "minecraft:desert"],
+                    "tags": ["minecraft:is_ocean"],
+                }
+            }
+        }));
+
+        // Entry id (canonicalised when namespace omitted) -> tag: false
+        for (input, expected) in [
+            ("biome minecraft:plains", "minecraft:plains"),
+            ("biome plains", "minecraft:plains"),
+            ("biome mymod:custom_biome", "mymod:custom_biome"),
+        ] {
+            let parsed = dispatcher.parse(input, &registries);
+            let (context, _) = parsed.executable().unwrap();
+            let Some(Arg::Resource(raw)) = context.get("target") else {
+                panic!("expected resource arg for {input}");
+            };
+            assert_eq!(
+                resource_or_tag_value(raw).unwrap(),
+                mod_api::CommandArgumentValue::ResourceOrTag {
+                    tag: false,
+                    id: mod_api::Identifier::parse(expected).unwrap(),
+                },
+                "{input}"
+            );
+        }
+
+        // Tag (with `#`, canonicalised when namespace omitted) -> tag: true, id without `#`
+        for (input, expected) in [
+            ("biome #minecraft:is_ocean", "minecraft:is_ocean"),
+            ("biome #is_ocean", "minecraft:is_ocean"),
+            ("biome #mymod:cold", "mymod:cold"),
+        ] {
+            let parsed = dispatcher.parse(input, &registries);
+            let (context, _) = parsed.executable().unwrap();
+            let Some(Arg::Resource(raw)) = context.get("target") else {
+                panic!("expected resource tag arg for {input}");
+            };
+            assert_eq!(
+                resource_or_tag_value(raw).unwrap(),
+                mod_api::CommandArgumentValue::ResourceOrTag {
+                    tag: true,
+                    id: mod_api::Identifier::parse(expected).unwrap(),
+                },
+                "{input}"
+            );
+        }
+
+        // Invalid text is refused.
+        for refused in [
+            "biome",
+            "biome BadUpper",
+            "biome #BadUpper",
+            "biome a:b:c",
+            "biome #a:b:c",
+        ] {
+            assert!(
+                dispatcher.parse(refused, &registries).executable().is_err(),
+                "{refused} should be refused"
+            );
+        }
+        // Bare `#` parses as `#minecraft:` in vanilla's key-only parser (so `#` still completes),
+        // and value conversion refuses the empty path before a listener runs.
+        assert!(resource_or_tag_value("#minecraft:").is_err());
+
+        // Completion offers both `#tags` and entry ids of the named registry.
+        let parse = dispatcher.parse("biome ", &registries);
+        let offered: Vec<String> = dispatcher
+            .client_suggestions(&parse, "biome ".len(), &registries)
+            .1
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert!(
+            offered.contains(&"#minecraft:is_ocean".to_owned()),
+            "expected tag completion in {offered:?}"
+        );
+        assert!(
+            offered.contains(&"minecraft:plains".to_owned()),
+            "expected entry completion in {offered:?}"
+        );
+        assert!(
+            offered.contains(&"minecraft:desert".to_owned()),
+            "expected entry completion in {offered:?}"
+        );
+
+        let tag_parse = dispatcher.parse("biome #", &registries);
+        let tag_offered: Vec<String> = dispatcher
+            .client_suggestions(&tag_parse, "biome #".len(), &registries)
+            .1
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(tag_offered, vec!["#minecraft:is_ocean"]);
+    }
+
+    /// A `resource_or_tag:<registry>` usage reaches `run_mod_command` end to end: the
+    /// dispatcher parse, `resolve_native_command`'s conversion and the hook's argument.
+    #[test]
+    #[ignore = "daily"]
+    fn resource_or_tag_argument_reaches_run_mod_command() {
+        struct Biomes(Arc<Mutex<Vec<mod_api::CommandArgumentValue>>>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Biomes {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.push(mod_api::Command::new(
+                    "biome <target:resource_or_tag:minecraft:worldgen/biome>",
+                ));
+            }
+
+            fn run_mod_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                let Some(value) = event.command.argument("target") else {
+                    panic!("expected a target argument");
+                };
+                self.0.lock().unwrap().push(value.clone());
+                mod_api::Flow::Cancel
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "biomes",
+                Box::new(Biomes(heard.clone())),
+            )]
+            .into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+                    assert!(game.perform_native_console_command("biome #is_ocean"));
+                    assert!(game.perform_native_console_command("biome plains"));
+                    // An empty tag path is refused in conversion, before the listener runs:
+                    // the captured values below stay at the two deliveries above.
+                    game.perform_native_console_command("biome #minecraft:");
+                })
+            },
+        );
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                mod_api::CommandArgumentValue::ResourceOrTag {
+                    tag: true,
+                    id: mod_api::Identifier::parse("minecraft:is_ocean").unwrap(),
+                },
+                mod_api::CommandArgumentValue::ResourceOrTag {
+                    tag: false,
+                    id: mod_api::Identifier::parse("minecraft:plains").unwrap(),
+                },
+            ]
         );
     }
 
@@ -4642,7 +5437,9 @@ mod tests {
                         heard[10].1.argument("pos"),
                         Some(&Value::Vec3([1.5, 64.25, -2.0]))
                     );
+                    // Both guards go before the guest commands: the listener takes the raw lines' lock too.
                     drop(heard);
+                    drop(raws);
                     game.lan
                         .as_mut()
                         .unwrap()
@@ -4783,6 +5580,147 @@ mod tests {
                             "execute if data storage test:result {value:1} run origin"
                         )
                     );
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn native_mod_command_failure_message_reports_error_and_zero_store_result() {
+        struct Commands;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Commands {
+            fn register_commands(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                // Outside a `run_mod_command` listener no failure is recorded.
+                assert!(
+                    !host
+                        .mod_command_fail(mod_api::Text::literal("Too early"))
+                        .unwrap()
+                );
+                event.commands.extend([
+                    mod_api::Command::new("failcmd"),
+                    mod_api::Command::new("okcmd"),
+                    mod_api::Command::new("unhandledcmd"),
+                ]);
+            }
+
+            fn run_mod_command(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                match event.command.literals.first().map(String::as_str) {
+                    Some("failcmd") => {
+                        assert!(
+                            host.mod_command_fail(mod_api::Text::literal("Custom failure reason"))
+                                .unwrap()
+                        );
+                        // The first failure wins: a second call records nothing.
+                        assert!(
+                            !host
+                                .mod_command_fail(mod_api::Text::literal("Later failure reason"))
+                                .unwrap()
+                        );
+                        mod_api::Flow::Cancel
+                    }
+                    Some("okcmd") => mod_api::Flow::Cancel,
+                    _ => mod_api::Flow::Continue,
+                }
+            }
+        }
+
+        struct SecondListener(Arc<std::sync::atomic::AtomicUsize>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for SecondListener {
+            fn run_mod_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                mod_api::Flow::Continue
+            }
+        }
+
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        mod_platform::testing::with_mods(
+            vec![
+                mod_api::ModEntry::new("cmd_fail", Box::new(Commands)),
+                mod_api::ModEntry::new(
+                    "cmd_second",
+                    Box::new(SecondListener(second_calls.clone())),
+                ),
+            ]
+            .into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+                    game.ui.registries.permission = 4;
+
+                    // Loud failure: red failure feedback, no second listener dispatch.
+                    game.chat_capture = Some(Vec::new());
+                    assert!(!game.run_command("failcmd"));
+                    let loud = game.chat_capture.take().unwrap();
+                    assert_eq!(
+                        loud,
+                        vec![
+                            Text::empty()
+                                .append(Text::literal("Custom failure reason"))
+                                .with_color(horizon_client::text::RED)
+                        ]
+                    );
+                    assert_eq!(second_calls.load(Ordering::Relaxed), 0);
+
+                    // Silent failure: output suppressed, still fails.
+                    game.chat_capture = Some(Vec::new());
+                    assert!(!game.run_command_quietly("failcmd"));
+                    assert!(game.chat_capture.take().unwrap().is_empty());
+
+                    // `execute store result` and `execute store success` both write 0 on failure.
+                    assert!(game.run_command("data modify storage test:fail res set value 7"));
+                    assert!(game.run_command("data modify storage test:fail suc set value 7"));
+                    assert!(!game.run_command(
+                        "execute store result storage test:fail res int 1 run failcmd"
+                    ));
+                    assert!(
+                        game.run_command("execute if data storage test:fail {res:0} run okcmd")
+                    );
+                    assert!(!game.run_command(
+                        "execute store success storage test:fail suc int 1 run failcmd"
+                    ));
+                    assert!(
+                        game.run_command("execute if data storage test:fail {suc:0} run okcmd")
+                    );
+
+                    // Handled command without failure stays Ok(1).
+                    game.chat_capture = Some(Vec::new());
+                    assert!(
+                        game.run_command(
+                            "execute store result storage test:ok res int 1 run okcmd"
+                        )
+                    );
+                    assert!(game.chat_capture.take().unwrap().is_empty());
+                    assert!(game.run_command("execute if data storage test:ok {res:1} run okcmd"));
+
+                    // Unhandled command without failure keeps unknown-command error and result 0.
+                    game.chat_capture = Some(Vec::new());
+                    assert!(!game.run_command("unhandledcmd"));
+                    let unknown = game.chat_capture.take().unwrap();
+                    assert_eq!(
+                        unknown,
+                        vec![
+                            Text::empty()
+                                .append(Text::tr("command.unknown.command", &[]))
+                                .with_color(horizon_client::text::RED)
+                        ]
+                    );
+                    assert_eq!(second_calls.load(Ordering::Relaxed), 1);
                 });
             },
         );
@@ -5519,7 +6457,7 @@ pub(super) mod fake_action_tests {
             assert_eq!(game.experience.level, 7);
             assert_eq!(game.respawn_config, Some(config));
             assert_eq!(game.spawn, Some(spawn));
-            assert_eq!(game.ender_open, Some(stand_in));
+            assert_eq!(game.ender_open.map(|(k, _)| k), Some(stand_in));
             assert!(game.world.block_entities.get(&stand_in).is_some());
 
             let setup = PlayerActionSetup::new(
@@ -6741,6 +7679,39 @@ pub(super) mod fake_action_tests {
                 game.as_guest(real_conn, |g| g.native_may_board(99)),
                 Some(true)
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn fake_player_creation_continues_past_i32_max() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            let level = game.level(game.dim.id()).unwrap();
+            game.next_entity = i32::MAX as u32;
+
+            let expected_id = (i32::MAX as u32) + 1;
+            let player = game
+                .fake_player(level, 3, "past_signed")
+                .expect("fake player creation must succeed past i32::MAX");
+            assert_eq!(player.entity().id(), expected_id);
+            assert_eq!(game.next_entity, expected_id);
+
+            let guest = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 3)
+                .expect("fake guest must be stored");
+            assert_eq!(guest.entity_id, expected_id as i32);
+            assert_eq!(game.fake_player(level, 3, "past_signed"), Some(player));
+            assert!(game.player_remove_fake(player));
+
+            game.next_entity = u32::MAX;
+            assert_eq!(game.fake_player(level, 4, "overflow"), None);
         });
     }
 }

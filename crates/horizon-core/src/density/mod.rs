@@ -104,6 +104,66 @@ pub struct SamplerContext {
     /// Known lattice samples interpolated samplers may read instead of
     /// sampling their (pointwise) input again.
     lattice: Vec<LatticeSamples>,
+    /// The column `find_top_surface` is probing, so a mod density sampler can fill
+    /// the whole column once instead of being sampled height by height.
+    probe_batch: Option<ProbeBatch>,
+}
+/// A descending column of heights probed at one x/z: `top`, `top - step`, ..., `count`
+/// values in total.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeColumn {
+    x: i32,
+    z: i32,
+    top: i32,
+    step: i32,
+    count: usize,
+}
+impl ProbeColumn {
+    pub fn new(x: i32, z: i32, top: i32, step: i32, count: usize) -> Self {
+        debug_assert!(step > 0 && count > 0);
+        Self {
+            x,
+            z,
+            top,
+            step,
+            count,
+        }
+    }
+    /// The probe index of `position`, when it is one of this column's heights.
+    pub fn index(&self, [x, y, z]: [i32; 3]) -> Option<usize> {
+        if x != self.x || z != self.z {
+            return None;
+        }
+        let delta = self.top as i64 - y as i64;
+        let step = self.step as i64;
+        if delta < 0 || delta % step != 0 {
+            return None;
+        }
+        let index = (delta / step) as usize;
+        (index < self.count).then_some(index)
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    /// `(origin, step, count)` of the one ascending-y fill covering this column.
+    pub fn fill(&self) -> ([i32; 3], [i32; 3], [usize; 3]) {
+        let bottom = (self.top as i64 - (self.count as i64 - 1) * self.step as i64) as i32;
+        (
+            [self.x, bottom, self.z],
+            [0, self.step, 0],
+            [1, self.count, 1],
+        )
+    }
+    /// The slot in a [`Self::fill`] buffer holding probe `index` (fills ascend while probes
+    /// descend).
+    pub fn fill_slot(&self, index: usize) -> usize {
+        self.count - 1 - index
+    }
+}
+#[derive(Debug)]
+struct ProbeBatch {
+    column: ProbeColumn,
+    values: crate::fast_hash::FxHashMap<usize, Vec<f32>>,
 }
 /// An interpolated sampler's input values over a volume on its cell lattice.
 #[derive(Clone, Debug)]
@@ -141,6 +201,36 @@ impl SamplerContext {
         }
         self.capture = None;
         self.lattice = Vec::new();
+        self.probe_batch = None;
+    }
+    /// The column `find_top_surface` is probing, if any.
+    pub fn probe_column(&self) -> Option<ProbeColumn> {
+        self.probe_batch.as_ref().map(|batch| batch.column)
+    }
+    /// The column's cached fill values for sampler `key`, calling `build` once when that
+    /// sampler has not filled the column yet.
+    pub fn cached_probe_column(&mut self, key: usize, build: impl FnOnce() -> Vec<f32>) -> &[f32] {
+        let batch = self.probe_batch.as_mut().expect("probe column");
+        batch.values.entry(key).or_insert_with(build);
+        &batch.values[&key]
+    }
+    /// Run `probe` with `column` as the active probe column, restoring the previous one
+    /// afterwards.
+    pub fn with_probe_column<T>(
+        &mut self,
+        column: Option<ProbeColumn>,
+        probe: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = std::mem::replace(
+            &mut self.probe_batch,
+            column.map(|column| ProbeBatch {
+                column,
+                values: crate::fast_hash::FxHashMap::default(),
+            }),
+        );
+        let result = probe(self);
+        self.probe_batch = previous;
+        result
     }
     /// Keep the input samples of interpolated samplers sampled on their own
     /// cell lattice from now until [`Self::take_lattice_capture`].
@@ -619,16 +709,52 @@ impl ShiftedNoiseSampler {
         shift_y: Option<&[f32]>,
         shift_z: &[f32],
     ) -> Result<(), SampleError> {
-        visit(volume, |index, [x, y, z]| {
-            let x = x as f64 * self.source.xz_scale + buffer[index] as f64;
-            let mut y = y as f64 * self.source.y_scale;
-            if let Some(shift) = shift_y {
-                y += shift[index] as f64;
+        const CHUNK: usize = 64;
+        let [sx, sy, sz] = volume.sizes();
+        let xz_scale = self.source.xz_scale;
+        let y_scale = self.source.y_scale;
+        let mut xs = [0.0_f64; CHUNK];
+        let mut ys = [0.0_f64; CHUNK];
+        let mut zs = [0.0_f64; CHUNK];
+        let mut batch_start = 0;
+        let mut batch_len = 0;
+        let mut index = 0;
+        for z_i in 0..sz {
+            let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
+            for x_i in 0..sx {
+                let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+                for y_i in 0..sy {
+                    xs[batch_len] = base_x + f64::from(buffer[index]);
+                    let mut y = f64::from(volume.coordinate(1, y_i)) * y_scale;
+                    if let Some(shift) = shift_y {
+                        y += f64::from(shift[index]);
+                    }
+                    ys[batch_len] = y;
+                    zs[batch_len] = base_z + f64::from(shift_z[index]);
+                    batch_len += 1;
+                    index += 1;
+                    if batch_len == CHUNK {
+                        self.source.noise.sample_points(
+                            &xs,
+                            &ys,
+                            &zs,
+                            &mut buffer[batch_start..batch_start + CHUNK],
+                        );
+                        batch_start += CHUNK;
+                        batch_len = 0;
+                    }
+                }
             }
-            let z = z as f64 * self.source.xz_scale + shift_z[index] as f64;
-            buffer[index] = self.source.noise.get3(x, y, z);
-            Ok(())
-        })
+        }
+        if batch_len > 0 {
+            self.source.noise.sample_points(
+                &xs[..batch_len],
+                &ys[..batch_len],
+                &zs[..batch_len],
+                &mut buffer[batch_start..batch_start + batch_len],
+            );
+        }
+        Ok(())
     }
 }
 

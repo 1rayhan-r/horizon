@@ -195,6 +195,69 @@ impl AnvilUpdate {
         result.result = self.output;
     }
 }
+/// Inputs and baseline result for [`PlayerRef::anvil_update`](crate::PlayerRef::anvil_update),
+/// mirroring what the vanilla anvil menu supplies to `anvil_update` listeners
+/// (`CommonHooks.onAnvilUpdate`).
+#[derive(Clone, Debug, PartialEq)]
+// exhaustive: mods build this literal to call `PlayerRef::anvil_update`
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct AnvilUpdateInputs {
+    /// Left anvil input slot.
+    pub left: ItemStack,
+    /// Optional right anvil input slot (`None` for a rename).
+    pub right: Option<ItemStack>,
+    /// The rename box's text (`None` when none was sent).
+    pub name: Option<String>,
+    /// Baseline output stack before listeners run.
+    pub output: Option<ItemStack>,
+    /// Baseline level cost before listeners run.
+    pub xp_cost: i32,
+    /// Baseline material cost (units of `right` consumed) before listeners run.
+    pub material_cost: i32,
+}
+impl AnvilUpdateInputs {
+    /// Builds an inputs record from the anvil slots, rename text and baseline result.
+    pub fn new(
+        left: ItemStack,
+        right: Option<ItemStack>,
+        name: Option<String>,
+        output: Option<ItemStack>,
+        xp_cost: i32,
+        material_cost: i32,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            name,
+            output,
+            xp_cost,
+            material_cost,
+        }
+    }
+}
+/// Edits left by `anvil_update` listeners after
+/// [`PlayerRef::anvil_update`](crate::PlayerRef::anvil_update) ran without cancellation.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct AnvilUpdateEdits {
+    /// Resulting output stack, or `None` for no output.
+    pub output: Option<ItemStack>,
+    /// Signed level cost preserved from the listeners; zero or less prevents taking the output.
+    pub xp_cost: i32,
+    /// Material units of `right` consumed; negative values clamp to zero when applied.
+    pub material_cost: i32,
+}
+impl AnvilUpdateEdits {
+    /// Builds an edits record from the resulting output and costs.
+    pub fn new(output: Option<ItemStack>, xp_cost: i32, material_cost: i32) -> Self {
+        Self {
+            output,
+            xp_cost,
+            material_cost,
+        }
+    }
+}
 /// What `GrindstoneEvent.OnPlaceItem` asks about once the inputs changed,
 /// and what the mods may set: an `output` (none until a mod sets one) and,
 /// with it, `xp` (-1 for vanilla's experience). `vanilla_output` is the
@@ -222,8 +285,10 @@ pub struct GrindstoneTake {
     pub new_top: Option<ItemStack>,
     pub new_bottom: Option<ItemStack>,
 }
-/// An anvil craft as `AnvilCraftEvent` reports it: the inputs and the result
-/// taken, before the crafting changed anything.
+/// An anvil craft as `AnvilCraftEvent` reports it: the inputs, the result
+/// taken, and the menu's experience level cost (`xp_cost`), captured before
+/// the take changes anything and shared identically by `anvil_craft_pre` and
+/// `anvil_craft_post`.
 #[derive(Clone, Debug, PartialEq)]
 // exhaustive: the game builds it with a literal; mods only read it
 #[derive(horizon_mod_api_macros::Wire)]
@@ -231,6 +296,9 @@ pub struct AnvilCraft {
     pub left: Option<ItemStack>,
     pub right: Option<ItemStack>,
     pub output: ItemStack,
+    /// The anvil menu's experience level cost (`AnvilMenu.getCost()`) captured
+    /// before the take clears it.
+    pub xp_cost: i32,
 }
 
 /// One of a menu's own (non-player) containers: the key a `menu_slot_rules` ask names its slot's

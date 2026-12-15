@@ -1,6 +1,7 @@
 //! Stable entity material grouping with renderer-owned, reusable CPU scratch.
 use super::Vertex;
 use super::native_entity::{EntityRuns, with_ray_layer};
+use super::particle_expand::ParticleQuads;
 use super::rt::scene::GEOMETRIES;
 
 /// Entity materials by a quad's overlay (`Vertex::layer`), in draw order:
@@ -19,15 +20,20 @@ use super::rt::scene::GEOMETRIES;
 /// Sorted still-fluid geometry follows, then the two native world-canvas text materials,
 /// NORMAL and POLYGON_OFFSET. Material storage order is independent of their draw stages.
 const MATERIALS: usize = 16;
+/// The materials particle quads take: the ordinary entities' (the opaque particle layer) and the
+/// translucent particle layer's.
+pub(super) const ORDINARY: usize = 0;
+pub(super) const TRANSLUCENT_PARTICLES: usize = 7;
 /// The materials a pack's `[entity]` stage draws, its runs' quads taking their kind
-/// (`tag_kinds`): ordinary entities, translucent items and improved transparency's.
-const STAGED: [usize; 3] = [0, 8, 9];
+/// (`tag_kinds`): ordinary entities, translucent-layer particles, translucent items and
+/// improved transparency's.
+const STAGED: [usize; 4] = [0, 7, 8, 9];
 pub const TERRAIN_MODEL_SOLID_OVERLAY: u32 = 42;
 pub const TERRAIN_MODEL_CUTOUT_OVERLAY: u32 = 43;
 pub const TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY: u32 = 44;
-/// The overlay of a resource pack's Polytone custom particle drawn additively
-/// (`additive_translucent`): fog tints its colour as vanilla's particle shader does, which the
-/// other additive geometry does not take.
+/// The overlay of a particle drawn additively (mod `ParticleBlend::Additive` groups and resource
+/// packs' Polytone `additive_translucent`): fog tints its colour as vanilla's particle shader
+/// does, which the other additive geometry does not take.
 pub const ADDITIVE_PARTICLE_OVERLAY: u32 = 45;
 /// Native terrain-array UV/payloads must never enter a shared-atlas shader-pack pass.
 pub fn is_native_terrain(layer: u32) -> bool {
@@ -144,6 +150,19 @@ const OVERLAY_MATERIAL: [u8; 45] = {
     table[TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY as usize] = 15;
     table
 };
+const _: () = assert!(
+    OVERLAY_MATERIAL[TRANSLUCENT_PARTICLE_OVERLAY as usize] as usize == TRANSLUCENT_PARTICLES
+);
+
+/// The particle quads a frame handed over as records (`Renderer::stage_particle_quads`), for
+/// `EntityBatch::update_with_particles` to put where the engine would have pushed their vertices.
+#[derive(Clone, Copy)]
+pub(super) struct ParticleRoom<'a> {
+    pub(super) quads: &'a ParticleQuads,
+    /// Write their vertices into `combined`; otherwise leave zeros there, for the GPU to write
+    /// (`particle_expand.wgsl`).
+    pub(super) expand: bool,
+}
 
 #[inline]
 fn quad_distance_sq(q: &[Vertex; 4]) -> f32 {
@@ -200,6 +219,9 @@ pub(super) struct EntityBatch {
     /// takes of them.
     pub(super) ray_only: Vec<Vertex>,
     pub(super) ray_kinds: EntityRuns,
+    /// Where the last `update` put the handed-over particle quads in `combined` ([`ParticleRoom`]):
+    /// the opaque layer's and the translucent layer's, as (first vertex, vertices).
+    pub(super) particle_room: [(u32, u32); 2],
     /// The last `update`'s `oit`.
     oit: bool,
 }
@@ -240,6 +262,8 @@ impl EntityBatch {
         self.ray_kinds.clear();
     }
 
+    /// [`Self::update_with_particles`] with no particle quads handed over.
+    #[cfg(test)]
     pub(super) fn update(
         &mut self,
         entities: &[Vertex],
@@ -248,6 +272,25 @@ impl EntityBatch {
         see_through: &[Vertex],
         oit: bool,
     ) -> [u32; MATERIALS] {
+        self.update_with_particles(entities, additive, hand, see_through, oit, None)
+    }
+
+    /// Sorts `entities` into `combined` by material, `particles`' quads (when the frame handed any
+    /// over as records) where the engine would have pushed their vertices, then appends `additive`,
+    /// `hand` and `see_through`. Returns each material's quads.
+    pub(super) fn update_with_particles(
+        &mut self,
+        entities: &[Vertex],
+        additive: &[Vertex],
+        hand: &[Vertex],
+        see_through: &[Vertex],
+        oit: bool,
+        particles: Option<ParticleRoom<'_>>,
+    ) -> [u32; MATERIALS] {
+        debug_assert!(
+            particles.is_none() || self.kinds.is_empty(),
+            "a native pack's entity runs count the stream the particle quads stay out of"
+        );
         let quads = entities.as_chunks::<4>().0;
         for runs in &mut self.runs {
             runs.clear();
@@ -278,19 +321,47 @@ impl EntityBatch {
             counts[kind] += len;
         }
         let entity_vertices = quads.len() * 4;
+        // The handed-over particle quads go before the stream's quad `cut`, in their materials.
+        let cut = particles.map_or(quads.len(), |p| (p.quads.cut as usize / 4).min(quads.len()));
+        let particle_vertices = particles.map_or(0, |p| p.quads.len() * 4);
         self.combined.clear();
-        self.combined
-            .reserve(entity_vertices + additive.len() + hand.len() + see_through.len());
+        self.combined.reserve(
+            entity_vertices + particle_vertices + additive.len() + hand.len() + see_through.len(),
+        );
+        self.particle_room = [(0, 0); 2];
         let all_ordinary = counts[0] == quads.len();
-        if all_ordinary {
+        if all_ordinary && particles.is_none() {
             self.combined
                 .extend_from_slice(&entities[..entity_vertices]);
         } else {
-            for runs in &self.runs[..10] {
-                for &(first, count) in runs {
-                    self.combined
-                        .extend_from_slice(&entities[first * 4..(first + count) * 4]);
+            for (kind, runs) in self.runs[..10].iter().enumerate() {
+                let slot = match kind {
+                    ORDINARY => Some(0),
+                    TRANSLUCENT_PARTICLES => Some(1),
+                    _ => None,
+                };
+                match slot {
+                    Some(slot) => {
+                        self.particle_room[slot] = copy_runs_with_room(
+                            &mut self.combined,
+                            entities,
+                            runs,
+                            cut,
+                            particles,
+                            slot,
+                        );
+                    }
+                    None => {
+                        for &(first, count) in runs {
+                            self.combined
+                                .extend_from_slice(&entities[first * 4..(first + count) * 4]);
+                        }
+                    }
                 }
+            }
+            if let Some(p) = particles {
+                counts[ORDINARY] += p.quads.opaque.len();
+                counts[TRANSLUCENT_PARTICLES] += p.quads.translucent.len();
             }
         }
         // `RenderTypes.eyes` is blended like the other entities, not added: with
@@ -367,6 +438,21 @@ impl EntityBatch {
         counts.map(|count| count as u32)
     }
 
+    /// Writes `quads`' vertices into the room the last `update` left for the GPU
+    /// (`ParticleRoom::expand` off), for a frame whose pass cannot bind its buffers
+    /// (`particle_expand::binds`).
+    pub(super) fn expand_particle_room(&mut self, quads: &ParticleQuads) {
+        for (list, (first, vertices)) in [&quads.opaque, &quads.translucent]
+            .into_iter()
+            .zip(self.particle_room)
+        {
+            let room = &mut self.combined[first as usize..(first + vertices) as usize];
+            for (corners, quad) in room.as_chunks_mut::<4>().0.iter_mut().zip(list) {
+                *corners = quad.vertices();
+            }
+        }
+    }
+
     /// Writes into each quad's layer of the materials the stage draws (`STAGED`) the kind of the
     /// run of `kinds` it is in, and whether it is in the ray scene's entity layer
     /// (`with_ray_layer`, ordinary and improved transparency's quads only), and forgets the
@@ -405,6 +491,146 @@ impl EntityBatch {
             }
         }
         self.kinds.clear();
+    }
+}
+
+/// Copies one material's `runs` of `entities` onto `combined`, with the room of `particles`' list
+/// `slot` (0 the opaque particle layer's, 1 the translucent's) before the first of them at or past
+/// the stream's quad `cut`. Returns where the room is in `combined`, as (first vertex, vertices).
+fn copy_runs_with_room(
+    combined: &mut Vec<Vertex>,
+    entities: &[Vertex],
+    runs: &[(usize, usize)],
+    cut: usize,
+    particles: Option<ParticleRoom<'_>>,
+    slot: usize,
+) -> (u32, u32) {
+    let mut room = None;
+    for &(first, count) in runs {
+        let end = first + count;
+        if room.is_none() && end > cut {
+            let split = cut.max(first);
+            combined.extend_from_slice(&entities[first * 4..split * 4]);
+            room = Some(push_room(combined, particles, slot));
+            combined.extend_from_slice(&entities[split * 4..end * 4]);
+        } else {
+            combined.extend_from_slice(&entities[first * 4..end * 4]);
+        }
+    }
+    room.unwrap_or_else(|| push_room(combined, particles, slot))
+}
+
+/// Pushes the room of `particles`' list `slot` onto `combined`: the records' vertices, or zeros
+/// for the GPU to write. Returns it as (first vertex, vertices).
+fn push_room(
+    combined: &mut Vec<Vertex>,
+    particles: Option<ParticleRoom<'_>>,
+    slot: usize,
+) -> (u32, u32) {
+    let first = combined.len();
+    if let Some(p) = particles {
+        let list = if slot == 0 {
+            &p.quads.opaque
+        } else {
+            &p.quads.translucent
+        };
+        if p.expand {
+            for quad in list {
+                combined.extend_from_slice(&quad.vertices());
+            }
+        } else {
+            combined.resize(first + list.len() * 4, bytemuck::Zeroable::zeroed());
+        }
+    }
+    (first as u32, (combined.len() - first) as u32)
+}
+
+/// Contiguous quad runs in `frame.additive` for classic (non-OIT) rendering. When
+/// `particles_only` is false, yields `(quad_range, is_dragon_rays)` for non-particle additive
+/// entities (drawn before translucent terrain); when true, yields `(quad_range, false)` for
+/// `ADDITIVE_PARTICLE_OVERLAY` quads (drawn after translucent particles).
+pub(super) fn additive_runs(
+    additive: &[Vertex],
+    particles_only: bool,
+) -> impl Iterator<Item = (std::ops::Range<u32>, bool)> + '_ {
+    let mut first = 0u32;
+    additive
+        .as_chunks::<4>()
+        .0
+        .chunk_by(|a, b| {
+            let ka = (
+                a[0].layer & 0xffff == DRAGON_RAYS_OVERLAY,
+                a[0].layer & 0xffff == ADDITIVE_PARTICLE_OVERLAY,
+            );
+            let kb = (
+                b[0].layer & 0xffff == DRAGON_RAYS_OVERLAY,
+                b[0].layer & 0xffff == ADDITIVE_PARTICLE_OVERLAY,
+            );
+            ka == kb
+        })
+        .filter_map(move |run| {
+            let ov = run[0][0].layer & 0xffff;
+            let start = first;
+            first += run.len() as u32;
+            let is_particle = ov == ADDITIVE_PARTICLE_OVERLAY;
+            (is_particle == particles_only).then_some((start..first, ov == DRAGON_RAYS_OVERLAY))
+        })
+}
+
+/// Whether `additive` has any quads belonging to the selected classic stage (`particles_only`:
+/// `ADDITIVE_PARTICLE_OVERLAY` after translucent particles; `!particles_only`: dragon eyes/rays
+/// before translucent terrain).
+pub(super) fn has_additive_runs(additive: &[Vertex], particles_only: bool) -> bool {
+    additive
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|q| (q[0].layer & 0xffff == ADDITIVE_PARTICLE_OVERLAY) == particles_only)
+}
+
+/// Borrowed GPU resources for drawing classic additive runs without borrowing `Renderer::own_timing`.
+pub(super) struct AdditiveTargets<'a> {
+    pub(super) entity_group: &'a wgpu::BindGroup,
+    pub(super) indices: &'a wgpu::Buffer,
+    pub(super) entity_buffer: &'a wgpu::Buffer,
+    pub(super) additive_pipeline: &'a wgpu::RenderPipeline,
+    pub(super) dragon_rays_pipeline: &'a wgpu::RenderPipeline,
+    pub(super) world_group: &'a wgpu::BindGroup,
+}
+
+impl<'a> AdditiveTargets<'a> {
+    /// Draw the selected classic additive runs (`particles_only`) from `entity_buffer`.
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'a>,
+        additive: &[Vertex],
+        particles_only: bool,
+        world_quads: u32,
+        rebind_indices: bool,
+    ) {
+        pass.set_bind_group(0, self.entity_group, &[]);
+        if rebind_indices {
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        }
+        pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+        if particles_only {
+            pass.set_pipeline(self.additive_pipeline);
+        }
+        for (range, rays) in additive_runs(additive, particles_only) {
+            if !particles_only {
+                pass.set_pipeline(if rays {
+                    self.dragon_rays_pipeline
+                } else {
+                    self.additive_pipeline
+                });
+            }
+            pass.draw_indexed(
+                range.start * 6..range.end * 6,
+                (world_quads * 4) as i32,
+                0..1,
+            );
+        }
+        pass.set_bind_group(0, self.world_group, &[]);
     }
 }
 
@@ -953,5 +1179,153 @@ mod tests {
                         .sum::<usize>()
             );
         }
+    }
+
+    /// The particle quads a frame hands over as records land in `combined` where the vertices
+    /// the engine would have pushed at the cut land, written by the batch or left as zeros the
+    /// GPU writes (or the batch afterwards, where the pass cannot bind its buffers), among every
+    /// other material, with improved transparency on and off.
+    #[test]
+    fn handed_over_particle_quads_land_where_their_vertices_would() {
+        use crate::gfx::ParticleQuad;
+        let layers = [
+            0,
+            SHADOW_OVERLAY,
+            TRANSLUCENT_PARTICLE_OVERLAY,
+            TRANSLUCENT_ITEM_OVERLAY,
+            TEXT_POLYGON_OFFSET_OVERLAY,
+            11,
+            OIT_ENTITY,
+            2 << 16,
+            FLUID_OVERLAY,
+            WORLD_TEXT_OVERLAY,
+            TERRAIN_MODEL_SOLID_OVERLAY,
+        ];
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for oit in [false, true] {
+            for _trial in 0..24 {
+                let quads_in_stream = next() % 40;
+                let stream: Vec<Vertex> = (0..quads_in_stream)
+                    .flat_map(|q| {
+                        let layer = layers[next() as usize % layers.len()];
+                        std::array::from_fn::<_, 4, _>(|corner| Vertex {
+                            layer,
+                            pos: [q as f32, corner as f32, -1.0],
+                            ..geometry(1, false)[0]
+                        })
+                    })
+                    .collect();
+                let cut = (next() as usize % (stream.len() / 4 + 1)) * 4;
+                let mut quads = ParticleQuads {
+                    cut: cut as u32,
+                    ..Default::default()
+                };
+                // What the engine would have pushed there, in its order.
+                let mut pushed = Vec::new();
+                for i in 0..next() % 12 {
+                    let overlay = if next().is_multiple_of(3) {
+                        TRANSLUCENT_PARTICLE_OVERLAY
+                    } else {
+                        0
+                    };
+                    let quad = ParticleQuad {
+                        center: [i as f32, 0.5, -2.0],
+                        layer: overlay | ((next() % 3) << 16),
+                        d0: [0.25, -0.25, 0.0],
+                        color: next(),
+                        d1: [0.25, 0.25, 0.0],
+                        light: 0xf0,
+                        uv: [0.0, 0.0, 0.5, 0.5],
+                    };
+                    pushed.extend_from_slice(&quad.vertices());
+                    quads.list(quad.layer).expect("a particle layer").push(quad);
+                }
+                let with_vertices: Vec<Vertex> = stream[..cut]
+                    .iter()
+                    .chain(&pushed)
+                    .chain(&stream[cut..])
+                    .copied()
+                    .collect();
+                let mut cpu = EntityBatch::default();
+                let counts = cpu.update(&with_vertices, &[], &[], &[], oit);
+                for expand in [true, false] {
+                    let mut batch = EntityBatch::default();
+                    let room = ParticleRoom {
+                        quads: &quads,
+                        expand,
+                    };
+                    let got = batch.update_with_particles(&stream, &[], &[], &[], oit, Some(room));
+                    assert_eq!(got, counts, "oit {oit}");
+                    for (list, (first, vertices)) in [&quads.opaque, &quads.translucent]
+                        .into_iter()
+                        .zip(batch.particle_room)
+                    {
+                        assert_eq!(vertices as usize, list.len() * 4);
+                        for (i, quad) in list.iter().enumerate() {
+                            let at = first as usize + i * 4;
+                            let written = &mut batch.combined[at..at + 4];
+                            if !expand {
+                                // Zeros, which the GPU overwrites with the same vertices.
+                                assert!(
+                                    bytemuck::cast_slice::<_, u8>(&*written)
+                                        .iter()
+                                        .all(|&b| b == 0)
+                                );
+                                written.copy_from_slice(&quad.vertices());
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        bytemuck::cast_slice::<_, u8>(&batch.combined),
+                        bytemuck::cast_slice::<_, u8>(&cpu.combined),
+                        "oit {oit}, expand {expand}"
+                    );
+                    if !expand {
+                        // A frame whose pass cannot bind its buffers: the batch fills the room.
+                        let mut filled = EntityBatch::default();
+                        filled.update_with_particles(&stream, &[], &[], &[], oit, Some(room));
+                        filled.expand_particle_room(&quads);
+                        assert_eq!(
+                            bytemuck::cast_slice::<_, u8>(&filled.combined),
+                            bytemuck::cast_slice::<_, u8>(&cpu.combined),
+                            "oit {oit}, filled by the batch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn additive_runs_splits_particles_from_dragon_eyes_and_rays() {
+        let additive: Vec<Vertex> = [
+            ADDITIVE_PARTICLE_OVERLAY | (2 << 16),
+            ADDITIVE_PARTICLE_OVERLAY,
+            0,
+            DRAGON_RAYS_OVERLAY,
+            DRAGON_RAYS_OVERLAY,
+            ADDITIVE_PARTICLE_OVERLAY,
+        ]
+        .into_iter()
+        .flat_map(|layer| {
+            [Vertex {
+                normal: [0; 4],
+                pos: [0.0; 3],
+                uv: [0.0; 2],
+                layer,
+                color: 0,
+                light: 0,
+                glint_uv: [0.0; 2],
+            }; 4]
+        })
+        .collect();
+        let entities: Vec<_> = additive_runs(&additive, false).collect();
+        let particles: Vec<_> = additive_runs(&additive, true).collect();
+        assert_eq!(entities, [(2..3, false), (3..5, true)]);
+        assert_eq!(particles, [(0..2, false), (5..6, false)]);
     }
 }

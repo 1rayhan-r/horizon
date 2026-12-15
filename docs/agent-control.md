@@ -479,6 +479,44 @@ seeking backwards. With settling enabled, replay exports advance through recorde
 loading intervals without writing frames. The output resumes at the next consecutive frame index
 once the destination has settled.
 
+### Audio capture
+
+`audio status` replies with the listener's position, yaw and pitch, the live output device and format, and
+the active or last capture. `audio record start PATH` records Horizon's own final mix — after
+spatialization, distance attenuation, muffle and the limiter, tapped in the output callback before sample
+conversion — to a 32-bit float WAV at the output's rate and channel count; it is explicit only (never
+started implicitly, never a microphone or another application) and fails without a live output stream.
+`audio record start` does not overwrite a take. `audio record stop` replies after the writer
+finalizes the WAV without blocking game ticks. `audio record status` reports counters, capture error and timing
+(`started_stream_frame`, `ended_stream_frame`, `started_unix_ms`, `started_tick`) for aligning the file
+with captured video. A writer that falls behind its bounded ring, a lost device, or a reopened/changed
+output ends the capture as failed with what it wrote. The full reply fields are in
+[the API page](api/agent-control.md#audio-capture).
+
+### Experimental world storage
+
+`HORIZON_NATIVE_CHUNKS=1` makes **new** local worlds use Horizon's experimental native chunk
+storage, including worlds created by the dedicated game. This is a developer switch, not for
+player saves. The default is Anvil. Existing worlds keep their format in every dimension,
+regardless of the switch. Native worlds are not playable in vanilla and cannot be uploaded to Realms.
+
+To convert a copy of a **closed** world between Anvil and native storage (experimental), run the
+game binary's `convert` subcommand so it loads the same registries, mods and world datapacks the
+game itself uses. Pass the world's game directory with `--game-dir`: mods are selected from it, and
+without it the current directory is used.
+
+```sh
+horizon-client --game-dir /path/to/instance --resources /path/to/prepared/26.3 convert /path/to/world-copy --into native
+horizon-client --game-dir /path/to/instance --resources /path/to/prepared/26.3 convert /path/to/world-copy --into anvil
+```
+
+For a stopped `horizon-server` instance, `horizon-server [--dir DIR] convert --into native|anvil`
+delegates to the server's configured game binary and resources. The converter always stages and
+verifies every record before switching, keeps per-dimension backups (`chunks.anvil.backup` /
+`chunks.horizon.backup`) and a metadata backup (`level.dat.anvil.backup` /
+`level.horizon.dat.backup`), and records a `.chunk-convert-world` journal while in progress so
+Horizon refuses to open a half-converted world until the same conversion command is re-run.
+
 ### Repeatable screenshots
 
 `HORIZON_STILL=1` (a dev switch, off by default) makes a frozen scene draw the same frame in every

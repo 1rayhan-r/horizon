@@ -83,7 +83,6 @@ READERS = {
     "horizon-mod-api-gen-tests": MOD_API_GEN,
     "horizon-mod-package": [
         "Cargo.lock", "docs/modding/src/how-to/native-mods/07-local-developer-builds.md",
-        "tools/mixins/narrow-reference-rule.patch",
     ],
     "horizon-mod-points": MOD_API_GEN,
     "horizon-mod-render": MOD_API_GEN,
@@ -98,6 +97,7 @@ READERS = {
     "horizon-prepare": [
         "crates/horizon-client/src/game/runtime/launch_api.rs", "mods/horizon/src/test/java", "research-lock.json",
     ],
+    "horizon-relay": ["docs/play-with-friends.md"],
     "horizon-release-sign": ["tools/ci/sign_native_build.sh", "tools/ci/sign_release.sh"],
     "horizon-server": [
         "crates/horizon-theme/fonts", "crates/horizon-theme/icons", "docs/api/server-reference.md",
@@ -105,7 +105,6 @@ READERS = {
     ],
     "horizon-server-launch": ["docs/hosting.md"],
     "horizon-shader-api": ["docs/api/shaders-reference-0.2.md", "tools/fixtures/shaderpacks"],
-    "horizon-world": ["crates/horizon-core", "Cargo.lock"],
     # Commands (tokens, icons, package), not tests: listed so the scan finds nothing unexplained.
     "xtask": [
         "LICENSES/GPL-3.0.txt", "crates/horizon-client/src", "crates/horizon-mod-vocab/src/hooks",
@@ -119,10 +118,12 @@ READERS = {
 SCANNED = {"horizon-client-core": ["crates"], "horizon-client-render": ["crates"]}
 # Literals the scan takes for a walk up to crates/ that are not one (a ".." among path-traversal checks).
 # "machines/.." in a test's sample paths, "mods/" in an instance's file names: no read either.
+# A cache test's dummy Cargo.lock in its temp root is written, never read from the workspace.
 NOT_READS = {
     "horizon-client": {"crates"}, "horizon-client-lib": {"crates"}, "horizon-mod-package": {"crates"},
-    "horizon-mod-vocab": {"."}, "horizon-port-pack": {"mods"}, "horizon-prepare": {"crates"},
-    "horizon-server-launch": {"crates"},
+    "horizon-mod-vocab": {"."}, "horizon-perf-format": {"crates/horizon-world/src/lib.rs"},
+    "horizon-port-pack": {"mods"}, "horizon-prepare": {"crates"},
+    "horizon-server-launch": {"crates"}, "horizon-world": {"Cargo.lock"},
 }
 
 

@@ -75,6 +75,7 @@ fn a_mod_menu_part_decides_whether_its_menu_stays_open() {
         slots: 27,
         data_slots: 0,
         results: Vec::new(),
+        inputs: Vec::new(),
         crafting: None,
         links: None,
     }));
@@ -103,6 +104,7 @@ fn a_mod_menu_part_decides_whether_its_menu_stays_open() {
                 host.hub.open_container(
                     12,
                     "minecraft:generic_9x3",
+                    None,
                     horizon_core::nbt::Tag::String("test".into()),
                     pos,
                     slots,
@@ -217,6 +219,7 @@ fn a_mod_menu_part_decides_whether_its_menu_stays_open() {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: asks_still_valid(Some(shell), "test:shell"),
+                block_entity_generation: None,
             };
             assert!(menu.asks_still_valid);
             let before = asked();
@@ -245,6 +248,7 @@ fn a_mod_menu_part_decides_whether_its_menu_stays_open() {
                         craft: None,
                         links: Vec::new(),
                         asks_still_valid: asks_still_valid(Some(shell), "test:shell"),
+                        block_entity_generation: None,
                     });
                 });
             };

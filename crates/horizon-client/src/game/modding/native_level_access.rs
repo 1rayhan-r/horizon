@@ -4,7 +4,9 @@
 use super::Game;
 use super::native_level_refs::{calling_mod_owns, chunk_in_world};
 use horizon_client::mod_chunk_tickets::TransientTicket;
-use mod_api::{ChunkRef, ChunkRequestTicket, ChunkTicketState, Heightmap, LevelRef, TicketController};
+use mod_api::{
+    ChunkRef, ChunkRequestTicket, ChunkTicketState, Heightmap, LevelRef, TicketController,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -173,7 +175,10 @@ impl Game<'_> {
     }
 
     /// `chunk_request_ticket_state`.
-    pub(super) fn chunk_request_ticket_state(&self, ticket: ChunkRequestTicket) -> Option<ChunkTicketState> {
+    pub(super) fn chunk_request_ticket_state(
+        &self,
+        ticket: ChunkRequestTicket,
+    ) -> Option<ChunkTicketState> {
         let request = self.chunk_request_of(ticket)?;
         if !self.is_logical_server() {
             return None;
@@ -211,6 +216,23 @@ impl Game<'_> {
             }
         }
         true
+    }
+
+    /// `level_load_chunk`: synchronously load or generate `pos` to `FULL` (resident and lit) in
+    /// any open server level, holding it under a 1-tick `UNKNOWN` ticket and firing `chunk_load`
+    /// before returning.
+    pub(super) fn level_load_chunk(&mut self, level: LevelRef, pos: [i32; 2]) -> bool {
+        if !self.is_logical_server()
+            || !horizon_client::streaming::chunk_pos_is_valid(pos[0], pos[1])
+            || !self.level_handle_current(level)
+        {
+            return false;
+        }
+        let dimension = level.dimension_id();
+        if dimension != self.dim.id() && self.levels.parked_of(dimension).is_none() {
+            return false;
+        }
+        self.load_full_chunk(dimension, (pos[0], pos[1]))
     }
 }
 

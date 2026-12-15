@@ -1,10 +1,348 @@
 use crate::mobs::spawner::SpawnDataExt;
 
+#[test]
+fn dedicated_startup_refuses_incomplete_native_worlds_before_creation() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+    let orphan = temp.path().join("orphan");
+    let incomplete = temp.path().join("incomplete");
+    let store_path = |world: &Path| dimension_dir(world, "minecraft:overworld").join(NATIVE_STORE);
+    assert!(dedicated_world_needs_creation(&orphan).unwrap());
+    fs::create_dir_all(store_path(&orphan)).unwrap();
+    fs::write(store_path(&orphan).join("commit.sec"), b"store").unwrap();
+    assert!(dedicated_world_needs_creation(&orphan).is_err());
+
+    Level::default().write_new_native(&incomplete).unwrap();
+    assert!(!dedicated_world_needs_creation(&incomplete).unwrap());
+    let store = store_path(&incomplete);
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::write(&store, b"not a directory").unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    assert!(!dedicated_world_needs_creation(&incomplete).unwrap());
+    finish_native_creation(&incomplete).unwrap();
+    fs::remove_dir(&store).unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    fs::write(incomplete.join(NATIVE_LEVEL), b"not NBT").unwrap();
+    assert!(dedicated_world_needs_creation(&incomplete).is_err());
+    fs::remove_file(incomplete.join(NATIVE_LEVEL)).unwrap();
+    fs::remove_dir_all(incomplete.join("dimensions")).unwrap();
+    assert!(
+        dedicated_world_needs_creation(&incomplete).is_err(),
+        "orphaned guard"
+    );
+}
+
+#[test]
+fn dedicated_startup_ignores_converter_backup_and_staging_native_stores() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+
+    // Anvil world converted back from native (keeping chunks.horizon.backup) and with a kept staging dir.
+    let anvil = temp.path().join("anvil");
+    Level::default().write(&anvil).unwrap();
+    let overworld = dimension_dir(&anvil, "minecraft:overworld");
+    let nested = dimension_dir(&anvil, "pack:nested/level");
+    fs::create_dir_all(overworld.join("chunks.horizon.backup").join(NATIVE_STORE)).unwrap();
+    fs::create_dir_all(
+        overworld
+            .join(".chunk-convert-staging-kept")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(nested.join("chunks.horizon.backup").join(NATIVE_STORE)).unwrap();
+    assert!(!dedicated_world_needs_creation(&anvil).unwrap());
+
+    // Dangling level.horizon.dat with only backup, staging, or non-dimension stores must be refused.
+    let dangling = temp.path().join("dangling");
+    Level::default().write_new_native(&dangling).unwrap();
+    finish_native_creation(&dangling).unwrap();
+    let dangling_overworld = dimension_dir(&dangling, "minecraft:overworld");
+    fs::create_dir_all(
+        dangling_overworld
+            .join("chunks.horizon.backup")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(
+        dangling_overworld
+            .join(".chunk-convert-staging-kept")
+            .join(NATIVE_STORE),
+    )
+    .unwrap();
+    fs::create_dir_all(dangling.join("dimensions").join(NATIVE_STORE)).unwrap();
+    fs::create_dir_all(dangling.join("dimensions/minecraft").join(NATIVE_STORE)).unwrap();
+    assert!(dedicated_world_needs_creation(&dangling).is_err());
+
+    // Once a real dimension store exists, dedicated startup accepts the native world.
+    fs::create_dir_all(dimension_dir(&dangling, "pack:nested/level").join(NATIVE_STORE)).unwrap();
+    assert!(!dedicated_world_needs_creation(&dangling).unwrap());
+}
+
+#[test]
+fn dedicated_startup_accepts_anvil_dimension_named_like_a_native_store() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    Level::default().write(world.path()).unwrap();
+    let dimension = dimension_dir(world.path(), "pack:chunks.horizon");
+    fs::create_dir_all(dimension.join("region")).unwrap();
+    let nested = dimension_dir(world.path(), "pack:a/chunks.horizon/b");
+    fs::create_dir_all(nested.join("region")).unwrap();
+    assert!(!dedicated_world_needs_creation(world.path()).unwrap());
+    fs::create_dir(dimension.join(NATIVE_STORE)).unwrap();
+    fs::write(dimension.join(NATIVE_STORE).join("r.0.0.sr"), b"store").unwrap();
+    assert!(dedicated_world_needs_creation(world.path()).is_err());
+}
+
+#[test]
+fn dedicated_startup_and_upload_accept_empty_anvil_dimension_named_like_a_native_store() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    Level::default().write(world.path()).unwrap();
+    fs::create_dir_all(dimension_dir(world.path(), "pack:a").join("region")).unwrap();
+    let empty = dimension_dir(world.path(), "pack:a/chunks.horizon");
+    fs::create_dir_all(&empty).unwrap();
+    assert!(!dedicated_world_needs_creation(world.path()).unwrap());
+    require_anvil_upload(world.path()).unwrap();
+    fs::write(empty.join("commit.sec"), b"store").unwrap();
+    assert!(dedicated_world_needs_creation(world.path()).is_err());
+    assert!(require_anvil_upload(world.path()).is_err());
+}
+
+#[test]
+fn dedicated_startup_detects_native_store_under_backup_named_dimension() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    Level::default().write_new_native(world.path()).unwrap();
+    finish_native_creation(world.path()).unwrap();
+    let dimension = dimension_dir(world.path(), "pack:parent/chunks.anvil.backup");
+    fs::create_dir_all(dimension.join(NATIVE_STORE)).unwrap();
+    assert!(!dedicated_world_needs_creation(world.path()).unwrap());
+}
+
+#[test]
+fn native_world_guard_precedes_metadata_and_refuses_legacy_open() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    // Block the metadata write itself, after the guard. Saved-data errors only log a warning.
+    let obstruction = path.join(format!("{NATIVE_LEVEL}_new"));
+    fs::create_dir(&obstruction).unwrap();
+    assert!(Level::default().write_new_native(path).is_err());
+    fs::remove_dir(&obstruction).unwrap();
+    assert!(!path.join(NATIVE_LEVEL).exists());
+    let guard = path.join("level.dat");
+    assert!(fs::read(&guard).unwrap().starts_with(&[0x1f, 0x8b]));
+    let placeholder = read_dat(&guard).unwrap();
+    let data = placeholder.get("Data").unwrap();
+    assert_eq!(data.get("version"), Some(&Tag::Int(0)));
+    assert_eq!(
+        data.get("DataVersion"),
+        Some(&Tag::Int(horizon_core::version::DATA_VERSION))
+    );
+    assert_eq!(
+        incompatible_version(path).as_deref(),
+        Some("Horizon native chunk storage")
+    );
+    assert!(Level::read(path).is_none());
+    assert!(Level::default().write(path).is_err());
+    assert!(!path.join("level.dat_old").exists());
+    assert!(dedicated_world_needs_creation(path).unwrap());
+    assert!(level_data_needs_recovery(path).is_none());
+    Level::default().write_new_native(path).unwrap();
+    assert!(Level::read(path).is_some());
+    assert!(!dedicated_world_needs_creation(path).unwrap());
+}
+
+/// A symbolic link at the temporary name is unlinked, never written through: the file it
+/// points at keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn native_metadata_save_leaves_an_existing_sibling_untouched() {
+    let world = tempfile::tempdir().unwrap();
+    let sibling = world.path().join("unrelated.dat");
+    fs::write(&sibling, b"unrelated data").unwrap();
+    let temporary = world.path().join("level.horizon.dat_new");
+    std::os::unix::fs::symlink(&sibling, &temporary).unwrap();
+    Level::default().write_new_native(world.path()).unwrap();
+    assert!(Level::read(world.path()).is_some());
+    assert_eq!(fs::read(&sibling).unwrap(), b"unrelated data");
+    assert!(fs::symlink_metadata(&temporary).is_err());
+}
+
+#[test]
+fn native_summary_and_recovery_check_the_real_storage_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    Level::default().write_new_native(world).unwrap();
+    // The guard deliberately uses version 0, but the world itself is readable.
+    assert!(Level::read_summary(world).is_some());
+    assert_eq!(level_dat_issue(world, false), None);
+    let mut root = read_current_level_dat(world).unwrap();
+    let Some(Tag::Compound(data)) = root.get_mut("Data") else {
+        panic!("missing level data");
+    };
+    data.insert("version".into(), Tag::Int(19131));
+    write_level_dat(world, root).unwrap();
+    assert!(Level::read_summary(world).is_none());
+    assert!(matches!(
+        level_dat_issue(world, false),
+        Some(DatIssue::Unreadable(_))
+    ));
+    assert_eq!(level_dat_issue(world, true), Some(DatIssue::Missing));
+    assert!(dedicated_world_needs_creation(world).is_err());
+}
+
+#[test]
+fn native_world_missing_guard_or_old_candidate_refuses_recovery() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    let mut level = Level::default();
+    level.write_new_native(path).unwrap();
+    let guard = fs::read(path.join("level.dat")).unwrap();
+    assert!(level_data_needs_recovery(path).is_none());
+    fs::copy(path.join(NATIVE_LEVEL), path.join("level.dat_old")).unwrap();
+    assert!(level_data_needs_recovery(path).is_some());
+    assert!(!fall_back_to_level_dat_old(path));
+    assert!(!restore_level_data_from_old(path));
+    assert_eq!(fs::read(path.join("level.dat")).unwrap(), guard);
+    fs::remove_file(path.join("level.dat_old")).unwrap();
+    fs::remove_file(path.join("level.dat")).unwrap();
+    assert!(level_data_needs_recovery(path).is_some());
+    assert!(level.write(path).is_err());
+    assert!(!path.join("level.dat").exists());
+}
+
+#[test]
+fn conversion_journal_refuses_open_save_recovery_and_migration() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    let mut level = Level::default();
+    level.write(path).unwrap();
+    level.write(path).unwrap();
+    assert!(path.join("level.dat_old").exists());
+
+    fs::write(path.join(CONVERT_JOURNAL), b"native\n").unwrap();
+    assert!(has_conversion_journal(path));
+    assert_eq!(
+        conversion_journal_target(path).unwrap().as_deref(),
+        Some("native")
+    );
+    assert!(
+        require_no_conversion_journal(path)
+            .unwrap_err()
+            .to_string()
+            .contains("re-run the conversion")
+    );
+    assert!(dedicated_world_needs_creation(path).is_err());
+    assert!(prepare_world_storage(path, &mut level, true, true).is_err());
+    assert!(SaveDir::for_world(path, "minecraft:overworld", LevelShape::OVERWORLD).is_err());
+    assert!(level.write(path).is_err());
+    assert!(write_level_dat(path, Tag::compound([("Data", Tag::Int(0))])).is_err());
+    assert!(matches!(
+        level_data_needs_recovery(path),
+        Some(DatIssue::Unreadable(msg)) if msg.contains("re-run the conversion")
+    ));
+    assert!(!fall_back_to_level_dat_old(path));
+    assert!(!restore_level_data_from_old(path));
+    assert!(migrate_legacy(path).is_err());
+    assert!(upgrade_older_world(path).is_err());
+    assert!(write_world_seed(path, 99).is_err());
+    assert!(write_world_gen_settings(path, 99, WorldGen::default()).is_err());
+    assert!(biome_regions::choose(path, true, true).is_err());
+    assert!(biome_regions::create(path).is_err());
+    assert!(biome_regions::open(path).is_err());
+    assert!(horizon_world::datafix::files::adopt_dimension_saved_data(path).is_err());
+    assert!(horizon_world::world_storage::require_anvil(path, "upgrade").is_err());
+
+    // Corrupt and non-file journals are also refused.
+    fs::write(path.join(CONVERT_JOURNAL), b"invalid\n").unwrap();
+    assert!(require_no_conversion_journal(path).is_err());
+    fs::remove_file(path.join(CONVERT_JOURNAL)).unwrap();
+    fs::create_dir(path.join(CONVERT_JOURNAL)).unwrap();
+    assert!(require_no_conversion_journal(path).is_err());
+    fs::remove_dir(path.join(CONVERT_JOURNAL)).unwrap();
+    assert!(require_no_conversion_journal(path).is_ok());
+}
+
 /// A bare file name lives in the working directory: syncing its folder syncs `.`, not the
 /// empty path, so a durable write there that renamed its file into place also succeeds.
 #[test]
 fn a_bare_file_name_syncs_the_working_directory() {
     super::sync_folder(std::path::Path::new("level-not-written.json")).unwrap();
+}
+
+#[test]
+fn anvil_record_is_decoded_without_the_region_lock() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let position = ChunkPos::new(0, 0);
+    let tag = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("marker", Tag::Int(7))]),
+    };
+    let record = ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::saved()).unwrap();
+    let mut file = RegionFile::open_writable(directory.path().join("r.0.0.mca"), true).unwrap();
+    file.write(position, &record).unwrap();
+    file.sync().unwrap();
+    let region = Mutex::new(file);
+
+    let loaded = read_anvil_record(&region, position, |record| {
+        assert!(region.try_lock().is_ok());
+        record.nbt(Limits::saved())
+    })
+    .unwrap();
+    assert_eq!(loaded, Some(tag));
+}
+
+#[test]
+fn strict_import_accepts_only_empty_known_unpacked_entities_at_non_entity_blocks() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let biomes = directory.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&biomes).unwrap();
+    fs::write(biomes.join("plains.json"), "{}").unwrap();
+    let biomes = Biomes::load_for_server(
+        &horizon_assets::resource_source::ResourceRoot::directory(directory.path().to_owned()),
+    )
+    .unwrap();
+    let (registry, _) = BlockRegistry::from_facts_json_bytes(
+        br#"{"states":[["minecraft:air",true,false,"",{"id":"minecraft:air"}]],"defaults":{"minecraft:air":0}}"#,
+    )
+    .unwrap();
+    let mut tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[(
+        true, false, false, false,
+    )]));
+    tables.block_entity = vec![false];
+    let context = BackendContext {
+        registry: &registry,
+        biomes: &biomes,
+        tables: Some(&tables),
+        shape: LevelShape::OVERWORLD,
+    };
+    for (id, packed, payload, valid) in [
+        ("minecraft:comparator", 0, "", true),
+        ("minecraft:comparator", 0, ",OutputSignal:0", false),
+        ("minecraft:comparator", 1, "", false),
+        ("test:unknown", 0, "", false),
+    ] {
+        let tag = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{xPos:0,zPos:0,sections:[],block_entities:[{{id:"{id}",x:1,y:2,z:3,keepPacked:{packed}b{payload}}}]}}"#,
+        ))
+        .unwrap()
+        .0;
+        let result = decode_saved_full_strict(
+            &NamedTag {
+                name: "".into(),
+                tag,
+            },
+            &context,
+        );
+        assert_eq!(result.is_ok(), valid, "{id}, keepPacked={packed}{payload}");
+    }
 }
 
 #[test]
@@ -316,8 +654,8 @@ fn points_of_interest_save_as_poi_sections() {
     chunk.set(5, 71, 5, state("minecraft:bell", &[]));
     chunk.set(6, 71, 5, state("minecraft:stone", &[]));
     chunk.set(9, 70, 9, state("minecraft:straw_bed", &[("part", "head")]));
-    assert!(encode_poi(&Chunk::empty(0, 0), &tables, None).is_none());
-    let saved = encode_poi(&chunk, &tables, None).expect("records");
+    assert!(encode_poi(&Chunk::empty(0, 0), &tables, None, None).is_none());
+    let saved = encode_poi(&chunk, &tables, None, None).expect("records");
     let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
         panic!("no sections");
     };
@@ -386,7 +724,7 @@ fn states_a_mod_added_to_a_poi_type_save_as_its_records() {
     let mut chunk = Chunk::empty(0, 0);
     chunk.set(3, 70, 3, hay.0);
     chunk.set(4, 70, 3, stone.0);
-    let saved = encode_poi(&chunk, &tables, None).expect("records");
+    let saved = encode_poi(&chunk, &tables, None, None).expect("records");
     let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
         panic!("no sections");
     };
@@ -475,6 +813,50 @@ fn saved_poi_records_keep_their_claims() {
         record([9, 71, 9], "minecraft:home", Some(1)),
     ]);
     assert_eq!(saved.tag, expected.tag);
+}
+
+/// `PoiSection.pack` writes each record's own free tickets: its type's max
+/// minus the tickets taken on it. A claimed bed (max 1, one taken) omits
+/// `free_tickets`; a meeting point (max 32, two taken) writes 30; a record
+/// nobody holds stays at its max.
+#[test]
+fn poi_records_encode_their_taken_tickets() {
+    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+        return;
+    };
+    let assets = crate::assets::Assets::load(&PathBuf::from(root)).expect("assets");
+    let tables = SaveTables::new(&assets);
+    let state = |name: &str, props: &[(&str, &str)]| {
+        let mut s = assets
+            .registry
+            .state(assets.registry.default_state(name).unwrap())
+            .unwrap()
+            .clone();
+        for (k, v) in props {
+            s.properties.insert((*k).into(), (*v).into());
+        }
+        assets.registry.id(&s).unwrap().0
+    };
+    let mut chunk = Chunk::empty(2, -1);
+    chunk.set(1, 70, 1, state("minecraft:red_bed", &[("part", "head")]));
+    chunk.set(5, 71, 5, state("minecraft:bell", &[]));
+    let taken: HashMap<[i32; 3], i32> = HashMap::from([([33, 70, -15], 1), ([37, 71, -11], 2)]);
+    let saved = encode_poi(&chunk, &tables, None, Some(&taken)).expect("records");
+    let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
+        panic!("no sections");
+    };
+    let Some(Tag::List(records)) = sections[&"4".into()].get("Records") else {
+        panic!("no records");
+    };
+    let free = |pos: &[i32; 3]| {
+        let record = records
+            .iter()
+            .find(|r| r.get("pos") == Some(&Tag::IntArray(pos.to_vec())))
+            .unwrap();
+        number(record.get("free_tickets"))
+    };
+    assert_eq!(free(&[33, 70, -15]), None);
+    assert_eq!(free(&[37, 71, -11]), Some(30));
 }
 
 #[test]
@@ -1597,6 +1979,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         approximate: false,
         generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
         bake: None,
+        seen: 0,
     };
     use crate::streaming::LodSampler;
     sampler.request_detail(&[(-2, 3)], [-32, 48]);
@@ -2006,6 +2389,59 @@ fn older_worlds_are_upgraded_on_opening() {
     super::upgrade_older_world(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A world stamped at the current version when an optimize run opened (and
+/// was cancelled before it converted anything) still has its player file at
+/// the old version: opening it runs the upgrade the stamp skipped, as
+/// vanilla fixes the player file as it reads it.
+#[test]
+fn a_stamped_world_with_an_unconverted_player_file_is_upgraded_on_opening() {
+    use super::*;
+    let dir = std::env::temp_dir().join(format!("horizon-stamped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let current = horizon_world::DATA_VERSION;
+    let old = current - 1;
+    write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(current))]))]),
+    )
+    .unwrap();
+    let player = dir.join("players/data/a.dat");
+    write_dat(&player, Tag::compound([("DataVersion", Tag::Int(old))])).unwrap();
+    assert!(needs_world_upgrade(&dir));
+    upgrade_older_world(&dir).unwrap();
+    let upgraded = read_dat(&player).unwrap();
+    assert_eq!(
+        number(upgraded.get("DataVersion")),
+        Some(i64::from(current))
+    );
+    assert!(!needs_world_upgrade(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same pending-conversion probe finds a statistics file (the JSON branch,
+/// read at the version a missing `DataVersion` counts as 1343) still below the
+/// current DataVersion under a current level.dat.
+#[test]
+fn a_stamped_world_with_an_old_statistics_file_needs_the_upgrade() {
+    use super::*;
+    let dir = std::env::temp_dir().join(format!("horizon-stamped-stats-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let current = horizon_world::DATA_VERSION;
+    write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(current))]))]),
+    )
+    .unwrap();
+    assert!(!needs_world_upgrade(&dir));
+    let stats = dir.join("players/stats/a.json");
+    std::fs::create_dir_all(stats.parent().unwrap()).unwrap();
+    std::fs::write(&stats, format!(r#"{{"DataVersion":{}}}"#, current - 1)).unwrap();
+    assert!(needs_world_upgrade(&dir));
+    std::fs::write(&stats, format!(r#"{{"DataVersion":{current}}}"#)).unwrap();
+    assert!(!needs_world_upgrade(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[test]
 fn region_files_kept_open_stay_under_vanillas_cache_size() {
     let open_fds = || std::fs::read_dir("/dev/fd").map_or(0, |d| d.count());
@@ -2092,6 +2528,53 @@ fn region_files_kept_open_stay_under_vanillas_cache_size() {
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_late_border_proto_cannot_replace_a_finished_chunk_until_deleted() {
+    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES").map(PathBuf::from) else {
+        return;
+    };
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let biomes = Arc::new(
+        Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+            root,
+        ))
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    let proto = |x| SavedProto {
+        column: Chunk::empty(x, -33),
+        decorated: true,
+        block_entities: Vec::new(),
+        entities: Vec::new(),
+    };
+    let full = Arc::new(Chunk::empty(-1, -33));
+    save.save_later(&[full], assets.registry, &biomes).unwrap();
+    // An overlapping border arrives while the full write may still be pending.
+    save.save_protos(vec![proto(-1)], assets.registry, &biomes)
+        .unwrap();
+    save.flush().unwrap();
+    // Another arrives after the writer has evicted its pending snapshot.
+    // A different region with the same local column index is independent.
+    save.save_protos(vec![proto(-1), proto(31)], assets.registry, &biomes)
+        .unwrap();
+    save.flush().unwrap();
+    assert!(save.saved_chunk_is_full(-1, -33));
+    assert!(save.load_proto(31, -33, assets.registry, &biomes).is_some());
+    save.delete_chunks(&[(-1, -33)]).unwrap();
+    save.save_protos(vec![proto(-1)], assets.registry, &biomes)
+        .unwrap();
+    save.flush().unwrap();
+    drop(save);
+    assert!(
+        open()
+            .load_proto(-1, -33, assets.registry, &biomes)
+            .is_some()
+    );
+}
+
 #[test]
 fn write_completion_polls_without_waiting_and_keeps_latest_snapshot() {
     let dir = std::env::temp_dir().join(format!("horizon-save-poll-{}", std::process::id()));
@@ -2135,6 +2618,78 @@ fn write_completion_polls_without_waiting_and_keeps_latest_snapshot() {
 }
 
 #[test]
+fn a_failed_entity_read_preserves_the_stored_record_while_terrain_and_neighbours_save() {
+    use super::section_nbt::tests::{test_biomes, test_registry};
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let registry = test_registry(&["minecraft:air", "minecraft:stone"], false);
+    let biomes = test_biomes(&["plains"]);
+    // Terrain for the chunk whose entities will fail to read, and its neighbour.
+    let chunks: Vec<Arc<Chunk>> = [0, 1]
+        .iter()
+        .map(|&x| Arc::new(Chunk::empty(x, 0)))
+        .collect();
+    save.save(&chunks, &registry, &biomes).unwrap();
+    let kept = Tag::compound([("id", string("minecraft:pig"))]);
+    save.save_entities(vec![
+        ((0, 0), vec![kept.clone()]),
+        ((1, 0), vec![kept.clone()]),
+    ])
+    .unwrap();
+    // Corrupt (0, 0)'s entity record in its region file: its bytes no longer decode.
+    let path = save.region_path("entities", 0, 0);
+    let region = super::cached_region(&save.entity_regions, (0, 0), &path, true)
+        .unwrap()
+        .unwrap();
+    {
+        let mut region = region.lock().unwrap();
+        region
+            .write(
+                ChunkPos::new(0, 0),
+                &horizon_world::region::ChunkRecord {
+                    compression: Compression::Gzip,
+                    compressed: vec![0xff; 16],
+                    timestamp: 7,
+                },
+            )
+            .unwrap();
+        region.flush().unwrap();
+    }
+    let stored = |save: &SaveDir| {
+        let region = super::cached_region(
+            &save.entity_regions,
+            (0, 0),
+            &save.region_path("entities", 0, 0),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let record = region
+            .lock()
+            .unwrap()
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .expect("the stored record stays");
+        (record.compression, record.compressed)
+    };
+    let before = stored(&save);
+    // The terrain still loads; the entity read fails and reads as no entities.
+    assert!(save.load(0, 0, &registry, &biomes).is_some());
+    assert!(save.load_entities(0, 0).is_empty());
+    // A later entity save in one batch writes nothing for (0, 0) — the
+    // empty-list delete that would erase the unread record — leaves its
+    // stored bytes untouched, and still saves the healthy neighbour.
+    let moved = Tag::compound([("id", string("minecraft:cow"))]);
+    save.save_entities(vec![((0, 0), vec![]), ((1, 0), vec![moved.clone()])])
+        .unwrap();
+    save.flush().unwrap();
+    assert_eq!(stored(&save), before);
+    assert_eq!(save.load_entities(1, 0), vec![moved]);
+    assert_eq!(stored(&save), before);
+}
+
+#[test]
 fn failed_async_writes_are_readable_and_never_reported_durable() {
     let dir = std::env::temp_dir().join(format!("horizon-save-failure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2169,6 +2724,50 @@ fn session_lock_is_exclusive() {
     assert!(super::SessionLock::acquire(&dir).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// Links a downloaded world planted at the names the game writes never take a write outside it:
+/// a linked `session.lock` is refused, and a link at `level.dat_new` (the staged file) or at
+/// `level.dat` itself is replaced by the saved file, as vanilla's `Util.safeReplaceFile` replaces
+/// it.
+#[cfg(unix)]
+#[test]
+fn planted_links_do_not_redirect_world_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (world, outside) = (dir.path().join("world"), dir.path().join("outside"));
+    std::fs::create_dir_all(&world).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    for name in ["lock", "staged", "level", "durable"] {
+        std::fs::write(outside.join(name), b"keep").unwrap();
+    }
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(outside.join(target), world.join(name)).unwrap();
+    };
+    link("lock", "session.lock");
+    assert!(!super::SessionLock::is_locked(&world));
+    assert!(super::SessionLock::acquire(&world).is_err());
+
+    link("staged", "level.dat_new");
+    link("level", "level.dat");
+    let tag = Tag::compound([("n", Tag::Int(1))]);
+    super::write_dat(&world.join("level.dat"), tag.clone()).unwrap();
+    assert!(
+        std::fs::symlink_metadata(world.join("level.dat"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(super::read_dat(&world.join("level.dat")), Some(tag.clone()));
+
+    link("durable", "player.dat_new");
+    super::write_dat_durable(&world.join("player.dat"), tag.clone()).unwrap();
+    assert_eq!(super::read_dat(&world.join("player.dat")), Some(tag));
+    for name in ["lock", "staged", "level", "durable"] {
+        assert_eq!(
+            std::fs::read(outside.join(name)).unwrap(),
+            b"keep",
+            "{name}"
+        );
+    }
+}
+
 /// #749: a copy of the lock's descriptor (a child process spawned on
 /// another thread holds one until it execs) must not keep a released
 /// world locked.
@@ -2176,7 +2775,7 @@ fn session_lock_is_exclusive() {
 fn session_lock_releases_while_a_descriptor_copy_lives() {
     let dir = std::env::temp_dir().join(format!("horizon-lock-copy-{}", std::process::id()));
     let lock = super::SessionLock::acquire(&dir).expect("first lock");
-    let copy = lock.0.try_clone().unwrap();
+    let copy = lock.file().try_clone().unwrap();
     drop(lock);
     assert!(super::SessionLock::acquire(&dir).is_ok());
     drop(copy);
@@ -2382,6 +2981,104 @@ fn a_lecterns_page_loads_within_its_book() {
         "minecraft:lectern",
     );
     assert_eq!(number(saved.get("Page")), Some(1));
+}
+/// `LecternBlockEntity.saveAdditional` after `loadAdditional`: the load-faithful
+/// save (a chunk save, and `data get block` through `full_block_entity_data`)
+/// writes the page the load clamped to, not the raw stored one, and no `Page`
+/// at all without a book. A page turned since loading saves as turned.
+#[test]
+fn a_loaded_lecterns_page_saves_clamped() {
+    let book = |pages: &str| {
+        format!(
+            r#"id:"minecraft:written_book",count:1,components:{{
+                    "minecraft:written_book_content":{{title:"t",author:"a",pages:[{pages}]}}
+                }}"#
+        )
+    };
+    let saved_page = |snbt: &str, flip: Option<i32>| {
+        let source = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+        let (pos, mut entity) = decode_block_entity(&source).expect("lectern");
+        if let Some(page) = flip {
+            let crate::containers::BlockEntity::Lectern(l) = &mut entity else {
+                panic!("not a lectern");
+            };
+            l.page = page;
+        }
+        let saved = saved_block_entity(pos, &entity, "minecraft:lectern", None, Some(&source));
+        number(saved.get("Page"))
+    };
+    let stored = |page: i32, pages: &str| {
+        format!(
+            r#"{{id:"minecraft:lectern",x:1,y:64,z:2,Page:{page},Book:{{{}}}}}"#,
+            book(pages)
+        )
+    };
+    // Past the last page and before the first: the clamped page saves.
+    assert_eq!(saved_page(&stored(7, r#""one","two""#), None), Some(1));
+    assert_eq!(saved_page(&stored(-3, r#""one","two""#), None), Some(0));
+    // An in-range page saves as it was loaded.
+    assert_eq!(
+        saved_page(&stored(1, r#""one","two","three""#), None),
+        Some(1)
+    );
+    // Turned back since loading (the load clamped 7 to 1): saves the turned
+    // page, not the raw stored one.
+    assert_eq!(saved_page(&stored(7, r#""one","two""#), Some(0)), Some(0));
+    // No book: `saveAdditional` writes neither `Book` nor `Page`.
+    assert_eq!(
+        saved_page(r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:4}"#, None),
+        None
+    );
+    // `data get block` shares the merge: it shows the clamped page too.
+    let source = horizon_core::nbt::parse_snbt(&stored(7, r#""one","two""#))
+        .unwrap()
+        .0;
+    let (pos, entity) = decode_block_entity(&source).expect("lectern");
+    let full = full_block_entity_data(pos, &entity, "minecraft:lectern", Some(&source), None, None);
+    assert_eq!(number(full.get("Page")), Some(1));
+    // A loaded pageless book counts 0 pages, so `loadAdditional`'s clamp loads
+    // page -1 and the save writes -1; a freshly placed pageless book starts at
+    // page 0 (`setBook`) and saves 0. The encode writes the field as it stands.
+    let pageless = r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:3,Book:{id:"minecraft:writable_book",count:1}}"#;
+    assert_eq!(saved_page(pageless, None), Some(-1));
+    let source = horizon_core::nbt::parse_snbt(pageless).unwrap().0;
+    let (pos, entity) = decode_block_entity(&source).expect("lectern");
+    let encoded = block_entity_encode::encode(pos, &entity, "minecraft:lectern");
+    assert_eq!(number(encoded.get("Page")), Some(-1));
+    let crate::containers::BlockEntity::Lectern(mut l) = entity else {
+        panic!("not a lectern");
+    };
+    l.page = 0;
+    let encoded = block_entity_encode::encode(
+        pos,
+        &crate::containers::BlockEntity::Lectern(l),
+        "minecraft:lectern",
+    );
+    assert_eq!(number(encoded.get("Page")), Some(0));
+}
+/// `BeaconBlockEntity.loadAdditional` never reads `Levels`: a load-faithful
+/// save before the first tick writes 0, not the stored levels, and once the
+/// tick recomputes the pyramid the live levels save.
+#[test]
+fn a_loaded_beacon_saves_zero_levels_until_ticked() {
+    let source = horizon_core::nbt::parse_snbt(
+        r#"{id:"minecraft:beacon",x:1,y:64,z:2,Levels:4,primary_effect:"minecraft:speed"}"#,
+    )
+    .unwrap()
+    .0;
+    let (pos, mut entity) = decode_block_entity(&source).expect("beacon");
+    // Saved before any tick: `Levels: 0`, in a chunk save and in `data get block`.
+    let saved = saved_block_entity(pos, &entity, "minecraft:beacon", None, Some(&source));
+    assert_eq!(number(saved.get("Levels")), Some(0));
+    let full = full_block_entity_data(pos, &entity, "minecraft:beacon", Some(&source), None, None);
+    assert_eq!(number(full.get("Levels")), Some(0));
+    // The tick recomputed the pyramid to two levels: those save now.
+    let crate::containers::BlockEntity::Beacon(b) = &mut entity else {
+        panic!("not a beacon");
+    };
+    b.levels = 2;
+    let saved = saved_block_entity(pos, &entity, "minecraft:beacon", None, Some(&source));
+    assert_eq!(number(saved.get("Levels")), Some(2));
 }
 #[test]
 fn a_chest_loot_table_takes_precedence_over_saved_items() {
@@ -2814,6 +3511,60 @@ fn native_saved_ids_must_match_the_declared_block_membership() {
     assert!(
         decode_block_entity_for_block(&tag("minecraft:banner"), "minecraft:white_banner").is_some()
     );
+}
+
+/// A shelf's saved tag (the chunk and `/setblock` shape: the shared type id
+/// `minecraft:shelf`, its `Items` and `align_items_to_bottom`) decodes under
+/// any wood shelf block, as vanilla's chunk load and `loadWithComponents`
+/// read it.
+#[test]
+fn a_saved_shelf_tag_decodes_its_items_and_alignment() {
+    use super::*;
+    let saved = horizon_core::nbt::parse_snbt(
+        r#"{id:"minecraft:shelf",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:3}],align_items_to_bottom:1b,components:{"minecraft:container":[{slot:0,item:{id:"minecraft:stone",count:3}}]}}"#,
+    )
+    .unwrap()
+    .0;
+    let (_, entity) =
+        decode_block_entity_for_block(&saved, "minecraft:oak_shelf").expect("a saved shelf");
+    let crate::containers::BlockEntity::Shelf(shelf) = &entity else {
+        panic!("not a shelf: {entity:?}");
+    };
+    let held = shelf.items[0].as_ref().expect("slot 0 held");
+    assert_eq!(&*held.item, "minecraft:stone");
+    assert_eq!(held.count, 3);
+    assert!(shelf.align_to_bottom);
+    // Reloading what a shelf encodes keeps the same stack and flag.
+    let encoded =
+        crate::save::block_entity_encode::encode((1, 64, 2), &entity, "minecraft:oak_shelf");
+    let (_, back) =
+        decode_block_entity_for_block(&encoded, "minecraft:oak_shelf").expect("encoded shelf");
+    let crate::containers::BlockEntity::Shelf(back) = &back else {
+        panic!("not a shelf: {back:?}");
+    };
+    let held = back.items[0].as_ref().expect("slot 0 still held");
+    assert_eq!(&*held.item, "minecraft:stone");
+    assert_eq!(held.count, 3);
+    assert!(back.align_to_bottom);
+    assert!(decode_block_entity_for_block(&saved, "minecraft:stone").is_none());
+}
+
+/// A chest's and a barrel's saved `Items` decode into their slots (a barrel
+/// saves under the chest type's representation but its own type id).
+#[test]
+fn chest_and_barrel_saved_tags_keep_their_items() {
+    use super::*;
+    for id in ["minecraft:chest", "minecraft:barrel"] {
+        let saved = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{id:"{id}",x:1,y:64,z:2,Items:[{{Slot:9b,id:"minecraft:apple",count:1}}]}}"#
+        ))
+        .unwrap()
+        .0;
+        let (_, entity) = decode_block_entity_for_block(&saved, id).expect("saved container");
+        let held = entity.slots()[9].as_ref().expect("slot 9 held");
+        assert_eq!(&*held.item, "minecraft:apple", "{id}");
+        assert_eq!(held.count, 1, "{id}");
+    }
 }
 
 #[test]
@@ -4820,6 +5571,82 @@ fn write_old_record(save: &SaveDir, folder: &str, tag: Tag) {
     super::write_region_records(&save.root, cache, folder, None, &[((0, 0), &record)]).unwrap();
 }
 
+/// A batch of the synchronous save holding a record the NBT writer refuses: the chunks that
+/// were written get their points of interest saved too, the one that was not does not, and the
+/// original encoding error is returned.
+#[test]
+fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
+    let dir = std::env::temp_dir().join(format!("horizon-poi-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+    let chunk_tag = |(x, z): (i32, i32), extra: Option<Tag>| {
+        let mut fields = vec![
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("xPos", Tag::Int(x)),
+            ("zPos", Tag::Int(z)),
+            ("yPos", Tag::Int(0)),
+            ("Status", string("minecraft:full")),
+            ("sections", Tag::List(Vec::new())),
+        ];
+        fields.extend(extra.map(|deep| ("block_entities", Tag::List(vec![deep]))));
+        NamedTag {
+            name: "".into(),
+            tag: Tag::compound(fields),
+        }
+    };
+    let mut deep = Tag::compound([("bottom", Tag::Int(1))]);
+    for _ in 0..Limits::saved().max_depth {
+        deep = Tag::compound([("nested", deep)]);
+    }
+    let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
+    let records = vec![
+        (good, Some(chunk_tag(good, None))),
+        (bad, Some(chunk_tag(bad, Some(deep)))),
+        (other, Some(chunk_tag(other, None))),
+    ];
+    let mut poi_for = Vec::new();
+    let error = save
+        .write_chunks_and_poi(records, |keys| {
+            poi_for = keys.to_vec();
+            let poi = keys
+                .iter()
+                .map(|&(x, z)| {
+                    let tag = Tag::compound([
+                        ("DataVersion", Tag::Int(DATA_VERSION)),
+                        ("Sections", Tag::Compound(Default::default())),
+                    ]);
+                    (
+                        (x, z),
+                        Some(NamedTag {
+                            name: "".into(),
+                            tag,
+                        }),
+                    )
+                })
+                .collect();
+            save.write_records("poi", poi, true)
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("4,5"), "{error}");
+    assert_eq!(poi_for, [good, other]);
+    // The writer keeps only the snapshot of the chunk it could not write.
+    let pending: Vec<_> = save.pending.lock().unwrap().keys().copied().collect();
+    assert_eq!(pending, [(Folder::Region, bad.0, bad.1)]);
+    // A fresh folder reads the disk only: the failed chunk's snapshot stays
+    // readable in `save`.
+    let on_disk = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+    for (key, written) in [(good, true), (bad, false), (other, true)] {
+        assert_eq!(
+            on_disk.read_record("region", key.0, key.1).is_some(),
+            written
+        );
+        assert_eq!(on_disk.read_record("poi", key.0, key.1).is_some(), written);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn older_records_of_a_current_world_upgrade_as_they_are_read() {
     let world = std::env::temp_dir().join(format!("horizon-lazy-dv-{}", std::process::id()));
@@ -5292,4 +6119,314 @@ fn far_terrain_reads_a_real_bobby_cache() {
         );
         let _ = fs::remove_dir_all(&own);
     }
+}
+
+/// A world whose one pack `broken` carries `dimension_json` as its
+/// `minecraft:broken` stem, under the given saved pack selection.
+fn optimize_fixture(
+    enabled: &[&str],
+    disabled: &[&str],
+    dimension_json: &str,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    use horizon_core::nbt::Tag;
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world");
+    let ids = |v: &[&str]| {
+        Tag::List(
+            v.iter()
+                .map(|s| Tag::String((*s).into()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    super::write_dat(
+        &world.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("W".into())),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("WorldGenSettings", Tag::compound([("seed", Tag::Long(1))])),
+                (
+                    "DataPacks",
+                    Tag::compound([("Enabled", ids(enabled)), ("Disabled", ids(disabled))]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+    let pack = world.join("datapacks/broken");
+    std::fs::create_dir_all(pack.join("data/minecraft/dimension")).unwrap();
+    std::fs::write(
+        pack.join("pack.mcmeta"),
+        format!(
+            r#"{{"pack":{{"pack_format":{},"description":"broken"}}}}"#,
+            horizon_core::version::DATA_PACK_FORMAT.0
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        pack.join("data/minecraft/dimension/broken.json"),
+        dimension_json,
+    )
+    .unwrap();
+    (dir, world)
+}
+
+#[test]
+fn optimize_load_rejects_a_broken_enabled_dimension_stem() {
+    let (_dir, world) = optimize_fixture(&["file/broken"], &[], "{ not json");
+    let resources = tempfile::tempdir().unwrap();
+    let why = super::optimize_datapack_load(&world, resources.path()).unwrap_err();
+    assert!(why.contains("file/broken"), "{why}");
+    assert!(why.contains("broken.json"), "{why}");
+}
+
+#[test]
+fn optimize_load_ignores_a_broken_disabled_dimension_stem() {
+    let (_dir, world) = optimize_fixture(&[], &["file/broken"], "{ not json");
+    let resources = tempfile::tempdir().unwrap();
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_ok());
+}
+
+#[test]
+fn optimize_load_accepts_a_sound_enabled_dimension_stem() {
+    let (_dir, world) = optimize_fixture(
+        &["file/broken"],
+        &[],
+        r#"{"generator":{"type":"minecraft:debug"}}"#,
+    );
+    let resources = tempfile::tempdir().unwrap();
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_ok());
+}
+
+/// A world whose packs `aaa` (a sound `minecraft:shared` stem) and `bbb` (the
+/// same stem, broken) are selected in the given order.
+fn optimize_two_pack_fixture(enabled: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+    use horizon_core::nbt::Tag;
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world");
+    super::write_dat(
+        &world.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("W".into())),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("WorldGenSettings", Tag::compound([("seed", Tag::Long(1))])),
+                (
+                    "DataPacks",
+                    Tag::compound([
+                        (
+                            "Enabled",
+                            Tag::List(
+                                enabled
+                                    .iter()
+                                    .map(|s| Tag::String((*s).into()))
+                                    .collect::<Vec<_>>(),
+                            ),
+                        ),
+                        ("Disabled", Tag::List(Vec::new())),
+                    ]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+    for (name, stem) in [
+        ("aaa", r#"{"generator":{"type":"minecraft:debug"}}"#),
+        ("bbb", "{ not json"),
+    ] {
+        let pack = world.join(format!("datapacks/{name}"));
+        std::fs::create_dir_all(pack.join("data/minecraft/dimension")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            format!(
+                r#"{{"pack":{{"pack_format":{},"description":"{name}"}}}}"#,
+                horizon_core::version::DATA_PACK_FORMAT.0
+            ),
+        )
+        .unwrap();
+        std::fs::write(pack.join("data/minecraft/dimension/shared.json"), stem).unwrap();
+    }
+    (dir, world)
+}
+
+#[test]
+fn optimize_load_takes_the_later_selected_packs_stem_as_topmost() {
+    let resources = tempfile::tempdir().unwrap();
+    // `bbb` selected below `aaa`: `aaa`'s sound stem is topmost, the broken one below it never loads.
+    let (_dir, world) = optimize_two_pack_fixture(&["file/bbb", "file/aaa"]);
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_ok());
+    // `aaa` selected below `bbb`: `bbb`'s broken stem is topmost and refuses.
+    let (_dir, world) = optimize_two_pack_fixture(&["file/aaa", "file/bbb"]);
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_err());
+}
+
+/// A world whose pack `aaa` carries a broken `minecraft:shared` stem and
+/// whose pack `bbb` has no stem but a `filter.block` that hides every file
+/// of the packs below it, selected in the given order.
+fn optimize_filter_fixture(enabled: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+    use horizon_core::nbt::Tag;
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world");
+    super::write_dat(
+        &world.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("W".into())),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("WorldGenSettings", Tag::compound([("seed", Tag::Long(1))])),
+                (
+                    "DataPacks",
+                    Tag::compound([
+                        (
+                            "Enabled",
+                            Tag::List(
+                                enabled
+                                    .iter()
+                                    .map(|s| Tag::String((*s).into()))
+                                    .collect::<Vec<_>>(),
+                            ),
+                        ),
+                        ("Disabled", Tag::List(Vec::new())),
+                    ]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+    let aaa = world.join("datapacks/aaa");
+    std::fs::create_dir_all(aaa.join("data/minecraft/dimension")).unwrap();
+    std::fs::write(
+        aaa.join("pack.mcmeta"),
+        format!(
+            r#"{{"pack":{{"pack_format":{},"description":"aaa"}}}}"#,
+            horizon_core::version::DATA_PACK_FORMAT.0
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        aaa.join("data/minecraft/dimension/shared.json"),
+        "{ not json",
+    )
+    .unwrap();
+    let bbb = world.join("datapacks/bbb");
+    std::fs::create_dir_all(&bbb).unwrap();
+    std::fs::write(
+        bbb.join("pack.mcmeta"),
+        format!(
+            r#"{{"pack":{{"pack_format":{},"description":"bbb"}},"filter":{{"block":[{{}}]}}}}"#,
+            horizon_core::version::DATA_PACK_FORMAT.0
+        ),
+    )
+    .unwrap();
+    (dir, world)
+}
+
+#[test]
+fn optimize_load_ignores_a_broken_stem_hidden_by_a_higher_packs_filter() {
+    let resources = tempfile::tempdir().unwrap();
+    // `bbb` above `aaa`: its filter hides `aaa`'s broken stem, and it has none of its own.
+    let (_dir, world) = optimize_filter_fixture(&["file/aaa", "file/bbb"]);
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_ok());
+    // `aaa` above `bbb`: the filter hides only packs below it, so the broken stem loads and refuses.
+    let (_dir, world) = optimize_filter_fixture(&["file/bbb", "file/aaa"]);
+    assert!(super::optimize_datapack_load(&world, resources.path()).is_err());
+}
+
+/// A 1.20.2 player file (DataVersion 3578): 5 diamonds and a diamond sword with 5 damage, as
+/// `Count` and `tag.Damage`, the format before item components.
+const PLAYER_1_20_2: &str = "{DataVersion: 3578, Pos: [0.5d, 64.0d, 0.5d], Inventory: [\
+     {Slot: 0b, id: \"minecraft:diamond\", Count: 5b}, \
+     {Slot: 1b, id: \"minecraft:diamond_sword\", Count: 1b, tag: {Damage: 5}}]}";
+
+/// #20903 `PlayerDataStorage.load`: the owner's player file, older than a current level.dat,
+/// is upgraded as the world opens, so its stacks keep their counts and damage.
+#[test]
+fn the_owners_older_player_file_is_upgraded_as_it_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let uuid = [0, 0, 0, 5];
+    super::write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(super::DATA_VERSION)),
+                ("version", Tag::Int(19133)),
+                ("singleplayer_uuid", Tag::IntArray(uuid.to_vec())),
+            ]),
+        )]),
+    )
+    .unwrap();
+    let player = horizon_core::nbt::parse_snbt(PLAYER_1_20_2).unwrap().0;
+    let file = dir
+        .join("players/data")
+        .join(format!("{}.dat", super::uuid_text(uuid)));
+    super::write_dat(&file, player).unwrap();
+    let level = super::Level::read_summary(&dir).unwrap();
+    assert!(level.singleplayer_file);
+    assert_eq!(
+        level.inventory,
+        vec![
+            (0, "minecraft:diamond".to_owned(), 5, 0),
+            (1, "minecraft:diamond_sword".to_owned(), 1, 5),
+        ]
+    );
+}
+
+/// #20903 `SavedDataStorage.readTagFromDisk`: a map saved by 1.20.2 (DataVersion 3578) in a world
+/// whose level.dat is current is upgraded as it is read: its banner's `Pos` compound is 26.3's
+/// `pos` int array, `Color` is `color`. A file of Horizon's own is read as it is, a file already
+/// at the current DataVersion is left as it is even for a known type, and command storage in a
+/// namespace named `data` still resolves to its type.
+#[test]
+fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let map = dir.join("data/minecraft/maps/0.dat");
+    let old = horizon_core::nbt::parse_snbt(
+        "{DataVersion: 3578, data: {banners: [{Pos: {X: 1, Y: 64, Z: -3}, Color: \"red\"}]}}",
+    )
+    .unwrap()
+    .0;
+    super::write_dat(&map, old.clone()).unwrap();
+    let read = super::read_saved_dat(&map).unwrap();
+    let banners = read.get("data").and_then(|d| d.get("banners"));
+    let Some(Tag::List(banners)) = banners else {
+        panic!("no banners: {read:?}");
+    };
+    assert_eq!(banners[0].get("pos"), Some(&Tag::IntArray(vec![1, 64, -3])));
+    assert_eq!(banners[0].get("Pos"), None);
+    assert!(banners[0].get("color").is_some());
+    let own = dir.join("data/horizon/attachments.dat");
+    super::write_dat(&own, old.clone()).unwrap();
+    assert_eq!(super::read_saved_dat(&own), Some(old.clone()));
+    // Already current: the version gate leaves a known type's file as it is,
+    // old field names and all.
+    let mut current = old.clone();
+    super::put(&mut current, "DataVersion", Tag::Int(super::DATA_VERSION));
+    let current_file = dir.join("data/minecraft/maps/1.dat");
+    super::write_dat(&current_file, current.clone()).unwrap();
+    assert_eq!(super::read_saved_dat(&current_file), Some(current));
+    // A namespace named `data`: the type resolves below the first `data`
+    // folder, so the file is stamped current on the upgrade path.
+    let storage = dir.join("data/data/command_storage.dat");
+    super::write_dat(&storage, old.clone()).unwrap();
+    assert_eq!(
+        super::read_saved_dat(&storage).and_then(|t| t.get("DataVersion").cloned()),
+        Some(Tag::Int(super::DATA_VERSION))
+    );
+}
+
+/// An upgrade whose fix fails leaves the tag as it was read (and logs it):
+/// the fallback `read_player_dat`/`read_saved_dat` read the file as saved.
+#[test]
+fn a_failed_upgrade_leaves_the_tag_as_read() {
+    let mut tag = Tag::compound([("DataVersion", Tag::Int(1))]);
+    let before = tag.clone();
+    super::upgrade_tag(&mut tag, -1, "player file", |_| panic!("fix failed"));
+    assert_eq!(tag, before);
 }

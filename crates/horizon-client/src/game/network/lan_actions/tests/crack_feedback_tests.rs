@@ -35,6 +35,19 @@ fn observer(conn: u32, position: [f64; 3], dimension: &str) -> (Guest, mpsc::Rec
     (guest, rx)
 }
 
+/// Conn 1's dig clock: dig starts stamp `play.dig_start` from `play.game_ticks` and dig
+/// feedback measures elapsed ticks from it, so a test that works in ticks since a START
+/// sets it directly (the hub's own tick count no longer drives digging).
+fn set_game_ticks(game: &mut Game<'_>, ticks: u64) {
+    game.lan
+        .as_mut()
+        .unwrap()
+        .play
+        .entry(1)
+        .or_default()
+        .game_ticks = ticks;
+}
+
 /// The crack stages a guest was sent.
 fn cracks(rx: &mpsc::Receiver<Out>) -> Vec<(i32, [i32; 3], u8)> {
     received(rx)
@@ -183,12 +196,12 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
                     sequence: 1,
                 })
             };
-            game.lan.as_mut().unwrap().hub.ticks = 100;
+            set_game_ticks(game, 100);
             game.lan_guest_packet(1, action(0));
             let mut trace = cracks(&receivers[1]);
             assert_eq!(trace, [(1, pos, 0)], "START sends stage zero immediately");
             for tick in 101..=103 {
-                game.lan.as_mut().unwrap().hub.ticks = tick;
+                set_game_ticks(game, tick);
                 game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
                     g.inventory[0] =
                         (tick != 102).then(|| ItemStack::new("minecraft:diamond_pickaxe", 1))
@@ -247,6 +260,36 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
             );
             assert!(block_updates(&receivers[0]).is_empty(), "far ABORT");
             assert!(cracks(&receivers[1]).is_empty(), "far ABORT");
+            // Out of reach, STOP is acknowledged and ignored: the active dig and its
+            // START clock stand, so the ABORT that follows still ends that dig (and
+            // clears its crack). The guest must be back for the sections below.
+            game.lan_guest_packet(1, action(0));
+            assert_eq!(cracks(&receivers[1]), [(1, pos, 0)]);
+            let dig_start = game.lan.as_ref().unwrap().play[&1].dig_start;
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = [40.0, 100.0, 0.5]);
+            game.lan_guest_packet(1, action(3));
+            assert!(cracks(&receivers[1]).is_empty(), "far STOP sends no crack");
+            let play = &game.lan.as_ref().unwrap().play[&1];
+            assert_eq!(play.digging.map(|(dug, _)| dug), Some(pos), "far STOP keeps the dig");
+            assert!(play.mining.is_some(), "far STOP keeps the mining state");
+            assert_eq!(play.destroy_pos, Some(pos), "far STOP keeps the clock's block");
+            assert_eq!(play.dig_start, dig_start, "far STOP keeps the clock");
+            game.lan_guest_packet(1, action(2));
+            let far_abort = cracks(&receivers[1]);
+            assert_eq!(far_abort, [(1, pos, 255)], "far ABORT clears the kept dig");
+            trace.extend(far_abort);
+            assert!(game.lan.as_ref().unwrap().play[&1].digging.is_none());
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = [0.5, 100.0, 0.5]);
             // A restricted START must not publish the previous dig's mining state for
             // a different target, nor replace its START clock.
             game.lan_guest_packet(1, action(0));
@@ -365,6 +408,7 @@ fn a_dig_cracks_off_the_face_the_client_turned_to() {
             };
             // Bare-handed stone: 100 ticks of digging, far more than this test runs.
             game.lan.as_mut().unwrap().hub.ticks = 100;
+            set_game_ticks(game, 100);
             game.lan_guest_packet(1, action(0, pos, 1));
             tick(game);
             assert_eq!(dig_event_faces(&receivers[1]), [1], "START's face: up");
@@ -538,15 +582,6 @@ fn a_delayed_destroy_counts_from_its_start_tick_and_holds_the_digs_events() {
                     sequence: 1,
                 })
             };
-            let set_game_ticks = |game: &mut Game<'_>, ticks| {
-                game.lan
-                    .as_mut()
-                    .unwrap()
-                    .play
-                    .entry(1)
-                    .or_default()
-                    .game_ticks = ticks;
-            };
             let air = |game: &Game<'_>, pos: [i32; 3]| {
                 game.res
                     .facts()
@@ -647,6 +682,106 @@ fn a_mob_breakers_crack_reaches_only_guests_within_32_blocks() {
             assert_eq!(cracks(&receivers[1]), [(1, pos, 6)]);
             assert!(cracks(&receivers[2]).is_empty());
             assert!(cracks(&receivers[3]).is_empty());
+        },
+    );
+}
+
+/// horizon-rust/horizon#23151: `ServerPlayerGameMode.tick()` keeps an already-started survival dig
+/// on its feedback-only progress path when the guest turns creative mid-dig (never taking the local
+/// creative instant-break tick branch) until `STOP` finishes it; a fresh creative `START` still
+/// breaks immediately and leaves no armed dig behind.
+#[test]
+#[ignore = "daily"]
+fn a_guest_turning_creative_mid_dig_keeps_started_dig_until_stop() {
+    with_crack_host(
+        "creative-mid-dig",
+        &[
+            ([4.5, 100.0, 4.5], "minecraft:overworld"),
+            ([8.5, 100.0, 4.5], "minecraft:overworld"),
+        ],
+        |game, receivers, stone| {
+            for x in 0..=10 {
+                for z in 0..=10 {
+                    game.world.set(x, 99, z, stone).unwrap();
+                }
+            }
+            let (mid_dig, fresh) = ([6, 100, 4], [2, 100, 4]);
+            for pos in [mid_dig, fresh] {
+                game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+            }
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.inventory[0] = Some(ItemStack::new("minecraft:diamond_pickaxe", 1));
+            });
+            let action = |action, pos| {
+                S::PlayerAction(play::PlayerAction {
+                    action,
+                    pos,
+                    direction: 1,
+                    sequence: 1,
+                })
+            };
+            let is_air = |game: &Game<'_>, pos: [i32; 3]| {
+                game.res
+                    .facts()
+                    .is_air(game.world.block(pos[0], pos[1], pos[2]))
+            };
+
+            // Start a survival dig on stone (diamond pickaxe: 8/45 per tick -> >= 70% after 4 ticks,
+            // >= 100% after 6 ticks).
+            set_game_ticks(game, 100);
+            game.lan_guest_packet(1, action(0, mid_dig));
+            assert!(!is_air(game, mid_dig));
+            assert_eq!(cracks(&receivers[1]), [(1, mid_dig, 1)]);
+
+            // Switch the guest to creative mid-dig and tick past 100% progress.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.change_game_mode(1));
+            let _ = dig_events(game);
+            for _ in 0..6 {
+                game.tick_guests();
+                assert!(
+                    !is_air(game, mid_dig),
+                    "creative tick must not break an already-started survival dig"
+                );
+            }
+            let play = game.lan.as_ref().unwrap().play.get(&1).unwrap();
+            assert_eq!(play.digging, Some((mid_dig, [0, 1, 0])));
+            assert!(play.mining.is_some());
+            assert!(
+                !cracks(&receivers[1]).is_empty(),
+                "feedback-only ticks should still emit crack stages"
+            );
+            assert_eq!(dig_events(game), [mid_dig; 6]);
+
+            // STOP finishes the started dig cleanly and clears the crack and dig state.
+            game.lan_guest_packet(1, action(3, mid_dig));
+            assert!(is_air(game, mid_dig), "STOP must break the started dig");
+            assert_eq!(cracks(&receivers[1]), [(1, mid_dig, 255)]);
+            let play = game.lan.as_ref().unwrap().play.get(&1).unwrap();
+            assert!(play.digging.is_none());
+            assert!(play.mining.is_none());
+
+            // A fresh creative START breaks immediately and leaves no armed dig behind.
+            game.lan_guest_packet(1, action(0, fresh));
+            assert!(
+                is_air(game, fresh),
+                "fresh creative START breaks immediately"
+            );
+            let play = game.lan.as_ref().unwrap().play.get(&1).unwrap();
+            assert!(play.digging.is_none());
+            assert!(play.mining.is_none());
+
+            // Replacing the block and ticking must not re-break it.
+            game.world.set(fresh[0], fresh[1], fresh[2], stone).unwrap();
+            game.tick_guests();
+            assert!(
+                !is_air(game, fresh),
+                "no stale dig should remain armed after a creative START"
+            );
         },
     );
 }

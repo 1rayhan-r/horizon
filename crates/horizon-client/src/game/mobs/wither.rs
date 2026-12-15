@@ -219,6 +219,7 @@ impl Game<'_> {
                     from: skull.from,
                     attacker_species: owner_species,
                     direct: true,
+                    direct_on_fire: false,
                 };
                 let mut survived_hit = false;
                 let killed = match self.mobs.iter_mut().find(|m| m.id == id) {
@@ -233,6 +234,7 @@ impl Game<'_> {
                     }
                     None => false,
                 };
+                self.settle_creaking_hurt(id);
                 if survived_hit && live_owner.is_some() {
                     self.mob_post_attack(
                         id,

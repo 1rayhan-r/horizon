@@ -11,25 +11,70 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The lock a running game holds on a world; vanilla's backups leave it out.
 const LOCK: &str = "session.lock";
 
-struct WorldLock(fs::File);
+pub(crate) struct WorldLock(fs::File);
 
 impl Drop for WorldLock {
     fn drop(&mut self) {
         // A concurrent process spawn can inherit the file before exec closes it.
         // Release the lock explicitly rather than waiting for every handle to close.
+        #[cfg(target_os = "linux")]
+        let _ = whole_file_lock(&self.0, libc::F_UNLCK);
         let _ = self.0.unlock();
     }
 }
 
+/// Java's `FileChannel.tryLock()` is a POSIX record lock (`fcntl`) on Unix, and
+/// Rust's `File::try_lock` is `flock`, which Linux keeps apart from it: a world
+/// open in java (a Java instance's game) would not stop the launcher's copy or
+/// backup (#20841). Linux's open file description lock conflicts with Java's and
+/// belongs to the opened file, so a second probe in this process still sees it.
+/// The `flock` is taken as well: another launcher build takes only that one.
+#[cfg(target_os = "linux")]
+fn whole_file_lock(file: &fs::File, kind: libc::c_int) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let whole = libc::flock {
+        l_type: kind as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `file` holds an open descriptor for as long as it lives, and
+    // `whole` describes exactly that file from its start to its end.
+    let locked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &whole) };
+    if locked == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Hold the same exclusive lock as the game until a filesystem operation finishes.
-fn lock_world(world: &World) -> Result<WorldLock, String> {
+pub(crate) fn lock_world(path: &Path) -> Result<WorldLock, String> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(world.path.join(LOCK))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| e.to_string())?;
+        .open(path.join(LOCK))
+        .map_err(|e| format!("{}: {e}", path.join(LOCK).display()))?;
+    // Java's lock first, then the `flock`; a refusal releases the one just taken.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = whole_file_lock(&lock, libc::F_WRLCK) {
+        return Err(match e.kind() {
+            std::io::ErrorKind::WouldBlock => crate::i18n::tr("it is open in the game").to_owned(),
+            _ => e.to_string(),
+        });
+    }
+    if let Err(e) = lock.try_lock() {
+        #[cfg(target_os = "linux")]
+        let _ = whole_file_lock(&lock, libc::F_UNLCK);
+        return Err(match e {
+            std::fs::TryLockError::WouldBlock => {
+                crate::i18n::tr("it is open in the game").to_owned()
+            }
+            std::fs::TryLockError::Error(e) => e.to_string(),
+        });
+    }
     Ok(WorldLock(lock))
 }
 
@@ -51,7 +96,8 @@ pub struct World {
     /// `icon.png`, the picture the game took of it: drawn only through [`icon_picture`].
     pub icon: Option<PathBuf>,
     /// The ids of the mods it was last saved with: the code mods of `fml.LoadingModList`, then the
-    /// content mods of Horizon's `horizon.ContentModList`, as the game writes them.
+    /// content mods of Horizon's `horizon.ContentModList`, as the game writes them, plus any
+    /// recorded only in the backup `level.dat_old`, deduplicated in first-seen order.
     pub mods: Vec<String>,
 }
 
@@ -167,16 +213,28 @@ fn read(path: &Path) -> Option<World> {
             .filter(|id| !id.is_empty())
             .collect()
     };
-    let mut mods = listed(
-        root.as_ref()
-            .and_then(|r| r.get("fml"))
-            .and_then(|fml| fml.get("LoadingModList")),
-    );
-    mods.extend(listed(
-        root.as_ref()
-            .and_then(|r| r.get("horizon"))
-            .and_then(|horizon| horizon.get("ContentModList")),
-    ));
+    let mods_of = |root: Option<&Tag>| -> Vec<String> {
+        let mut ids = listed(
+            root.and_then(|r| r.get("fml"))
+                .and_then(|fml| fml.get("LoadingModList")),
+        );
+        ids.extend(listed(
+            root.and_then(|r| r.get("horizon"))
+                .and_then(|horizon| horizon.get("ContentModList")),
+        ));
+        ids
+    };
+    let mut mods = mods_of(root.as_ref());
+    // Mods recorded only in the backup level file still count: a world last saved with them was
+    // saved with them however the current save has moved on. Display fields above keep coming
+    // from `level.dat`; a missing or unreadable backup reads as none.
+    if let Some(backup) = level_dat(&path.join("level.dat_old")) {
+        for id in mods_of(Some(&backup)) {
+            if !mods.contains(&id) {
+                mods.push(id);
+            }
+        }
+    }
     Some(World {
         name: text(field("LevelName"))
             .filter(|n| !n.trim().is_empty())
@@ -205,12 +263,20 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Whether two names are the same ignoring case, with Unicode folding (as
+/// the lists sort them): `CAFÉ` matches `café`.
+fn same_name(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 /// The world in `home` a command names: its folder, or its name (any case).
 pub fn find(home: &Path, query: &str) -> Result<World, String> {
     let all = list(home);
     all.iter()
         .find(|w| w.folder == query)
-        .or_else(|| all.iter().find(|w| w.name.eq_ignore_ascii_case(query)))
+        .or_else(|| all.iter().find(|w| same_name(&w.name, query)))
         .cloned()
         .ok_or_else(|| format!("No world {query} in {}", home.join("saves").display()))
 }
@@ -233,7 +299,9 @@ fn free_name(dir: &Path, base: &str, suffix: &str, first: u32) -> String {
             0 => format!("{safe}{suffix}"),
             n => format!("{safe} ({n}){suffix}"),
         })
-        .find(|name| !dir.join(name).exists())
+        // `symlink_metadata`, not `exists`: a dangling symlink is occupied
+        // (creating through it would land outside `dir`).
+        .find(|name| fs::symlink_metadata(dir.join(name)).is_err())
         .unwrap()
 }
 
@@ -248,7 +316,7 @@ fn backup_at(
     world: &World,
     now: chrono::DateTime<chrono::Local>,
 ) -> Result<PathBuf, String> {
-    let _lock = lock_world(world)?;
+    let _lock = lock_world(&world.path)?;
     let dir = home.join("backups");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let prefix = format!("{}_{}", now.format("%Y-%m-%d_%H-%M-%S"), world.folder);
@@ -292,7 +360,7 @@ fn backup_at(
 /// Copies the world into a new folder of the same `saves/`, named "<name> (1)", "<name> (2)"...
 /// and gives the copy that name in its level.dat so the game's list tells them apart.
 pub fn copy(world: &World) -> Result<World, String> {
-    let _lock = lock_world(world)?;
+    let _lock = lock_world(&world.path)?;
     let saves = world.path.parent().ok_or("A world folder has a parent")?;
     let folder = free_name(saves, &world.name, "", 1);
     let to = saves.join(&folder);
@@ -338,12 +406,22 @@ fn rename_level(world: &Path, name: &str) -> std::io::Result<()> {
     .map_err(std::io::Error::other)?;
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&bytes)?;
-    fs::write(dat, gz.finish()?)
+    let encoded = gz.finish()?;
+    // Beside level.dat, flushed, renamed: a crash here leaves the old name or the new
+    // one, never a half-written level.dat in the saved copy.
+    // Its own temp name: a copied level.dat.tmp in the world must survive a rename.
+    let mut temp = tempfile::Builder::new()
+        .prefix("level.dat.tmp-")
+        .tempfile_in(dat.parent().unwrap())?;
+    temp.write_all(&encoded)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&dat).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Moves the world to the system's trash, where the player can still get it back.
 pub fn delete(world: &World) -> Result<(), String> {
-    let lock = lock_world(world)?;
+    let lock = lock_world(&world.path)?;
     // Match server deletion: Windows cannot move the folder with this handle open.
     // If the game opens it after the probe, its handle prevents the move instead.
     #[cfg(windows)]

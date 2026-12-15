@@ -8,6 +8,7 @@ use super::super::{
 };
 use horizon_client::{
     gamepad::Rect,
+    keybinds,
     screen_narrator::InputType,
     widgets::{self, Kind, Target},
 };
@@ -120,6 +121,12 @@ impl Game<'_> {
         if act == Act::Pass {
             return false;
         }
+        // Vanilla moves keyboard focus without changing the hovered slot.
+        // A Tab bound to Drop still throws from the slot under the pointer.
+        let drop_with_tab = self.title.is_none()
+            && self.screen == Screen::Inventory
+            && key == KeyCode::Tab
+            && keybinds::key_name(key) == Some(self.settings.keys.get("key.drop"));
         if !self.pad.menu.keyboard {
             self.pad.menu.key_screen = self.key_screen();
             self.pad.menu.key_restart = None;
@@ -134,7 +141,12 @@ impl Game<'_> {
         }
         self.key_focus_sends(|game| match (act, focus) {
             (Act::Focus(i), _) => {
-                game.pad_focus_on(event_loop, targets[i]);
+                let hovered = game.cursor;
+                game.focus_on(event_loop, targets[i], !drop_with_tab);
+                // Focusing a text field may synthesize a click at its caret.
+                if drop_with_tab && game.cursor != hovered {
+                    game.pad_pointer_to(event_loop, hovered);
+                }
                 game.pad.menu.slider_edit = key_focus::slider_edit_on_focus(nav);
             }
             (Act::Step(button), Some(focus)) => {
@@ -231,8 +243,8 @@ impl Game<'_> {
     /// The keyboard's focus moved from `left` to `target`
     /// (`ComponentPath.applyFocus`): a slider's arrows don't change it yet,
     /// a text field takes the typing (a click at its end, where Tab leaves
-    /// the caret) and the one left behind lets go of it, and a world row is
-    /// selected (`AbstractSelectionList.setFocused`).
+    /// the caret) and the one left behind lets go of it, and a world or mod row
+    /// is selected (`AbstractSelectionList.setFocused`).
     pub(super) fn key_focus_landed(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -253,7 +265,7 @@ impl Game<'_> {
             Kind::Field => self.key_focus_sends(|game| {
                 game.pad_click_at(event_loop, key_focus::field_click(target.rect), false);
             }),
-            Kind::Row => {
+            Kind::Row if !self.pad_focus_selects_mod(target) => {
                 let size = self.gui_size();
                 if let Some(title) = self.title.as_mut() {
                     title.focus_world_row(target.center(), size);

@@ -18,6 +18,13 @@ block change. A local player's ordinary sound is an `AtEntity` request but
 plays at the requested position; only a genuinely entity-bound sound
 (such as a goat horn) follows its emitter after playback starts.
 
+Server mods broadcast a level sound with `LevelRef::play_sound(host, sound, at, source, volume, pitch)`.
+To leave one player out, use `LevelRef::play_sound_except(host, sound, at, source, volume, pitch, except)`:
+passing `Some(player)` as `except` matches vanilla's `Level.playSound(except, ...)` and leaves that
+player's client out (for example, when their own client already predicted the sound); a fake player
+has no client and leaves no one out, while a stale handle queues nothing and returns `false`. Pass
+`None` to broadcast to every nearby player.
+
 | Client route | Level event | Vanilla call being represented |
 | --- | --- | --- |
 | Placement confirmation, predicted doors/buttons/levers | AtPosition | `BlockItem.place`, block `useWithoutItem` → `Level.playSound` |
@@ -37,6 +44,14 @@ instance across those calls. At an update only volume and pitch edits apply;
 `None` stops playback. Invalid edited volume (negative or non-finite) or pitch
 (non-positive or non-finite) refuses that refresh. Updates do not replay the sound,
 resolve a different source, or modify the instance's stored settings.
+
+## Block break sounds
+
+Implement a client `BlockPart::play_break_sound` to play a custom break sound through `ClientHost`
+or suppress vanilla's break sound when a block breaks (corresponding to NeoForge's
+`IClientBlockExtensions.playBreakSound`). It fires on both level event 2001 and client-predicted
+breaks, only on the client window (never on the server thread and never for air). Return
+`Flow::Cancel` to skip the vanilla break sound; destroy particles are unaffected.
 
 ## Sounds of viewed levels
 

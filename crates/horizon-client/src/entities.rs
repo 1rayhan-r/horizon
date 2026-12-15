@@ -110,7 +110,8 @@ mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
 pub use fluids::{
-    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_water, water_clip,
+    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_fluids_with_budget,
+    update_entity_water, water_clip,
 };
 pub use item_merge::{ItemCells, merge_with_neighbours};
 pub use obstacles::ObstacleGrid;
@@ -593,9 +594,11 @@ impl ItemEntity {
         self.position = position;
     }
     pub const WIDTH: f64 = 0.25;
-    /// `EntityType.ITEM` declares `eyeHeight(0.2125)`: an item is lit from the
+    /// `EntityType.ITEM` declares `eyeHeight(0.2125F)`: an item is lit from the
     /// block its eye is in, most of a block above the one its base rests in.
-    pub const EYE_HEIGHT: f64 = 0.2125;
+    /// Vanilla's `eyeHeight` is a `float`, widened to `double` by
+    /// `Entity.getEyeY`, so this is the widened `f32`, not the `f64` literal.
+    pub const EYE_HEIGHT: f64 = 0.2125f32 as f64;
     /// `Entity.getLightProbePosition(partialTick)` for a dropped item: the eye
     /// position (`getEyePosition`) over the position drawn this frame
     /// (`getPosition(partialTick)`), not this tick's own.
@@ -913,8 +916,6 @@ pub(crate) fn lava_cauldron_contacts(
     registry: &horizon_world::registry::BlockRegistry,
     bounds: Aabb,
 ) -> usize {
-    use horizon_core::geometry::ShapeOp;
-    static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
     let epsilon = f64::from(1e-5_f32);
     let mut contacts = 0;
     let candidates = bounds.deflate(Vec3::new(epsilon, epsilon, epsilon));
@@ -929,41 +930,75 @@ pub(crate) fn lava_cauldron_contacts(
                 {
                     continue;
                 }
-                let shape = SHAPE.get_or_init(|| {
-                    let cuboid = |x0, y0, z0, x1, y1, z1| {
-                        VoxelShape::from_box(Aabb::new(
-                            Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
-                            Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
-                        ))
-                        .expect("valid cauldron box")
-                    };
-                    let mut solid = VoxelShape::block();
-                    // AbstractCauldronBlock.SHAPE: the openings under its feet
-                    // and its hollow centre are cut out of the unit block.
-                    for hole in [
-                        cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
-                        cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
-                        cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
-                        cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
-                    ] {
-                        solid = solid
-                            .join(&hole, ShapeOp::ONLY_FIRST)
-                            .expect("valid cauldron cutout");
-                    }
-                    solid
-                        .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
-                        .expect("valid filled cauldron")
-                });
-                let local = bounds.move_by(Vec3::new(-f64::from(x), -f64::from(y), -f64::from(z)));
-                // Only block enumeration uses the deflated box. The actual
-                // shape contact follows Entity.collidedWithShapeMovingFrom.
-                if local.collided_along_vector(Vec3::ZERO, shape.boxes()) {
+                if touches_lava_cauldron(BlockPos::new(x, y, z), bounds, Vec3::ZERO) {
                     contacts += 1;
                 }
             }
         }
     }
     contacts
+}
+
+/// `Entity.checkInsideBlocks` for a vehicle's move. The first effects pass
+/// walks the recorded move axis by axis; the second uses old to current.
+pub fn swept_lava_cauldrons(
+    world: &World,
+    registry: &horizon_world::registry::BlockRegistry,
+    bounds: impl Fn(Vec3) -> Aabb + Copy,
+    from: Vec3,
+    to: Vec3,
+    original: Option<Vec3>,
+) -> usize {
+    if from == to {
+        return lava_cauldron_contacts(world, registry, bounds(to));
+    }
+    let mut hits = 0;
+    crate::falling_block::inside_blocks(bounds, from, to, original, |p, _, start, end| {
+        let inside = registry
+            .state(world.block(p.x, p.y, p.z))
+            .is_some_and(|s| s.name == "minecraft:lava_cauldron")
+            && touches_lava_cauldron(p, bounds(start), end.subtract(start));
+        hits += usize::from(inside);
+        inside
+    });
+    hits
+}
+
+/// `Entity.collidedWithShapeMovingFrom` for a lava cauldron reached by the
+/// block walk. Only enumeration deflates the box, not this shape test.
+pub fn touches_lava_cauldron(at: BlockPos, bounds: Aabb, delta: Vec3) -> bool {
+    use horizon_core::geometry::ShapeOp;
+    static SHAPE: std::sync::LazyLock<VoxelShape> = std::sync::LazyLock::new(|| {
+        let cuboid = |x0, y0, z0, x1, y1, z1| {
+            VoxelShape::from_box(Aabb::new(
+                Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
+                Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
+            ))
+            .expect("valid cauldron box")
+        };
+        let mut solid = VoxelShape::block();
+        // AbstractCauldronBlock.SHAPE: the openings under its feet
+        // and its hollow centre are cut out of the unit block.
+        for hole in [
+            cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
+            cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
+            cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
+            cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
+        ] {
+            solid = solid
+                .join(&hole, ShapeOp::ONLY_FIRST)
+                .expect("valid cauldron cutout");
+        }
+        solid
+            .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
+            .expect("valid filled cauldron")
+    });
+    let local = bounds.move_by(Vec3::new(
+        -f64::from(at.x),
+        -f64::from(at.y),
+        -f64::from(at.z),
+    ));
+    local.collided_along_vector(delta, SHAPE.boxes())
 }
 /// `ExperienceOrbRenderer.submit`'s billboard before its 0.3 scale, in the
 /// order of its four `vertex` calls (bottom left, bottom right, top right, top
@@ -994,7 +1029,8 @@ pub struct ExperienceOrb {
     /// `ExperienceOrb.DATA_VALUE`: an int that a save or command can leave at
     /// 0 or below, which a pickup turns into no experience.
     pub value: i32,
-    pub age: u32,
+    /// `ExperienceOrb.age`: a negative saved age extends the time until 6000.
+    pub age: i32,
     pub on_ground: bool,
     /// `ExperienceOrb.count`: orbs merged into this one; each pickup gives
     /// `value` once and takes one off.
@@ -1027,6 +1063,8 @@ pub struct OrbMove {
     /// A bubble column the orb is inside reset its fall after the move
     /// (`Entity.onInsideBubbleColumn`).
     pub reset_fall: bool,
+    /// `LavaCauldronBlock.entityInside` queued `CLEAR_FREEZE`.
+    pub clear_freeze: bool,
 }
 impl ExperienceOrb {
     /// A fresh orb (`new ExperienceOrb(level, pos, motion, value)`): full
@@ -1236,13 +1274,14 @@ impl ExperienceOrb {
             border,
             fluids,
             context,
-            on_sound,
+            Some(on_sound),
             entities,
             &mut |_, _| false,
         )
     }
 
-    /// As `tick_among`, consulting the hook at each actual lava hit.
+    /// `ExperienceOrb.tick` as in `tick_among`, consulting the hook at
+    /// each actual hurt. A silent orb has no sound callback or pitch draw.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_among_with_hook(
         &mut self,
@@ -1255,7 +1294,7 @@ impl ExperienceOrb {
         border: Option<&BorderGeometry>,
         fluids: &crate::motion::FluidResources,
         context: &horizon_world::native_load_context::LoopContext,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         entities: &[Aabb],
         invulnerable: &mut dyn FnMut(&mut World, &str) -> bool,
     ) -> (bool, OrbMove) {
@@ -1287,7 +1326,7 @@ impl ExperienceOrb {
         border: Option<&BorderGeometry>,
         fluids: &crate::motion::FluidResources,
         context: &horizon_world::native_load_context::LoopContext,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         entities: &[Aabb],
         invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
     ) -> (bool, OrbMove) {
@@ -1441,16 +1480,18 @@ impl ExperienceOrb {
             true
         });
         self.velocity = velocity;
-        let discarded = server
-            && !burnt_out
-            && self.apply_lava_contact_damage_inner(
+        let (discarded, clear_freeze) = if server && !burnt_out {
+            self.apply_lava_contact_damage_inner(
                 world,
                 fluids,
                 wanted,
                 next_float,
                 on_sound,
                 invulnerable,
-            );
+            )
+        } else {
+            (false, false)
+        };
         // `float friction = getAirDrag()` (0.98F), the ground's block
         // friction multiplied in as a float, widened once for the scale.
         let mut friction = 0.98_f32;
@@ -1480,10 +1521,12 @@ impl ExperienceOrb {
             moved,
             in_water,
             reset_fall,
+            clear_freeze,
         };
         (!discarded && !burnt_out && self.age < 6000, step)
     }
-    /// `LavaFluid.entityInside` -> `Entity.lavaHurt`: four damage on the
+    /// `LavaCauldronBlock.entityInside` and `LavaFluid.entityInside` ->
+    /// `Entity.lavaHurt`: four damage on the
     /// server, through the orb's existing hurt/discard policy, playing the generic
     /// burn sound (`minecraft:entity.generic.burn`, volume 0.4, pitch 2.0 + random * 0.4)
     /// on each hurt contact. This is separate from the lava impulse at the start of the tick.
@@ -1501,22 +1544,28 @@ impl ExperienceOrb {
             fluids,
             wanted,
             next_float,
-            on_sound,
+            Some(on_sound),
             &mut |_, _| false,
         )
+        .0
     }
 
+    /// Returns whether the orb was discarded and whether to clear freeze.
     fn apply_lava_contact_damage_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
         world: &mut W,
         fluids: &crate::motion::FluidResources,
         wanted: Vec3,
         next_float: &mut dyn FnMut() -> f32,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        mut on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
-    ) -> bool {
-        let contacts = orb_lava_contacts(self.previous, self.position, wanted, |p| {
-            let fluid = fluids.fluid(world.block(p.x, p.y, p.z));
+    ) -> (bool, bool) {
+        let (contacts, cauldron) = orb_lava_contacts(self.previous, self.position, wanted, |p| {
+            let state = world.block(p.x, p.y, p.z);
+            if Some(state) == fluids.lava_cauldron {
+                return Some(OrbLava::Cauldron);
+            }
+            let fluid = fluids.fluid(state);
             if !fluid
                 .kind()
                 .same_family(horizon_world::fluid::FluidKind::Lava)
@@ -1524,12 +1573,17 @@ impl ExperienceOrb {
                 return None;
             }
             let above = fluids.fluid(world.block(p.x, p.y + 1, p.z));
-            Some(if fluid.kind().same_family(above.kind()) {
+            Some(OrbLava::Fluid(if fluid.kind().same_family(above.kind()) {
                 1.0
             } else {
                 f64::from(fluid.own_height())
-            })
+            }))
         });
+        // `LavaCauldronBlock.entityInside`: ignition precedes even a refused
+        // hurt. No fluid impulse, current or fall-distance change.
+        if cauldron {
+            self.fire_ticks = self.fire_ticks.max(300);
+        }
         for _ in 0..contacts {
             // Entity.lavaHurt: the burn sound (and its pitch draw) only for a
             // hurt `hurtServer` took; an Invulnerable orb's refusal makes none.
@@ -1537,13 +1591,15 @@ impl ExperienceOrb {
                 continue;
             }
             let dead = self.hurt(4.0);
-            let pitch = 2.0 + next_float() * 0.4;
-            on_sound([self.position.x, self.position.y, self.position.z], pitch);
+            if let Some(play) = &mut on_sound {
+                let pitch = 2.0 + next_float() * 0.4;
+                play([self.position.x, self.position.y, self.position.z], pitch);
+            }
             if dead {
-                return true;
+                return (true, cauldron);
             }
         }
-        false
+        (false, cauldron)
     }
     /// `Entity.moveTowardsClosestSpace` from the middle of the orb's box:
     /// towards the nearest side of its block (north, south, west, east or
@@ -1923,6 +1979,22 @@ pub struct ArmorStand {
     pub join: crate::join_seq::JoinSeq,
     pub fire_ticks: i32,
     pub health: f32,
+    /// `LivingEntity.deathTime`: ticks since the health ran out, counted by
+    /// `tickDeath` while the stand is dead but not yet removed.
+    pub death_time: i32,
+    /// `LivingEntity.hurtTime`: counted down in `baseTick` while above 0.
+    pub hurt_time: i32,
+    /// `LivingEntity.absorptionAmount`: loaded unclamped
+    /// (`internalSetAbsorptionAmount`) and saved live; no stand tick changes it.
+    pub absorption_amount: f32,
+    /// `Entity`'s air supply (`Air`): refills by 4 a tick below the max (300).
+    pub air_supply: i32,
+    /// `LivingEntity` shared flag 7 (`FallFlying`): `updateFallFlying`
+    /// clears it in `aiStep` when the stand cannot glide.
+    pub fall_flying: bool,
+    /// `LivingEntity.fallFlyTicks`: ticks spent fall-flying, counted after
+    /// `aiStep`; not saved, so a loaded stand starts at 0.
+    pub fall_fly_ticks: i32,
     pub id: u32,
     pub position: Vec3,
     /// `Entity.xo`, `yo`, `zo`: the position at the start of the tick, which
@@ -1934,6 +2006,9 @@ pub struct ArmorStand {
     pub yaw: f32,
     /// `yBodyRotO`: the body's yaw at the start of the tick.
     pub previous_yaw: f32,
+    /// `Entity.xRotO`: the pitch at the start of the tick, snapped with
+    /// `previous_yaw` so a previous rotation never mixes two poses.
+    pub previous_pitch: f32,
     /// Every `EquipmentSlot`, by ordinal: mainhand, offhand, feet, legs, chest,
     /// head, body, saddle. Vanilla's `canUseSlot` refuses body and saddle only
     /// for interaction; `setItemSlot` and the save keep them.
@@ -1988,6 +2063,11 @@ pub struct ArmorStand {
     pub first_tick: bool,
     /// `Entity.mainSupportingBlockPos` after the last move.
     pub support: horizon_world::ground_support::GroundState,
+    /// `LivingEntity.activeEffects`: effects a command or a save gave the
+    /// stand, saved as `active_effects` and counted down in its tick.
+    pub effects: Vec<crate::mobs::StoredEffect>,
+    /// Active effects saved with `show_particles` off.
+    pub hidden_effects: Vec<&'static str>,
     /// Its `AttributeMap` holds a `movement_speed` instance, which
     /// `AttributeMap.pack` saves. `LivingEntity.aiStep`'s `removeFrost` makes it
     /// (`getAttribute`) on the stand's first server tick, and a save that lists
@@ -2052,6 +2132,7 @@ impl StandMedium {
 struct StandClimbing<'a> {
     world: &'a World,
     position: BlockPos,
+    fall_flying: bool,
 }
 impl horizon_world::climbing::ClimbingWorld for StandClimbing<'_> {
     type Error = std::convert::Infallible;
@@ -2059,7 +2140,7 @@ impl horizon_world::climbing::ClimbingWorld for StandClimbing<'_> {
         Ok(false)
     }
     fn is_fall_flying(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.fall_flying)
     }
     fn block_position(&mut self) -> Result<BlockPos, Self::Error> {
         Ok(self.position)
@@ -2213,6 +2294,7 @@ impl ArmorStand {
     pub fn interpolate(&mut self, step: Option<(Vec3, f32)>) {
         self.previous = self.position;
         self.previous_yaw = self.yaw;
+        self.previous_pitch = self.pitch;
         if let Some((at, yaw)) = step {
             self.position = at;
             self.yaw += crate::camera::wrap_degrees(yaw - self.yaw);
@@ -2225,6 +2307,7 @@ impl ArmorStand {
         self.previous = at;
         self.yaw = yaw;
         self.previous_yaw = yaw;
+        self.previous_pitch = self.pitch;
     }
     pub fn new(id: u32, position: Vec3, yaw: f32) -> Self {
         Self {
@@ -2233,6 +2316,12 @@ impl ArmorStand {
             join: Default::default(),
             fire_ticks: 0,
             health: 20.0,
+            death_time: 0,
+            hurt_time: 0,
+            absorption_amount: 0.0,
+            air_supply: 300,
+            fall_flying: false,
+            fall_fly_ticks: 0,
             id,
             position,
             previous: position,
@@ -2240,6 +2329,7 @@ impl ArmorStand {
             on_ground: false,
             yaw,
             previous_yaw: yaw,
+            previous_pitch: 0.0,
             equipment: Default::default(),
             small: false,
             show_arms: false,
@@ -2260,6 +2350,8 @@ impl ArmorStand {
             stuck: Vec3::ZERO,
             enchantment_equipment: Default::default(),
             live: Default::default(),
+            effects: Vec::new(),
+            hidden_effects: Vec::new(),
             first_tick: true,
             support: Default::default(),
             speed_instance: false,
@@ -2267,6 +2359,46 @@ impl ArmorStand {
             sync_dirty: true,
             nameplate: Default::default(),
         }
+    }
+    /// `LivingEntity.addEffect` for a stand: the incoming instance updates
+    /// the active one by vanilla's comparison. (Mobs keep a weaker beaten
+    /// instance as a hidden chain; stands model no chain, so it is dropped.)
+    pub fn add_effect(
+        &mut self,
+        effect: &'static str,
+        incoming: crate::effects::EffectInstance,
+    ) -> bool {
+        let effect = horizon_client_core::potions::namespaced(effect);
+        let index = self.effects.iter().position(|e| e.id == effect);
+        let (active, changed) = if let Some(i) = index {
+            let stored = &self.effects[i];
+            let mut active = crate::effects::EffectInstance {
+                id: stored.id,
+                registry_index: stored.registry_index,
+                duration: stored.duration,
+                amplifier: stored.amplifier,
+                ambient: false,
+                visible: !self.hidden_effects.contains(&effect),
+                show_icon: stored.show_icon,
+                client_blend: (false, false),
+                hidden: None,
+            };
+            let changed = active.update(&incoming);
+            (active, changed)
+        } else {
+            (incoming.clone(), true)
+        };
+        let stored = crate::mobs::StoredEffect::from_instance(effect, &active);
+        if let Some(i) = index {
+            self.effects[i] = stored;
+        } else {
+            self.effects.push(stored);
+        }
+        self.hidden_effects.retain(|h| *h != effect);
+        if !active.visible {
+            self.hidden_effects.push(effect);
+        }
+        changed
     }
     /// The cells [`Self::on_pos_legacy`] answers one of, whatever `tall` says: the supporting
     /// block and the cell 0.2 below the feet in its column, or the cell the feet are in.
@@ -2399,9 +2531,12 @@ impl ArmorStand {
         }
         // `applyEffectsFromBlocks` reaches a stand with physics only (a marker or
         // NoGravity stand has `noPhysics`), and none that `baseTick`'s burn just
-        // broke (`isAffectedByBlocks` wants it not removed).
-        let affected =
-            !self.no_physics.unwrap_or(self.marker || self.no_gravity) && self.health > 0.5;
+        // broke (`isAffectedByBlocks` wants it not removed). Broken *this tick*
+        // is the gate, not the standing health: a stand that entered the tick
+        // already low (0.1, or dying at 0) is still affected, and fire contact
+        // below can break it.
+        let affected = !self.no_physics.unwrap_or(self.marker || self.no_gravity)
+            && !(hit_by.is_some() && self.health <= 0.5);
         // The fire blocks the box (less 1e-5) is in, each visited once by
         // `Entity.checkInsideBlocks`.
         let fires = if affected {
@@ -2440,7 +2575,9 @@ impl ArmorStand {
             // IGNITES_ARMOR_STANDS takes 0.15 off a burning stand and lights one
             // that is not for 5 seconds (`igniteForSeconds(5)`).
             for _ in 0..fires {
-                if self.health <= 0.5
+                // `hurtServer` refuses a removed stand: one this tick's damage
+                // broke stops here, a stand that entered the tick low does not.
+                if (hit_by.is_some() && self.health <= 0.5)
                     || self.invisible
                     || self.marker
                     || invulnerable(world, "minecraft:in_fire")
@@ -2459,9 +2596,12 @@ impl ArmorStand {
         if lava {
             self.fire_ticks = self.fire_ticks.max(300);
         }
-        // Dead: the damage type that ran its health out, which vanilla's
+        // Broken only by damage taken this tick (`ArmorStand.causeDamage`
+        // at 0.5 or below): a stand already at low health when the tick
+        // starts is not broken by merely existing at that health. The
+        // damage type that ran its health out is what vanilla's
         // `brokenByAnything` receives as the `DamageSource`.
-        (self.health <= 0.5).then(|| hit_by.unwrap_or("minecraft:generic"))
+        hit_by.filter(|_| self.health <= 0.5)
     }
     /// `ArmorStand.canBeSeenByAnyone`: neither invisible nor a marker (dead or not, as vanilla
     /// asks nothing else), so targeting conditions such as a pufferfish's find it.
@@ -2595,11 +2735,13 @@ impl ArmorStand {
         } else {
             1.0
         };
+        let fall_flying = self.fall_flying;
         let on_climbable = |position| {
             horizon_world::climbing::on_climbable(
                 &mut StandClimbing {
                     world: scene.world,
                     position: BlockPos::containing(position),
+                    fall_flying,
                 },
                 climbing,
             )
@@ -2690,34 +2832,20 @@ impl ArmorStand {
     /// cut the move short, a move cut to almost nothing is not made, and an
     /// axis that hits something loses its speed
     /// (`restituteMovementAfterCollisions`: a stand does not bounce, so the
-    /// speed becomes `-speed * 0`).
-    ///
-    /// The stand has already travelled this tick (stands tick before mobs
-    /// here). `travels_after` says vanilla ticks it after the shulker (it
-    /// joined the level later, as a stand placed on the shell does), so
-    /// there the push comes first and its own travel follows:
-    /// - a push nothing stops leaves `on_ground` and the speed as that
-    ///   travel left them (it lands the stand again on the risen lid);
-    /// - a push down that something stops: the travel that follows starts
-    ///   with no vertical speed, moves nothing vertically (`on_ground`
-    ///   false) and ends with gravity's speed only, which the stand's own
-    ///   travel, stopped by the same floor, already gave it;
-    /// - a push up that a ceiling stops loses the vertical speed, so the
-    ///   stand stays pinned on the next tick as vanilla's does (vanilla
-    ///   shows gravity's speed by then, and once the lid stops, the stand
-    ///   falls through it one tick later than vanilla's).
-    ///
-    /// Otherwise vanilla ticks it before the shulker, as here, and the push
-    /// sets `on_ground` and the block under the feet itself. Left out: the
-    /// block speed factor on the horizontal speed, the fall distance a push
-    /// down through the air adds, and a slime or bed bounce.
+    /// speed becomes `-speed * 0`). The move sets `on_ground` and the block
+    /// under the feet itself, as `Entity.move` does after any move: the
+    /// stand's own travel this tick runs before the push when it joined
+    /// before the shulker and after it when it joined after (the game's
+    /// join-order split in `tick_world`), and either way the travel that
+    /// follows a push starts from the ground state this move left. Left
+    /// out: the block speed factor on the horizontal speed, the fall
+    /// distance a push down through the air adds, and a slime or bed bounce.
     pub fn shove(
         &mut self,
         scene: SceneCollisions,
         delta: Vec3,
         border: Option<&BorderGeometry>,
         entities: &[Aabb],
-        travels_after: bool,
         mover: horizon_world::entity_move::MoverType,
         context: &horizon_world::native_load_context::LoopContext,
     ) {
@@ -2758,21 +2886,11 @@ impl ArmorStand {
             self.velocity.z = -self.velocity.z * 0.0;
         }
         let vertical = moved.y != delta.y;
-        if travels_after {
-            if vertical {
-                self.on_ground = false;
-                if delta.y > 0.0 {
-                    self.velocity.y = -self.velocity.y * 0.0;
-                }
-                self.ground_support(&mut scene, moved);
-            }
-        } else {
-            if vertical && delta.y != 0.0 {
-                self.velocity.y = -self.velocity.y * 0.0;
-            }
-            self.on_ground = vertical && delta.y < 0.0;
-            self.ground_support(&mut scene, moved);
+        if vertical && delta.y != 0.0 {
+            self.velocity.y = -self.velocity.y * 0.0;
         }
+        self.on_ground = vertical && delta.y < 0.0;
+        self.ground_support(&mut scene, moved);
     }
     /// `Entity.checkSupportingBlock` after a move by `movement`: the block
     /// under the feet while `on_ground`, none otherwise.
@@ -3131,6 +3249,30 @@ mod fire_environment_tests {
         assert_eq!(
             stand.environment_tick(&world, facts, assets.registry),
             Some("minecraft:on_fire")
+        );
+        // A stand already at low health is still reached by fire blocks
+        // (`isAffectedByBlocks` asks only not-removed): in air its low health
+        // breaks nothing, in fire the contact damage does.
+        stand.health = 0.1;
+        stand.fire_ticks = 0;
+        assert_eq!(stand.environment_tick(&world, facts, assets.registry), None);
+        assert_eq!(stand.health, 0.1);
+        world
+            .set(
+                20,
+                4,
+                20,
+                assets.registry.default_state("minecraft:fire").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            stand.environment_tick(&world, facts, assets.registry),
+            Some("minecraft:in_fire")
+        );
+        assert!(
+            (stand.health + 0.05).abs() < 0.001,
+            "in_fire took 0.15 off the low stand: {}",
+            stand.health
         );
     }
 }
@@ -4239,6 +4381,7 @@ mod slime_bounce_tests {
             air: horizon_world::registry::BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
+            experience: Default::default(),
         };
         item.tick_settle(
             &world,
@@ -4659,7 +4802,6 @@ mod armor_stand_motion_tests {
             Vec3::new(0.4, 0.0, 0.0),
             None,
             &[],
-            false,
             horizon_world::entity_move::MoverType::Shulker,
             crate::test_resources::server_loop_context(),
         );
@@ -5470,7 +5612,7 @@ mod dropped_item_light_tests {
     fn a_dropped_item_is_lit_from_the_block_its_eye_is_in() {
         let falling = item(64.85, 64.85);
         let probe = falling.light_probe(1.0);
-        assert!((probe[1] - 65.062_5).abs() < 1e-9);
+        assert_eq!(probe[1], 64.85 + f64::from(0.2125f32));
         assert_eq!(probe[1].floor(), 65.0);
         // The old probe, `(y + 0.1).floor()`, and the base cell itself.
         assert_eq!((64.85_f64 + 0.1).floor(), 64.0);
@@ -5478,7 +5620,24 @@ mod dropped_item_light_tests {
         // Resting on a block top the two agree: the eye is 0.2125 up.
         let resting = item(64.0, 64.0);
         assert_eq!(resting.light_probe(1.0)[1].floor(), 64.0);
-        assert!((resting.light_probe(1.0)[1] - 64.212_5).abs() < 1e-9);
+        assert_eq!(resting.light_probe(1.0)[1], 64.0 + f64::from(0.2125f32));
+    }
+
+    /// Vanilla's item eye height is the `float` `0.2125F` in
+    /// `EntityDimensions`, widened to `double` by `getEyeY`; the widened
+    /// value differs bit-for-bit from the `f64` literal `0.2125`.
+    #[test]
+    fn a_dropped_item_eye_height_is_the_widened_float() {
+        let widened = f64::from(0.2125f32);
+        assert_eq!(widened.to_bits(), f64::from(0.25f32 * 0.85f32).to_bits());
+        assert_ne!(widened.to_bits(), 0.2125f64.to_bits());
+        assert_eq!(ItemEntity::EYE_HEIGHT.to_bits(), widened.to_bits());
+        let resting = item(64.0, 64.0);
+        assert_eq!(
+            resting.light_probe(1.0)[1].to_bits(),
+            (64.0 + widened).to_bits()
+        );
+        assert_eq!(resting.fluid_eye_y().to_bits(), (64.0 + widened).to_bits());
     }
 
     /// `Entity.getLightProbePosition(partialTick)` follows `getPosition(partialTick)`:
@@ -5489,7 +5648,7 @@ mod dropped_item_light_tests {
     fn an_item_probe_follows_the_frame() {
         let falling = item(64.0, 65.0);
         let mid = falling.light_probe(0.5);
-        assert!((mid[1] - 64.712_5).abs() < 1e-9);
+        assert_eq!(mid[1], 64.5 + f64::from(0.2125f32));
         assert_eq!(mid[1].floor(), 64.0);
         assert_eq!(falling.light_probe(1.0)[1].floor(), 65.0);
         // Across x and z too, not just down.
@@ -5622,6 +5781,11 @@ impl crate::join_seq::Joined for ItemEntity {
     fn set_join_seq(&mut self, join: crate::join_seq::JoinSeq) {
         self.join = join;
         self.enter_section();
+    }
+    /// Dropped items are found by box through their list's cell grid (`join_seq/grid.rs`): a blast's drops can
+    /// number in the tens of thousands.
+    fn grid_point(&self) -> Option<[f64; 3]> {
+        Some([self.position.x, self.position.y, self.position.z])
     }
 }
 horizon_mod_runtime::impl_attachment_lifetime!(
@@ -6088,7 +6252,7 @@ mod orb_lava_tests {
                     None,
                     fluids,
                     crate::test_resources::server_loop_context(),
-                    &mut |_, _| {},
+                    Some(&mut |_, _| {}),
                     &[],
                     &mut |_, damage| {
                         asked.push(damage.to_string());
@@ -6122,7 +6286,7 @@ mod orb_lava_tests {
                     None,
                     fluids,
                     crate::test_resources::server_loop_context(),
-                    &mut |_, _| sounds += 1,
+                    Some(&mut |_, _| sounds += 1),
                     &[],
                     &mut |_, damage| {
                         assert_eq!(damage, "minecraft:lava");
@@ -6416,22 +6580,37 @@ mod orb_lava_tests {
     }
 }
 
-/// `Entity.checkInsideBlocks` and `collidedWithFluid`: fluid AABB contacts
-/// along Entity.move's axis-ordered path, each block visited once.
+/// Lava fluid has a height; a cauldron uses its filled collision shape.
+enum OrbLava {
+    Fluid(f64),
+    Cauldron,
+}
+
+/// `Entity.checkInsideBlocks`: count each lava contact once along the
+/// axis-ordered move and report whether a cauldron queued ignition.
 fn orb_lava_contacts(
     from: Vec3,
     to: Vec3,
     wanted: Vec3,
-    mut lava_height: impl FnMut(BlockPos) -> Option<f64>,
-) -> usize {
-    orb_inside_blocks(from, to, wanted, |p, start, end, _| {
-        let Some(height) = lava_height(p) else {
-            return false;
+    mut lava: impl FnMut(BlockPos) -> Option<OrbLava>,
+) -> (usize, bool) {
+    let mut cauldron = false;
+    let hits = orb_inside_blocks(from, to, wanted, |p, start, end, _| {
+        let height = match lava(p) {
+            None => return false,
+            Some(OrbLava::Cauldron) => {
+                let inside =
+                    touches_lava_cauldron(p, ExperienceOrb::box_at(start), end.subtract(start));
+                cauldron |= inside;
+                return inside;
+            }
+            Some(OrbLava::Fluid(height)) => height,
         };
         let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
         let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
         ExperienceOrb::box_at(start).collided_along_vector(end.subtract(start), &[fluid])
-    })
+    });
+    (hits, cauldron)
 }
 
 /// `Entity.checkInsideBlocks` over an orb's move as vanilla walks it: the blocks the box
@@ -6515,8 +6694,9 @@ mod orb_lava_shape_tests {
 
     fn contacts(from: Vec3, to: Vec3) -> usize {
         orb_lava_contacts(from, to, to.subtract(from), |p| {
-            (p == BlockPos::new(0, 0, 0)).then_some(f64::from(8.0_f32 / 9.0))
+            (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Fluid(f64::from(8.0_f32 / 9.0)))
         })
+        .0
     }
 
     #[test]
@@ -6533,15 +6713,112 @@ mod orb_lava_shape_tests {
     }
 
     #[test]
+    fn a_swept_cauldron_is_one_hit_even_across_two_legs() {
+        let start = Vec3::new(-1.0, 0.5, 0.5);
+        let end = Vec3::new(0.5, 0.5, 1.5);
+        let contacts = orb_lava_contacts(start, end, end.subtract(start), |p| {
+            (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Cauldron)
+        });
+        assert_eq!(contacts, (1, true));
+    }
+
+    #[test]
     fn axis_segments_do_not_damage_twice_for_the_same_lava_cell() {
         let from = Vec3::new(0.1, 0.1, 0.1);
         let to = Vec3::new(0.7, 0.2, 0.7);
         assert_eq!(contacts(from, to), 1);
         assert_eq!(
             orb_lava_contacts(from, to, Vec3::new(0.1, 0.1, 0.9), |p| {
-                (p == BlockPos::new(0, 0, 0)).then_some(1.0)
+                (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Fluid(1.0))
             }),
-            1
+            (1, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod lava_cauldron_probe_tests {
+    use super::*;
+    use horizon_core::nbt::{Compound, JavaString, Tag};
+
+    fn probe_registry() -> horizon_world::registry::BlockRegistry {
+        let state = |name: &str| {
+            let mut map = Compound::new();
+            map.insert(JavaString::from("id"), Tag::String(name.into()));
+            Tag::Compound(map)
+        };
+        horizon_world::registry::BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(
+                    [
+                        state("minecraft:air"),
+                        state("minecraft:stone"),
+                        state("minecraft:lava_cauldron"),
+                    ]
+                    .into(),
+                ),
+            ),
+            (
+                "defaults",
+                Tag::compound([
+                    ("minecraft:air", Tag::Int(0)),
+                    ("minecraft:stone", Tag::Int(1)),
+                    ("minecraft:lava_cauldron", Tag::Int(2)),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    fn probe_world(registry: &horizon_world::registry::BlockRegistry) -> World {
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+        );
+        world
+            .set(
+                0,
+                64,
+                0,
+                registry.default_state("minecraft:lava_cauldron").unwrap(),
+            )
+            .unwrap();
+        world
+    }
+
+    fn entity_box(center_x: f64, feet_y: f64, center_z: f64, w: f64, h: f64) -> Aabb {
+        Aabb::new(
+            Vec3::new(center_x - w / 2.0, feet_y, center_z - w / 2.0),
+            Vec3::new(center_x + w / 2.0, feet_y + h, center_z + w / 2.0),
+        )
+    }
+
+    #[test]
+    fn probe_chicken_positions() {
+        let registry = probe_registry();
+        let world = probe_world(&registry);
+        let chicken = |cx: f64, fy: f64, cz: f64| entity_box(cx, fy, cz, 0.3, 0.7);
+        let cases = [
+            ("golem inside", entity_box(0.5, 64.0, 0.5, 1.4, 2.7), 1),
+            ("chicken inside", chicken(0.5, 64.25, 0.5), 1),
+            ("chicken at bottom", chicken(0.5, 64.0, 0.5), 1),
+            ("chicken on top", chicken(0.5, 65.0, 0.5), 0),
+            ("chicken above", chicken(0.5, 65.5, 0.5), 0),
+            ("touching east", chicken(1.15, 64.0, 0.5), 0),
+            ("overlapping east", chicken(1.14, 64.0, 0.5), 1),
+            ("outside east", chicken(1.20, 64.0, 0.5), 0),
+            ("touching west", chicken(-0.15, 64.0, 0.5), 0),
+            ("item inside", entity_box(0.5, 64.5, 0.5, 0.25, 0.25), 1),
+        ];
+        for (name, bounds, expected) in cases {
+            assert_eq!(
+                lava_cauldron_contacts(&world, &registry, bounds),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

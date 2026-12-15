@@ -79,6 +79,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_fill_gradient(&mut *self.surface, rect, top, bottom)
     }
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        let translation = self.translation();
+        self.game
+            .native_triangles(&mut *self.surface, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
@@ -96,6 +101,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_text(&mut *self.surface, text, at, argb, shadow)
     }
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        let at = self.translated_at(at);
+        self.game
+            .native_text_scaled(&mut *self.surface, text, at, argb, shadow, scale)
+    }
     fn item_stack(&mut self, stack: &ItemStack, at: [f32; 2], size: f32) -> bool {
         let Ok(stack) = crate::game::api_values::stack_value(stack) else {
             return false;
@@ -105,10 +115,16 @@ impl DrawContext for GameDrawContext<'_, '_> {
             .native_item_stack(&mut *self.surface, &stack, at, size)
     }
     fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), mod_api::text::TextFormError> {
-        let draws = draws.try_into_engine(&())?;
+        self.gui_paint_checked(draws).map_err(|err| match err {
+            GuiPaintError::Text(text) => text,
+            _ => mod_api::text::TextFormError::Malformed,
+        })
+    }
+    fn gui_paint_checked(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
+        let engine = checked_gui_paint_draws(draws)?;
         let translation = self.translation();
         self.game
-            .native_gui_paint(&mut *self.surface, &draws, translation);
+            .native_gui_paint(&mut *self.surface, &engine, translation);
         Ok(())
     }
     fn gui_nine_slice(&mut self, sprite: &str, rect: [f32; 4], color: u32) {
@@ -271,16 +287,35 @@ impl DrawContext for GameDrawContext<'_, '_> {
         active: bool,
         highlighted: bool,
     ) -> Result<(), mod_api::text::TextFormError> {
+        self.widget_button_with_sprites(rect, label, active, highlighted, None)
+    }
+    fn widget_button_with_sprites(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        active: bool,
+        highlighted: bool,
+        sprites: Option<&ButtonSprites>,
+    ) -> Result<(), mod_api::text::TextFormError> {
         let label = label.try_into_engine(&())?;
         let rect = self.translated_rect(rect);
-        self.game
-            .native_widget_button(&mut *self.surface, rect, &label, active, highlighted);
+        self.game.native_widget_button(
+            &mut *self.surface,
+            rect,
+            &label,
+            active,
+            highlighted,
+            sprites,
+        );
         Ok(())
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         let rect = self.translated_rect(field.rect);
+        let inside_clip = self
+            .clips
+            .contains([self.game.cursor.0, self.game.cursor.1]);
         self.game
-            .native_widget_text_field(&mut *self.surface, field, rect)
+            .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
     }
 
     fn push_translation(&mut self) -> bool {
@@ -385,6 +420,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
     }
+    fn unlit(&mut self, on: bool) {
+        self.game.native_draw_unlit(&mut *self.surface, on)
+    }
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
     }
@@ -408,6 +446,10 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_block(&mut *self.surface, block, properties)
+    }
+    fn block_entity(&mut self, state: BlockState, entity: &SceneBlockEntity) -> bool {
+        self.game
+            .native_draw_block_entity(&mut *self.surface, state, entity)
     }
     fn item(
         &mut self,
@@ -463,6 +505,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         self.game
             .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+    }
+    fn kept_model(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+    ) -> bool {
+        self.game
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
     }
     fn fluid_box(
         &mut self,
@@ -526,6 +578,14 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
         self.game.native_world_draw_text(&mut *self.surface, text)
     }
+    fn prepared_text(
+        &mut self,
+        text: PreparedWorldTextRef,
+        placement: &WorldTextPlacement,
+    ) -> Result<(), PreparedWorldTextError> {
+        self.game
+            .native_world_draw_prepared_text(&mut *self.surface, text, placement)
+    }
     fn pipeline_quads(
         &mut self,
         pipeline: RenderPipelineRef,
@@ -544,5 +604,64 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), InstanceError> {
         self.game
             .native_world_draw_model_instances(&mut *self.surface, model, instances)
+    }
+}
+
+fn checked_gui_paint_draws(
+    draws: &[GuiDraw],
+) -> Result<Vec<horizon_client::hud_layout::GuiDraw>, GuiPaintError> {
+    let mut engine = Vec::with_capacity(draws.len());
+    for draw in draws {
+        if let GuiDraw::Texture { uv, tex, .. } = draw
+            && (tex[0] == 0 || tex[1] == 0 || !uv[0].is_finite() || !uv[1].is_finite())
+        {
+            return Err(GuiPaintError::TextureSize);
+        }
+        engine.push(draw.try_into_engine(&())?);
+    }
+    Ok(engine)
+}
+
+#[cfg(test)]
+mod gui_paint_texture_tests {
+    use super::*;
+
+    fn tex_draw(uv: [f32; 2], tex: [i32; 2]) -> GuiDraw {
+        GuiDraw::Texture {
+            id: Identifier::parse("mymod:textures/gui/panel.png").unwrap(),
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+            uv,
+            src: [16, 16],
+            tex,
+            color: 0xFFFF_FFFF,
+        }
+    }
+
+    #[test]
+    fn texture_with_zero_tex_or_non_finite_uv_refuses_entire_buffer() {
+        let fill = GuiDraw::Fill {
+            x0: 0,
+            y0: 0,
+            x1: 4,
+            y1: 4,
+            color: 0xFFFF_FFFF,
+        };
+        for bad in [
+            tex_draw([0.0, 0.0], [0, 16]),
+            tex_draw([0.0, 0.0], [16, 0]),
+            tex_draw([f32::NAN, 0.0], [16, 16]),
+            tex_draw([0.0, f32::INFINITY], [16, 16]),
+            tex_draw([f32::NEG_INFINITY, 0.0], [16, 16]),
+        ] {
+            assert_eq!(
+                checked_gui_paint_draws(&[fill.clone(), bad]),
+                Err(GuiPaintError::TextureSize)
+            );
+        }
+        // Negative texture dimensions flip the axis and are valid.
+        assert!(checked_gui_paint_draws(&[tex_draw([0.0, 0.0], [-16, -16])]).is_ok());
     }
 }

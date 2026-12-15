@@ -2,6 +2,14 @@
 //! (`fall_step`) and the item entity it leaves as a drop (`drop_falling_block`, `Entity.spawnAtLocation`).
 use super::*;
 
+/// The most model variants cached for one block state: past it a falling
+/// block rebuilds its model each frame instead of growing the cache. A
+/// state's seeded selection has few distinct outcomes (one for a plain cube).
+const FALLING_CACHE_PER_STATE: usize = 16;
+/// The most falling model variants cached across all states, bounding the
+/// cache however many states a server sends falling blocks of.
+const FALLING_CACHE_TOTAL: usize = 2048;
+
 impl Game<'_> {
     /// Cache only model-dependent work, never an entity's seed, light or pose.
     pub(super) fn falling_model_vertices(
@@ -13,48 +21,51 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         // `FallingBlockRenderer`: the model is picked by the block's starting position.
+        // The slot list is written into the reused scratch, so a cache hit
+        // allocates nothing; a miss collects the models once to build it.
         let seed = horizon_core::random::position_seed(start_pos);
-        let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
+        let mut slots = self.falling_slots.borrow_mut();
+        if self
+            .pack
+            .render
+            .model_catalog
+            .model_slots_at(state, start_pos, &mut slots)
+            .is_err()
+        {
             return;
-        };
-        // Baked models live at stable addresses until the pack is replaced.
-        // Keep multipart order and duplicates: both affect the emitted vertices.
-        let mut cache = self.falling_vertices.borrow_mut();
-        let entries = cache.entry(state).or_default();
-        let index = entries.iter().position(|(ptrs, _)| {
-            ptrs.iter()
-                .copied()
-                .eq(models.iter().map(|(_, m)| *m as *const _ as usize))
-        });
-        let index = index.unwrap_or_else(|| {
-            let mut vertices = Vec::new();
-            self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
-            // Preserve the original coordinates, including signed zero, rather
-            // than composing an identity transform with the frame's translation.
-            let positions = models.iter().flat_map(|(_, model)| {
-                model
-                    .faces
-                    .iter()
-                    .filter(|face| {
-                        self.pack
-                            .layer_names
-                            .get(&face.layer)
-                            .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
-                    })
-                    .flat_map(|face| face.quad.positions)
-            });
-            for (vertex, pos) in vertices.iter_mut().zip(positions) {
-                vertex.pos = pos;
-            }
-            let ptrs = models
-                .iter()
-                .map(|(_, m)| *m as *const _ as usize)
-                .collect();
-            entries.push((ptrs, vertices));
-            entries.len() - 1
-        });
+        }
+        // Baked-model slots are stable until the pack is replaced, which
+        // clears the cache. Keep multipart order and duplicates: both affect
+        // the emitted vertices. Past the caps a miss is built uncached and
+        // not stored, so the cache stays bounded however many states and
+        // variants a server sends falling blocks of.
         let start = out.len();
-        out.extend_from_slice(&entries[index].1);
+        {
+            let mut cache = self.falling_vertices.borrow_mut();
+            let hit = cache.entries.get(&state).and_then(|entries| {
+                entries
+                    .iter()
+                    .position(|(key, _)| key.as_slice() == slots.as_slice())
+            });
+            match hit {
+                Some(i) => {
+                    let vertices = &cache.entries.get(&state).unwrap()[i].1;
+                    out.extend_from_slice(vertices);
+                }
+                None => {
+                    let vertices = self.falling_model_uncached(state, seed);
+                    let per_state = cache.entries.get(&state).map_or(0, Vec::len);
+                    if per_state < FALLING_CACHE_PER_STATE && cache.total < FALLING_CACHE_TOTAL {
+                        cache.total += 1;
+                        let entry = cache.entries.entry(state).or_default();
+                        entry.push((slots.clone(), vertices));
+                        out.extend_from_slice(&entry.last().unwrap().1);
+                    } else {
+                        out.extend_from_slice(&vertices);
+                    }
+                }
+            }
+        }
         let matrix = glam::Mat4::from_translation(origin);
         for vertex in &mut out[start..] {
             vertex.pos = matrix
@@ -63,6 +74,35 @@ impl Game<'_> {
             vertex.light = light;
         }
         self.lit_entity(start..out.len());
+    }
+
+    /// One falling model's vertices at the origin, as the cache builds them
+    /// on a miss: the seeded models' faces in order, at their own untransformed
+    /// positions.
+    fn falling_model_uncached(&self, state: BlockStateId, seed: i64) -> Vec<Vertex> {
+        let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
+            return Vec::new();
+        };
+        let mut vertices = Vec::new();
+        self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
+        // Preserve the original coordinates, including signed zero, rather
+        // than composing an identity transform with the frame's translation.
+        let positions = models.iter().flat_map(|(_, model)| {
+            model
+                .faces
+                .iter()
+                .filter(|face| {
+                    self.pack
+                        .layer_names
+                        .get(&face.layer)
+                        .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
+                })
+                .flat_map(|face| face.quad.positions)
+        });
+        for (vertex, pos) in vertices.iter_mut().zip(positions) {
+            vertex.pos = pos;
+        }
+        vertices
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for falling
     /// block `i` after a step of `moved`: `checkFallDamage` adds the drop and,
@@ -241,7 +281,7 @@ impl Game<'_> {
         let facts = self.res.facts();
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
-        let stuck = horizon_client::falling_block::apply_effects_from_blocks(
+        let effects = horizon_client::falling_block::apply_effects_from_blocks(
             from,
             f.position,
             recorded.then_some(wanted),
@@ -250,8 +290,11 @@ impl Game<'_> {
             &mut tops,
             |p| {
                 use horizon_client::falling_block::Inside;
-                if &*facts.get(world.block(p.x, p.y, p.z)).name == "minecraft:cobweb" {
+                let name = &*facts.get(world.block(p.x, p.y, p.z)).name;
+                if name == "minecraft:cobweb" {
                     Inside::Cobweb
+                } else if name == "minecraft:lava_cauldron" {
+                    Inside::LavaCauldron
                 } else if let Some(column) =
                     horizon_client::motion::bubble_column_at(world, registry, facts, collision, p)
                 {
@@ -261,8 +304,54 @@ impl Game<'_> {
                 }
             },
         );
-        if let Some(multiplier) = stuck {
+        if let Some(multiplier) = effects.stuck {
             f.stuck = multiplier;
+        }
+        // `LavaCauldronBlock.entityInside`: ignite before hurt. A falling
+        // block skips baseTick; `FallingBlockEntity.hurtServer` always
+        // returns false, so there is no burn sound, drop or early discard.
+        let mut sync_velocity = false;
+        if self.remote.is_none() && effects.lava_cauldrons != 0 {
+            use horizon_core::nbt::{Compound, Tag};
+            let raw = &mut f
+                .saved
+                .get_or_insert_with(|| {
+                    Box::new((self.uuid_for(f.id), Tag::Compound(Compound::new())))
+                })
+                .1;
+            if let Tag::Compound(fields) = raw {
+                fields.remove(&"TicksFrozen".into());
+                let fire = fields
+                    .get(&"Fire".into())
+                    .and_then(horizon_client::nbt_path::int_value);
+                if fire.unwrap_or(0) < 300 {
+                    fields.insert("Fire".into(), Tag::Short(300));
+                }
+            }
+            let vanilla = horizon_client::entity_nbt::flag(raw, "Invulnerable")
+                || horizon_client::save::number(raw.get("invulnerable_time")).unwrap_or(0) > 0;
+            for _ in 0..effects.lava_cauldrons {
+                let source = horizon_client::health::HurtSource {
+                    damage_type: "minecraft:lava",
+                    causing: 0,
+                    direct: 0,
+                    position: None,
+                };
+                sync_velocity |= !self.native_nonliving_invulnerable(
+                    f.id,
+                    "minecraft:falling_block",
+                    source,
+                    vanilla,
+                );
+            }
+            let top = horizon_client::falling_block::bounds(f.position)
+                .max_position()
+                .y;
+            if self.in_rain(f.position, top)
+                && let Tag::Compound(fields) = raw
+            {
+                fields.remove(&"Fire".into());
+            }
         }
         for pos in tops {
             self.bubble_column_particles(pos);
@@ -326,6 +415,22 @@ impl Game<'_> {
         }
         // Entity.scale(getAirDrag()): 0.98F, widened before it scales motion.
         f.velocity = horizon_client::entity_rules::scale_air_drag(f.velocity);
+        // `Entity.markHurt` sets syncVelocity even though hurtServer
+        // returns false. Only a continuing fall has a tracker to update.
+        if sync_velocity
+            && teleported.is_none()
+            && let Some(host) = &self.lan
+        {
+            use horizon_protocol::packets::play::{Clientbound, SetEntityMotion};
+            let id = f.id as i32;
+            host.hub.send_to_tracking(
+                id,
+                &Clientbound::SetEntityMotion(SetEntityMotion {
+                    id,
+                    velocity: f.velocity.components(),
+                }),
+            );
+        }
         Ok(if teleported.is_some() {
             FallStep::Gone
         } else {

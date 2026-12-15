@@ -4,12 +4,11 @@
 //! merged drops and TNT chain priming, and optional fire.
 use super::{
     Game,
-    entity::{Blast, Entity, EntityHandle, with_entity, with_entity_mut},
+    entity::{Blast, Entity, EntityHandle, finite_velocity_add, with_entity, with_entity_mut},
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
-    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who,
-    projectiles::ProjectileKind, text::Text,
+    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who, text::Text,
 };
 use horizon_core::{
     geometry::{Vec3, VoxelShape},
@@ -111,6 +110,14 @@ impl RayWorld for ColliderRays<'_, '_> {
                 );
                 return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
             }
+        }
+        // Ordinary air has no collision shape in any context: the registry lookup and the shape copy are
+        // spared. A mod's contextual shape for air (`collision_context_shapes`) still goes to the registry.
+        if self.clip_data.is_none()
+            && state == self.scene.world.air
+            && !self.scene.binding.has_context_rule(state)
+        {
+            return Ok(VoxelShape::empty());
         }
         let binding = self.scene.binding;
         binding
@@ -247,18 +254,16 @@ pub(super) fn blast_spares_decorations(
     source_in_water || mob_refused || (!mob_griefing && !interaction.affects_blocklike())
 }
 
-/// `#minecraft:redirectable_projectile` membership by kind: a ghast's
-/// fireball and both wind charges (not a small fireball, whose type is
-/// `minecraft:small_fireball`).
-fn redirectable_projectile_kind(kind: &ProjectileKind) -> bool {
-    matches!(
-        kind,
-        ProjectileKind::LargeFireball { .. }
-            | ProjectileKind::WindCharge
-            | ProjectileKind::BreezeWindCharge
-    )
+/// Whether the block box `lo..=hi` holds no block that may collide, by the blast's collider table
+/// ([`Game::collider_memo`]); None when the box is not inside the table.
+fn collider_memo_clear(memo: &super::combat::AirMemo, lo: [i32; 3], hi: [i32; 3]) -> Option<bool> {
+    if !memo.built || (0..3).any(|k| lo[k] < memo.lo[k] || lo[k] > hi[k]) {
+        return None;
+    }
+    let a: [usize; 3] = std::array::from_fn(|k| (lo[k] - memo.lo[k]) as usize);
+    let b: [usize; 3] = std::array::from_fn(|k| (hi[k] - memo.lo[k]) as usize + 1);
+    Some(memo.table.count(a, b)? == 0)
 }
-
 /// How far the blast's `center` is from `p`.
 fn blast_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
     ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()
@@ -493,7 +498,7 @@ impl Game<'_> {
     /// crystal/cart cause, a primed TNT's owner, a projectile's living
     /// owner, the exploding mob itself, or none. Resolved here to a
     /// projectile's owner fields (who, UUID, guest); the causing entity
-    /// is always living or null, never a vehicle. A causing mob that is
+    /// is living, a projectile, or null, never a vehicle. A causing mob that is
     /// not (or no longer) in the level — the creeper its own blast
     /// removed, a dragon or stand a native blast names — keeps only its
     /// UUID, as an unresolved `EntityReference` does. No causing entity
@@ -525,6 +530,18 @@ impl Game<'_> {
                     (None, uuid, None)
                 }
             }
+            Some(Target::Projectile(id)) => {
+                // An ownerless arrow as the causing entity is no living
+                // owner, but its reference resolves by UUID as a gone
+                // mob's does.
+                let uuid = self
+                    .persist
+                    .uuids
+                    .get(&id)
+                    .copied()
+                    .or_else(|| Some(self.uuid_for(id)));
+                (None, uuid, None)
+            }
             Some(_) => (None, None, None),
         }
     }
@@ -539,8 +556,9 @@ impl Game<'_> {
         i: usize,
         fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
     ) {
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
         self.creatures.projectiles.update(i, |p| {
-            if redirectable_projectile_kind(&p.kind) {
+            if redirectable {
                 (p.owner, p.owner_uuid, p.guest) = *fields;
                 p.owner_vehicle = None;
             }
@@ -565,8 +583,9 @@ impl Game<'_> {
         if with_entity!(self, handle, e => e.ignores_explosion(blast)) {
             return;
         }
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
         self.creatures.projectiles.update(i, |p| {
-            if !redirectable_projectile_kind(&p.kind) {
+            if !redirectable {
                 return;
             }
             let feet = p.position;
@@ -578,12 +597,150 @@ impl Game<'_> {
         });
     }
 
-    /// `ServerExplosion.getSeenPercent` for an entity box.
+    /// `ServerExplosion.getSeenPercent` for an entity box. A ray can only stop
+    /// at a block with a collision shape: when the hull of the box and the blast centre holds none, the answer is
+    /// 1.0 without casting a ray, and from the third box asked about the same centre each ray whose own cells
+    /// hold none is a miss without being cast (the blast's collider table, [`Self::collider_memo`]). The rest are
+    /// cast as before.
     pub(in crate::game) fn seen_percent(
         &self,
         center: [f64; 3],
         min: [f64; 3],
         max: [f64; 3],
+    ) -> f32 {
+        let memo = self.collider_memo(center);
+        let memo = memo.as_deref();
+        if self.rays_clear(center, min, max, memo) {
+            return 1.0;
+        }
+        self.seen_percent_rays(center, min, max, memo)
+    }
+    /// Whether every ray of `seen_percent` is certain to miss: the box is finite and not flat-negative, the centre
+    /// is outside it (no ray of length zero), the rays are short, and no block of the hull of the box and the
+    /// centre, a block of slack all round (the rays start up to half a ray step beyond the box), can collide
+    /// (`BlockCollisionRegistry::may_collide`: false only for a shape that is empty in every context). The block
+    /// read is the one the rays make (`ColliderRays::block_state`).
+    fn rays_clear(
+        &self,
+        center: [f64; 3],
+        min: [f64; 3],
+        max: [f64; 3],
+        memo: Option<&super::combat::AirMemo>,
+    ) -> bool {
+        const MAX_CELLS: i64 = 1024;
+        for k in 0..3 {
+            if !(center[k].is_finite() && min[k].is_finite() && max[k].is_finite())
+                || max[k] < min[k]
+                || (center[k] - min[k]).abs() > 48.0
+                || (center[k] - max[k]).abs() > 48.0
+            {
+                return false;
+            }
+        }
+        // The centre inside the box grown by half a block: a ray could be of length zero.
+        if (0..3).all(|k| center[k] >= min[k] - 0.5 && center[k] <= max[k] + 0.5) {
+            return false;
+        }
+        let lo: [i32; 3] = std::array::from_fn(|k| (min[k].min(center[k]) - 1.0).floor() as i32);
+        let hi: [i32; 3] = std::array::from_fn(|k| (max[k].max(center[k]) + 1.0).floor() as i32);
+        if let Some(clear) = memo.and_then(|m| collider_memo_clear(m, lo, hi)) {
+            return clear;
+        }
+        let cells: i64 = (0..3).map(|k| i64::from(hi[k] - lo[k] + 1)).product();
+        if cells > MAX_CELLS {
+            return false;
+        }
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                for x in lo[0]..=hi[0] {
+                    if self.collision.may_collide(self.world.block(x, y, z)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    /// The blast's collider table for `center`: a count, summed over boxes, of the blocks within
+    /// `AIR_MEMO_REACH` of the centre that may collide (`BlockCollisionRegistry::may_collide`), so whether a box
+    /// of blocks holds one is eight lookups. None for the first two boxes asked about a centre (a blast that
+    /// meets one or two entities does not pay for the table). The table is built again when a section it covers
+    /// was written since (the stamps of `World::region_stamp`, one per section): a hurt entity may change blocks.
+    fn collider_memo(
+        &self,
+        center: [f64; 3],
+    ) -> Option<std::cell::RefMut<'_, super::combat::AirMemo>> {
+        const AIR_MEMO_REACH: i32 = 12;
+        if !center.iter().all(|v| v.is_finite() && v.abs() < 3.0e7) {
+            return None;
+        }
+        let mut memo = self.combat.air_memo.try_borrow_mut().ok()?;
+        if memo.center != center {
+            *memo = Default::default();
+            memo.center = center;
+        }
+        memo.asked = memo.asked.saturating_add(1);
+        if memo.asked < 3 {
+            return None;
+        }
+        let stamps_of = |lo: [i32; 3], hi: [i32; 3]| {
+            let mut stamps = Vec::new();
+            for sx in lo[0] >> 4..=hi[0] >> 4 {
+                for sy in lo[1] >> 4..=hi[1] >> 4 {
+                    for sz in lo[2] >> 4..=hi[2] >> 4 {
+                        let (a, b) = (
+                            [sx << 4, sy << 4, sz << 4],
+                            [(sx << 4) + 15, (sy << 4) + 15, (sz << 4) + 15],
+                        );
+                        stamps.push(self.world.region_stamp(a, b));
+                    }
+                }
+            }
+            stamps
+        };
+        let n = [2 * AIR_MEMO_REACH + 1; 3];
+        if memo.built {
+            let hi_memo: [i32; 3] = std::array::from_fn(|k| memo.lo[k] + n[k] - 1);
+            if stamps_of(memo.lo, hi_memo) != memo.stamps {
+                memo.built = false;
+            }
+        }
+        if !memo.built {
+            let c: [i32; 3] = std::array::from_fn(|k| center[k].floor() as i32);
+            let mlo: [i32; 3] = std::array::from_fn(|k| c[k] - AIR_MEMO_REACH);
+            // The cells come column by column: the column's chunk is looked up once (`World::block` per cell).
+            let world = &self.world;
+            let mut column = None;
+            memo.table.build(n.map(|v| v as usize), |x, y, z| {
+                let (wx, wy, wz) = (mlo[0] + x as i32, mlo[1] + y as i32, mlo[2] + z as i32);
+                let chunk = match column {
+                    Some((cx, cz, chunk)) if (cx, cz) == (wx, wz) => chunk,
+                    _ => {
+                        let chunk = world.chunks.get_chunk(wx >> 4, wz >> 4);
+                        column = Some((wx, wz, chunk));
+                        chunk
+                    }
+                };
+                let block = chunk.map_or(world.air, |chunk| chunk.block(wx & 15, wy, wz & 15));
+                self.collision.may_collide(block)
+            });
+            let hi_memo: [i32; 3] = std::array::from_fn(|k| mlo[k] + n[k] - 1);
+            memo.stamps = stamps_of(mlo, hi_memo);
+            memo.lo = mlo;
+            memo.built = true;
+        }
+        Some(memo)
+    }
+    /// `ServerExplosion.getSeenPercent` for an entity box, by its rays.
+    /// With the blast's collider table (`memo`), a ray whose cells hold no block that may collide is a miss
+    /// without being cast: `traverse_blocks` visits only cells between the floors of its two ends (a cell of slack
+    /// is added for the ends' 1e-7 stretch), and a block with an empty shape never stops it.
+    fn seen_percent_rays(
+        &self,
+        center: [f64; 3],
+        min: [f64; 3],
+        max: [f64; 3],
+        memo: Option<&super::combat::AirMemo>,
     ) -> f32 {
         let xs = 1.0 / ((max[0] - min[0]) * 2.0 + 1.0);
         let ys = 1.0 / ((max[1] - min[1]) * 2.0 + 1.0);
@@ -624,15 +781,29 @@ impl Game<'_> {
                     let z = min[2] + (max[2] - min[2]) * zz;
                     let from = Vec3::new(x + x_offset, y, z + z_offset);
                     let to = Vec3::new(center[0], center[1], center[2]);
-                    let missed = clip_world(
-                        &mut rays,
-                        from,
-                        to,
-                        RayBlockMode::Collider,
-                        RayFluidMode::None,
-                        4096,
-                    )
-                    .is_ok_and(|r| r.miss);
+                    let clear = memo.is_some_and(|m| {
+                        let ends = [[from.x, from.y, from.z], center];
+                        ends.iter().flatten().all(|v| v.is_finite())
+                            && collider_memo_clear(
+                                m,
+                                std::array::from_fn(|k| {
+                                    ends[0][k].min(ends[1][k]).floor() as i32 - 1
+                                }),
+                                std::array::from_fn(|k| {
+                                    ends[0][k].max(ends[1][k]).floor() as i32 + 1
+                                }),
+                            ) == Some(true)
+                    });
+                    let missed = clear
+                        || clip_world(
+                            &mut rays,
+                            from,
+                            to,
+                            RayBlockMode::Collider,
+                            RayFluidMode::None,
+                            4096,
+                        )
+                        .is_ok_and(|r| r.miss);
                     if missed {
                         hits += 1;
                     }
@@ -972,15 +1143,18 @@ impl Game<'_> {
             let mut push = [dir[0] * power, dir[1] * power, dir[2] * power];
             self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
             if let Some(p) = self.player.as_mut() {
-                p.velocity = Vec3::new(
-                    p.velocity.x + push[0],
-                    p.velocity.y + push[1],
-                    p.velocity.z + push[2],
-                );
-                if !(creative && flying) {
-                    // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
-                    // also marks the velocity (its motion packet follows).
-                    pushed = Some(push);
+                // A rejected (non-finite) push leaves the velocity standing
+                // and is not reported: no packet knockback for a push that
+                // never applied. The hurt above still stands.
+                if let Some(summed) =
+                    finite_velocity_add(p.velocity, Vec3::new(push[0], push[1], push[2]))
+                {
+                    p.velocity = summed;
+                    if !(creative && flying) {
+                        // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
+                        // also marks the velocity (its motion packet follows).
+                        pushed = Some(push);
+                    }
                 }
             }
         }
@@ -1268,6 +1442,12 @@ impl Game<'_> {
                     _ if !hurts => {}
                     EntityHandle::Mob(i) => {
                         let hurtable = teams_allow(self, self.mob_team(self.mobs[i].id));
+                        // The player behind a crystal's or a deflected
+                        // fireball's blast (`fight.blast_by`): its `explosion`
+                        // damage source names them, for mobs too, not only
+                        // the dragon's kill credit. Read before `m` borrows
+                        // the mob.
+                        let blast_by_player = self.crystal_blast_player().is_some();
                         let m = &mut self.mobs[i];
                         // The exploding mob is the damage source's entity, so
                         // victims it kills drop its charged-creeper loot
@@ -1285,6 +1465,11 @@ impl Game<'_> {
                                 .map(|_| Who::Player)
                                 .or_else(|| {
                                     let player = self.combat.blast_owner_player
+                                        && self.combat.explicit_explosion_cause.is_none();
+                                    player.then_some(Who::Player)
+                                })
+                                .or_else(|| {
+                                    let player = blast_by_player
                                         && self.combat.explicit_explosion_cause.is_none();
                                     player.then_some(Who::Player)
                                 })
@@ -1311,6 +1496,7 @@ impl Game<'_> {
                             // cart or crystal); a bed's blast has neither.
                             direct: self.combat.explosion_direct.is_some()
                                 || self.combat.explosion_source.is_some(),
+                            direct_on_fire: false,
                         };
                         // `DamageSource.isDirect`: a blast's direct entity is the
                         // one that exploded, so only a mob's own blast (a creeper's,
@@ -1333,6 +1519,7 @@ impl Game<'_> {
                             (amount, source),
                         );
                         self.mobs[i].indirect_blast = false;
+                        self.settle_creaking_hurt(victim);
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;
@@ -1440,6 +1627,7 @@ impl Game<'_> {
                         }
                     }
                     // `VehicleEntity.hurtServer`: damage * 10, broken past 40.
+                    // The damage event's source is the blast's cause.
                     EntityHandle::Boat(i) => {
                         let kind = self.boats[i].entity_type();
                         if !blocked_damage!(entity as i32, &kind) {
@@ -1502,7 +1690,7 @@ impl Game<'_> {
         // The original target walk is finished: released contents cannot be
         // hurt or pushed by the explosion that destroyed their container.
         self.spawn_destroyed_contents_observed(destroyed_contents, gone);
-        self.native_leaves_flush();
+        self.native_leaves_flush_after_blast();
         // Frames, paintings, cushions and armour stands last: vanilla lists
         // the entities in reach before hurting any, so the items they drop
         // here are neither destroyed nor pushed by the same blast.
@@ -1524,8 +1712,14 @@ impl Game<'_> {
             return cause.as_ref().map(|cause| {
                 if cause.player {
                     cause.guest.map_or(Target::Player, Target::Guest)
-                } else {
+                } else if cause.species.is_some() {
                     Target::Mob(cause.entity.0)
+                } else {
+                    // A species-less cause is a projectile (an ownerless
+                    // arrow is its own causing entity): keep it one, not a
+                    // mob id no mob has, so a cart this blast primes
+                    // records the arrow as its ignition.
+                    Target::Projectile(cause.entity.0)
                 }
             });
         }
@@ -1584,7 +1778,9 @@ impl Game<'_> {
     }
     /// `Entity.isInWater` for an entity box: `updateFluidInteraction` over the box.
     pub(super) fn bounds_in_water(&self, bounds: horizon_core::geometry::Aabb) -> bool {
-        self.mob_world_base(&[])
+        // The water question reads blocks and fluids, never teams: the teams pass of `mob_world_base` is an
+        // O(entities) walk, made for every blast, and its answer would not be read.
+        self.mob_world_base_without_teams(&[])
             .fluids(bounds, bounds.max_position().y)
             .in_water
     }
@@ -2068,8 +2264,11 @@ impl Game<'_> {
         // player (a primed TNT's owner, not a mob's): ores, sculk and spawners
         // sample their experience then, and pop it while blocks drop.
         if drops && self.combat.blast_owner_player {
-            let xp = horizon_world::level::removal::break_experience(&mut self.world.random, &name)
-                .unwrap_or(0);
+            let xp = horizon_world::level::removal::break_experience(
+                &mut self.world.random,
+                self.res.core.facts.experience(&name),
+            )
+            .unwrap_or(0);
             if xp > 0
                 && self
                     .ui
@@ -2918,6 +3117,103 @@ mod tests {
     }
 
     #[test]
+    fn a_non_finite_explosion_push_is_rejected_whole_but_damage_still_lands() {
+        let start = Vec3::new(1.0, 2.0, 3.0);
+        let good = Vec3::new(0.5, 0.25, -0.5);
+        // The gate the local player's velocity and packet knockback share:
+        // only an accepted push is applied and reported.
+        assert_eq!(
+            finite_velocity_add(start, good),
+            Some(Vec3::new(1.5, 2.25, 2.5))
+        );
+        for push in [
+            Vec3::new(f64::NAN, 0.25, -0.5),
+            Vec3::new(0.5, f64::INFINITY, -0.5),
+            Vec3::new(0.5, 0.25, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(finite_velocity_add(start, push), None, "push {push:?}");
+        }
+        // Finite + finite overflowing to infinity is rejected whole too.
+        assert_eq!(
+            finite_velocity_add(
+                Vec3::new(f64::MAX, 2.0, 3.0),
+                Vec3::new(f64::MAX, 0.25, -0.5)
+            ),
+            None
+        );
+        // An already non-finite current velocity stays as it is: no finite
+        // push sums back to a finite velocity.
+        for current in [
+            Vec3::new(f64::NAN, 2.0, 3.0),
+            Vec3::new(1.0, f64::INFINITY, 3.0),
+            Vec3::new(1.0, 2.0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                finite_velocity_add(current, good),
+                None,
+                "current {current:?}"
+            );
+        }
+
+        let mut test_level = horizon_client::health::TestLevel::new(0);
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let level = &mut test_level.level_with(&items);
+        use horizon_client::mobs::{Damage, DamageKind, Mob};
+        let hit = (10.0, Damage::of(DamageKind::Explosion));
+        let mob = |velocity| {
+            let kind = (*zombie_type()).clone();
+            let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+            m.velocity = velocity;
+            m
+        };
+        // A rejected push: velocity and sync flag stand, damage lands.
+        for (velocity, push) in [
+            (start, Vec3::new(f64::NAN, 0.25, -0.5)),
+            (start, Vec3::new(0.5, f64::INFINITY, -0.5)),
+            (start, Vec3::new(0.5, 0.25, f64::NEG_INFINITY)),
+            (
+                Vec3::new(f64::MAX, 2.0, 3.0),
+                Vec3::new(f64::MAX, 0.25, -0.5),
+            ),
+            // Already non-finite: the push changes nothing.
+            (Vec3::new(f64::NAN, 2.0, 3.0), good),
+            (Vec3::new(1.0, f64::INFINITY, 3.0), good),
+        ] {
+            let mut m = mob(velocity);
+            let health = m.health;
+            hurt_mob(level, &mut m, true, None, hit);
+            assert!(m.health < health, "push {push:?}: blast damage still lands");
+            let sync = m.needs_sync;
+            m.push_from_explosion(push);
+            assert_eq!(m.velocity, velocity, "push {push:?} rejected whole");
+            assert_eq!(m.needs_sync, sync, "push {push:?} marks no sync");
+        }
+        // A normal finite push still applies.
+        let mut m = mob(start);
+        let health = m.health;
+        hurt_mob(level, &mut m, true, None, hit);
+        assert!(m.health < health);
+        m.push_from_explosion(good);
+        assert_eq!(m.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(m.needs_sync);
+
+        // A projectile's own override rejects the same pushes whole, and
+        // applies a finite one.
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        p.velocity = start;
+        p.push_from_explosion(Vec3::new(0.5, f64::INFINITY, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(Vec3::new(f64::NAN, 0.25, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(good);
+        assert_eq!(p.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(p.needs_sync);
+    }
+
+    #[test]
     fn mob_griefing_off_spares_decorations_from_kept_and_mob_blasts() {
         use BlockInteraction::{Destroy, DestroyWithDecay, Keep};
         // mobGriefing on: every blast breaks them, a creeper's included.
@@ -3249,10 +3545,7 @@ mod shulker_lock_drop_tests {
                 };
                 assert_eq!(slots[0].as_ref().unwrap().count, 3);
                 assert_eq!(slots[26].as_ref().unwrap().count, 5);
-                assert_eq!(
-                    game.world.block_names.get(&key),
-                    Some(&Tag::String("Box".into()))
-                );
+                assert_eq!(game.world.block_name(key), Some(&Tag::String("Box".into())));
             }
             let start = game.dropped.len();
             match route {

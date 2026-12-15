@@ -22,6 +22,35 @@ pub trait DrawClientHost {
     #[access(ClientSetup)]
     fn bake_layer(&self, layer: &str) -> Option<ModelPart>;
     /// Side: client.
+    /// The game keeps a copy of `part` (each part's pose at this moment, `visible`, `skip_draw`,
+    /// faces and children) under `id`, owned by the calling mod, and answers a small handle that
+    /// [`BlockEntityDrawContext::kept_model`] draws, with a pose for each part. So a mod sends
+    /// its tree once, not in each draw (on wasm a tree crosses as JSON, many kilobytes). Keeping
+    /// the same id again replaces the tree and answers the same handle. A handle is never given
+    /// to another tree in the session. The model lasts until [`free_model`](Self::free_model) or
+    /// the game's end: a resource reload, a new renderer, and leaving or joining a world keep it
+    /// (it holds no texture; a draw names its sprite).
+    ///
+    /// Refused by name, with nothing kept, as [`KeptModelError`] lists: `NotOwned` for an id
+    /// outside the mod's namespaces, in `minecraft`, or with no mod calling; `TooManyParts`
+    /// past [`KEPT_MODEL_MAX_PARTS`]; `TooManyPolygons` past [`KEPT_MODEL_MAX_POLYGONS`];
+    /// `NotFinite` for a pose or vertex number that is not finite; `OverBudget` past the mod's
+    /// [`KEPT_MODEL_MOD_MODELS`] trees or [`KEPT_MODEL_MOD_POLYGONS`] faces. An engine without
+    /// this call refuses a wasm mod that imports it, whole, when it loads. API @API:model_layers@.
+    #[access(WorldOnly)]
+    fn keep_model(
+        &mut self,
+        id: &Identifier,
+        part: &ModelPart,
+    ) -> Result<KeptModel, KeptModelError>;
+    /// Side: client.
+    /// Frees the calling mod's kept model `id`: draws by its handle draw nothing from now on,
+    /// and the handle never comes back. Refused, with nothing changed: `NotOwned` for an id
+    /// outside the mod's namespaces or another mod's model, `Unknown` for an id that names no
+    /// kept model. API @API:model_layers@.
+    #[access(WorldOnly)]
+    fn free_model(&mut self, id: &Identifier) -> Result<(), KeptModelError>;
+    /// Side: client.
     /// The local player's first-person arm appearance: `(sprite, slim)`.
     /// Pass `sprite` directly to [`BlockEntityDrawContext::model_part`]; use
     /// `minecraft:player_slim#main` when `slim` is true, `minecraft:player#main`
@@ -63,11 +92,19 @@ pub trait DrawContext {
     fn fill_gradient(&mut self, rect: [f32; 4], top: u32, bottom: u32) {
         unimplemented!("DrawContext::fill_gradient")
     }
+    /// Untextured triangles in GUI pixels, each corner carrying its own straight-alpha ARGB
+    /// colour (`0xAARRGGBB`), which blends across the triangle. Either winding draws, under
+    /// the current translation and clip ([`push_clip`](Self::push_clip)). If any corner is
+    /// non-finite before or after translation, the whole call draws nothing.
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        unimplemented!("DrawContext::triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
-    /// `name` (vanilla's `gui/...`, or a content mod's GUI texture
-    /// `mymod:gui/...`), drawn stretched into `dst` (`[x, y, w, h]` in GUI
-    /// pixels), every texel multiplied by `tint` (`0xAARRGGBB`, a fluid's colour)
-    /// when there is one. False when there is no such sprite.
+    /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
+    /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
+    /// drawn stretched into `dst` (`[x, y, w, h]` in GUI pixels), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`, a fluid's colour) when there is one.
+    /// False when there is no such sprite.
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         unimplemented!("DrawContext::sprite")
     }
@@ -81,6 +118,15 @@ pub trait DrawContext {
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
         unimplemented!("DrawContext::text")
     }
+    /// [`text`](Self::text) scaled by `scale` about `at`, so a text-size setting
+    /// scales the glyphs (and the shadow) as vanilla's pose scale does: `scale`
+    /// 2.0 draws them twice as wide and tall, with `at` still the line's top
+    /// left. A scale of 1.0 draws exactly as `text` does. A scale that is not
+    /// finite, zero or negative draws nothing. The drawn width is
+    /// `text_width(text) * scale`.
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        unimplemented!("DrawContext::text_scaled")
+    }
     /// Stack drawing does not enforce resident count or damage maxima. Unknown
     /// item identities or unrepresentable component payloads still refuse drawing.
     /// Draw a stack and its slot decorations, except the count, at `at`,
@@ -93,6 +139,14 @@ pub trait DrawContext {
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::gui_paint")
+    }
+    /// [`gui_paint`](Self::gui_paint) with the refusal spelled out: a texture draw with zero
+    /// texture size or a non-finite UV refuses the whole buffer
+    /// ([`GuiPaintError::TextureSize`](crate::GuiPaintError::TextureSize)) before applying any
+    /// changes, instead of folding into a [`TextFormError`]. The default keeps
+    /// [`gui_paint`](Self::gui_paint)'s refusal as [`GuiPaintError::Text`].
+    fn gui_paint_checked(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
+        self.gui_paint(draws).map_err(GuiPaintError::from)
     }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     fn gui_nine_slice(&mut self, sprite: &str, rect: [f32; 4], color: u32) {
@@ -254,7 +308,9 @@ pub trait DrawContext {
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
     /// grey when not `active`), scrolling when it doesn't fit, and recorded for the narrator and
     /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels. What
-    /// [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// [`crate::client::widgets::Widgets`] draws its buttons with when they carry no custom
+    /// sprites ([`widget_button_with_sprites`](Self::widget_button_with_sprites) is that same
+    /// draw with sprites).
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn widget_button(
         &mut self,
@@ -264,6 +320,22 @@ pub trait DrawContext {
         highlighted: bool,
     ) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::widget_button")
+    }
+    /// [`widget_button`](Self::widget_button) with custom per-state GUI atlas sprites: when
+    /// `sprites` is `Some`, draws the sprite for the button's state (falling back to `normal`,
+    /// then to the vanilla nine-slice sprite if absent or unknown) stretched across `rect`, and
+    /// shifts only the label by `sprites.label_offset` when finite; pass `None` for vanilla art.
+    /// What [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn widget_button_with_sprites(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        active: bool,
+        highlighted: bool,
+        sprites: Option<&ButtonSprites>,
+    ) -> Result<(), TextFormError> {
+        unimplemented!("DrawContext::widget_button_with_sprites")
     }
     /// A text field as the game's screens draw one (`EditBox`): its text from the first
     /// character `field.scroll` shows, scrolled on to keep the cursor in view, the selection
@@ -373,11 +445,14 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_scale")
     }
     /// Keeps what this call drew, with neither `block_entity_submit` nor
-    /// `block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
-    /// animation clock (`animation_time`); other geometry stays as submitted. Do not bake frame-dependent
-    /// values into kept vertices: item glint and time-dependent item models stop
-    /// where they were, and neighboring blocks do not invalidate the cache.
+    /// `block_entity_render_bounding_box` called until its dimension, state,
+    /// block entity, light, font glyph cache, or resource packs/renderer atlas
+    /// change, the world is left, or the block entity goes undrawn for 100 game
+    /// ticks (or game time jumps backwards) and is swept. Parts marked with
+    /// `spin` keep turning on the animation clock (`animation_time`); other
+    /// geometry stays as submitted. Do not bake frame-dependent values into kept
+    /// vertices: item glint and time-dependent item models stop where they were,
+    /// and neighboring blocks do not invalidate the cache.
     fn keep(&mut self) {
         unimplemented!("BlockEntityDrawContext::draw_keep")
     }
@@ -416,6 +491,16 @@ pub trait BlockEntityDrawContext {
     /// models and fluids show none.
     fn set_glint(&mut self, glint: bool) {
         unimplemented!("BlockEntityDrawContext::draw_set_glint")
+    }
+    /// What is drawn next is full bright with no directional shading while `on`, until
+    /// `unlit(false)` or the end of the draw: vanilla's `eyes` render type (`RenderTypes.eyes`,
+    /// the look of a spider's or an enderman's eyes: every face the texture times the tint,
+    /// whatever way it faces and however dark it is around it) and NeoForge's unlit render
+    /// types. It covers quads, boxes, blocks, models, model parts and items, lit at full light
+    /// (15 block, 15 sky) whatever `set_light` says; text keeps its own `glowing`, and terrain
+    /// models and fluids are unchanged. Off when a draw starts.
+    fn unlit(&mut self, on: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_unlit")
     }
     /// In an entity layer (`EntityRenderLayer::submit`), moves what is drawn next into vanilla's
     /// model frame of the entity: the pose `LivingEntityRenderer` draws the model and its layers
@@ -459,11 +544,30 @@ pub trait BlockEntityDrawContext {
     /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
     /// the state with `properties` (`[("axis", "x")]`, the rest default)
     /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
+    /// an entity's place: a block's baked model, with its default tints, plus
+    /// its default special-renderer geometry (chests, shulker boxes, banners,
+    /// heads, bells, conduits, decorated pots, enchanting table books, copper
+    /// golem statues, end portals, and end gateways) with no block entity
+    /// data. A moving part that is no block is a standalone model
     /// (`native_draw_model`). False for an unknown block or property.
     fn block(&mut self, block: BlockKey, properties: &[(&str, &str)]) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_block")
+    }
+    /// Draws the mod block entity `entity` (its type and saved fields) of a
+    /// block in state `state` under `draw`'s pose, as it is drawn in the world:
+    /// the block's part draws a copy of it with `block_entity_submit`, from the
+    /// block's lower north-west corner, with this frame's clocks and light. A
+    /// block that is not in the world shows what its block entity draws: a
+    /// carried block, a block in a mob's hands, a block that moves. The block's
+    /// model is not drawn: draw it with [`block`](Self::block). The copy's
+    /// `keep` does nothing, and its `spin` parts are turned to this frame. The
+    /// part sees this frame's block position and no world around it, as a
+    /// scene's block (`Scene`) does, so `block_entity_render_bounding_box` is
+    /// not asked for the copy. False, with nothing drawn, for an unknown
+    /// state, a block entity no part drew, and a call from inside such a draw
+    /// (one level only).
+    fn block_entity(&mut self, state: BlockState, entity: &SceneBlockEntity) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_block_entity")
     }
     /// Draws `stack` under `draw`'s pose as an item is drawn in the world
     /// (`ItemModelResolver.updateForTopItem` and `ItemStackRenderState.submit`), centred on the
@@ -513,11 +617,11 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_model")
     }
     /// Draws the resolved standalone model under `draw`'s pose, as [`Self::model`] places it,
-    /// with the terrain's own materials: the block sprites (animated, mipmapped as the options
-    /// set), back faces culled, colour and depth written as opaque terrain, lit by
-    /// `draw.light` raised by each quad's own emission. `options` picks the material
+    /// with the terrain's own materials: the block sprites (animated, mipmapped with vanilla's
+    /// moving-block sampler), back faces culled, colour and depth written as opaque terrain, lit
+    /// by `draw.light` raised by each quad's own emission. `options` picks the material
     /// (each quad's `solid`, `cutout` or `cutout_mipped`, or one for all: cutout discards
-    /// under alpha 0.1 without mipmaps, cutout-mipped under 0.5 with them), the directional
+    /// under alpha 0.1, cutout-mipped under 0.5), the directional
     /// shading (independent of light), one sprite drawn as another with moved UVs, a UV
     /// shrink, and a `0xRRGGBB` tint on quads with a tint index. What a machine's belts,
     /// shafts and casings draw with. A refusal draws nothing.
@@ -573,6 +677,24 @@ pub trait BlockEntityDrawContext {
     /// sprite. API @API:model_layers@.
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_part")
+    }
+    /// Draws the kept model `model` (from [`DrawClientHost::keep_model`]) as
+    /// [`model_part`](Self::model_part) draws the same tree: the same faces, sprite, tint,
+    /// glint, light and pose. Each entry of `parts` gives one part, by its index
+    /// ([`ModelPart::part_index`]), a pose (as `load_pose` sets it) and whether it shows, for
+    /// this draw only; the kept tree does not change, and parts not listed draw as kept. A part
+    /// listed twice takes the last entry. False, with nothing drawn, for an unknown or freed
+    /// handle, an unknown sprite, an index not below `model.parts`, more than
+    /// [`KEPT_MODEL_MAX_PARTS`] entries, or a pose number that is not finite.
+    /// API @API:model_layers@.
+    fn kept_model(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_kept_model")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
     /// under `draw`'s pose), as a tank's contents: `minecraft:water` or `minecraft:lava` with no
@@ -644,6 +766,19 @@ pub trait WorldDrawContext {
     /// [`DrawError::InvalidWidth`].
     fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::world_draw_text")
+    }
+    /// Submit a retained, pre-laid-out line of text ([`PreparedWorldTextRef`]) atomically at
+    /// `placement`, facing the camera as [`text`](Self::text) does without re-running font
+    /// layout, bidi shaping, or glyph lookup. Its glyph and background quads count against the
+    /// same per-view capacity as [`quads`](Self::quads). Retired, foreign, or
+    /// resource-invalidated handles return [`PreparedWorldTextError::Stale`].
+    fn prepared_text(
+        &mut self,
+        text: PreparedWorldTextRef,
+        placement: &WorldTextPlacement,
+    ) -> Result<(), PreparedWorldTextError> {
+        let _ = (text, placement);
+        unimplemented!("WorldDrawContext::prepared_text")
     }
     /// Submit world quads drawn by the mod pipeline `pipeline`, atomically: its shader gets each
     /// quad's texture coordinate and colour, and its blend and depth modes apply. The quads

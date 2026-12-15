@@ -189,6 +189,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 moved: down,
                 in_water: false,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 2.5);
@@ -201,6 +202,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 moved: down,
                 in_water: false,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 0.0);
@@ -212,6 +214,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 moved: down,
                 in_water: true,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         let events: Vec<_> = crate::game::sculk::TEST_POSTED_EVENTS.with(|v| {
@@ -277,6 +280,7 @@ fn a_landing_orb_runs_the_blocks_fall_on() {
                     moved: Vec3::new(0.0, -0.5, 0.0),
                     in_water: false,
                     reset_fall: false,
+                    clear_freeze: false,
                 },
             );
             assert_eq!(game.orbs[0].fall_distance, 0.0);
@@ -632,7 +636,7 @@ fn rocket_and_mob_trident_post_only_on_their_first_tick() {
                 assert!(game.run_command("summon breeze 6.5 201.5 7.5 {NoAI:1b,NoGravity:1b}"));
             }
             let mut p = Projectile::new(
-                ProjectileKind::Trident,
+                ProjectileKind::Trident { critical: false },
                 Vec3::new(6.5, 201.5, 6.5),
                 Some(Who::Mob(owner(game))),
             );

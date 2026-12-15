@@ -6,7 +6,7 @@
 //! drawing so the parity fixture can compare them with the vanilla client.
 use crate::{font::Font, text::Text};
 use horizon_core::random::{LegacyRandom, RandomSource};
-pub use mod_api::client::hud_layout::{Blend, HealthInputs, HeartKind, PoseOp};
+pub use mod_api::client::hud_layout::{Blend, GuiVertex, HealthInputs, HeartKind, PoseOp};
 use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 
@@ -41,6 +41,19 @@ pub enum GuiDraw {
     Blit {
         texture: Cow<'static, str>,
         blend: Blend,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
+    /// `blit(RenderPipelines.GUI_TEXTURED, id, x, y, uv[0], uv[1], w, h, src[0], src[1], tex[0], tex[1], color)`
+    /// for a standalone texture outside the GUI atlas (`assets/<namespace>/<path>`).
+    Texture {
+        id: mod_api::Identifier,
         x: i32,
         y: i32,
         w: i32,
@@ -92,6 +105,10 @@ pub enum GuiDraw {
     Push(Vec<PoseOp>),
     /// `pose().popMatrix()`.
     Pop,
+    /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
+    /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
+    /// nothing from this command is drawn.
+    Triangles(Vec<[GuiVertex; 3]>),
 }
 
 /// A JOML `Matrix3x2f` as `[m00, m01, m10, m11, m20, m21]`.
@@ -129,13 +146,29 @@ pub const WHITE: u32 = 0xFFFF_FFFF;
 pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
     draws
         .iter()
-        .filter_map(|d| match *d {
+        .filter_map(|d| match d {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
+            | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
-            | GuiDraw::Item { y, .. } => Some(y),
-            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
+            | GuiDraw::Item { y, .. } => Some(*y),
+            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(*y0),
+            GuiDraw::Triangles(tris) => {
+                let mut min_y: Option<f32> = None;
+                for tri in tris {
+                    for v in tri {
+                        if !v.pos[0].is_finite() || !v.pos[1].is_finite() {
+                            return None;
+                        }
+                        min_y = Some(match min_y {
+                            Some(cur) => cur.min(v.pos[1]),
+                            None => v.pos[1],
+                        });
+                    }
+                }
+                min_y.map(|y| y.floor() as i32)
+            }
             GuiDraw::Push(_) | GuiDraw::Pop => None,
         })
         .min()
@@ -958,7 +991,7 @@ fn paint_translated_with_scratch(
                 };
                 let found = match effect {
                     true => atlas.sprite_or_missing(key),
-                    false => atlas.sprites.get(key).copied(),
+                    false => atlas.gui_sprite_or_packed(sprite, key),
                 };
                 let Some(mut r) = found else {
                     continue;
@@ -994,15 +1027,12 @@ fn paint_translated_with_scratch(
                 h,
                 color,
             } => {
-                batch.sprite_scaled(
-                    atlas,
-                    sprite,
-                    *x as f32,
-                    *y as f32,
-                    *w as f32,
-                    *h as f32,
-                    abgr(*color),
-                );
+                // A sprite the atlas lacks (a pack's portal particle
+                // texture that does not exist) draws as the missing
+                // sprite, as a stitched atlas answers, not nothing.
+                if let Some(r) = atlas.sprite_or_missing(sprite) {
+                    batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                }
             }
             GuiDraw::Blit {
                 texture,
@@ -1029,6 +1059,27 @@ fn paint_translated_with_scratch(
                 batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
+            GuiDraw::Texture {
+                id,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => {
+                batch.standalone_texture(
+                    atlas,
+                    id,
+                    [*x as f32, *y as f32, *w as f32, *h as f32],
+                    *uv,
+                    [src[0] as f32, src[1] as f32],
+                    [tex[0] as f32, tex[1] as f32],
+                    abgr(*color),
+                );
+            }
             GuiDraw::Fill {
                 x0,
                 y0,
@@ -1093,6 +1144,30 @@ fn paint_translated_with_scratch(
                     stack.pop();
                 }
             }
+            GuiDraw::Triangles(tris) => {
+                let all_finite = tris.iter().all(|tri| {
+                    tri.iter().all(|v| {
+                        let [x, y] = v.pos;
+                        if !x.is_finite() || !y.is_finite() {
+                            return false;
+                        }
+                        if pose != IDENTITY {
+                            let px = pose[0] * x + pose[2] * y + pose[4];
+                            let py = pose[1] * x + pose[3] * y + pose[5];
+                            px.is_finite() && py.is_finite()
+                        } else {
+                            true
+                        }
+                    })
+                });
+                if all_finite {
+                    for tri in tris {
+                        let corners = [tri[0].pos, tri[1].pos, tri[2].pos];
+                        let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+                        batch.fill_triangle_shaded(atlas, corners, colors);
+                    }
+                }
+            }
         }
         if pose != IDENTITY {
             for v in &mut batch.vertices[start..] {
@@ -1124,6 +1199,10 @@ fn opaque(color: u32) -> u32 {
 #[cfg(test)]
 #[path = "hud_layout_gradient_tests.rs"]
 mod gradient_tests;
+
+#[cfg(test)]
+#[path = "hud_layout_triangle_tests.rs"]
+mod triangle_tests;
 
 #[cfg(test)]
 mod pose_tests {
@@ -1753,6 +1832,44 @@ mod tests {
             bytemuck::cast_slice::<HudVertex, u8>(&batch.vertices),
             bytemuck::cast_slice::<HudVertex, u8>(&expected.vertices),
         );
+    }
+
+    #[test]
+    fn an_atlas_sprite_the_atlas_lacks_draws_as_missing() {
+        let mut atlas = test_atlas();
+        let rect = |u0: f32| crate::hud::Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        atlas
+            .sprites
+            .insert("block/portal_known".into(), rect(0.25));
+        atlas
+            .sprites
+            .insert(crate::hud::MISSING_SPRITE.into(), rect(0.5));
+        let draw = |name: &str| GuiDraw::AtlasSprite {
+            sprite: Cow::Owned(name.to_owned()),
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            color: 0xFFFF_FFFF,
+        };
+        // A sprite the atlas has draws unchanged.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/portal_known")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.25, 0.0]);
+        // One it lacks (a pack's portal particle texture that does not
+        // exist) draws as the missing sprite, not nothing.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/does_not_exist")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.5, 0.0]);
     }
 
     #[test]

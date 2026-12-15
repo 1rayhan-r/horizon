@@ -246,9 +246,8 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
 }
 /// `Vec3.yRot(-yaw)` of an attachment point.
 fn rotated([x, y, z]: [f64; 3], yaw: f32) -> [f64; 3] {
-    let a = -f64::from(yaw).to_radians();
-    let (sin, cos) = (a.sin(), a.cos());
-    [x * cos + z * sin, y, z * cos - x * sin]
+    let v = Vec3::new(x, y, z).rotate_y(-yaw * trig::DEG_TO_RAD);
+    [v.x, v.y, v.z]
 }
 /// `Entity.positionRider`: the vehicle's position plus its rotated passenger
 /// attachment, less the rider's own vehicle attachment.
@@ -428,6 +427,8 @@ pub fn stop_riding(m: &mut Mob, at: Option<(Vec3, Option<mod_api::Pose>)>) {
     m.extra.passenger = false;
     m.extra.boarding_cooldown = BOARDING_COOLDOWN;
     if let Some((at, pose)) = at {
+        // `dismountTo` is a `setPos` off the vehicle: a shulker centres on its block.
+        let at = super::shulker::server_dismount_pos(m, at);
         super::living::teleports::snap_to(m, at);
         if let Some(pose) = pose {
             apply_dismount_pose(m, pose);
@@ -701,17 +702,13 @@ fn controller<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a Seen> {
         })
 }
 /// Vehicle goal flags are independent of whether the rider has a combat target.
-/// Ravager.updateControlFlags permits raiders, unlike Mob.updateControlFlags.
+/// Ravager.updateControlFlags permits riders in `minecraft:raiders`, unlike Mob.updateControlFlags.
 pub fn drive(m: &mut Mob, w: &MobWorld) {
     let rider = controller(m, w);
-    let disabled = rider
-        .is_some_and(|r| m.species() != Species::Ravager || !super::raider::is_raider(r.species));
-    let flags = CONTROLLED
-        | if m.species() == Species::Ravager {
-            TARGET
-        } else {
-            0
-        };
+    let ravager = m.species() == Species::Ravager;
+    let disabled =
+        rider.is_some_and(|r| !ravager || !w.entity_type_is("minecraft:raiders", &r.kind.id));
+    let flags = CONTROLLED | if ravager { TARGET } else { 0 };
     if disabled {
         m.ai.goals.disabled |= flags;
     } else {
@@ -1246,6 +1243,11 @@ mod tests {
         // Facing west (yaw 90), behind is to the east.
         let [x, _, z] = rotated(behind, 90.0);
         assert!((x - 0.0625).abs() < 1e-9 && z.abs() < 1e-9);
+        // 26.3 Vec3.yRot at a non-cardinal yaw.
+        assert_eq!(
+            seat(behind, 0.0, Vec3::ZERO, 37.42),
+            Vec3::new(0.037977829575538635, 2.2625, -0.04963439330458641)
+        );
     }
     fn of(id: u32, species: Species) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
@@ -1543,6 +1545,24 @@ mod tests {
             super::super::sync::pose_id(&cat),
             super::super::sync::STANDING
         );
+    }
+
+    /// `stop_riding`'s placement is a `setPos` off the vehicle: a shulker
+    /// lands centred on its block, a pig at the raw dismount point.
+    #[test]
+    fn a_shulker_getting_off_is_centred_but_a_pig_keeps_the_raw_point() {
+        let at = Vec3::new(2.9, 64.4, -0.2);
+        let mut shulker = of(2, Species::Shulker);
+        shulker.extra.mount = Some(1);
+        shulker.extra.passenger = true;
+        stop_riding(&mut shulker, Some((at, None)));
+        assert_eq!(shulker.position, Vec3::new(2.5, 64.0, -0.5));
+        assert_eq!(shulker.previous, shulker.position);
+        let mut pig = of(2, Species::Pig);
+        pig.extra.mount = Some(1);
+        pig.extra.passenger = true;
+        stop_riding(&mut pig, Some((at, None)));
+        assert_eq!(pig.position, at);
     }
 
     /// `Strider.getDismountLocationForPassenger` for a mob passenger: the

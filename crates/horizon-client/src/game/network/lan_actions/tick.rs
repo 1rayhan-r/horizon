@@ -25,12 +25,17 @@ impl Game<'_> {
         // Entity.commonTick belongs to each player, including spectators and
         // players whose client has not loaded yet, not to the server clock.
         if let Some(host) = self.lan.as_mut() {
-            for g in &host.hub.guests {
+            for i in 0..host.hub.guests.len() {
+                let g = &host.hub.guests[i];
                 if g.participates_in_player_simulation()
                     && host.hub.here(g)
                     && !self.server_trips.iter().any(|t| t.is(g.conn))
                 {
                     host.play.entry(g.conn).or_default().level_up_sound.tick();
+                    // ServerPlayer.tick: each player's own warden spawn tracker.
+                    if let Some(tracker) = host.hub.guests.warden_mut(i) {
+                        tracker.tick();
+                    }
                 }
             }
         }
@@ -169,7 +174,8 @@ impl Game<'_> {
                 let g = &host.hub.guests[gi];
                 crate::game::spear_players::uses_spear(&g.inventory, g.offhand.as_ref(), slot)
             });
-            let delayed = play.destroy_delay > 0 || play.use_delay > 0 || play.attack_ticks < 100;
+            play.attack_ticks = play.attack_ticks.wrapping_add(1);
+            let delayed = play.destroy_delay > 0 || play.use_delay > 0;
             if digging.is_some() || using || delayed {
                 let players = if stabbing {
                     self.stab_players_for(conn)
@@ -178,7 +184,7 @@ impl Game<'_> {
                 };
                 self.as_guest(conn, |g| {
                     let outer = std::mem::replace(&mut g.stab_players, players);
-                    g.attack_ticks = g.attack_ticks.saturating_add(1);
+
                     if let Some((pos, face)) = digging {
                         g.forced_hit = Some(Hit {
                             pos,
@@ -203,14 +209,15 @@ impl Game<'_> {
                     }
                 });
                 self.land_player_stabs();
-                // ServerPlayerGameMode.handleBlockBreakAction: creative and
-                // instant survival STARTs finish without a STOP from the client.
-                // tick_mining clears mining on completion; forget the START too,
-                // so a flower or crop planted here later is not broken again.
+                // ServerPlayerGameMode.handleBlockBreakAction: an instant survival
+                // START finishes without a STOP from the client. tick_mining clears
+                // mining on completion; forget the START too, so a flower or crop
+                // planted here later is not broken again. A guest who switched to
+                // creative mid-dig keeps the started dig until STOP, ABORT, or air.
                 if digging.is_some()
                     && let Some(host) = self.lan.as_mut()
                     && let Some(play) = host.play.get_mut(&conn)
-                    && (host.hub.guests[gi].creative() || play.mining.is_none())
+                    && play.mining.is_none()
                 {
                     play.digging = None;
                 }

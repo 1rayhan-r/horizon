@@ -36,6 +36,10 @@ pub(super) enum Planned {
     /// A mob loaded from the spawn data (with its passengers) and its
     /// `equipment`; the provisional id its events carry.
     Loaded(Tag, Option<Tag>, u32),
+    /// A non-mob entity loaded from the spawn data (with its passengers);
+    /// the provisional id its events carry. `finalizeSpawn` and `equipment`
+    /// are a mob's alone (`TrialSpawner.spawnMob`, `BaseSpawner`).
+    LoadedEntity(Tag, u32),
 }
 
 /// What the spawner code keeps between ticks.
@@ -117,6 +121,8 @@ impl Game<'_> {
             spawner.spawn_delay -= 1;
             return Ok(());
         }
+        // A minecart can tick before the block entity pass loads the registry.
+        self.load_entity_types();
         let pos = [key.0, key.1, key.2];
         let mut random = std::mem::replace(
             &mut self.world.random,
@@ -150,9 +156,8 @@ impl Game<'_> {
         let ids = self.add_planned(planned, created, rides);
         self.apply_spawner_events(key, events, &ids, cart)
     }
-    /// Creates the mobs a spawner tick planned; their provisional ids
-    /// (counting down from u32::MAX) map to the mobs' ids.
-    /// (counting down from `u32::MAX`) map to the mobs' ids.
+    /// Creates the entities a spawner tick planned; their provisional ids
+    /// (counting down from `u32::MAX`) map to the joined entities' ids.
     pub(super) fn add_planned(
         &mut self,
         planned: Vec<Planned>,
@@ -163,6 +168,7 @@ impl Game<'_> {
         let mut finalized: Vec<Mob> = Vec::new();
         let mut gears: Vec<Option<Tag>> = Vec::new();
         let mut loads: Vec<(Tag, Option<Tag>, u32)> = Vec::new();
+        let mut entities: Vec<(Tag, u32)> = Vec::new();
         for plan in planned {
             match plan {
                 Planned::Finalized(mob, equipment) => {
@@ -170,6 +176,7 @@ impl Game<'_> {
                     gears.push(equipment);
                 }
                 Planned::Loaded(tag, equipment, key) => loads.push((tag, equipment, key)),
+                Planned::LoadedEntity(tag, key) => entities.push((tag, key)),
             }
         }
         // Real ids for finalizeSpawn's provisional mobs, in spawn order, the
@@ -200,10 +207,60 @@ impl Game<'_> {
                 ids.insert(key, id);
             }
         }
+        for (tag, key) in entities {
+            // `EntityType.loadEntityRecursive` then
+            // `tryAddFreshEntityWithPassengers`, as `/summon` joins every
+            // family: the generic loader after the tick, its root's real id
+            // mapped from the provisional one the spawner's events carry.
+            let kind = horizon_client::entity_nbt::kind(&tag).unwrap_or_default();
+            let from = self.mobs.len();
+            let first = self.next_entity + 1;
+            let deferred = (self.tnts.len(), self.falling.len(), self.rockets.len());
+            let target = self.spawn_entity_from_nbt(tag);
+            self.native_mobs_joined(from, false);
+            let mut real = target.and_then(crate::game::native_entities::target_id);
+            // Roots that take their id as they load (`native_entities::summon`).
+            if kind == "minecraft:tnt" && deferred.0 < self.tnts.len() {
+                real = Some(crate::game::entity_residency::assign_resident_id!(
+                    self.tnts,
+                    deferred.0,
+                    e,
+                    &mut self.next_entity,
+                    None
+                ));
+            } else if kind == "minecraft:falling_block" && deferred.1 < self.falling.len() {
+                real = Some(crate::game::entity_residency::assign_resident_id!(
+                    self.falling,
+                    deferred.1,
+                    f,
+                    &mut self.next_entity,
+                    Some(&f.attachment_lifetime)
+                ));
+            } else if kind == "minecraft:firework_rocket" && deferred.2 < self.rockets.len() {
+                real = Some(crate::game::entity_residency::assign_resident_id!(
+                    self.rockets,
+                    deferred.2,
+                    e,
+                    &mut self.next_entity,
+                    None
+                ));
+            }
+            if real.is_none() {
+                real = self
+                    .level_entity(first as i32)
+                    .and_then(crate::game::native_entities::target_id);
+            }
+            let Some(id) = real else {
+                // A refused join ends the batch, without success events.
+                break;
+            };
+            ids.insert(key, id);
+        }
         ids
     }
     /// The spawner's `loadEntityRecursive` and `tryAddFreshEntityWithPassengers`:
-    /// the mob it will add (created after the tick) and its box.
+    /// the entity it will add (created after the tick) and its box. A type
+    /// outside the mob table loads as its own family, never finalized.
     pub(super) fn plan_spawner_mob(
         &self,
         l: &super::natural_spawning::GameLevel,
@@ -212,10 +269,10 @@ impl Game<'_> {
         planned: &mut Vec<Planned>,
         random: &mut horizon_core::random::LegacyRandom,
     ) -> Option<SpawnerAdded> {
-        let kind = self.res.mob_types().get(r.id)?.clone();
+        let kind = self.res.mob_types().get(r.id).cloned();
         let [x, y, z] = r.position;
         let at = Vec3::new(x, y, z);
-        let (bounds, key) = if r.finalize {
+        let (bounds, key, mob) = if let Some(kind) = kind.clone().filter(|_| r.finalize) {
             // The mob a listened position check created, else a new one.
             let mut mob = l
                 .take_checked(r.id, r.position, r.yaw)
@@ -262,8 +319,8 @@ impl Game<'_> {
             let bounds = mob.bounds();
             let key = mob.id;
             planned.push(Planned::Finalized(mob, r.equipment.cloned()));
-            (bounds, key)
-        } else {
+            (bounds, key, true)
+        } else if kind.is_some() {
             // A UUID already in the level is refused.
             let mut tag = r.entity.clone();
             if let Some(uuid) = horizon_client::entity_nbt::uuid(&Tag::Compound(tag.clone()))
@@ -299,17 +356,71 @@ impl Game<'_> {
             let bounds = mob.bounds();
             let key = l.provisional_id();
             planned.push(Planned::Loaded(tag, r.equipment.cloned(), key));
-            (bounds, key)
+            (bounds, key, true)
+        } else {
+            // `BaseSpawner.serverTick` and `TrialSpawner.spawnMob` both
+            // load any registered entity, but only finalize and equip mobs.
+            if r.id == "minecraft:player" || !self.entity_type_exists(r.id) {
+                return None;
+            }
+            let [width, height] = self
+                .registered_entity_dimensions(r.id)
+                .unwrap_or([1.0, 1.0]);
+            let mut tag = r.entity.clone();
+            tag.insert(
+                "Rotation".into(),
+                Tag::List(vec![
+                    Tag::Float(r.yaw.to_bits()),
+                    Tag::Float(0f32.to_bits()),
+                ]),
+            );
+            let mut tag = Tag::Compound(tag);
+            // The placement callback reaches every passenger, as above.
+            super::commands::strip_finalize_tree(&mut tag);
+            super::commands::place_summoned(&mut tag, r.position);
+            // Inside the level borrow nothing joins yet: a tree the generic
+            // loader would refuse whole (a UUID already in the level) fails
+            // planning here instead of vanishing after the tick.
+            if self.spawner_tree_uuid_refused(&tag, !planned.is_empty()) {
+                return None;
+            }
+            let bounds = horizon_client::mobs::spawn_selection::spawn_box(x, y, z, width, height);
+            let key = l.provisional_id();
+            planned.push(Planned::LoadedEntity(tag, key));
+            (bounds, key, false)
         };
         l.pending.borrow_mut().push(bounds);
         l.pending_ids.borrow_mut().push((r.id.to_owned(), bounds));
         Some(SpawnerAdded {
             id: key,
             bounds,
-            mob: true,
+            mob,
         })
     }
-    /// What a spawner's tick or a spawn egg did, shown and sent.
+    /// `ServerLevel.tryAddFreshEntityWithPassengers` refuses the tree if
+    /// the level already holds a UUID of the root or any loadable passenger.
+    fn spawner_tree_uuid_refused(&self, tag: &Tag, repeated: bool) -> bool {
+        fn walk(game: &Game<'_>, tag: &Tag, repeated: bool) -> bool {
+            // Every attempt uses the same tree. A saved UUID is already
+            // claimed by the first successful plan, even before it joins.
+            let uuid = horizon_client::entity_nbt::uuid(tag);
+            if (repeated && uuid.is_some()) || game.uuid_admission_refused(uuid) {
+                return true;
+            }
+            if !game.saved_vehicle_accepts(tag) {
+                return false;
+            }
+            let Some(Tag::List(list)) = tag.get("Passengers") else {
+                return false;
+            };
+            list.iter()
+                .filter(|p| game.passenger_creatable(p))
+                .any(|p| walk(game, p, repeated))
+        }
+        walk(self, tag, repeated)
+    }
+    /// `BaseSpawner.broadcastEvent` and the level and game events of
+    /// successful joins, after resolving their provisional entity ids.
     fn apply_spawner_events(
         &mut self,
         key: Pos,
@@ -318,7 +429,8 @@ impl Game<'_> {
         cart: Option<u32>,
     ) -> Result<()> {
         let pos = [key.0, key.1, key.2];
-        for event in events {
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
             match event {
                 // A cart has no block to update: `sendBlockUpdated` finds nothing to send.
                 SpawnerEvent::BlockUpdated if cart.is_some() => {}
@@ -335,10 +447,33 @@ impl Game<'_> {
                         s.client_event(id);
                     }
                 }
-                SpawnerEvent::LevelEvent(id) => self.level_event_at(id, pos, 0),
-                SpawnerEvent::EntityPlace(mob, at) => {
-                    let who = ids.get(&mob).map(|id| Who::Mob(*id));
-                    self.post_block_game_event("minecraft:entity_place", at, who, None);
+                SpawnerEvent::LevelEvent(id) => {
+                    // The burst and ENTITY_PLACE belong to the same join.
+                    if let Some(SpawnerEvent::EntityPlace(key, _)) = events.peek()
+                        && ids.contains_key(key)
+                    {
+                        self.level_event_at(id, pos, 0);
+                    }
+                }
+                SpawnerEvent::EntityPlace(key, at) => {
+                    let Some(&id) = ids.get(&key) else {
+                        continue;
+                    };
+                    use super::commands::Target;
+                    let ctx = match self.level_entity(id as i32) {
+                        Some(Target::Mob(_)) => self.mob_context(id, None),
+                        target => {
+                            let mut ctx = self.entity_event_context(id, None);
+                            ctx.living =
+                                matches!(target, Some(Target::Stand(_) | Target::Dragon(_)));
+                            ctx
+                        }
+                    };
+                    self.post_game_event(
+                        "minecraft:entity_place",
+                        at.map(|c| f64::from(c) + 0.5),
+                        ctx,
+                    );
                 }
                 SpawnerEvent::SpawnAnim(mob) => {
                     if let Some(id) = ids.get(&mob) {
@@ -361,7 +496,7 @@ impl Game<'_> {
         if let Some(log) = self.world.block_log.as_mut() {
             log.push(key);
         }
-        self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+        self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
     }
     /// `LivingEntity.makePoofParticles` (entity event 20) for a mob.
     pub(super) fn mob_poof(&mut self, id: u32) {
@@ -457,8 +592,8 @@ impl Game<'_> {
         });
         local.into_iter().chain(others).collect()
     }
-    /// `getOrCreateDisplayEntity`: the mob shown in the spawner, made again
-    /// when its type changes. False when there is none.
+    /// `BaseSpawner.getOrCreateDisplayEntity`: a registered entity drives
+    /// client delay, spin and particles even when it has no mob model.
     pub(super) fn update_spawner_display(&mut self, key: Pos) -> bool {
         let Some(kind) = self.spawner_display_kind(key) else {
             self.spawners.displays.remove(&key);
@@ -471,26 +606,25 @@ impl Game<'_> {
             .is_none_or(|(k, _)| *k != kind)
         {
             let Some(t) = self.res.mob_types().get(&kind).cloned() else {
-                return false;
+                self.spawners.displays.remove(&key);
+                self.load_entity_types();
+                return kind != "minecraft:player" && self.entity_type_exists(&kind);
             };
             let mob = Mob::new(u32::MAX, t, Vec3::ZERO, 0.0);
             self.spawners.displays.insert(key, (kind, mob));
         }
         true
     }
-    /// The type of the mob a spawner shows: its next data's id, when the game
-    /// knows the mob.
-    /// A trial spawner shows one only in the states with a spinning mob.
+    /// The next data's id, only in a spinning state for a trial spawner.
     fn spawner_display_kind(&self, key: Pos) -> Option<String> {
-        let id = match self.world.block_entities.get(&key)? {
-            BlockEntity::Spawner(s) => s.next_data()?.id()?,
+        match self.world.block_entities.get(&key)? {
+            BlockEntity::Spawner(s) => s.next_data()?.id(),
             BlockEntity::TrialSpawner(s) => {
                 self.trial_spawner_block(key)?.0.spinning_mob_speed()?;
-                s.next_spawn_data.as_ref()?.id()?
+                s.next_spawn_data.as_ref()?.id()
             }
-            _ => return None,
-        };
-        self.res.mob_types().contains_key(&id).then_some(id)
+            _ => None,
+        }
     }
     /// `SpawnEggItem.useOn` on a spawner: the egg sets its mob, and an op's
     /// egg its entity `data` too (`block_entity_item::spawn_egg_on_spawner`).
@@ -701,6 +835,199 @@ fn has_nearby_alive_player(players: &[[f64; 3]], at: [f64; 3], range: f64) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawner_world(game: &mut Game<'_>) {
+        let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+        chunk.lit = true;
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 8.5))
+                .unwrap(),
+        );
+    }
+
+    fn spawn_block(game: &mut Game<'_>, entity: &str, cap: i32, count: i32) {
+        let key = (8, 64, 12);
+        let tag = horizon_core::nbt::parse_snbt(&format!(
+            "{{Delay:0s,MinSpawnDelay:37s,MaxSpawnDelay:37s,SpawnCount:{count}s,\
+             MaxNearbyEntities:{cap}s,SpawnData:{{entity:{entity}}}}}"
+        ))
+        .unwrap()
+        .0;
+        game.world
+            .block_entities
+            .insert(key, BlockEntity::Spawner(Box::new(Spawner::load(&tag))));
+        game.tick_spawner(key).unwrap();
+        let Some(BlockEntity::Spawner(s)) = game.world.block_entities.get(&key) else {
+            panic!("missing spawner");
+        };
+        assert_eq!(s.spawn_delay, 37, "{entity}");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn boat_caps_share_woods_but_not_rafts_or_chest_boats() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            for kind in ["minecraft:bamboo_raft", "minecraft:oak_chest_boat"] {
+                game.summon_with_nbt(kind, [6.5, 64.0, 12.5], "{}").unwrap();
+            }
+            spawn_block(
+                game,
+                r#"{id:"oak_boat",NoGravity:1b,Pos:[10.5d,64.0d,12.5d],UUID:[I;1,2,3,4],Passengers:[{id:"minecraft:pig"}]}"#,
+                1,
+                1,
+            );
+            let boat = game
+                .boats
+                .iter()
+                .find(|b| !b.chest && &*b.wood == "oak")
+                .unwrap();
+            assert!(boat.no_gravity);
+            assert_eq!(boat.position, Vec3::new(10.5, 64.0, 12.5));
+            assert_eq!(game.persist.uuids.get(&boat.id), Some(&[1, 2, 3, 4]));
+            assert_eq!(game.mobs[0].extra.mount, Some(boat.id));
+            spawn_block(game, r#"{id:"birch_boat",Pos:[8.5d,64.0d,10.5d]}"#, 1, 1);
+            assert_eq!(game.boats.len(), 3);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn stands_load_saved_data_and_count_earlier_attempts() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            spawn_block(
+                game,
+                r#"{id:"armor_stand",ShowArms:1b,Pos:[10.5d,64.0d,12.5d]}"#,
+                2,
+                4,
+            );
+            assert_eq!(game.armor_stands.len(), 2);
+            for i in 0..2 {
+                let id = game.armor_stands[i].id;
+                let target = game.level_entity(id as i32).unwrap();
+                let saved = game.command_target_nbt(target).unwrap();
+                assert_eq!(saved.get("ShowArms"), Some(&Tag::Byte(1)));
+                let uuid = game.persist.uuids.get(&id).unwrap();
+                assert_eq!(horizon_client::entity_nbt::uuid(&saved), Some(*uuid));
+            }
+            spawn_block(game, r#"{id:"armor_stand",Pos:[7.5d,64.0d,12.5d]}"#, 2, 1);
+            assert_eq!(game.armor_stands.len(), 2);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn spawner_minecart_loads_primed_tnt_and_resets_its_delay() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            game.summon_with_nbt(
+                "minecraft:spawner_minecart",
+                [8.5, 64.0, 12.5],
+                r#"{Delay:0s,MinSpawnDelay:37s,MaxSpawnDelay:37s,SpawnCount:3s,MaxNearbyEntities:1s,SpawnData:{entity:{id:"minecraft:tnt",Pos:[10.5d,64.0d,12.5d],fuse:31s,UUID:[I;1,2,3,4]}}}"#,
+            )
+            .unwrap();
+            game.tick_carts();
+            assert_eq!(game.carts[0].spawner.as_ref().unwrap().spawn_delay, 37);
+            assert_eq!(game.tnts.len(), 1);
+            let tnt = &game.tnts[0];
+            assert_eq!(tnt.fuse, 31);
+            assert_eq!(tnt.position, Vec3::new(10.5, 64.0, 12.5));
+            assert_eq!(game.persist.uuids.get(&tnt.id), Some(&[1, 2, 3, 4]));
+            assert!(game.level_entity(tnt.id as i32).is_some());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn unknown_type_delays_without_creating_an_entity() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            let before = game.next_entity;
+            spawn_block(game, r#"{id:"minecraft:not_an_entity"}"#, 6, 4);
+            assert_eq!(game.next_entity, before);
+            assert!(game.persist.uuids.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_dragon_outside_the_mob_table_loads_its_saved_health() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            spawn_block(
+                game,
+                r#"{id:"ender_dragon",Pos:[8.0d,66.0d,8.0d],Health:77.0f}"#,
+                1,
+                1,
+            );
+            let dragon = game.dragon.as_ref().unwrap();
+            assert_eq!(dragon.health, 77.0);
+            assert_eq!(dragon.position, Vec3::new(8.0, 66.0, 8.0));
+            assert_eq!(
+                game.level_entity(dragon.id as i32),
+                Some(crate::game::commands::Target::Dragon(dragon.id))
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn rejected_join_does_not_post_entity_place() {
+        struct Refuse;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Refuse {
+            fn entity_join_level(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::EntityJoinLevelEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.kind == "minecraft:armor_stand" && !event.loaded_from_disk {
+                    mod_api::Flow::Cancel
+                } else {
+                    mod_api::Flow::Continue
+                }
+            }
+        }
+        let mods = vec![mod_api::ModEntry::new("refuse-stand", Box::new(Refuse))];
+        mod_platform::testing::with_mods(mods.into(), || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                use crate::game::sculk::TEST_POSTED_EVENTS;
+                spawner_world(game);
+                TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = Some(Vec::new()));
+                spawn_block(game, r#"{id:"armor_stand",Pos:[10.5d,64.0d,12.5d]}"#, 6, 2);
+                let events = TEST_POSTED_EVENTS.with(|e| e.borrow_mut().take().unwrap());
+                assert!(game.armor_stands.is_empty());
+                assert!(!events.iter().any(|e| e.0 == "minecraft:entity_place"));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_delay_runs_for_registered_entities_only() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            spawner_world(game);
+            let key = (8, 64, 12);
+            for (id, delay) in [("oak_boat", 9), ("not_an_entity", 10)] {
+                let tag = horizon_core::nbt::parse_snbt(&format!(
+                    r#"{{Delay:10s,SpawnData:{{entity:{{id:"{id}"}}}}}}"#
+                ))
+                .unwrap()
+                .0;
+                game.world
+                    .block_entities
+                    .insert(key, BlockEntity::Spawner(Box::new(Spawner::load(&tag))));
+                game.tick_remote_spawners();
+                let Some(BlockEntity::Spawner(s)) = game.world.block_entities.get(&key) else {
+                    panic!("missing spawner");
+                };
+                assert_eq!(s.client_delay, delay);
+                assert_eq!(s.spin > 0.0, id == "oak_boat");
+            }
+        });
+    }
 
     /// `BaseSpawner.serverTick` with a player in range: a running delay only
     /// goes down by one a tick, drawing nothing from the level random and

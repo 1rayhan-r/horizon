@@ -12,6 +12,8 @@ mod block_entity_tests;
 mod block_state_properties_tests;
 #[path = "mod_content_block_state_tables_tests.rs"]
 mod block_state_tables_tests;
+#[path = "mod_content_break_experience_tests.rs"]
+mod break_experience_tests;
 #[path = "mod_content_exploration_maps_tests.rs"]
 mod exploration_maps_tests;
 #[path = "mod_content_farmland_tests.rs"]
@@ -55,10 +57,13 @@ fn a_mods_jars_layer_under_its_files_in_mod_order() {
     fs::create_dir_all(base.join("assets/minecraft/atlases")).unwrap();
     fs::write(
         base.join("assets/minecraft/atlases/blocks.json"),
-        r#"{"sources": [{"type": "directory", "source": "block"}]}"#,
+        r#"{"sources": [{"type": "directory", "source": "block", "prefix": "block/"}]}"#,
     )
     .unwrap();
-    let atlas = |source: &str| format!("{{\"sources\": [{{\"source\": \"{source}\"}}]}}");
+    // Sources the codec reads: a pack's atlas file it refuses is skipped.
+    let atlas = |source: &str| {
+        format!(r#"{{"sources": [{{"type": "directory", "source": "{source}", "prefix": ""}}]}}"#)
+    };
     // A jar in the store as the launcher names it: `<sha512>.jar`, with
     // entries in any namespace (a jar is not fenced as a mod's files are).
     let jar = |name: &str, entries: &[(&str, String)]| {
@@ -676,6 +681,172 @@ fn block_compiles_ordinary_bindings_without_changing_components() {
 }
 
 #[test]
+fn plain_block_properties_replace_template_facts_and_face_rule() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-mod-block-props-facts-faces-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states":[
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"x"}}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"y"}}],
+            ["minecraft:glass",false,false,"",{"id":"minecraft:glass"}]
+        ],"defaults":{"minecraft:stone":0,"minecraft:glass":2}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states":[
+            {"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"item":"minecraft:glass","ignited_by_lava":true,"replaceable":true}
+        ]}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("items.json"),
+        r#"{"minecraft:stone":{},"minecraft:glass":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("registries.json"),
+        r#"{"minecraft:item":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}},
+            "minecraft:block":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}}}"#,
+    )
+    .unwrap();
+    let mods = vec![folder_mod(
+        &scratch.join("mod0"),
+        &[
+            ("horizon-mod.toml", &manifest("testmod", "")),
+            (
+                "data/testmod/horizon/block/enabled.json",
+                r#"{"template":"minecraft:stone","properties":{
+                    "instrument":"ZOMBIE","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true
+                }}"#,
+            ),
+            (
+                "data/testmod/horizon/block/cleared.json",
+                r#"{"template":"minecraft:glass","properties":{
+                    "instrument":"BELL","ignited_by_lava":false,"replaceable":false,"skip_same_block_faces":false
+                }}"#,
+            ),
+            (
+                "data/testmod/horizon/block/inherited.json",
+                r#"{"template":"minecraft:stone"}"#,
+            ),
+        ],
+    )];
+    let plan = Plan::new(&base, &mods).unwrap();
+
+    // Gameplay facts: both true and false override opposite template flags; unset inherits.
+    let mut gameplay: J = serde_json::from_str(
+        r#"{"states":[
+            {"id":0,"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"id":1,"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"id":2,"item":"minecraft:glass","ignited_by_lava":true,"replaceable":true}
+        ]}"#,
+    )
+    .unwrap();
+    plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+    let gameplay = serde_json::to_value(gameplay).unwrap();
+    let states = gameplay["states"].as_array().unwrap();
+    // States 3, 4: cleared (1 state) or enabled (2 states) in BTreeMap/file order: cleared, enabled, inherited.
+    let by_item = |name: &str| {
+        states
+            .iter()
+            .filter(|row| row["item"] == name)
+            .collect::<Vec<_>>()
+    };
+    let enabled_rows = by_item("testmod:enabled");
+    assert_eq!(enabled_rows.len(), 2);
+    for row in &enabled_rows {
+        assert_eq!(row["ignited_by_lava"], true);
+        assert_eq!(row["replaceable"], true);
+    }
+    let cleared_rows = by_item("testmod:cleared");
+    assert_eq!(cleared_rows.len(), 1);
+    assert_eq!(cleared_rows[0]["ignited_by_lava"], false);
+    assert_eq!(cleared_rows[0]["replaceable"], false);
+    let inherited_rows = by_item("testmod:inherited");
+    assert_eq!(inherited_rows.len(), 2);
+    for row in &inherited_rows {
+        assert_eq!(row["ignited_by_lava"], false);
+        assert_eq!(row["replaceable"], false);
+    }
+
+    // Compact behaviour instrument column: head instrument on every copied state.
+    let mut behaviours: J = serde_json::from_str(
+        r#"{"states":[
+            [0,0,0,0,false,0,0,0,"BASEDRUM"],
+            [0,0,0,0,false,0,0,0,"BASEDRUM"],
+            [0,0,0,0,false,0,0,0,"HAT"]
+        ],"blocks":[],"items":{}}"#,
+    )
+    .unwrap();
+    plan.json("block-behaviours.json", &mut behaviours).unwrap();
+    let behaviours = serde_json::to_value(behaviours).unwrap();
+    let b_states = behaviours["states"].as_array().unwrap();
+    for row in &enabled_rows {
+        let id = row["id"].as_u64().unwrap() as usize;
+        assert_eq!(b_states[id][8], "ZOMBIE");
+    }
+    let cleared_id = cleared_rows[0]["id"].as_u64().unwrap() as usize;
+    assert_eq!(b_states[cleared_id][8], "BELL");
+    for row in &inherited_rows {
+        let id = row["id"].as_u64().unwrap() as usize;
+        assert_eq!(b_states[id][8], "BASEDRUM");
+    }
+
+    // Render definitions: true -> "same_block", false -> "never", unset -> template rule.
+    let mut render_defs: J = serde_json::from_str(
+        r#"{
+            "minecraft:stone":{"rule":"never","can_occlude":true,"bars_tag":false,"states":[0,1]},
+            "minecraft:glass":{"rule":"same_block","can_occlude":false,"bars_tag":false,"states":[2]}
+        }"#,
+    )
+    .unwrap();
+    plan.json("render-definitions.json", &mut render_defs)
+        .unwrap();
+    let render_defs = serde_json::to_value(render_defs).unwrap();
+    assert_eq!(render_defs["testmod:enabled"]["rule"], "same_block");
+    assert_eq!(render_defs["testmod:cleared"]["rule"], "never");
+    assert_eq!(render_defs["testmod:inherited"]["rule"], "never");
+
+    // Feature-facing block-properties NBT: flag 4 (bit 2, replaceable) set and cleared cleanly.
+    let mut nbt = Tag::Compound(Compound::from([(
+        JavaString::from("blocks"),
+        Tag::Compound(Compound::from([
+            (JavaString::from("minecraft:stone"), Tag::Byte(16)), // can_occlude=1, replaceable=0
+            (JavaString::from("minecraft:glass"), Tag::Byte(4)),  // can_occlude=0, replaceable=1
+        ])),
+    )]));
+    plan.nbt(&mut nbt);
+    let Tag::Compound(root) = &nbt else {
+        panic!("expected root compound");
+    };
+    let Some(Tag::Compound(blocks)) = root.get(&JavaString::from("blocks")) else {
+        panic!("expected blocks compound");
+    };
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:enabled")),
+        Some(&Tag::Byte(16 | 4))
+    );
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:cleared")),
+        Some(&Tag::Byte(0))
+    );
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:inherited")),
+        Some(&Tag::Byte(16))
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn renames_ids_keys_and_states() {
     let mut r = Rename::new("minecraft:iron_block", "ruby:ruby_block");
     r.states = 10..12;
@@ -739,6 +910,24 @@ fn item_components_patch_the_template_entry() {
         let e = patch_components(&mut entry, &patch(typo), &known).unwrap_err();
         assert_eq!(e, "minecraft:fod is not a known component type");
     }
+}
+
+/// A vanilla type no vanilla item carries by default (a mod's unbreakable tool, its item
+/// with a base colour) is still a known type.
+#[test]
+fn item_components_accept_decoded_types_no_vanilla_item_has() {
+    let J::Obj(patch) = serde_json::from_str(
+        r#"{"minecraft:unbreakable": {}, "minecraft:base_color": "red", "minecraft:dyed_color": 255}"#,
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let mut entry = J::Obj(Vec::new());
+    patch_components(&mut entry, &patch, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&entry).unwrap(),
+        r#"{"minecraft:unbreakable":{},"minecraft:base_color":"red","minecraft:dyed_color":255}"#
+    );
 }
 
 #[test]
@@ -852,6 +1041,91 @@ fn block_items_patch_their_template_item() {
     assert_eq!(
         e.to_string(),
         "ruby:ruby_block: minecraft:fod is not a known component type"
+    );
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn a_block_item_takes_its_own_name_key_when_the_block_says_so() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-block-item-name-key-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states": [["minecraft:iron_block"]], "defaults": {"minecraft:iron_block": 0}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states": [{"item": "minecraft:iron_block"}]}"#,
+    )
+    .unwrap();
+    let items = r#"{"minecraft:iron_block": {"minecraft:max_stack_size": 64,
+        "minecraft:item_name": {"translate": "block.minecraft.iron_block"}}}"#;
+    let lang = r#"{"item.bridges.oak.log_bridge": "Oak Log Bridge",
+        "block.bridges.spruce.log_bridge": "Spruce Log Bridge"}"#;
+    let mods = [folder_mod(
+        &scratch.join("bridges"),
+        &[
+            ("horizon-mod.toml", &manifest("bridges", "")),
+            ("assets/bridges/lang/en_us.json", lang),
+            (
+                "data/bridges/horizon/block/spruce/log_bridge.json",
+                r#"{"template": "minecraft:iron_block"}"#,
+            ),
+            (
+                "data/bridges/horizon/block/birch/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": true}"#,
+            ),
+            (
+                "data/bridges/horizon/block/oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false}"#,
+            ),
+            (
+                "data/bridges/horizon/block/dark_oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"minecraft:item_name": {"translate": "custom.bridge"}}}"#,
+            ),
+            (
+                "data/bridges/horizon/block/jungle/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"!minecraft:item_name": {}}}"#,
+            ),
+        ],
+    )];
+    let mut doc: J = serde_json::from_str(items).unwrap();
+    let plan = Plan::new(&base, &mods).unwrap();
+    plan.json("items.json", &mut doc).unwrap();
+    let doc: serde_json::Value = serde_json::to_value(&doc).unwrap();
+    let key = |id: &str| {
+        doc[id]["minecraft:item_name"]["translate"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let spruce_key = key("bridges:spruce/log_bridge");
+    assert_eq!(spruce_key, "block.bridges.spruce.log_bridge");
+    assert_eq!(
+        plan.names.get(&spruce_key).map(String::as_str),
+        Some("Spruce Log Bridge")
+    );
+    assert_eq!(
+        key("bridges:birch/log_bridge"),
+        "block.bridges.birch.log_bridge"
+    );
+    let oak_key = key("bridges:oak/log_bridge");
+    assert_eq!(oak_key, "item.bridges.oak.log_bridge");
+    assert_eq!(
+        plan.names.get(&oak_key).map(String::as_str),
+        Some("Oak Log Bridge")
+    );
+    assert_eq!(key("bridges:dark_oak/log_bridge"), "custom.bridge");
+    assert!(
+        doc["bridges:jungle/log_bridge"]
+            .get("minecraft:item_name")
+            .is_none()
     );
     fs::remove_dir_all(scratch).unwrap();
 }
@@ -1789,6 +2063,7 @@ use horizon_world::registry::BlockStateId;
 #[test]
 #[ignore = "daily"]
 fn shared_behaviour_document_matches_independent_loaders() {
+    use horizon_world::level::Behaviours;
     let Some(root) = prepared() else { return };
     let assets = Assets::load(&root).expect("assets");
     let doc: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
@@ -1796,16 +2071,11 @@ fn shared_behaviour_document_matches_independent_loaders() {
     ))
     .unwrap();
     let original = BlockFacts::load(&root, assets.registry).unwrap();
-    let (shared, b) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
+    let (shared, paired) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
     let (deferred_facts, projection) =
         BlockFacts::load_with_projection(&root, assets.registry, &doc, true).unwrap();
-    let deferred = horizon_world::level::Behaviours::load_with_gameplay(
-        assets.registry,
-        &root,
-        &doc,
-        &projection,
-    )
-    .unwrap();
+    let deferred =
+        Behaviours::load_with_gameplay(assets.registry, &root, &doc, &projection).unwrap();
     assert_eq!(deferred_facts.states.len(), shared.states.len());
     assert_eq!(original.states.len(), shared.states.len());
     for (a, b) in original.states.iter().zip(&shared.states) {
@@ -1818,33 +2088,43 @@ fn shared_behaviour_document_matches_independent_loaders() {
         assert_eq!(a.sounds.volume, b.sounds.volume);
         assert_eq!(a.sounds.pitch, b.sounds.pitch);
     }
-    let a = horizon_world::level::Behaviours::load(assets.registry, &root).unwrap();
+    let loaded = Behaviours::load(assets.registry, &root).unwrap();
+    // The three loaders share a decoder. Check all of them against unprojected JSON.
+    let from_json = {
+        let gameplay: serde_json::Value =
+            horizon_world::json_file::read(&root.join("gameplay-facts.json")).unwrap();
+        Behaviours::load_with_gameplay(
+            assets.registry,
+            &root,
+            &doc,
+            gameplay["states"].as_array().unwrap(),
+        )
+        .unwrap()
+    };
     for id in 0..assets.registry.len() {
-        let state = horizon_world::registry::BlockStateId(id as u32);
-        let (a_state, b_state) = (a.facts(state), b.facts(state));
-        let deferred_state = deferred.facts(state);
-        assert_eq!(b_state.flags, deferred_state.flags);
-        assert_eq!(b_state.emission, deferred_state.emission);
-        assert_eq!(b_state.dampening, deferred_state.dampening);
-        assert_eq!(b_state.hardness, deferred_state.hardness);
-        assert_eq!(b_state.push, deferred_state.push);
-        assert_eq!(a_state.flags, b_state.flags);
-        assert_eq!(a_state.sturdy, b_state.sturdy);
-        assert_eq!(a_state.weak, b_state.weak);
-        assert_eq!(a_state.strong, b_state.strong);
-        assert_eq!(a_state.fluid, b_state.fluid);
-        assert_eq!(a_state.emission, b_state.emission);
-        assert_eq!(a_state.dampening, b_state.dampening);
-        assert_eq!(a_state.hardness, b_state.hardness);
-        assert_eq!(a_state.push, b_state.push);
-        assert_eq!(a_state.instrument, b_state.instrument);
-        assert_eq!(a_state.shape, b_state.shape);
-        let (a_sound, b_sound) = (&a.data(state).sounds, &b.data(state).sounds);
-        assert_eq!(a_sound.volume, b_sound.volume);
-        assert_eq!(a_sound.pitch, b_sound.pitch);
-        assert_eq!(a_sound.place, b_sound.place);
-        assert_eq!(a_sound.break_, b_sound.break_);
-        assert_eq!(a_sound.fall, b_sound.fall);
+        let state = BlockStateId(id as u32);
+        let expected = from_json.facts(state);
+        let sound = &from_json.data(state).sounds;
+        for tables in [&loaded, &paired, &deferred] {
+            let actual = tables.facts(state);
+            assert_eq!(actual.flags, expected.flags);
+            assert_eq!(actual.sturdy, expected.sturdy);
+            assert_eq!(actual.weak, expected.weak);
+            assert_eq!(actual.strong, expected.strong);
+            assert_eq!(actual.fluid, expected.fluid);
+            assert_eq!(actual.emission, expected.emission);
+            assert_eq!(actual.dampening, expected.dampening);
+            assert_eq!(actual.hardness, expected.hardness);
+            assert_eq!(actual.push, expected.push);
+            assert_eq!(actual.instrument, expected.instrument);
+            assert_eq!(actual.shape, expected.shape);
+            let sounds = &tables.data(state).sounds;
+            assert_eq!(sounds.volume, sound.volume);
+            assert_eq!(sounds.pitch, sound.pitch);
+            assert_eq!(sounds.place, sound.place);
+            assert_eq!(sounds.break_, sound.break_);
+            assert_eq!(sounds.fall, sound.fall);
+        }
     }
 }
 
