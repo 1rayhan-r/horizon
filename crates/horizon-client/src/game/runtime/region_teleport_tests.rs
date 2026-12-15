@@ -598,7 +598,7 @@ fn players_in_separate_regions_teleport_to_each_other_within_a_level_and_across_
                 .find(|g| g.name == name)
                 .unwrap()
                 .conn;
-            game.teleport_to(Target::Guest(conn), at, None, true);
+            game.teleport_to(Target::Guest(conn), at, None, true, false);
         }
         until(&mut game, "three regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 3
@@ -747,7 +747,7 @@ fn lent_players_are_bound_to_their_region_and_no_tick_ends_unbalanced_or_with_a_
                 .find(|g| g.name == name)
                 .unwrap()
                 .conn;
-            game.teleport_to(Target::Guest(conn), at, None, true);
+            game.teleport_to(Target::Guest(conn), at, None, true, false);
         }
         until(&mut game, "three regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 3
@@ -943,7 +943,7 @@ fn bots_exploring_in_separate_regions_load_their_terrain_without_landing() {
         // Bravo far from Alpha: two regions.
         let start = [[0.5, 0.5], [4800.5, 5.5]];
         let bravo_conn = conn(&game, "Bravo").unwrap();
-        game.teleport_to(Target::Guest(bravo_conn), [4800.5, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(bravo_conn), [4800.5, y, 5.5], None, true, false);
         until(&mut game, "two regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 2
                 && bots
@@ -1151,7 +1151,7 @@ fn a_big_fill_converges(regions: bool) {
             .find(|g| g.name == "Bravo")
             .unwrap()
             .conn;
-        game.teleport_to(Target::Guest(bravo_conn), [4800.5, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(bravo_conn), [4800.5, y, 5.5], None, true, false);
         until(&mut game, "two regions", 240, |g| {
             regions_of(g, Dim::Overworld) == 2
                 && bots
@@ -1292,7 +1292,7 @@ fn players_join_leave_die_respawn_chat_and_change_the_tab_list_across_regions_wi
             ("Delta", [-4800.5, y, 4800.5]),
         ] {
             let conn = guest_conn(&game, name);
-            game.teleport_to(Target::Guest(conn), at, None, true);
+            game.teleport_to(Target::Guest(conn), at, None, true, false);
         }
         until(&mut game, "three regions", 240, |g| {
             regions_of(g, Dim::Overworld) == 3
@@ -1610,7 +1610,7 @@ fn commands_reach_players_in_other_regions_and_levels_and_the_teleport_table_pas
         let (bravo_at, charlie_at) = ([4800.5, y, 5.5], [-4800.5, y, 4800.5]);
         for (name, at) in [("Bravo", bravo_at), ("Charlie", charlie_at)] {
             let conn = guest_conn(&game, name);
-            game.teleport_to(Target::Guest(conn), at, None, true);
+            game.teleport_to(Target::Guest(conn), at, None, true, false);
         }
         until(&mut game, "three regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 3
@@ -1823,7 +1823,7 @@ fn an_autosave_brings_no_region_home_and_each_region_writes_its_own_chunks_and_e
         });
         let y = find(&mut game, "Alpha").unwrap().position[1];
         let conn = guest_conn(&game, "Bravo");
-        game.teleport_to(Target::Guest(conn), [4800.5, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(conn), [4800.5, y, 5.5], None, true, false);
         until(&mut game, "two regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 2
                 && ["Alpha", "Bravo"]
@@ -1905,6 +1905,113 @@ fn an_autosave_brings_no_region_home_and_each_region_writes_its_own_chunks_and_e
     });
 }
 
+/// B4: `save-all flush` (`save_game_with(true)`) waits boundedly until every resident region has
+/// finished writing and flushing that save round, so backups taken immediately upon return see
+/// every region's chunks and entities on disk; a hung region does not stall past the watchdog
+/// bound.
+#[test]
+#[ignore = "daily"]
+fn save_all_flush_waits_for_resident_regions_to_finish_round() {
+    on_server_stack(|| {
+        let mut resources = None;
+        let (mut game, port) = serve_by_regions(&mut resources, "region-save-all-flush", 2);
+        let alpha = join_bot(&mut game, port, "Alpha");
+        let bravo = join_bot(&mut game, port, "Bravo");
+        until(&mut game, "the bots in the world", 120, |g| {
+            find(g, "Alpha").is_some()
+                && find(g, "Bravo").is_some()
+                && alpha.position().is_some()
+                && bravo.position().is_some()
+        });
+        let y = find(&mut game, "Alpha").unwrap().position[1];
+        let yi = y.floor() as i32;
+        game.teleport_to(
+            Target::Guest(guest_conn(&game, "Bravo")),
+            [640.5, y, 0.5],
+            None,
+            true,
+            false,
+        );
+        until(&mut game, "two regions of the Overworld", 240, |g| {
+            regions_of(g, Dim::Overworld) == 2
+                && region_of_player(g, "Alpha").is_some()
+                && region_of_player(g, "Bravo").is_some()
+                && region_of_player(g, "Alpha") != region_of_player(g, "Bravo")
+        });
+        let (bx, bz) = (642, 2);
+        let (cx, cz) = (bx >> 4, bz >> 4);
+        until(&mut game, "Bravo's chunk loaded", 120, |g| {
+            in_region(g, "Bravo", |w| w.world.chunks.contains_key(&(cx, cz))) == Some(true)
+        });
+        let made = in_region(&mut game, "Bravo", |w| {
+            [
+                format!("setblock {bx} {yi} {bz} minecraft:gold_block"),
+                format!(
+                    "summon minecraft:armor_stand {bx} {} {bz} {{CustomName:\"flush_keep\",NoGravity:1b}}",
+                    yi + 1
+                ),
+            ]
+            .map(|line| w.native_run_command_with_output(&line))
+        })
+        .expect("Bravo's region");
+        assert!(made.iter().all(|r| r.success), "setup in Bravo: {made:?}");
+
+        // `save-all flush` returns only AFTER every resident region finishes writing and flushing
+        // round 1 — no extra polling ticks or `save.flush()` required.
+        game.save_game().expect("save-all flush");
+        for name in ["Alpha", "Bravo"] {
+            let saved = in_region(&mut game, name, |w| {
+                (w.regions.saves.saved, w.regions.saves.due)
+            })
+            .unwrap();
+            assert!(
+                saved.0 >= 1 && saved.1.is_none(),
+                "{name}'s region must already have completed round 1 on return from save-all flush: {saved:?}"
+            );
+        }
+        let reopened = horizon_client::save::SaveDir::new(
+            game.save.root.clone(),
+            horizon_client::save::LevelShape::OVERWORLD,
+        );
+        let stands: Vec<String> = reopened
+            .load_entities(cx, cz)
+            .iter()
+            .map(|t| readable(&format!("{t:?}")))
+            .filter(|t| t.contains("minecraft:armor_stand"))
+            .collect();
+        assert!(
+            stands.iter().any(|t| t.contains("flush_keep")),
+            "Bravo's armor stand must already be on disk when save-all flush returns: {stands:?}"
+        );
+        let chunk = reopened
+            .raw_chunk(cx, cz)
+            .expect("Bravo's chunk must already be on disk when save-all flush returns");
+        assert!(
+            readable(&format!("{chunk:?}")).contains("minecraft:gold_block"),
+            "Bravo's gold block must already be on disk when save-all flush returns"
+        );
+
+        // Bounded wait: a hung region does not block `save-all flush` past `hang_limit()`.
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bravo_cell = cell_of(&mut game, "Bravo");
+        bravo_cell.lock().fault =
+            Some(super::region_cell::Fault::Block(std::sync::Arc::clone(&release)));
+        let began = std::time::Instant::now();
+        super::region_cell::HANG_LIMIT.with(|limit| {
+            limit.set(Some(std::time::Duration::from_millis(150)));
+        });
+        let res = game.save_game();
+        super::region_cell::HANG_LIMIT.with(|limit| limit.set(None));
+        release.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(res.is_ok(), "save-all flush succeeds even if a region times out");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "save-all flush wait must be bounded: took {:?}",
+            began.elapsed()
+        );
+    });
+}
+
 /// Two players walk together until their regions merge, and apart until the region splits again, with a block and
 /// a named armor stand on the moving player's ground; then the server stops and the world opens again. Nothing is
 /// lost or doubled: the block is in its chunk, there is one stand, and both players come back where they stood.
@@ -1928,6 +2035,7 @@ fn two_players_walk_together_until_their_regions_merge_and_apart_until_they_spli
             [far, y, 0.5],
             None,
             true,
+            false,
         );
         until(&mut game, "two regions of the Overworld", 240, |g| {
             regions_of(g, Dim::Overworld) == 2
@@ -2071,7 +2179,7 @@ fn regions_apart<'a>(
     // All moved before the next tick: the level is split once, with each player in place.
     for (k, name) in names.iter().enumerate().skip(1) {
         let conn = guest_conn(&game, name);
-        game.teleport_to(Target::Guest(conn), [4800.5 * k as f64, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(conn), [4800.5 * k as f64, y, 5.5], None, true, false);
     }
     until(&mut game, "a region for each player", 240, |g| {
         regions_of(g, Dim::Overworld) == names.len()
@@ -2230,6 +2338,7 @@ fn a_region_that_panics_or_hangs_is_let_go_alone_and_its_chunks_are_read_again_f
                 [f64::from(bx) + 0.5, y, f64::from(bz) + 0.5],
                 None,
                 true,
+                false,
             );
         });
         assert!(moved.is_some(), "Alpha sent where Bravo was");
@@ -2372,6 +2481,7 @@ fn a_region_whose_tick_never_returns_is_let_go_after_the_limit_and_its_chunks_co
                 [f64::from(bx) + 0.5, y, f64::from(bz) + 0.5],
                 None,
                 true,
+                false,
             );
         });
         assert!(moved.is_some(), "Alpha sent where Bravo was");
@@ -2422,7 +2532,7 @@ fn regions_apart_seeing<'a>(
     hub.refresh_permissions();
     for (k, name) in names.iter().enumerate().skip(1) {
         let conn = guest_conn(&game, name);
-        game.teleport_to(Target::Guest(conn), [4800.5 * k as f64, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(conn), [4800.5 * k as f64, y, 5.5], None, true, false);
     }
     until(&mut game, "a region for each player", 240, |g| {
         regions_of(g, Dim::Overworld) == names.len()
@@ -2500,7 +2610,7 @@ fn a_raid_runs_its_waves_and_its_bar_in_the_region_of_its_village_with_no_landin
             let by = w.surface_height(bx, bz);
             // Bravo by it, within the raid's reach (its bar is for the players near it).
             let at = [f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5];
-            w.teleport_to(Target::Guest(bravo), at, None, true);
+            w.teleport_to(Target::Guest(bravo), at, None, true, false);
             for line in [
                 format!(
                     "setblock {} {by} {} minecraft:white_bed[part=foot,facing=north]",
@@ -2633,7 +2743,7 @@ fn a_raid_goes_on_when_the_watchdog_lets_go_of_the_region_that_held_it() {
         let started = in_region(&mut game, "Bravo", |w| {
             let by = w.surface_height(bx, bz);
             let at = [f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5];
-            w.teleport_to(Target::Guest(bravo_conn), at, None, true);
+            w.teleport_to(Target::Guest(bravo_conn), at, None, true, false);
             for line in [
                 format!(
                     "setblock {} {by} {} minecraft:white_bed[part=foot,facing=north]",
@@ -3170,7 +3280,7 @@ fn alpha_in_a_region_in<'a>(
     if regions {
         let y = find(&mut game, "Alpha").unwrap().position[1];
         let bravo = guest_conn(&game, "Bravo");
-        game.teleport_to(Target::Guest(bravo), [4800.5, y, 5.5], None, true);
+        game.teleport_to(Target::Guest(bravo), [4800.5, y, 5.5], None, true, false);
         until(&mut game, "two regions", 240, |g| {
             regions_of(g, Dim::Overworld) == 2
                 && bots
@@ -4125,7 +4235,7 @@ fn a_native_mod_reaches_players_in_every_region_and_its_tasks_run_where_their_pl
             let west = [-4800.5, y, 4800.5];
             for (name, at) in [("Bravo", [4800.5, y, 5.5]), ("Delta", west)] {
                 let conn = guest_conn(&game, name);
-                game.teleport_to(Target::Guest(conn), at, None, true);
+                game.teleport_to(Target::Guest(conn), at, None, true, false);
             }
             until(&mut game, "three regions", 240, |g| {
                 regions_of(g, Dim::Overworld) == 3
