@@ -320,11 +320,12 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// A duplicate plays the same build as its source: the pin, the channel, the
-/// native profile and the launch settings come along — otherwise the copy
-/// defaults to Nightly and opens the just-copied worlds in another build.
+/// A duplicate plays the same build as its source: the pin, the native profile
+/// and the launch settings come along — otherwise the copy opens the
+/// just-copied worlds in another build. There is one channel now, so a saved
+/// Stable choice is read and ignored on the copy as on every instance.
 #[test]
-fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
+fn a_duplicate_keeps_the_build_pin_and_launch_settings() {
     let root = scratch("duplicate-pin");
     let (home, data) = (root.join("home"), root.join("data"));
     player_home(&home);
@@ -340,7 +341,7 @@ fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
     let source = find_in(&list_in(&home, &data), &source.id).unwrap();
     let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
     assert_eq!(copy.version.as_deref(), Some("v0.3.0"));
-    assert_eq!(copy.channel, Channel::Stable);
+    assert_eq!(copy.channel, Channel::Nightly);
 
     assert_eq!(copy.launch.pre_launch, "echo hi");
     assert_eq!(
