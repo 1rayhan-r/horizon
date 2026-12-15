@@ -779,7 +779,7 @@ pub struct DataStore {
     /// apply them to the resource root, below every pack.
     pub filters: Vec<PackFilter>,
 }
-</// `<kind-dir>/<ns>:<path>` for a pack file the content tables read (recipes,
+/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read (recipes,
 /// loot, advancements, trades, dialogs, damage/dimension types, data maps,
 /// banner patterns, enchantments, songs, instruments, painting variants,
 /// predicates, modifiers, trims, or `tags/<sub>/` keeping the sub path for

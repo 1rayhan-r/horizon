@@ -236,6 +236,7 @@ impl PaintingVariants {
         self.get(&horizon_world::datafix::dynamic::namespaced(&id))
     }
     /// The largest `#minecraft:placeable` variants that satisfy `fits` (`Painting.create`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn placeable_candidates(&self, mut fits: impl FnMut(&Variant) -> bool) -> Vec<Variant> {
         let mut fitting: Vec<Variant> = self
             .placeable
