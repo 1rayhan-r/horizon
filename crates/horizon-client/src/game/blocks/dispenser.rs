@@ -796,8 +796,8 @@ impl Game<'_> {
         }
         // 26.4: a spawn egg's dispense_behavior list is [spawn_mob]; with
         // ENTITY_DATA removed its type is null and the behavior chain fails
-        // with the stack unchanged (no drop).
-        if stack.item.ends_with("_spawn_egg") {
+        // with the stack unchanged (no drop). A mod's egg is one by its template.
+        if horizon_client::block_entity_item::is_spawn_egg(&stack, world_items!(self).get(&stack.item)) {
             return self.dispense_spawn_egg(pos, facing, stack);
         }
         Ok((self.default_execute(pos, facing, stack), CLICK))
@@ -1279,10 +1279,14 @@ impl Game<'_> {
         stack: ItemStack,
     ) -> Result<Dispensed> {
         // `TypedEntityData.getType` null (`[!entity_data]`): SpawnMobDispenseBehavior
-        // fails, the chain ends and the stack stays with the failure event.
-        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
+        // fails, the chain ends and the stack stays with the failure event. Disallowed in
+        // Peaceful, the stack stays too.
+        let Some(kind) = self.spawn_egg_type(&stack) else {
             return Ok((Some(stack), FAIL));
         };
+        if self.ui.difficulty == 0 && !self.entity_allowed_in_peaceful(&kind) {
+            return Ok((Some(stack), CLICK));
+        }
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
             return Ok((Some(stack), FAIL));
@@ -2033,6 +2037,7 @@ impl Game<'_> {
             self.world.block_entities.insert(target, entity);
         }
         self.apply_placed_item([target.0, target.1, target.2], &stack, false);
+        self.block_set_placed_by_at(placed, None, Some(&stack));
         self.block_item_placed(&stack, None, placed, &ctx);
         self.process_level_events()?;
         if stack.count == 1

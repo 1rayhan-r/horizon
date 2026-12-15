@@ -444,11 +444,29 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
     let mut out = Vec::new();
     let mut put = |call: Call, pose: [f32; 6]| out.push(Drawn { call, pose });
     for g in ghosts.iter().filter(|g| !g.items.is_empty()) {
-        let (x, y) = (g.x + left, g.y + top);
+        let (x, y) = (g.x.saturating_add(left), g.y.saturating_add(top));
         if g.result && big {
-            put(fill(x - 4, y - 4, x + 20, y + 20, 822_018_048), IDENTITY);
+            put(
+                fill(
+                    x.saturating_sub(4),
+                    y.saturating_sub(4),
+                    x.saturating_add(20),
+                    y.saturating_add(20),
+                    822_018_048,
+                ),
+                IDENTITY,
+            );
         } else {
-            put(fill(x, y, x + 16, y + 16, 822_018_048), IDENTITY);
+            put(
+                fill(
+                    x,
+                    y,
+                    x.saturating_add(16),
+                    y.saturating_add(16),
+                    822_018_048,
+                ),
+                IDENTITY,
+            );
         }
         let stack = g.items[index % g.items.len()].clone();
         put(
@@ -460,7 +478,16 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
             },
             IDENTITY,
         );
-        put(fill(x, y, x + 16, y + 16, 822_083_583), IDENTITY);
+        put(
+            fill(
+                x,
+                y,
+                x.saturating_add(16),
+                y.saturating_add(16),
+                822_083_583,
+            ),
+            IDENTITY,
+        );
         if g.result {
             put(
                 Call::Item {

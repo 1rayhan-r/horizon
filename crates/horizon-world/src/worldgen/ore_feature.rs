@@ -507,17 +507,26 @@ struct TargetMemo {
     entries: [(u32, u64, u32); 8],
     len: usize,
     next: usize,
+    /// The last answered (state, ranges): a Z run asks for it again per cell.
+    last: Option<(u32, u64, u32)>,
 }
 impl TargetMemo {
     fn get(&mut self, state: BlockStateId, ranges: u64, compute: impl FnOnce() -> u32) -> u32 {
         let key = (state.0, ranges);
+        if let Some((s, r, v)) = self.last
+            && (s, r) == key
+        {
+            return v;
+        }
         if let Some(e) = self.entries[..self.len].iter().find(|e| (e.0, e.1) == key) {
+            self.last = Some((key.0, key.1, e.2));
             return e.2;
         }
         let value = compute();
         self.entries[self.next] = (key.0, key.1, value);
         self.next = (self.next + 1) % self.entries.len();
         self.len = (self.len + 1).min(self.entries.len());
+        self.last = Some((key.0, key.1, value));
         value
     }
 }
