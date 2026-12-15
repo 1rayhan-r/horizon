@@ -326,8 +326,10 @@ impl Game<'_> {
             }
         }
         // An offline name's skin from the launcher, where neither the server
-        // nor an account gives the local player one.
+        // nor an account gives the local player one. Under the debug default
+        // skin override the whole default skin shows instead (see `lookup`).
         if !replay
+            && !horizon_client::skins::debug_default_skin_override()
             && !resolved.iter().any(|(u, _)| *u == local)
             && let Some((rgba, is_slim)) = horizon_client::skins::offline_skin()
         {
@@ -340,8 +342,10 @@ impl Game<'_> {
             }
             resolved.push((local, OFFLINE.into()));
         }
-        // An offline name's cape from the launcher, where the profile has none.
+        // An offline name's cape from the launcher, where the profile has none
+        // (never under the debug default skin override: the default shows whole).
         if !replay
+            && !horizon_client::skins::debug_default_skin_override()
             && !capes.contains_key(&local)
             && let Some(rgba) = horizon_client::skins::offline_cape()
         {
@@ -414,6 +418,11 @@ impl Game<'_> {
                 mob.skin_3d = skin_3d;
                 mob.cape = cape;
             }
+            // The profile rewrite above clobbered any frame-local `resolve_player_skin`
+            // override applied before the HUD; put it back (and refresh its saved profile
+            // snapshot) so the previews drawn after this resolution and the world/hand
+            // extraction that follow see the override, not the profile.
+            self.reapply_local_player_skin_override();
         }
         if let Some(r) = self.remote.as_mut()
             && r.skins != skins

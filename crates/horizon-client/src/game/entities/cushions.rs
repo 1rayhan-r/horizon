@@ -153,6 +153,9 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, c) in self.cushions.iter().enumerate() {
+            if self.same_camera_vehicle_chain(c.id) {
+                continue;
+            }
             let Some(d) = ray_box(eye, dir, reach, aabb(c.bounds())) else {
                 continue;
             };
@@ -271,7 +274,7 @@ impl Game<'_> {
             position.y.floor() as i32,
             position.z.floor() as i32,
         ];
-        self.cushions.push(Cushion {
+        let mut cushion = Cushion {
             attachment_lifetime: Default::default(),
             join: Default::default(),
             id,
@@ -283,7 +286,41 @@ impl Game<'_> {
             // `EntityType.createDefaultStackConfig`: `Entity.applyImplicitComponents`
             // copies the stack's `CUSTOM_NAME` onto the placed cushion.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
-        });
+        };
+        // `createDefaultStackConfig`'s other half: the stack's `custom_data`
+        // and its `entity_data` merged over the cushion (`TypedEntityData.loadInto`),
+        // so a command/datapack cushion's `minecraft:entity_data` (a `CustomName`,
+        // a `color`, `Tags`...) is kept on the placed cushion, as for frames.
+        let own = horizon_client::entity_nbt::cushion_to_nbt(&cushion, [0; 4], None);
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+            stack,
+            "minecraft:cushion",
+            &own,
+        );
+        if let Some(loaded) = horizon_client::entity_nbt::cushion_from_nbt(&raw, id) {
+            cushion = loaded;
+        }
+        // `CushionItem.useOn` snaps the configured cushion to the clicked
+        // placement (`snapTo(pos, Direction.fromYRot(rotation).toYRot(), 0)`)
+        // after `createDefaultStackConfig`: a `Pos`/`Rotation`/`block_pos` in
+        // the entity_data does not move it, its other fields still apply.
+        cushion.position = position;
+        cushion.pos = attached;
+        cushion.yaw = snap_yaw(self.yaw);
+        if let horizon_core::nbt::Tag::Compound(map) = &mut raw {
+            map.remove(&"UUID".into());
+            map.insert(
+                "Rotation".into(),
+                horizon_core::nbt::Tag::List(vec![
+                    horizon_core::nbt::Tag::Float(cushion.yaw.to_bits()),
+                    horizon_core::nbt::Tag::Float(0.0f32.to_bits()),
+                ]),
+            );
+        }
+        // The item's `entity_data` is a compound `Entity.load` reads, `Tags` included.
+        Self::normalize_loaded_tags(&mut raw);
+        self.persist.raw.insert(id, raw);
+        self.cushions.push(cushion);
         self.world
             .modified
             .insert((attached[0] >> 4, attached[2] >> 4));
@@ -377,6 +414,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cushion(i)
+    }
+
+    pub(super) fn strike_cushion(&mut self, i: usize) -> bool {
         // BlockAttachedEntity.skipAttackInteraction: where `mayInteract`
         // refuses (spawn protection, the world border) the attack goes no
         // further, not even to onAttack.

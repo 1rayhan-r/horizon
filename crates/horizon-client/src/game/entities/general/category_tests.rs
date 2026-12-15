@@ -74,12 +74,15 @@ fn load(game: &mut Game<'_>, path: &str, count: i32, first_uuid: i32) -> Vec<u32
                 velocity: [0.0; 3],
                 rotation: [0.0, 0.0],
                 uuid,
+                custom_name: None,
+                custom_name_visible: false,
                 envelope: GeneralTypeEnvelope {
                     type_key: kind.clone(),
                     payload_version: 1,
                     payload_bytes: Vec::new(),
                 },
                 passengers: Vec::new(),
+                base: Default::default(),
             };
             game.load_listed(&kind, None, None, record.to_tag())
                 .unwrap();
@@ -171,6 +174,13 @@ fn a_mod_monster_is_classified_as_a_monster() {
         .into_iter()
         .enumerate()
         {
+            let full_id = format!("mymod:{path}");
+            let key = game
+                .entity_type_keys()
+                .into_iter()
+                .find(|k| game.entity_type_key_id(*k) == full_id)
+                .expect("mod general entity type key");
+            assert_eq!(key.category(game), Some(category), "{full_id} via key");
             let id = load(game, path, 1, 20 + uuid as i32)[0];
             assert_eq!(
                 game.entity_classification(mod_api::EntityRef::new(epoch, id)),

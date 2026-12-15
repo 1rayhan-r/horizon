@@ -223,6 +223,8 @@ fn feedback_link() -> &'static str {
     }
 }
 /// `PauseScreen.createPauseMenu`'s icon tooltips (`SpriteIconButton.withTootip`).
+/// The icons' ids as a mod removes them from the screen, in row order.
+const ICON_CHILD_IDS: [&str; 4] = ["friends", "player-reporting", "report-bugs", "feedback"];
 const ICON_LABELS: [&str; 4] = [
     "gui.friends.open",
     "menu.other_players",
@@ -254,11 +256,16 @@ fn icon_label(icon: usize, active: bool) -> &'static str {
         ICON_LABELS[icon]
     }
 }
-fn pause_icon_focus_ids(friends: bool, reporting: bool) -> Vec<u8> {
-    (0..4)
-        .filter(|&i| icon_active(i, friends, reporting))
+fn pause_icon_focus_ids(
+    friends: bool,
+    reporting: bool,
+    removed: &std::collections::HashSet<String>,
+) -> impl Iterator<Item = u8> {
+    (0..ICON_IDS.len())
+        .filter(move |&i| {
+            icon_active(i, friends, reporting) && !removed.contains(ICON_CHILD_IDS[i])
+        })
         .map(|i| ICON_IDS[i])
-        .collect()
 }
 const SPLIT_SETTINGS: &str = "horizon.pages.split_settings";
 /// The pause menu's first id for the pages crates registered there: id `ADDED_PAGES + i` opens
@@ -415,6 +422,67 @@ impl Game<'_> {
             icons: pause_icons(w, h, inputs.links, inputs.additions, &inputs.rows),
         }
     }
+
+    /// The pause screen's built controls in `PauseScreen.init` order, for
+    /// `screen_init_post` listeners.
+    pub(super) fn pause_init_children(&self, w: f32, h: f32) -> Vec<mod_api::ScreenChild> {
+        let fallback;
+        let layout = match self.built_pause(w, h) {
+            Some(layout) => layout,
+            None => {
+                fallback = self.pause_layout(w, h);
+                &fallback
+            }
+        };
+        let mut children = Vec::with_capacity(layout.buttons.len() + layout.icons.len());
+        let friends = self.friends_shown();
+        let reporting = self.player_reporting_active();
+        for &(x, y, width, key, id, active) in &layout.buttons {
+            let key = self.pause_button_key(key);
+            let label = if id == 14 {
+                self.pause_screen_additions()
+                    .map(|(title, _)| title.plain())
+            } else {
+                None
+            };
+            children.push(mod_api::ScreenChild::new(
+                pause_button_child_id(key, id),
+                label.as_deref().unwrap_or(key),
+                [x, y, width, 20.0],
+                active,
+            ));
+            // PauseScreen.createPauseMenu registers the icon row immediately after Statistics.
+            if id == 3 {
+                for (i, &(x, y, _)) in layout.icons.iter().enumerate() {
+                    children.push(mod_api::ScreenChild::new(
+                        ICON_CHILD_IDS[i],
+                        ICON_LABELS[i],
+                        [x, y, 20.0, 20.0],
+                        icon_active(i, friends, reporting),
+                    ));
+                }
+            }
+        }
+        children
+    }
+
+    fn pause_button_removed(&self, key: &'static str, id: u8) -> bool {
+        let removed = &self.screen_state.removed_children;
+        !removed.is_empty()
+            && removed.contains(pause_button_child_id(self.pause_button_key(key), id).as_ref())
+    }
+
+    fn pause_icon_removed(&self, i: usize) -> bool {
+        self.screen_state.removed_children.contains(ICON_CHILD_IDS[i])
+    }
+
+    fn pause_button_key(&self, key: &'static str) -> &'static str {
+        if self.options.split_guest && key == "menu.disconnect" {
+            "horizon.split.leave"
+        } else {
+            key
+        }
+    }
     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
         let friends = self.friends_shown();
         let reporting = self.player_reporting_active();
@@ -444,30 +512,17 @@ impl Game<'_> {
         };
         let mut tooltip = None;
         for &(x, y, bw, key, id, active) in &layout.buttons {
+            let key = self.pause_button_key(key);
+            if self.pause_button_removed(key, id) {
+                continue;
+            }
             let is_focused = self.pause_focus == Some(id);
             let hover = active && (ui::hovered(self.cursor, x, y, bw, 20.0) || is_focused);
-            let key = if self.options.split_guest && key == "menu.disconnect" {
-                "horizon.split.leave"
-            } else {
-                key
-            };
             let label = match (id, &additions) {
                 (14, Some((label, _))) => label.clone(),
                 _ => Text::translate(key, &[]),
             };
-            let agent_id = match key {
-                "menu.returnToGame" => Some("back-to-game"),
-                "gui.advancements" => Some("advancements"),
-                "gui.stats" => Some("statistics"),
-                "menu.server_links" => Some("server-links"),
-                "menu.options" => Some("options"),
-                "options.worldOptions.button" => Some("world-options"),
-                "menu.disconnect" => Some("disconnect"),
-                "menu.returnToMenu" => Some("save-and-quit-to-title"),
-                "horizon.split.leave" => Some("leave"),
-                SPLIT_SETTINGS => Some("splitscreen-settings"),
-                _ => None,
-            };
+            let agent_id = pause_button_agent_id(key, id);
             let action = match id {
                 0 => Some(horizon_client::widgets::Action::Back),
                 1 => Some(horizon_client::widgets::Action::Options),
@@ -491,6 +546,9 @@ impl Game<'_> {
             }
         }
         for (i, &(x, y, sprite)) in layout.icons.iter().enumerate() {
+            if self.pause_icon_removed(i) {
+                continue;
+            }
             let active = icon_active(i, friends, reporting);
             let is_focused = self.pause_focus == Some(ICON_IDS[i]);
             let hovered = ui::hovered(self.cursor, x, y, 20.0, 20.0);
@@ -638,12 +696,17 @@ impl Game<'_> {
             .buttons
             .iter()
             .copied()
-            .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
+            .find(|b| {
+                b.5 && !self.pause_button_removed(b.3, b.4)
+                    && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0)
+            })
             .map(|b| b.4)
             .or_else(|| {
                 // The icon row, by its action ids.
-                (0..4)
-                    .filter(|&i| icon_active(i, friends_shown, reporting))
+                (0..icons.len())
+                    .filter(|&i| {
+                        !self.pause_icon_removed(i) && icon_active(i, friends_shown, reporting)
+                    })
                     .find(|&i| ui::hovered(self.cursor, icons[i].0, icons[i].1, 20.0, 20.0))
                     .map(|i| ICON_IDS[i])
             });
@@ -678,12 +741,16 @@ impl Game<'_> {
         let mut active_ids: Vec<u8> = buttons
             .iter()
             .copied()
-            .filter(|b| b.5)
+            .filter(|b| b.5 && !self.pause_button_removed(b.3, b.4))
             .map(|b| b.4)
             .collect();
         let friends = self.friends_shown();
         let reporting = self.player_reporting_active();
-        active_ids.extend(pause_icon_focus_ids(friends, reporting));
+        active_ids.extend(pause_icon_focus_ids(
+            friends,
+            reporting,
+            &self.screen_state.removed_children,
+        ));
         if active_ids.is_empty() {
             return Ok(());
         }
@@ -724,14 +791,13 @@ impl Game<'_> {
                 let mut rects: Vec<(u8, f32, f32, f32)> = buttons
                     .iter()
                     .copied()
-                    .filter(|b| b.5)
+                    .filter(|b| active_ids.contains(&b.4))
                     .map(|b| (b.4, b.0, b.1, b.2))
                     .collect();
-                let friends = self.friends_shown();
-                let reporting = self.player_reporting_active();
                 for (i, &(x, y, _)) in icons.iter().enumerate() {
-                    if icon_active(i, friends, reporting) {
-                        rects.push((ICON_IDS[i], x, y, 20.0));
+                    let id = ICON_IDS[i];
+                    if active_ids.contains(&id) {
+                        rects.push((id, x, y, 20.0));
                     }
                 }
                 let cur_id = self.pause_focus.unwrap_or(0);
@@ -771,7 +837,7 @@ impl Game<'_> {
                 }
             }
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
-                if let Some(hit) = self.pause_focus {
+                if let Some(hit) = self.pause_focus.filter(|id| active_ids.contains(id)) {
                     self.audio.play_button_click();
                     self.execute_pause_action(hit)?;
                 }
@@ -1079,6 +1145,29 @@ impl Game<'_> {
     }
 }
 
+fn pause_button_agent_id(key: &'static str, id: u8) -> Option<&'static str> {
+    match id {
+        0 => Some("back-to-game"),
+        1 => Some("options"),
+        2 => Some(match key {
+            "menu.disconnect" => "disconnect",
+            "horizon.split.leave" => "leave",
+            _ => "save-and-quit-to-title",
+        }),
+        3 => Some("statistics"),
+        4 => Some("advancements"),
+        9 => Some("world-options"),
+        11 => Some("server-links"),
+        14 => Some("custom-additions"),
+        30 => Some("splitscreen-settings"),
+        _ => None,
+    }
+}
+
+fn pause_button_child_id(key: &'static str, id: u8) -> std::borrow::Cow<'static, str> {
+    pause_button_agent_id(key, id).map_or_else(|| format!("pause-button-{id}").into(), Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1190,9 +1279,16 @@ mod tests {
 
     #[test]
     fn pause_keyboard_focus_includes_the_active_icon_buttons() {
-        assert_eq!(pause_icon_focus_ids(false, true), [15, 12, 13]);
-        assert_eq!(pause_icon_focus_ids(true, true), [10, 15, 12, 13]);
-        assert_eq!(pause_icon_focus_ids(true, false), [10, 12, 13]);
+        let removed = Default::default();
+        assert!(pause_icon_focus_ids(false, true, &removed).eq([15, 12, 13]));
+        assert!(pause_icon_focus_ids(true, true, &removed).eq([10, 15, 12, 13]));
+        assert!(pause_icon_focus_ids(true, false, &removed).eq([10, 12, 13]));
+        let removed = ["friends".to_owned(), "report-bugs".to_owned()].into();
+        assert!(pause_icon_focus_ids(true, true, &removed).eq([15, 13]));
+        assert_ne!(
+            super::pause_button_child_id("menu.options", super::ADDED_PAGES),
+            super::pause_button_child_id("menu.options", 1)
+        );
     }
 
     /// `PauseScreen.createPauseMenu` (26.4): other players is inactive

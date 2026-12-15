@@ -96,7 +96,7 @@ impl ServerAdvancements {
         candidates
     }
 
-    /// Grant one candidate, returning whether its advancement was already complete.
+    /// Grant one candidate, returning whether that grant completed its advancement.
     /// Recheck against the live tree and progress: a preceding hook may have changed either.
     pub fn grant_tick(
         &self,
@@ -112,24 +112,24 @@ impl ServerAdvancements {
         {
             return None;
         }
-        let was_done = progress.done(advancement);
         let date = crate::advancements::date_text(now_millis.div_euclid(1000));
-        progress
-            .grant(&advancement.id, &grant.criterion, &date)
-            .then_some(was_done)
+        if !progress.grant(&advancement.id, &grant.criterion, &date) {
+            return None;
+        }
+        Some(progress.done(advancement))
     }
 
-    /// Complete the grant after the listener returns, if it still completes the advancement.
+    /// Reward the grant that completed the advancement, once its listeners are done.
+    /// The caller passes only that grant.
     pub fn reward_tick(
         &self,
         sync: &SyncData,
         progress: &Progress,
         book: &mut Settings,
         grant: &CriterionGrant,
-        was_done: bool,
     ) -> Option<Vec<u8>> {
         let advancement = self.tree.list.iter().find(|a| a.id == grant.advancement)?;
-        if was_done || !progress.done(advancement) {
+        if !progress.done(advancement) {
             return None;
         }
         let (_, unlocked) = book.add_recipes(&self.displays, &advancement.rewards.recipes);
@@ -704,7 +704,16 @@ impl ServerAdvancements {
         let item = |n: &str| sync.id("minecraft:item", n);
         let slot = |n: &str| sync.id("minecraft:slot_display", n);
         let (input, material) = (&r["input"], &r["material"]);
-        let holder = |v: &Value| matches!(v, Value::String(_));
+        let holder = |v: &Value| {
+            v.is_string()
+                || v.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|id| item(&parse_or_keep(id)).is_some())
+                        })
+                })
+        };
         if !holder(input) || !holder(material) {
             return None;
         }
@@ -726,9 +735,9 @@ impl ServerAdvancements {
         let add = r["add_material_count_to_result"].as_bool().unwrap_or(false);
         let result_items: Vec<i32> = match horizon_world::loot::recipe_result_id(result) {
             Some(id) => vec![item(&id)?],
-            // Composite over the input's items, in the order clients get the tag.
-            None => match input.as_str()? {
-                tag if tag.starts_with('#') => {
+            // TransmuteRecipe.resultDisplay: one result per input item, in holder-set order.
+            None => match input {
+                Value::String(tag) if tag.starts_with('#') => {
                     let name = &tag[1..];
                     sync.tags
                         .registries
@@ -740,7 +749,12 @@ impl ServerAdvancements {
                         .ids
                         .clone()
                 }
-                one => vec![item(&parse_or_keep(one))?],
+                Value::String(one) => vec![item(&parse_or_keep(one))?],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|v| item(&parse_or_keep(v.as_str()?)))
+                    .collect::<Option<_>>()?,
+                _ => return None,
             },
         };
         let (shapeless, tag, empty_stack) = (
@@ -1182,18 +1196,19 @@ mod tests {
         let mut book = Settings::default();
         let candidates = advancement.tick_candidates(&progress);
         assert_eq!(candidates.len(), 2);
-        let was_done = advancement
+        advancement
             .grant_tick(&mut progress, &candidates[0], 12_345)
             .unwrap();
         assert!(progress.has("test:tick", "first"));
         assert!(!book.knows(REWARD));
         assert!(
             advancement
-                .reward_tick(&sync, &progress, &mut book, &candidates[0], was_done)
-                .is_none()
+                .reward_tick(&sync, &progress, &mut book, &candidates[0])
+                .is_none(),
+            "not yet done: no reward"
         );
         assert!(!book.knows(REWARD));
-        let was_done = advancement
+        advancement
             .grant_tick(&mut progress, &candidates[1], 12_345)
             .unwrap();
         assert!(progress.has("test:tick", "second"));
@@ -1201,7 +1216,7 @@ mod tests {
         // visible, and the completion reward is still absent.
         assert!(!book.knows(REWARD));
         let reward = advancement
-            .reward_tick(&sync, &progress, &mut book, &candidates[1], was_done)
+            .reward_tick(&sync, &progress, &mut book, &candidates[1])
             .unwrap();
         assert!(book.knows(REWARD));
         let packet = RecipeBookAdd::read(&mut Reader::new(&reward)).unwrap();
@@ -2065,25 +2080,20 @@ mod tests {
             }
         }
         assert!(sent.len() > 1000, "{} entries sent", sent.len());
-        let item = |id: i32| {
+        let by_id = |reg: &str, id: i32| {
             sync.builtin
-                .get("minecraft:item")
+                .get(reg)
                 .and_then(|i| i.name(id))
                 .map(str::to_owned)
         };
-        let category = |id: i32| {
-            sync.builtin
-                .get("minecraft:recipe_book_category")
-                .and_then(|i| i.name(id))
-                .map(str::to_owned)
-        };
-        let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
         book.use_server_entries(
             &sent,
             &PacketNames {
-                item: &item,
-                category: &category,
-                tag: &tag,
+                item: &|id| by_id("minecraft:item", id),
+                category: &|id| by_id("minecraft:recipe_book_category", id),
+                tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
+                dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
+                stack: None,
             },
         );
         let after: Vec<(String, i32, Option<String>)> = book

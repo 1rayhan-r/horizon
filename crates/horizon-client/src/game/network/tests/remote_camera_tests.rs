@@ -37,6 +37,7 @@ fn frame(id: u32, pos: [i32; 3], facing: u8) -> ItemFrame {
 fn tnt(id: u32) -> PrimedTnt {
     let at = Vec3::new(4.5, 64.0, 7.5);
     PrimedTnt {
+        ticks: 0,
         rotation: [135.0, 0.0],
         join: Default::default(),
         attachment_lifetime: Default::default(),
@@ -283,6 +284,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
         time: 7,
         beam: None,
         invulnerable: false,
+        fire_ticks: 0,
         fall: (false, 0.0),
         motion: Vec3::ZERO,
         rotation: [45.0, -15.0],

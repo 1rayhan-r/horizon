@@ -34,6 +34,9 @@ horizon-client game::commands::tp_motion::tp_motion_tests::a_teleport_wakes_a_sl
 horizon-client game::commands::tp_motion::tp_motion_tests::a_waking_teleport_tells_the_mods_where_it_put_the_player lib daily game-boot
 horizon-client game::commands::world_cmds::allay_owner_damage_tests::allay_owner_adapters_compare_the_actual_player_uuid lib daily game-boot
 horizon-client game::commands::world_cmds::swing_command_tests::a_second_swing_inside_a_mobs_first_half_is_refused lib daily resources
+horizon-client game::confirm_link_title_tests::a_title_confirmation_click_answers_it_and_returns_to_options lib daily resources
+horizon-client game::confirm_link_title_tests::escape_answers_the_title_confirmation_back_to_options lib daily resources
+horizon-client game::confirm_link_title_tests::the_title_confirmation_draws_its_buttons_instead_of_the_titles lib daily resources
 horizon-client game::container_loot::tests::commands_clone_and_structures lib daily child-process
 horizon-client game::container_loot::tests::player_and_world_triggers lib daily child-process
 horizon-client game::container_loot::tests::random_selection_streams lib daily resources
@@ -123,8 +126,8 @@ horizon-client game::machines::brewing_fuel_transfer_tests::a_rising_item_clears
 horizon-client game::machines::brewing_fuel_transfer_tests::a_westbound_item_between_hoppers_goes_into_the_east_hopper lib daily resources
 horizon-client game::machines::brewing_fuel_transfer_tests::an_enabled_hopper_catches_an_item_overlapping_a_disabled_hopper lib daily resources
 horizon-client game::machines::brewing_fuel_transfer_tests::data_on_an_item_keeps_its_place_in_its_section_unless_it_moves_it_out lib daily resources
-horizon-client game::maps::tests::map_on_banner_in_adventure_mode_honours_can_place_on lib daily game-boot
 horizon-client game::maps::tests::a_new_session_leaves_no_previous_servers_map_mod_data lib daily game-boot
+horizon-client game::maps::tests::map_on_banner_in_adventure_mode_honours_can_place_on lib daily game-boot
 horizon-client game::minecarts::default_on_rails_tests::default_behaviour_updates_on_rails_every_tick lib daily resources
 horizon-client game::mob_zero_damage_tests::a_blow_with_no_attack_damage_takes_nothing_and_posts_no_damage_event lib daily resources
 horizon-client game::mob_zero_damage_tests::two_hits_in_one_tick_each_post_a_damage_vibration lib daily resources
@@ -200,6 +203,8 @@ horizon-client game::native_hooks::player_bed_leave::player_bed_leave_tests::gue
 horizon-client game::native_hooks::runtime_environment::server_data_version_tests::host_data_version_matches_a_freshly_saved_chunk lib daily resources
 horizon-client game::native_hooks::sky_environment::sky_environment_tests::a_client_mod_draws_its_own_time_and_weather lib daily game-boot
 horizon-client game::native_http::tests::a_refusal_logs_no_path_query_or_fragment lib daily game-boot
+horizon-client game::native_http::tests::the_time_limit_covers_a_slow_resolver lib daily slow
+horizon-client game::native_http::tests::the_time_limit_covers_a_tls_handshake_that_trickles lib daily slow
 horizon-client game::native_item_places::tests::editing_worn_equipment_updates_in_place_without_reequipping lib daily resources
 horizon-client game::native_menu_places::tests::a_backing_names_why_it_refuses lib daily resources
 horizon-client game::native_menu_places::tests::a_backpack_in_a_mod_place_backs_the_menu_never_goes_into_itself_and_closes_once_gone lib daily resources
@@ -219,6 +224,7 @@ horizon-client game::native_menus::tests::each_menu_items_refusal_has_its_own_na
 horizon-client game::native_passage_cross::tests::a_crossing_into_another_level_is_refused_far_level lib daily resources
 horizon-client game::native_passages::tests::a_destination_level_must_be_open_and_another_level lib daily resources
 horizon-client game::native_passages::tests::a_passage_into_another_level_is_not_sent_to_the_clients lib daily resources
+horizon-client game::native_player_ender_chest_tests::a_replaced_ender_chest_entity_does_not_overwrite_the_open_copy lib daily resources
 horizon-client game::native_player_ender_chest_tests::a_write_while_the_local_ender_chest_is_open_survives_closing_it lib daily resources
 horizon-client game::native_player_ender_chest_tests::a_written_slot_is_what_the_open_ender_chest_menu_shows_and_clicks lib daily resources
 horizon-client game::native_player_ender_chest_tests::an_ender_chest_open_is_heard_and_a_chest_open_is_not lib daily resources
@@ -247,8 +253,11 @@ horizon-client game::native_server::network_settings_tests::server_settings_foll
 horizon-client game::native_world_columns::tests::terrain_columns_are_the_generators_own_surface_and_load_no_chunk lib daily resources
 horizon-client game::native_world_read::tests::recipe_types_list_each_type_with_recipes_or_a_serializer lib daily resources
 horizon-client game::natural_spawning::tests::spawn_candidates_match_the_uncached_union_while_players_move lib daily slow
+horizon-client game::natural_spawning::tests::spawning_chunks_match_the_all_pairs_version_on_generated_players lib daily slow
+horizon-client game::natural_spawning::tests::spawning_chunks_match_the_all_pairs_version_while_players_move lib daily slow
 horizon-client game::offhand_use_tests::the_prediction_runs_the_off_hands_block_use lib daily game-boot
 horizon-client game::offhand_use_tests::the_prediction_snuffs_the_off_hands_lit_candle lib daily game-boot
+horizon-client game::pad::parity_tests::a_remapped_start_runs_its_action_in_play lib daily resources
 horizon-client game::persist::completion_tests::admitted_families_load_merge_save_and_reload lib daily resources
 horizon-client game::persist::completion_tests::cold_registry_nonmob_uuid_collision_refuses_the_entire_tree lib daily resources
 horizon-client game::persist::completion_tests::generic_seating_tests::generic_root_moves_specialized_vehicle_before_its_mob lib daily resources
@@ -279,8 +288,8 @@ horizon-client game::remote::interaction_event_tests::mapping_press_tests::openi
 horizon-client game::remote::interaction_event_tests::mapping_press_tests::the_host_presses_by_name_and_refuses_the_others lib daily resources
 horizon-client game::remote::interaction_event_tests::predicted_use_tests::native_client_prediction_owns_the_hand_loop lib daily game-boot
 horizon-client game::remote::interaction_event_tests::predicted_use_tests::wasm_client_prediction_owns_the_hand_loop lib daily wasm-fixture
-horizon-client game::remote::tests::npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather lib daily game-boot
 horizon-client game::remote::tests::mannequin_resolves_profile_texture_and_slim_model_overrides lib daily game-boot
+horizon-client game::remote::tests::npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather lib daily game-boot
 horizon-client game::remote::tests::open_screen_replacement_clears_station_and_separates_container_state_ids lib daily game-boot
 horizon-client game::remote::tests::predicted_block_notice_tests::applied_placement_carries_predicted_true lib daily game-boot
 horizon-client game::remote::tests::predicted_block_notice_tests::confirmed_prediction_has_no_duplicate lib daily game-boot
@@ -357,6 +366,7 @@ horizon-client game::transaction_entities_tests::exhausted_ids_stop_the_tick_spa
 horizon-client game::transaction_entities_tests::ids_never_go_back_and_a_stale_handle_names_no_later_entity lib daily child-process
 horizon-client game::transaction_entities_tests::late_id_kinds_spawned_then_aborted_are_removed lib daily child-process
 horizon-client game::transaction_entities_tests::outside_a_transaction_joins_and_leaves_are_told_at_the_call lib daily child-process
+horizon-client game::use_on_teleport_tests::a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance lib daily resources
 horizon-client game::vehicle_teleport::teleport_cross_tests::a_cross_level_tp_keeps_only_the_motion_of_its_relative_axes lib daily resources
 horizon-client game::viewed_worlds::switch::tests::a_level_opened_after_login_is_forgotten_once_left lib daily resources
 horizon-client game::visibility_unwind_tests::integrated_save_completes_while_the_client_has_a_render_pass lib daily resources

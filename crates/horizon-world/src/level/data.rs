@@ -45,6 +45,21 @@ pub mod state_flags {
     pub const SKYLIGHT_DOWN: u32 = 1 << 15;
     pub const REQUIRES_TOOL: u32 = 1 << 16;
     pub const SHAPE_OCCLUSION: u32 = 1 << 17;
+
+    /// The gameplay export supplies these bits alongside the behaviour table's low seven.
+    pub const GAMEPLAY: [(&str, u32); 11] = [
+        ("replaceable", REPLACEABLE),
+        ("random_ticks", RANDOM_TICKS),
+        ("solid_render", SOLID_RENDER),
+        ("liquid", LIQUID),
+        ("block_entity", BLOCK_ENTITY),
+        ("ignited_by_lava", IGNITED_BY_LAVA),
+        ("can_occlude", CAN_OCCLUDE),
+        ("full_collision", FULL_COLLISION),
+        ("skylight_down", SKYLIGHT_DOWN),
+        ("requires_tool", REQUIRES_TOOL),
+        ("shape_occlusion", SHAPE_OCCLUSION),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,12 +616,6 @@ fn fail(message: &str) -> io::Error {
     invalid(message)
 }
 
-/// From the file's bytes in memory: several times faster than through a
-/// reader on gameplay-facts.json (55 MB), which a first start parses.
-fn read_json(path: &Path) -> io::Result<Value> {
-    serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
-}
-
 fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
     cache
         .entry(text.to_owned())
@@ -708,7 +717,7 @@ fn cached(
 }
 
 fn load_uncached(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
-    let behaviour = read_json(&root.join("block-behaviours.json"))?;
+    let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
     build_with_behaviour_json(registry, root, &behaviour)
 }
 
@@ -717,11 +726,37 @@ fn build_with_behaviour_json(
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
-    let gameplay = read_json(&root.join("gameplay-facts.json"))?;
-    let gameplay_states = gameplay["states"]
-        .as_array()
-        .ok_or_else(|| fail("missing gameplay states"))?;
-    build_with_gameplay(registry, root, behaviour, gameplay_states)
+    crate::gameplay_facts::with_states(root, false, |states| {
+        build_with_gameplay(registry, root, behaviour, states)
+    })
+}
+
+/// A fingerprint of a shape's boxes (order-independent): shapes `same_identity` joins
+/// fingerprint alike, and lookalikes only share a bucket to be told apart there, so the
+/// dedup in `build_with_gameplay` assigns ids exactly as the linear scan did.
+fn shape_fingerprint(shape: &VoxelShape) -> u64 {
+    use horizon_core::geometry::Axis;
+    let mut boxes: Vec<u64> = shape
+        .boxes()
+        .iter()
+        .map(|b| {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                for value in [b.min(axis), b.max(axis)] {
+                    hash ^= value.to_bits();
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            hash
+        })
+        .collect();
+    boxes.sort_unstable();
+    let mut hash = (boxes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for value in boxes {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn build_with_gameplay<G: GameplayStateSource>(
@@ -763,7 +798,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let fluid_state_definitions = crate::fluid_definitions::load(behaviour, &fluids)?;
 
     // Tags.
-    let bundle = read_json(&root.join("block-tags.json"))?;
+    let bundle: Value = crate::json_file::read(&root.join("block-tags.json"))?;
     let mut definitions = TagDefinitions::default();
     for (name, text) in bundle
         .as_object()
@@ -804,16 +839,25 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let cached = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
     let mut shapes: Vec<VoxelShape> = Vec::new();
     let mut shape_ids = Vec::with_capacity(table.state_count());
+    let mut by_fingerprint: HashMap<u64, Vec<usize>> = HashMap::new();
     for id in 0..table.state_count() {
         let Some(shape) = cached.cached_shape(BlockStateId(id as u32))? else {
             shape_ids.push(-1);
             continue;
         };
-        let index = match shapes.iter().position(|s| s.same_identity(shape)) {
+        let fingerprint = shape_fingerprint(shape);
+        let index = match by_fingerprint.get(&fingerprint).and_then(|candidates| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&index| shapes[index].same_identity(shape))
+        }) {
             Some(index) => index,
             None => {
+                let index = shapes.len();
                 shapes.push(shape.clone());
-                shapes.len() - 1
+                by_fingerprint.entry(fingerprint).or_default().push(index);
+                index
             }
         };
         shape_ids.push(index as i32);
@@ -885,25 +929,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .as_array()
             .ok_or_else(|| fail("invalid behaviour state row"))?;
         let int = |i: usize| row.get(i).and_then(Value::as_i64).unwrap_or(0);
-        let gb = |key: &str| game.flag(key);
-        let mut flags = int(1) as u32 & 0x7f;
-        for (key, bit) in [
-            ("replaceable", state_flags::REPLACEABLE),
-            ("random_ticks", state_flags::RANDOM_TICKS),
-            ("solid_render", state_flags::SOLID_RENDER),
-            ("liquid", state_flags::LIQUID),
-            ("block_entity", state_flags::BLOCK_ENTITY),
-            ("ignited_by_lava", state_flags::IGNITED_BY_LAVA),
-            ("can_occlude", state_flags::CAN_OCCLUDE),
-            ("full_collision", state_flags::FULL_COLLISION),
-            ("skylight_down", state_flags::SKYLIGHT_DOWN),
-            ("requires_tool", state_flags::REQUIRES_TOOL),
-            ("shape_occlusion", state_flags::SHAPE_OCCLUSION),
-        ] {
-            if gb(key) {
-                flags |= bit;
-            }
-        }
+        let flags = (int(1) as u32 & 0x7f) | game.gameplay_flags();
         let fluid = exported_fluid(
             int(2),
             int(3) as u8,

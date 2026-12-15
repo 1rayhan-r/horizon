@@ -100,6 +100,15 @@ pub trait BlockStatesBackend {
         name: &str,
     ) -> Result<Option<&str>, BlockStateError>;
     /// Side: both.
+    /// Visit each property name and serialized value of a state in name order through the
+    /// block metadata resource.
+    #[access(Metadata)]
+    fn block_metadata_visit_properties(
+        &self,
+        state: BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), BlockStateError>;
+    /// Side: both.
     /// Change a property through the block metadata resource.
     #[access(Metadata)]
     fn block_metadata_with(
@@ -145,7 +154,8 @@ pub trait BlockStatesBackend {
     fn block_state_has_block_entity(&self, state: BlockState) -> Option<bool>;
     /// Side: both.
     /// The id of the block entity type a block of this state carries (`minecraft:chest`): the type
-    /// its `newBlockEntity` makes, as the game picks it when the block is placed. None for an
+    /// its `newBlockEntity` makes, as the game picks it when the block is placed; for a mod's block,
+    /// the type the mod declared for it (`r.block_entity_type(..).blocks(..)`). None for an
     /// unknown state and for a state with no block entity, as `has_block_entity` answers `false`.
     /// A Horizon addition: vanilla has no single call for it.
     #[access(Metadata)]
@@ -219,6 +229,23 @@ pub trait BlockStatesBackend {
     #[access(Metadata)]
     fn block_state_friction(&self, state: BlockState) -> Option<f32>;
     /// Side: both.
+    /// `BlockState.getCollisionShape(level, pos, CollisionContext.empty())` classified as
+    /// fixed, contextual, or positional. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_collision(&self, state: BlockState) -> Option<StateCollision>;
+    /// Side: both.
+    /// Static landing properties from `BlockBehaviour.Properties` (`bounceRestitution` and
+    /// `fallDistanceReduction` only, without block-class `fallOn` overrides). None for an
+    /// unknown state.
+    #[access(Metadata)]
+    fn block_state_landing(&self, state: BlockState) -> Option<BlockLanding>;
+    /// Side: both.
+    /// `WalkNodeEvaluator.getPathTypeFromState`: the state's static pathfinding node type
+    /// (after state-only `isPathfindable` parts, without per-position hooks or neighbour rules).
+    /// None until world resources finish loading or for an unknown state.
+    #[access(Metadata)]
+    fn block_state_path_type(&self, state: BlockState) -> Option<PathType>;
+    /// Side: both.
     /// `Block.getSpeedFactor()`: the horizontal movement multiplier of the state's block
     /// (1.0 for most, 0.4 for soul sand and honey). Reads the block's declared movement
     /// table without asking `block_speed_factor` parts. None for an unknown state.
@@ -235,6 +262,24 @@ pub trait BlockStatesBackend {
     /// yes; glass, leaves and single slabs no). None for an unknown state.
     #[access(Metadata)]
     fn block_state_solid_render(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.propagatesSkylightDown()`: whether skylight passes straight through this state
+    /// without attenuating (air, glass and leaves yes; stone no). Reads the engine's per-state
+    /// skylight flag, including block-specific overrides. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_propagates_skylight_down(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.isAir()`: the engine's exported per-state air flag (`minecraft:air`,
+    /// `minecraft:cave_air`, `minecraft:void_air`), not the `#minecraft:air` tag a data pack may
+    /// change. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_is_air(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `instanceof BonemealableBlock`: whether the state's block implements vanilla's
+    /// `BonemealableBlock` interface (wheat, oak saplings, grass blocks and rooted dirt yes;
+    /// stone and planks no). None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_is_bonemealable(&self, state: BlockState) -> Option<bool>;
     /// Side: both.
     /// `BlockTags.FIRE`: the state's block is `minecraft:fire` or `minecraft:soul_fire`, the two
     /// fire blocks of vanilla's tag. Air and other blocks answer false. None for an unknown state.
@@ -262,6 +307,13 @@ pub trait BlockStatesBackend {
         state: BlockState,
         stack: &ItemStack,
     ) -> Option<bool>;
+    /// Side: both.
+    /// `PoiTypes.forState(state)`: the point-of-interest type identifier `state` belongs to
+    /// (`minecraft:home` for a bed head, `minecraft:meeting` for a bell, `minecraft:librarian`
+    /// for a lectern), including states mods added via `extend_poi_types`. None for a state
+    /// in no POI type and for an unknown state.
+    #[access(Metadata)]
+    fn block_state_poi_type(&self, state: BlockState) -> Option<Identifier>;
     /// Side: both.
     /// `BlockState.getPistonPushReaction()`: how a piston treats the state, read from the
     /// already-resolved per-state reaction cache with no chunk load and no provider dispatch.

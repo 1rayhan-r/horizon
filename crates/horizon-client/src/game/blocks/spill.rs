@@ -4,7 +4,7 @@
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
 use super::api_values::TryIntoApi;
-use super::{Game, GameLevel, Screen, storage::is_shulker_box};
+use super::{Game, GameLevel, storage::is_shulker_box};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
@@ -52,7 +52,7 @@ impl Pending {
         block: &str,
     ) {
         let key = (pos[0], pos[1], pos[2]);
-        let name = world.block_names.get(&key).cloned();
+        let name = world.block_name(key).cloned();
         self.record(pos, entity, block, name, world.block_lock(key));
         if is_shulker_box(block) {
             let id = world.block_stack_id(key);
@@ -450,6 +450,28 @@ impl Spill {
             && self.removed.is_empty()
             && self.used.is_empty()
     }
+    /// A region's spill after this one's: its runs of `spawns` move on by what this one holds.
+    pub(super) fn absorb(&mut self, other: Spill) {
+        let base = self.spawns.len();
+        self.used.extend(other.used.into_iter().map(|mut u| {
+            u.start += base;
+            u.end += base;
+            u
+        }));
+        self.spawns.extend(other.spawns);
+        self.orbs.extend(other.orbs);
+        self.removed.extend(other.removed);
+    }
+}
+impl Pending {
+    /// What a region's ticks recorded, with this one's.
+    pub(super) fn absorb(&mut self, other: Pending) {
+        self.shulker.extend(other.shulker);
+        self.banner.extend(other.banner);
+        self.names.extend(other.names);
+        self.pot.extend(other.pot);
+        self.copied.extend(other.copied);
+    }
 }
 
 /// Lets `say` change each use's run of `spawns`, newest first so the earlier
@@ -749,7 +771,7 @@ impl GameLevel<'_> {
         let at = [pos.x, pos.y, pos.z];
         let mut copied = Pending::default();
         if let Some(block_entity) = self.world.block_entities.get(&key) {
-            let name = self.world.block_names.get(&key).cloned();
+            let name = self.world.block_name(key).cloned();
             copied.record(
                 at,
                 block_entity,
@@ -934,7 +956,9 @@ impl GameLevel<'_> {
             self.positions.gateways.remove(&[pos.x, pos.y, pos.z]);
         }
         if self.remove_saved_entity(pos, old, side_effects) {
-            self.positions.hoppers.remove(&key);
+            self.positions
+                .hoppers
+                .remove(&self.world.block_entities.stored(key));
             return 0;
         }
         // Sculk blocks and creaking hearts notice their removal on their own tick.
@@ -962,8 +986,10 @@ impl GameLevel<'_> {
                 .put(lease, BlockEntity::Mod(entity));
         }
         let entity = self.world.block_entities.remove(&key);
-        self.positions.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
+        self.positions
+            .hoppers
+            .remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
         let id = self.world.take_block_entity_source_stack_id(key);
         if id.is_tracked() {
             let item = self.facts.get(old).item.clone();
@@ -1163,7 +1189,7 @@ impl GameLevel<'_> {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
-                let mint = self.provenance_mint;
+                let mint = &self.provenance_mint;
                 let items = self.items;
                 super::decorated_pot::unpack_loot(
                     &mut tag,
@@ -1172,7 +1198,7 @@ impl GameLevel<'_> {
                     self.rand_sequences,
                     self.seed,
                     |stack| {
-                        if let Some(mint) = mint {
+                        if let Some(mint) = mint.as_ref() {
                             mint.loot_stack(
                                 items,
                                 stack,
@@ -1334,7 +1360,7 @@ impl Game<'_> {
             return;
         };
         let tick = host.hub.ticks;
-        let Some(observer) = host.hub.provenance_host_mut() else {
+        let Some(mut observer) = host.hub.provenance_host_mut() else {
             return;
         };
         let mut view = observer.hygiene_and_collect(&max);
@@ -1470,11 +1496,7 @@ impl Game<'_> {
             if matches!(entity, BlockEntity::Jukebox(_)) {
                 self.jukebox_removed(pos);
             }
-            if self.container == Some(key) {
-                self.container_opener_event(key, false);
-                self.container = None;
-                self.set_screen(Screen::Playing);
-            }
+            self.container_block_removed(key, entity);
         }
     }
 }
@@ -2039,7 +2061,7 @@ mod crafter_drop_name_tests {
                     "minecraft:stone"
                 );
                 assert_eq!(
-                    game.world.block_names.get(&key),
+                    game.world.block_name(key),
                     name.map(|n| Tag::String(n.into())).as_ref()
                 );
                 let entity = game

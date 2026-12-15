@@ -2,7 +2,7 @@
 use horizon_core::{
     geometry::{
         Aabb, BlockHit, Direction, TraversalError, Vec3, VoxelShape, sweep_intersected_blocks,
-        traverse_blocks,
+        traverse_blocks_in_height,
     },
     position::BlockPos,
 };
@@ -45,6 +45,11 @@ pub trait RayWorld {
     type Error;
     type Block: Copy;
     type Fluid: Copy;
+    /// Outside this height only query the column's first block for availability.
+    /// No solid or fluid can be hit there.
+    fn clip_height(&self) -> Option<std::ops::Range<i32>> {
+        None
+    }
     fn block_state(&mut self, p: BlockPos) -> Result<Self::Block, Self::Error>;
     fn fluid_state(&mut self, p: BlockPos) -> Result<Self::Fluid, Self::Error>;
     fn block_shape(
@@ -103,9 +108,13 @@ pub fn clip_world<W: RayWorld>(
     fluids: RayFluidMode,
     max_visits: usize,
 ) -> Result<RayResult, RayError<W::Error>> {
-    let result = traverse_blocks(start, end, max_visits, |p| {
+    let height = world.clip_height();
+    let result = traverse_blocks_in_height(start, end, max_visits, height.as_ref(), |p| {
         let mut query = || -> Result<Option<BlockHit>, W::Error> {
             let block = world.block_state(p)?;
+            if height.as_ref().is_some_and(|h| !h.contains(&p.y)) {
+                return Ok(None);
+            }
             let fluid = world.fluid_state(p)?;
             let shape = world.block_shape(block, p, blocks)?;
             let solid = clip_with_interaction(world, start, end, p, &shape, block)?;

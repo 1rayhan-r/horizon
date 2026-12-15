@@ -54,6 +54,8 @@ pub(super) struct RemoteTextDisplay {
     /// `Entity.vehicle`: the mob it rides (`SetPassengers`), which places it
     /// every tick (`positionRider`), as NPC plugins hang a name over a head.
     pub(super) vehicle: Option<u32>,
+    /// `Entity.DATA_CUSTOM_NAME` synced by the server.
+    pub(super) custom_name: Option<horizon_client::text::Text>,
 }
 
 /// `Display.RENDER_STATE_IDS` and `TextDisplay.TEXT_RENDER_STATE_IDS`: the
@@ -89,6 +91,7 @@ impl RemoteTextDisplay {
             last_progress: 0.0,
             lines: None,
             vehicle: None,
+            custom_name: None,
         }
     }
     /// `Camera.alignWithEntity`'s view of a display, a server cutscene's
@@ -161,6 +164,17 @@ impl RemoteTextDisplay {
         }
     }
     pub fn metadata(&mut self, values: &[(u8, i32, Value)]) {
+        for (index, _, value) in values {
+            match (index, value) {
+                (2, Value::OptText(name)) => {
+                    self.custom_name = name.as_ref().map(horizon_client::entity_nbt::name_text);
+                }
+                (2, Value::Text(name)) => {
+                    self.custom_name = Some(horizon_client::entity_nbt::name_text(name));
+                }
+                _ => {}
+            }
+        }
         self.start_dirty |= values.iter().any(|v| v.0 == 8);
         self.duration_dirty |= values.iter().any(|v| v.0 == 9);
         self.dirty |= values.iter().any(|v| renders(v.0));
@@ -348,9 +362,12 @@ impl Game<'_> {
                         .strip_prefix("minecraft:")
                         .is_some_and(has_special_model)
                     {
-                        let packed =
-                            ((((light & 0xFF) / 16) << 4) | (((light >> 8) & 0xFF) / 16)) as u8;
-                        self.special_block_model(state, matrix, packed, out);
+                        self.special_block_model(
+                            state,
+                            matrix,
+                            super::minecarts::special_light(light),
+                            out,
+                        );
                     }
                     if seen.camera {
                         self.lit_entity(start..out.len());
@@ -474,7 +491,7 @@ impl Game<'_> {
 
 /// Whether vanilla's built-in block models give this block a special model,
 /// drawn by its block-entity renderer.
-fn has_special_model(block: &str) -> bool {
+pub(super) fn has_special_model(block: &str) -> bool {
     matches!(
         block,
         "bell"

@@ -1061,6 +1061,7 @@ mod tests {
                     time: 0,
                     beam: None,
                     invulnerable: false,
+                    fire_ticks: 0,
                     motion: Vec3::ZERO,
                     rotation: [0.0; 2],
                 });
@@ -1124,6 +1125,7 @@ mod tests {
                 );
                 drop(seen);
                 game.tnts.push(super::super::tnt::PrimedTnt {
+                    ticks: 0,
                     attachment_lifetime: Default::default(),
                     rotation: [0.0, 0.0],
                     join: Default::default(),
