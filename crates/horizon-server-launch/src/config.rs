@@ -8,6 +8,7 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+pub use horizon_platform::server_files::exploits::Exploits;
 pub use horizon_platform::server_files::mob_spawning::{
     MAX_SPAWN_LIMIT, SpawnLimitsConfig, check_despawn_ranges,
 };
@@ -148,6 +149,13 @@ enabled = true               # false pauses it and keeps the webhook
 # ambient = 2
 # water_ambient = 5
 
+# Vanilla item-duplication exploits stay enabled by default (1:1 26.3 parity; docs/server.md).
+# Set any of these to false to disable item duping while keeping TNT entity dupers working:
+# [exploits]
+# allow_rail_duplication = false
+# allow_carpet_duplication = false
+# allow_gravity_block_duplication = false
+
 # Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
 # [regions]
@@ -277,6 +285,9 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[exploits]` (docs/server.md): opt-in vanilla item-duplication toggles, read by the game; written only when not default.
+    #[serde(default, skip_serializing_if = "Exploits::is_default")]
+    pub exploits: Exploits,
     /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Regions::is_default")]
     pub regions: Regions,
@@ -918,6 +929,18 @@ impl Config {
             let Some(value) = self.properties.get(key).filter(|_| !in_world(field)) else {
                 continue;
             };
+            // Only a scalar can be a `server.properties` value: anything else
+            // (an array, or a table from an unquoted dotted key) is left for
+            // `check` to refuse instead of being read as `false`.
+            if !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            ) {
+                continue;
+            }
             if let Some(typed) = typed_value(&property_text(value), &world[field]) {
                 world.insert(field.into(), typed);
                 self.properties.remove(key);
@@ -1054,6 +1077,28 @@ impl Config {
             return Err(format!(
                 "[properties] sets {key}: set {section}.{field} instead"
             ));
+        }
+        // TOML reads an unquoted dotted key as a table. Passing it on would set
+        // its parent key to a mangled value in server.properties and lose the
+        // setting the owner meant.
+        if let Some((key, value)) = self.properties.iter().find(|(_, value)| {
+            !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            )
+        }) {
+            let how = match value {
+                toml::Value::Table(table) => format!(
+                    "quote it, like \"{}\": an unquoted dotted key makes a table there",
+                    dotted_leaf(key, table)
+                ),
+                toml::Value::Array(_) => "server.properties holds one value per key".to_owned(),
+                _ => "write one value".to_owned(),
+            };
+            return Err(format!("[properties] {key}: {how}"));
         }
         Ok(())
     }
@@ -1255,6 +1300,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "exploits",
         "regions",
         "mod_http",
         "proxy",
@@ -1292,20 +1338,25 @@ pub fn sync_back(dir: &Path, written: &[(String, String)]) -> Result<Vec<String>
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     let defaults = toml::Table::try_from(Config::default()).map_err(|e| e.to_string())?;
+    let mut copied = Vec::new();
     for (key, value) in &changed {
         match TYPED.iter().find(|t| t.2 == *key) {
             Some((section, field, _)) => {
                 if let Some(v) = typed_value(value, &defaults[*section][*field]) {
                     set(&mut doc, section, field, &v);
+                    copied.push((*key).to_owned());
                 }
             }
-            None => set(&mut doc, "properties", key, &loose_value(value)),
+            None => {
+                set(&mut doc, "properties", key, &loose_value(value));
+                copied.push((*key).to_owned());
+            }
         }
     }
     let updated = doc.to_string();
     Config::parse(&updated)?;
     replace(&path, &updated).map_err(|e| e.to_string())?;
-    Ok(changed.iter().map(|(k, _)| (*k).to_owned()).collect())
+    Ok(copied)
 }
 
 /// Held while `server.toml` is read, changed and written back, so two of this process's writers
@@ -1515,6 +1566,23 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
     {
         properties.remove(untyped);
     }
+    // An inline section (`server = { port = 25565 }`) has no table to set into: expand
+    // it to a standard table first, so the write lands (and can be reported as copied).
+    if let Some(item) = doc.get_mut(section) {
+        let entries = item.as_inline_table().map(|inline| {
+            inline
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.clone()))
+                .collect::<Vec<_>>()
+        });
+        if let Some(entries) = entries {
+            let mut table = toml_edit::Table::new();
+            for (k, v) in entries {
+                table.insert(&k, toml_edit::Item::Value(v));
+            }
+            *item = toml_edit::Item::Table(table);
+        }
+    }
     let Some(section_table) = doc
         .entry(section)
         .or_insert_with(toml_edit::table)
@@ -1564,6 +1632,19 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
         *v.decor_mut() = old.decor().clone();
     }
     table.insert(leaf_key, new);
+}
+
+/// The first leaf under a table an unquoted dotted key made: `a`, `a.b`, `a.b.c`
+/// for `a.b.c = 1`, so the hint names the whole key to quote.
+fn dotted_leaf(key: &str, table: &toml::Table) -> String {
+    let Some((name, value)) = table.iter().next() else {
+        return key.to_owned();
+    };
+    let path = format!("{key}.{name}");
+    match value {
+        toml::Value::Table(inner) => dotted_leaf(&path, inner),
+        _ => path,
+    }
 }
 
 /// How a TOML value reads in server.properties.
@@ -1840,6 +1921,28 @@ generate_structures = false
 
     /// A `server.toml` from before these keys were typed sets them under `[properties]`: it still starts, with
     /// the value as the typed key's. Set in both places, the `[properties]` one is refused as for any typed key.
+    /// An unquoted dotted key is a TOML table; passing it on would write the
+    /// parent key with a mangled value and lose the setting.
+    #[test]
+    fn a_table_under_properties_is_refused_with_the_quoted_key() {
+        let error = Config::parse("[properties]\nrcon.port = 30000\n").unwrap_err();
+        assert!(error.contains("rcon.port"), "{error}");
+        assert!(error.contains("quote"), "{error}");
+        // Quoted, it is the vanilla key and reaches server.properties.
+        let config = Config::parse("[properties]\n\"rcon.port\" = 30000\n").unwrap();
+        assert!(
+            config
+                .vanilla()
+                .contains(&("rcon.port".to_owned(), "30000".to_owned()))
+        );
+        assert!(Config::parse("[properties]\nset_name = [\"a\"]\n").is_err());
+        // A deeper unquoted key names the whole leaf to quote.
+        let deep = Config::parse("[properties]\na.b.c = 1\n").unwrap_err();
+        assert!(deep.contains("a.b.c"), "{deep}");
+        // An array on a legacy setting is refused, not adopted as `false`.
+        assert!(Config::parse("[properties]\ngenerate-structures = [true]\n").is_err());
+    }
+
     #[test]
     fn a_preset_set_under_properties_before_it_was_typed_is_taken() {
         let config = Config::parse(
@@ -2187,6 +2290,38 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn exploits_toggles_default_to_vanilla_and_round_trip() {
+        let def = Config::default().exploits;
+        assert!(def.is_default());
+        assert!(def.allow_rail_duplication);
+        assert!(def.allow_carpet_duplication);
+        assert!(def.allow_gravity_block_duplication);
+        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[exploits]"));
+        let rendered_default = render(&Config::default());
+        assert!(
+            !rendered_default.lines().any(|l| l.trim() == "[exploits]"),
+            "{rendered_default}"
+        );
+        let smp = Config::parse(&format!(
+            "{TEMPLATE}\n[exploits]\nallow_rail_duplication = false\nallow_carpet_duplication = false\nallow_gravity_block_duplication = false\n"
+        ))
+        .unwrap();
+        assert!(!smp.exploits.is_default());
+        assert!(!smp.exploits.allow_rail_duplication);
+        assert!(!smp.exploits.allow_carpet_duplication);
+        assert!(!smp.exploits.allow_gravity_block_duplication);
+        assert_eq!(Config::parse(&render(&smp)).unwrap(), smp);
+        // Partial section keeps omitted toggles at vanilla true.
+        let partial = Config::parse("[exploits]\nallow_rail_duplication = false\n").unwrap();
+        assert!(!partial.exploits.allow_rail_duplication);
+        assert!(partial.exploits.allow_carpet_duplication);
+        assert!(partial.exploits.allow_gravity_block_duplication);
+        // Unknown keys and wrong types are refused.
+        assert!(Config::parse("[exploits]\nallow_rail_duplication = 0\n").is_err());
+        assert!(Config::parse("[exploits]\nallow_tnt_duplication = false\n").is_err());
+    }
+
+    #[test]
     fn spawn_limits_and_despawn_ranges_are_vanilla_when_omitted_and_validated() {
         let def = Config::default().entities;
         assert!(def.spawn_limits.is_default());
@@ -2363,6 +2498,22 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn an_inline_section_syncs_back_instead_of_reporting_unwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-config-inline-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), "server = { port = 25565 }\n").unwrap();
+        std::fs::write(dir.join(PROPERTIES), "server-port=25566\n").unwrap();
+        let copied = sync_back(&dir, &[("server-port".into(), "25565".into())]).unwrap();
+        assert_eq!(copied, ["server-port"]);
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().server.port, 25566, "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn settings_changed_at_once_are_all_kept() {
         let dir =
             std::env::temp_dir().join(format!("horizon-server-at-once-{}", std::process::id()));
@@ -2431,6 +2582,14 @@ words_file = \"../a.txt\"
         );
         let back = Config::parse(&text).unwrap();
         assert!(!back.server.whitelist);
+        // A typed value the game wrote that does not parse is dropped, not reported copied.
+        let mut p = read_properties(&dir.join(PROPERTIES)).unwrap();
+        p.put("server-port", "abc".into());
+        std::fs::write(dir.join(PROPERTIES), p.store(None, "date", false)).unwrap();
+        let dropped = sync_back(&dir, &[("server-port".into(), "25565".into())]).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().server.port, 25565);
         assert_eq!(back.properties["spawn-protection"], toml::Value::Integer(4));
         std::fs::remove_dir_all(&dir).unwrap();
     }
