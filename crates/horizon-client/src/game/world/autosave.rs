@@ -59,6 +59,7 @@ impl Game<'_> {
     }
 
     pub(super) fn save_game_metadata(&mut self) -> Result<()> {
+        self.save.check_storage()?;
         self.save_maps();
         self.save_random_sequences();
         self.save_fight();
@@ -200,10 +201,12 @@ impl Game<'_> {
         if dedicated {
             dedicated::events::record_server("saving", serde_json::json!({}));
         }
+        self.native_world_save_start(wait);
         self.save_level(wait)?;
         self.save_parked_levels(wait)?;
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
+        self.save.check_storage()?;
         self.native_world_saved(wait);
         if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
             sink.flush(horizon_core::provenance::Flush::Save);
@@ -213,10 +216,21 @@ impl Game<'_> {
         }
         Ok(())
     }
+
+    pub(super) fn save_game_if_storage_healthy(&mut self, wait: bool) -> Result<bool> {
+        if self.save.storage_failure().is_some() {
+            return Ok(false);
+        }
+        match self.save_game_with(wait) {
+            Err(error) if error.is::<horizon_client::save::StorageFailed>() => Ok(false),
+            result => result.map(|()| true),
+        }
+    }
 }
 
 impl Game<'_> {
     pub(super) fn admit_level_save(&self) -> Result<()> {
+        self.save.check_storage()?;
         // A carrier transfer that broke after `prepared` stopped the
         // session (`carrier_stop_session`): its recovery replays the
         // affected regions from the disk state the transfer itself
@@ -230,6 +244,115 @@ impl Game<'_> {
         }
         Self::admit_entity_save()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mod_api::{
+        Hooks, LevelSaveEvent, ModEntry, Mods, ServerHost, WorldSaveStartEvent, WorldSavedEvent,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct SaveOrderProbe {
+        events: Arc<Mutex<Vec<String>>>,
+        marker_path: PathBuf,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for SaveOrderProbe {
+        fn world_save_start(&self, _: &mut dyn ServerHost, event: &mut WorldSaveStartEvent) {
+            std::fs::write(&self.marker_path, b"written-before-save").unwrap();
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("world_save_start:{}", event.wait));
+        }
+
+        fn level_save(&self, _: &mut dyn ServerHost, event: &mut LevelSaveEvent<'_>) {
+            let content = std::fs::read_to_string(&self.marker_path).unwrap_or_default();
+            assert_eq!(
+                content, "written-before-save",
+                "file written in world_save_start must be on disk when level_save runs"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("level_save:{}", event.dimension));
+        }
+
+        fn world_saved(&self, _: &mut dyn ServerHost, event: &mut WorldSavedEvent) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("world_saved:{}", event.wait));
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn world_save_start_precedes_level_save_and_world_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let marker_path = root.join("mod_before_save.txt");
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        visibility_unwind_tests::with_save_game(&root, |game| {
+            // Whole-world save-all cycle with a listening mod.
+            let mods: Mods = vec![ModEntry::new(
+                "save-order-probe",
+                Box::new(SaveOrderProbe {
+                    events: events.clone(),
+                    marker_path: marker_path.clone(),
+                }),
+            )]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                mod_api::__private::mark_game_thread();
+                game.save_game().unwrap();
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    vec![
+                        "world_save_start:true",
+                        "level_save:minecraft:overworld",
+                        "world_saved:true",
+                    ]
+                );
+
+                // Autosave cycle forwards wait = false.
+                events.lock().unwrap().clear();
+                std::fs::remove_file(&marker_path).unwrap();
+                game.save_game_with(false).unwrap();
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    vec![
+                        "world_save_start:false",
+                        "level_save:minecraft:overworld",
+                        "world_saved:false",
+                    ]
+                );
+
+                // Per-level save must not fire world_save_start or world_saved.
+                events.lock().unwrap().clear();
+                game.save_level(true).unwrap();
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    vec!["level_save:minecraft:overworld"]
+                );
+            });
+
+            // Without any listener, saving completes with no behaviour change.
+            std::fs::remove_file(&marker_path).unwrap();
+            mod_platform::testing::with_mods(Mods::default(), || {
+                mod_api::__private::mark_game_thread();
+                game.level.name = "unlistened save".into();
+                game.save_game().unwrap();
+            });
+            assert!(!marker_path.exists());
+            let saved = horizon_client::save::Level::read(&root).unwrap();
+            assert_eq!(saved.name, "unlistened save");
+        });
     }
 }
 

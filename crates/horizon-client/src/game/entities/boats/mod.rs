@@ -17,7 +17,7 @@ pub(super) use placement::OutlineFluidRay;
 pub(super) use horizon_client_gameplay::boat_models::BoatModels;
 pub(super) use horizon_gameplay::boats::*;
 
-use super::{Game, InteractTarget, entity::Entity, entity_culling::at, view_vector};
+use super::{Game, InteractTarget, entity::Entity, entity_culling::at, pick_view_vector};
 use horizon_client::actions::Action;
 use horizon_client::entity_rules::EntityRules;
 use horizon_client::{
@@ -523,17 +523,18 @@ impl Game<'_> {
                 b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
                 b.position = b.position.add_vector(moved);
             }
-            b.on_ground = movement.y < 0.0 && moved.y > movement.y;
+            let vertical_collision = moved.y != movement.y;
+            b.on_ground = movement.y < 0.0 && vertical_collision;
             // checkFallDamage saves lastYd before the collisions below zero it.
             b.last_yd = b.velocity.y;
             b.fall_distance = self.boat_fall(&b, moved.y);
-            if (moved.x - movement.x).abs() > 1.0e-7 {
+            if horizon_world::entity_move::horizontal_axis_blocked(movement.x, moved.x) {
                 b.velocity.x = 0.0;
             }
-            if (moved.z - movement.z).abs() > 1.0e-7 {
+            if horizon_world::entity_move::horizontal_axis_blocked(movement.z, moved.z) {
                 b.velocity.z = 0.0;
             }
-            if (moved.y - movement.y).abs() > 1.0e-7 {
+            if vertical_collision {
                 b.velocity.y = 0.0;
             }
         }
@@ -572,7 +573,7 @@ impl Game<'_> {
                         Status::InAir => None,
                     };
                     if let Some(sound) = sound {
-                        let v = view_vector(b.yaw, 0.0);
+                        let v = pick_view_vector(b.yaw, 0.0);
                         let (dx, dz) = if i == 1 { (-v[2], v[0]) } else { (v[2], -v[0]) };
                         let pitch = 0.8 + 0.4 * b.random.next_float();
                         if server {
@@ -649,6 +650,22 @@ impl Game<'_> {
                             let mut b = game.boats[i].clone();
                             game.tick_boat_leash(&mut b);
                             game.store_boat_back(i, b);
+                        });
+                    }
+                    // `AbstractBoat.tick`'s non-authoritative branch: a boat
+                    // its guest drives keeps no motion on the server, so
+                    // nothing the lead tick added is broadcast as motion
+                    // (`guest_move_vehicle` likewise accepts client moves
+                    // into a motionless boat, before the passes below can
+                    // push it again). The window player's own boat is
+                    // excluded: its client copy is this boat, and its
+                    // `tick_boat` owns the motion.
+                    if driven.contains(&id)
+                        && let Some(i) = self.boats.iter().position(|b| b.id == id)
+                    {
+                        self.boats.update(i, |b| {
+                            b.velocity = Vec3::ZERO;
+                            b.delta_rotation = 0.0;
                         });
                     }
                     self.boat_server_passes(id, &driven, &ticking, &round);
@@ -1029,15 +1046,26 @@ impl Game<'_> {
         // water reaches it down to the lower of its two bottoms.
         let low = b.previous.y.min(b.position.y);
         let (at, top) = (b.position, b.bounds().max_position().y);
+        let from = b.previous;
         let rain = self.in_rain(at, top);
-        for _ in 0..2 {
+        for original in [Some(at.subtract(from)), None] {
             if self.boat_cactus_pass(i, &steps) {
                 return true;
             }
             let before = self.boats[i].fire_ticks;
+            // `AbstractBoat.tick` applies the recorded move, then the
+            // old-to-current segment, even for a player-driven boat.
+            let cauldrons = horizon_client::entities::swept_lava_cauldrons(
+                &self.world,
+                self.pack.assets.registry,
+                Boat::bounds_at,
+                from,
+                at,
+                original,
+            );
             let mut in_snow = false;
             let mut seen = Vec::new();
-            for &bounds in &steps {
+            for (step, &bounds) in steps.iter().enumerate() {
                 let cells = reached_cells(bounds, |p| !seen.contains(&p));
                 seen.extend_from_slice(&cells);
                 let fires: Vec<f32> = cells
@@ -1058,6 +1086,15 @@ impl Game<'_> {
                         if self.burn_boat(i, damage, "minecraft:in_fire") {
                             return true;
                         }
+                    }
+                }
+                if step == 0 && cauldrons != 0 {
+                    self.boats.update(i, |b| {
+                        b.ticks_frozen = 0;
+                        b.fire_ticks = b.fire_ticks.max(300);
+                    });
+                    if self.boat_lava_hits(i, cauldrons) {
+                        return true;
                     }
                 }
                 let water = cells.iter().any(|&p| self.water_reaches(p, low));
@@ -1083,7 +1120,7 @@ impl Game<'_> {
                 }
             }
             let now = self.boats.update(i, |b| {
-                if in_snow {
+                if in_snow && cauldrons == 0 {
                     b.ticks_frozen = (b.ticks_frozen + 1)
                         .min(horizon_client::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
                 }
@@ -1147,10 +1184,12 @@ impl Game<'_> {
     /// damage, so lava breaks a boat on its first tick inside, and the fire
     /// `lavaIgnite` lights never gets to burn it. True when the boat broke.
     fn boat_lava_tick(&mut self, i: usize) -> bool {
-        if !self.in_lava(self.boats[i].bounds()) {
-            return false;
-        }
-        for _ in 0..2 {
+        self.in_lava(self.boats[i].bounds()) && self.boat_lava_hits(i, 2)
+    }
+    /// `Entity.lavaHurt`: one attempt per contact, with sound only on
+    /// accepted hits (including the one that breaks the boat).
+    fn boat_lava_hits(&mut self, i: usize, hits: usize) -> bool {
+        for _ in 0..hits {
             let p = self.boats[i].position;
             let id = self.boats[i].id;
             let kind = self.boats[i].entity_type();
@@ -1161,9 +1200,16 @@ impl Game<'_> {
                 position: None,
             };
             let vanilla = self.saved_refuses_damage(id, "minecraft:lava", false);
-            let broke = !self.native_nonliving_invulnerable(id, &kind, source, vanilla)
-                && self.hurt_boat(i, 4.0, false);
-            self.lava_hurt_sound([p.x, p.y, p.z]);
+            if self.native_nonliving_invulnerable(id, &kind, source, vanilla) {
+                continue;
+            }
+            let silent = self.entity_silent(id);
+            let Some(broke) = self.hurt_boat_result(i, 4.0, false, None) else {
+                continue;
+            };
+            if !silent {
+                self.lava_hurt_sound([p.x, p.y, p.z]);
+            }
             if broke {
                 return true;
             }
@@ -1330,7 +1376,7 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64)> = None;
         for (i, b) in self.boats.iter().enumerate() {
-            if Some(b.id) == self.riding {
+            if self.same_camera_vehicle_chain(b.id) {
                 continue;
             }
             let bb = b.bounds();
@@ -1512,11 +1558,8 @@ impl Game<'_> {
         if damage > 0.0
             && let Some(destroyed) = hurt
         {
-            let (knockback, _) = self.extra_knockback(
-                &kind,
-                Some([victim.x, victim.y, victim.z]),
-                scale,
-            );
+            let (knockback, _) =
+                self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), scale);
             if knockback > 0.0 {
                 // Player.causeExtraKnockback uses Entity.push for a boat,
                 // not LivingEntity.knockback (no resistance or velocity halving).

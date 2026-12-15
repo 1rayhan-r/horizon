@@ -159,6 +159,21 @@ pub trait EntitiesBackend {
     /// 386.
     #[access(WorldOnly)]
     fn entity_name(&self, entity: EntityRef) -> Option<String>;
+    /// Side: both.
+    /// The entity's custom display name as stored (`Entity.getCustomName`),
+    /// keeping style and click/hover events, or `None` when the entity has
+    /// none (`Entity.hasCustomName` is `custom_name(..)?.is_some()`), is a
+    /// player, or the handle is stale. Unlike `entity_name`, this never falls
+    /// back to a player's or entity type's name. On a client, reads the
+    /// server-synced `Entity.DATA_CUSTOM_NAME` for a mob, armor stand, or
+    /// display (`text_display`, `item_display`, `block_display`). Refuses
+    /// text deeper than 512 component nodes. Inside a mob goal's
+    /// snapshot-only view, another mob seen only from the tick's snapshot
+    /// reads `None` even when named, so `custom_name(..)?.is_some()` does
+    /// not establish `hasCustomName` there; the ticking mob and live mobs
+    /// read normally.
+    #[access(WorldOnly)]
+    fn entity_custom_name(&self, entity: EntityRef) -> Result<Option<Text>, TextFormError>;
     /// Side: server.
     /// Whether the entity's name shows over it at any distance
     /// (`Entity.isCustomNameVisible`); false for the kinds that keep no name.
@@ -521,6 +536,16 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
+    /// Whether the entity sits, by its own vanilla test: `Panda.isSitting`
+    /// (`DATA_ID_FLAGS`), `Camel.isCamelSitting` (camel and camel husk),
+    /// `Fox.isSitting` (`DATA_FLAGS_ID`), and `TamableAnimal.isInSittingPose`
+    /// (wolf, cat, parrot, nautilus, zombie nautilus). Mod entities answer by
+    /// their template's test. On a client, answers from the flags the server
+    /// synced. `None` for any other kind (players included) and for a stale
+    /// handle.
+    #[access(WorldOnly)]
+    fn entity_is_sitting(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: both.
     /// Whether the entity sprints (`Entity.isSprinting`): a player, or a
     /// cat or ocelot dashing after its target (their shared sprinting flag);
     /// false for the other kinds.
@@ -628,15 +653,21 @@ pub trait EntitiesBackend {
     fn entity_glowing(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// Returns the entity's no-gravity flag (`Entity.isNoGravity`).
+    /// Dropped items (`ItemEntity.noGravity`) answer too, from the stored flag.
+    /// None for a stale handle.
     #[access(WorldOnly)]
     fn entity_no_gravity(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Side: both.
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value (the local player and tracked mobs, as synced and, for the local player,
+    /// locally ticked between packets), so the answer can lag or differ from the
+    /// server's authoritative count.
     #[access(WorldOnly)]
     fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): players, mobs, item
+    /// entities, experience orbs and minecarts. Wraps as vanilla's `int` does.
     #[access(WorldOnly)]
     fn entity_tick_count(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -652,12 +683,35 @@ pub trait EntitiesBackend {
     /// On a client, the local player's own (`LocalPlayer`'s); None for any other entity there.
     #[access(WorldOnly)]
     fn entity_pose(&self, entity: EntityRef) -> Option<&'static str>;
+    /// Side: both.
+    /// The living entity's main arm (`LivingEntity.getMainArm`): a player's
+    /// chosen main hand, a mob's left-handed flag (or a mannequin's own main
+    /// hand), and the right arm for an armor stand or ender dragon.
+    /// On a client, reads the local player's Main Hand option, and for every
+    /// other tracked entity reads what the server last synced
+    /// (`DATA_MOB_FLAGS_ID` / `DATA_PLAYER_MAIN_HAND`).
+    /// None for non-living entities and stale handles.
+    #[access(WorldOnly)]
+    fn entity_main_arm(&self, entity: EntityRef) -> Option<MainHand>;
     /// Side: server.
     /// The way a painting, item frame or glow item frame faces (`HangingEntity.getDirection`),
     /// the value `entity_set_hanging_direction` sets. A painting answers only a horizontal
     /// direction, as it keeps one. None for another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_hanging_direction(&self, entity: EntityRef) -> Option<Direction>;
+    /// Side: both.
+    /// An armor stand's six limb rotations (`ArmorStand.getHeadPose` through
+    /// `getRightLegPose`), in degrees. On a client, reads the rotations last synced by
+    /// the server (`DATA_HEAD_POSE` through `DATA_RIGHT_LEG_POSE`). None for another
+    /// entity kind or a stale handle.
+    #[access(WorldOnly)]
+    fn entity_armor_stand_pose(&self, entity: EntityRef) -> Option<ArmorStandPose>;
+    /// Side: both.
+    /// An armor stand's synced display flags (`ArmorStand.DATA_CLIENT_FLAGS`: `isSmall`,
+    /// `showArms`, `showBasePlate`, `isMarker`). On a client, reads the flags last synced
+    /// by the server. None for another entity kind or a stale handle.
+    #[access(WorldOnly)]
+    fn entity_armor_stand_flags(&self, entity: EntityRef) -> Option<ArmorStandFlags>;
 }
 /// The handles' writes of the `entities` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -705,11 +759,12 @@ pub trait EntitiesBackendMut {
     fn entity_remove_tag(&mut self, entity: EntityRef, tag: &str) -> bool;
     /// Side: server.
     /// Names the entity (`Entity.setCustomName`), or takes its name away
-    /// with `None`: its name, its saved `CustomName` and, for a mob or an
-    /// armor stand, what the players tracking it are sent. False for a
-    /// player, a kind whose name Horizon does not retain (projectiles, the
-    /// dragon and crystals, primed TNT, falling blocks, experience orbs,
-    /// ominous item spawners), a stale handle or on a client.
+    /// with `None`: its name, its saved `CustomName` and, for a mob, an
+    /// armor stand or a general entity, what the players tracking it are
+    /// sent. False for a player, a kind whose name Horizon does not retain
+    /// (projectiles, the dragon and crystals, primed TNT, falling blocks,
+    /// experience orbs, ominous item spawners), a stale handle or on a
+    /// client.
     #[access(WorldOnly)]
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn entity_set_custom_name(
@@ -720,7 +775,8 @@ pub trait EntitiesBackendMut {
     /// Side: server.
     /// Shows the entity's name at any distance, or only when looked at
     /// (`Entity.setCustomNameVisible`): saved, and sent to the players
-    /// tracking a mob or an armor stand. False where `set_custom_name` is.
+    /// tracking a mob, an armor stand or a general entity. False where
+    /// `set_custom_name` is.
     #[access(WorldOnly)]
     fn entity_set_custom_name_visible(&mut self, entity: EntityRef, visible: bool) -> bool;
     /// Side: server.
@@ -852,6 +908,19 @@ pub trait EntitiesBackendMut {
     /// refuses here. False for a mob, another kind or a stale handle.
     #[access(WorldOnly)]
     fn entity_set_swimming(&mut self, entity: EntityRef, swimming: bool) -> bool;
+    /// Side: server.
+    /// Sets whether the entity sprints (`Entity.setSprinting`), pairing with
+    /// `entity_is_sprinting`. For a player, updates the flag and the
+    /// `minecraft:sprinting` movement speed modifier, and writes a guest's own
+    /// sprinting flag so it survives turn boundaries (whether parked or acting).
+    /// For a mob, updates the shared sprinting flag (which mob movement speed
+    /// reads as the same modifier) and marks it for sync; a cat or ocelot's own
+    /// AI may overwrite the flag on its next step as in vanilla. False on a
+    /// client, for a stale handle, for kinds with no sprinting flag, and for a
+    /// guest with no body yet. This does not change a player's sprint key; the
+    /// player's client updates its own flag from its input.
+    #[access(WorldOnly)]
+    fn entity_set_sprinting(&mut self, entity: EntityRef, sprinting: bool) -> bool;
     /// Sets the blocks the entity has fallen (`Entity.fallDistance`), as Paper's
     /// `Entity#setFallDistance` does: the next landing hurts by what it reads. Server players,
     /// guests and mobs. False for another kind, a client, a stale handle or a value that is
@@ -1007,6 +1076,23 @@ pub trait EntitiesBackendMut {
         line: &str,
         level: PermissionLevel,
     ) -> CommandResult;
+    /// Side: server.
+    /// Runs the command `line` (a leading slash allowed) as `EntityRef::run_command`
+    /// does, at the supplied `level`, with its source silenced
+    /// (`CommandSourceStack.withSuppressedOutput`). A player's command still runs
+    /// from their position and rotation with `@s` selecting them and mod-registered
+    /// commands still hear `CommandSource::Player` at `level`, but neither the player
+    /// nor operators receive command feedback or failures. Explicit command effects
+    /// (such as `/say` broadcasts) are not suppressed. Non-player entities already
+    /// use a silent source. Returns whether the command ran; false for a line that
+    /// fails to parse or to run, a stale, removed or unavailable entity, or on a client.
+    #[access(WorldOnly)]
+    fn entity_run_command_silent(
+        &mut self,
+        entity: EntityRef,
+        line: &str,
+        level: PermissionLevel,
+    ) -> bool;
     /// Side: server.
     /// Turns the entity to `yaw` and `pitch` in degrees (`Entity.setYRot`,
     /// `setXRot`): the pitch wraps and is clamped to -90..90. False for kinds
@@ -1261,7 +1347,9 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_set_item_frame_rotation(&mut self, entity: EntityRef, rotation: u8) -> bool;
     /// Side: server.
-    /// Sets the mob's no-gravity flag (`Entity.setNoGravity`). Returns false for players and guests.
+    /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
+    /// Dropped items answer too, and mark themselves for syncing so clients
+    /// receive both the set and the clear. False for a stale handle.
     #[access(WorldOnly)]
     fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool;
     /// Side: server.

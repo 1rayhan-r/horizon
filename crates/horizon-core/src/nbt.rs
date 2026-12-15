@@ -358,6 +358,19 @@ impl Limits {
         }
     }
 
+    /// Chunk records an eager world upgrade reads and writes again: vanilla's `RegionFileStorage` reads
+    /// them with `NbtAccounter.unlimitedHeap()`, and a world can hold a chunk well past [`Limits::saved`]'s
+    /// 32 MiB (seen: 147 MB unpacked, an oversized `c.X.Z.mcc` record) that opens in vanilla. These are the
+    /// server's own world files, not network or mod input: 1 GiB of decoded bytes and 2^27 tags bound what
+    /// a damaged or crafted record takes in memory.
+    pub fn chunks() -> Self {
+        Self {
+            max_bytes: 1 << 30,
+            max_nodes: 1 << 27,
+            max_depth: 512,
+        }
+    }
+
     /// Structure templates (`structure/*.nbt`): vanilla reads them with
     /// `NbtAccounter.unlimitedHeap()` (TemplateSource.readStructure), and
     /// mods ship templates past the default node cap (YUNG's Better Ocean
@@ -1057,6 +1070,36 @@ impl Writer<'_> {
         self.put(&len.to_be_bytes())
     }
     fn string(&mut self, string: &JavaString) -> Result<(), Error> {
+        // Single-pass ASCII fast path: most strings are one byte per unit, so reserve the
+        // length prefix, convert in 64-byte chunks straight into the output, then backpatch
+        // the prefix. This skips the separate length pre-sum and the per-unit iterator
+        // extend. A non-ASCII unit, a length that cannot fit the prefix, or bytes that
+        // cannot fit the remaining limit fall back to the general path below with the
+        // output truncated to before the prefix, so lengths, limits and error offsets
+        // stay exactly as the general path reports them.
+        let units = &string.0;
+        if let Ok(len) = u16::try_from(units.len())
+            && units.len() + 2 <= self.max_len - self.bytes.len()
+        {
+            let prefix = self.bytes.len();
+            self.bytes.extend_from_slice(&[0, 0]);
+            let mut buf = [0u8; 64];
+            for chunk in units.chunks(buf.len()) {
+                for (slot, &c) in buf.iter_mut().zip(chunk.iter()) {
+                    if c == 0 || c > 127 {
+                        self.bytes.truncate(prefix);
+                        return self.string_general(string);
+                    }
+                    *slot = c as u8;
+                }
+                self.bytes.extend_from_slice(&buf[..chunk.len()]);
+            }
+            self.bytes[prefix..prefix + 2].copy_from_slice(&len.to_be_bytes());
+            return Ok(());
+        }
+        self.string_general(string)
+    }
+    fn string_general(&mut self, string: &JavaString) -> Result<(), Error> {
         let len: usize = string
             .0
             .iter()
@@ -1291,6 +1334,10 @@ pub fn compare_nbt(expected: &Tag, actual: Option<&Tag>) -> bool {
         _ => expected == actual,
     }
 }
+
+#[path = "nbt_diag.rs"]
+mod diag;
+pub use diag::{largest_parts, path_at};
 
 #[path = "nbt_snbt.rs"]
 mod snbt;

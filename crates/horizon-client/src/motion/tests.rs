@@ -1111,7 +1111,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     assert_eq!(roses(&away), 0);
 }
 
-/// #8156: a window's own player carried by a boat does not travel, but it still freezes
+/// #8156: a window's own player carried by a boat still freezes
 /// in powder snow and thaws out of it (`LivingEntity.aiStep`), or the frostbite overlay,
 /// which reads `ticks_frozen`, never shows.
 #[test]
@@ -1132,7 +1132,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     let mut player = PlayerMotion::new(resources, in_snow).unwrap();
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
-        MotionWorld {
+        let mut motion = MotionWorld {
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1144,9 +1144,9 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
             collision_binding: binding,
             resources,
             health: &resources.health,
-        }
-        .passenger_block_effects_tick()
-        .unwrap();
+        };
+        motion.begin_passenger_tick(Default::default()).unwrap();
+        motion.passenger_movement_tick(Default::default()).unwrap();
     };
     // One tick of frost for each tick in powder snow, up to the 140 that freeze fully.
     for expected in 1..=5 {
@@ -2217,6 +2217,55 @@ fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
     assert_eq!(w.player.dimensions.width, 0.6 * 0.1);
     assert_eq!(w.player.dimensions.height, 1.8 * 0.1);
     assert_eq!(w.player.dimensions.eye_height, 1.62 * 0.1);
+}
+/// `Player.updatePlayerPose` tests each pose with `getDimensions(pose)`, which is final in
+/// `LivingEntity` (the pose's vanilla box at the scale), so an `entity_size` answer that
+/// would not fit beside a wall does not push a standing player into another pose: he stays
+/// standing, in the answer's box.
+#[test]
+#[ignore = "daily"]
+fn a_size_answer_does_not_decide_whether_a_pose_fits() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    // A wall whose east face is at x = 20, beside a player standing on the floor (top y = 4)
+    // with his feet at x = 20.5: his vanilla box (0.6 wide) clears it by 0.2.
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    for y in 4..8 {
+        for z in 19..22 {
+            scene.set(19, y, z, stone).unwrap();
+        }
+    }
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    // A listener asked for standing at scale 1 answered 1.8 wide, 0.6 high, eyes at 0.3:
+    // that box reaches x = 19.6, into the wall.
+    player.size_answer = Some(crate::pose::SizeAnswer {
+        pose: mod_api::Pose::Standing,
+        vanilla: [0.6, 1.8, 1.62],
+        size: Some([1.8, 0.6, 0.3]),
+    });
+    player.refresh_dimensions().unwrap();
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    for _ in 0..3 {
+        w.update_player_pose().unwrap();
+        assert_eq!(w.player.pose, crate::pose::Pose::Standing);
+        assert_eq!(w.player.dimensions.width, 1.8);
+        assert_eq!(w.player.dimensions.height, 0.6);
+    }
 }
 /// #3308: a swimmer who boards a boat stops swimming
 /// (`Entity.updateSwimming` needs `!isPassenger()`) and `updatePlayerPose`
