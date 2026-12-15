@@ -425,9 +425,9 @@ impl PiglinLevel for Game<'_> {
         };
         match place {
             Some(place) => {
-                horizon_world::loot::with_native_loot_place(place, || roll(&items, piglin.as_ref()))
+                horizon_world::loot::with_native_loot_place(place, || roll(items, piglin.as_ref()))
             }
-            None => roll(&items, piglin.as_ref()),
+            None => roll(items, piglin.as_ref()),
         }
     }
     fn res_items(&self) -> &Items {
