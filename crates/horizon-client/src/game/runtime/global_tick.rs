@@ -180,6 +180,7 @@ pub(super) struct LevelState {
     pub caps: Arc<Caps>,
     /// The last message of each region the global tick has applied.
     pub acked: Arc<FxHashMap<RegionId, u64>>,
+    pub exploits: horizon_server_files::exploits::Exploits,
 }
 
 /// What every game of a server shares of the global tick: the snapshots, the inbox, the tickets and the siege night.
@@ -490,6 +491,7 @@ impl LevelState {
             sky_light: g.streaming.sky_light,
             caps: Arc::new(caps),
             acked: Arc::new(acked.clone()),
+            exploits: g.exploits,
         }
     }
 }
@@ -647,25 +649,21 @@ impl Game<'_> {
         }
         self.level.difficulty_locked = s.difficulty_locked;
         self.streaming.sky_light = s.sky_light;
+        self.exploits = s.exploits;
         let acked = s.acked.get(&id).copied().unwrap_or(0);
         self.regions.unacked.retain(|(seq, _)| *seq > acked);
         let again = self.regions.unacked.clone();
         for (_, change) in &again {
             change.apply(self);
         }
-        // A difficulty another region, a command or the console changed: this region's players are told, and a
-        // peaceful level loses its monsters here too.
+        // Tell this region's players of difficulty changes from another region or the console.
         if read_before && (self.ui.difficulty, self.level.difficulty_locked) != difficulty_before {
             self.difficulty_changed_elsewhere();
         }
     }
 
-    /// The difficulty or its lock changed in another game: this one's players are told, and a peaceful level's
-    /// monsters go (`MinecraftServer.setDifficulty`, `updateMobSpawningFlags`).
+    /// Notify players here too; `Mob.checkDespawn` handles Peaceful on the mob's own tick.
     pub(super) fn difficulty_changed_elsewhere(&mut self) {
-        if self.ui.difficulty == 0 {
-            self.mobs.retain(|m| !m.hostile());
-        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };

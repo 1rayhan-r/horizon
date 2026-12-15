@@ -843,8 +843,8 @@ class ParityRunnerTests(unittest.TestCase):
                 (target / name).mkdir(parents=True)
                 (target / name / "unit").write_bytes(b"x" * size)
             (target / "CACHEDIR.TAG").write_text("tag")  # a file at the top: not a folder of its own
-            if hasattr(os, "symlink"):
-                os.symlink(target / "fast", target / "linked")  # a link is never followed or counted
+            from tests.symlinks import symlink_or_skip
+            symlink_or_skip(target / "linked", target / "fast", target_is_directory=True)  # a link is never followed or counted
             (target / "my-experiment").mkdir()  # not a cargo profile: its name stays out of the public report
             (target / "my-experiment" / "unit").write_bytes(b"x" * 50_000)
             sizes = parity.target_sizes(target)
@@ -1086,6 +1086,21 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
         self.assertEqual(parity.named_only({}), {})
         self.assertIn("lan_integration", parity.named_only(parity.host_config()))
+
+    def test_deep_harnesses_stay_out_of_the_automatic_selection(self):
+        with mock.patch.dict(parity.TIERS, {"deep_tick": "deep", "food": None}, clear=True):
+            # The default, --changed and --failed runs leave the deep tier out.
+            self.assertEqual(parity.keep_deep(["deep_tick", "food"], explicit=False, deep=False),
+                             (["food"], ["deep_tick"]))
+            # Naming it, --deep, and --all (the nightly audit) run it.
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=True, deep=False), (["deep_tick"], []))
+            self.assertEqual(parity.keep_deep(["deep_tick"], explicit=False, deep=True), (["deep_tick"], []))
+
+    def test_a_deep_harness_is_marked_in_its_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "test_soak_parity.py"
+            path.write_text("PARITY_TIER = 'deep'\n")
+            self.assertEqual(parity.harness_settings(path), {"PARITY_TIER": "deep"})
 
     def test_a_pass_from_another_worktree_counts_only_for_the_same_content(self):
         with tempfile.TemporaryDirectory() as temp:

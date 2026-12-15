@@ -46,6 +46,7 @@ mod block_changes;
 pub mod chat;
 pub mod word_list;
 pub use word_list::SharedChatGuard;
+mod disguise;
 mod fake_kicks;
 pub(super) mod ghost_blocks;
 mod heard_packet;
@@ -421,6 +422,10 @@ pub struct Hub {
     /// Players `refresh_player` hid from everyone: the level a mod hid them
     /// at before (`hidden`), and the tick it began.
     refreshing: Vec<(u128, u64)>,
+    /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
+    disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
+    /// Entities whose disguise changed: their clients are sent them again.
+    disguise_dirty: Vec<u128>,
     /// Scratch buffers reused by `sync_hidden` to avoid O(N² * |tab_hidden|) scans and per-call allocations.
     tab_hidden_scratch: crate::fast_hash::FxHashSet<u128>,
     hidden_candidates_scratch: Vec<usize>,
@@ -511,6 +516,9 @@ pub struct Hub {
     pub overworld_partial: f32,
     /// The End clock instance's partial tick, told for the other clocks.
     pub end_partial: f32,
+    /// Every world clock's `(total_ticks, partial_tick, effective_rate)` by registry
+    /// name, filled by `sync_hub_clocks` for full-sync `SetTime` packets.
+    pub clocks: std::collections::BTreeMap<String, (i64, f32, f32)>,
     /// Bumped by every `/time` command mutation (`ServerClockManager.modifyClock`):
     /// the next publication for an audience tells that audience the full clock
     /// state at once, even when the change is inside `sync_world`'s jump threshold
@@ -1249,6 +1257,7 @@ impl Hub {
             level_clock: None,
             overworld_partial: 0.0,
             end_partial: 0.0,
+            clocks: Default::default(),
             clock_revision: 0,
             clock_revision_told: 0,
             ticking: (20.0, false),
@@ -1309,6 +1318,8 @@ impl Hub {
             pong_listened: false,
             hidden: Default::default(),
             refreshing: Vec::new(),
+            disguises: Default::default(),
+            disguise_dirty: Vec::new(),
             tab_hidden_scratch: Default::default(),
             hidden_candidates_scratch: Vec::new(),
             teams: Vec::new(),
@@ -1406,6 +1417,27 @@ impl Hub {
         for e in self.lan.shared.roster_others(|c| self.guest(c).is_some()) {
             e.sender.send(body.to_vec());
         }
+    }
+    /// The names of the players in other hubs that `viewer` may see, for command completion: the server's players
+    /// are all of them, not only those this hub holds.
+    pub fn roster_player_names(&self, viewer: &Guest) -> Vec<String> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .filter(|e| self.sees_from(viewer, e.uuid))
+            .filter_map(|e| e.info.name)
+            .collect()
+    }
+    /// The players in other hubs: the receivers of a line that this hub's players said, which `chat_recipient`
+    /// is asked about as it is for this hub's own.
+    pub fn roster_other_uuids(&self) -> Vec<u128> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .map(|e| e.uuid)
+            .collect()
     }
     /// The roster entries of the players in other hubs, as list entries for a newcomer (those it may see).
     fn roster_infos(&self, permission: u8, except_uuid: u128) -> Vec<play::PlayerInfo> {
@@ -1864,6 +1896,33 @@ impl Hub {
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
+    /// A system message for the placed guests `to` picks and remote-region players `remote` picks.
+    pub fn system_message_to_guests(
+        &self,
+        content: Tag,
+        to: impl FnMut(&Guest) -> bool,
+        remote: impl FnMut(&super::RosterEntry) -> bool,
+    ) {
+        self.send_system(content, to, remote);
+    }
+    /// A system message about `actor` (advancements, deaths): when `actor` is hidden via
+    /// `player_hide` / `player_hide_node`, delivery is scoped to `actor` and viewers who can see
+    /// `actor` (`sees_from` locally, `sees` across regions) in addition to `hears`. When `actor`
+    /// is not hidden, identical to [`Self::system_message_to`].
+    pub fn system_message_about(&self, actor: u128, content: Tag, hears: impl Fn(&str) -> bool) {
+        if self.hidden.contains_key(&actor) {
+            self.system_message_to_guests(
+                content,
+                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |e| {
+                    (e.uuid == actor || self.sees(e.permission, actor))
+                        && e.info.name.as_deref().is_some_and(&hears)
+                },
+            );
+        } else {
+            self.system_message_to(content, hears);
+        }
+    }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
         self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
@@ -1875,8 +1934,8 @@ impl Hub {
     fn send_system(
         &self,
         content: Tag,
-        to: impl Fn(&Guest) -> bool,
-        remote: impl Fn(&super::RosterEntry) -> bool,
+        mut to: impl FnMut(&Guest) -> bool,
+        mut remote: impl FnMut(&super::RosterEntry) -> bool,
     ) {
         let body = super::Body::shared(
             C::SystemChat(play::SystemChat {
@@ -2123,6 +2182,12 @@ impl Hub {
             || (viewer.tracker.sees_hidden(uuid) && !self.is_refreshing(uuid))
     }
 
+    /// Whether `viewer` can see `target` as a live entity (neither hidden by vanish level/node
+    /// without a grant nor hidden per-viewer via `entity_set_visible_to`).
+    pub fn viewer_sees_guest(&self, viewer: &Guest, target: &Guest) -> bool {
+        self.sees_from(viewer, target.uuid) && !viewer.tracker.entity_hidden(target.uuid)
+    }
+
     /// Whether the player `uuid` is being sent again (`refresh_player`), out of everyone's sight.
     pub fn is_refreshing(&self, uuid: u128) -> bool {
         self.refreshing.iter().any(|r| r.0 == uuid)
@@ -2316,7 +2381,11 @@ impl Hub {
         let guest = self.guests.find_by_uuid(uuid, |g| g.participates_online());
         play::PlayerInfo {
             uuid,
-            name: Some(name.to_owned()),
+            name: Some(
+                guest
+                    .and_then(|g| g.profile_name.clone())
+                    .unwrap_or_else(|| name.to_owned()),
+            ),
             properties: guest
                 .map(|g| {
                     listed_properties(
@@ -2460,6 +2529,7 @@ impl Hub {
         g.send(&C::SetHeldSlot(play::SetHeldSlot {
             slot: g.selected as i32,
         }));
+        crate::data_maps_net::reload_connection(&g.sender, g.brand == "horizon");
         // PlayerList.placeNewPlayer: ClientboundUpdateRecipesPacket.
         g.send(&raw(ids::UPDATE_RECIPES, self.sync.recipes.clone()));
         // OnDatapackSyncEvent.sendRecipes: the recipes the native mods asked
@@ -2668,6 +2738,8 @@ impl Hub {
         if !self.guests[i].held || self.guests[i].placed {
             return;
         }
+        let guest = &self.guests[i];
+        crate::data_maps_net::reload_connection(&guest.sender, guest.brand == "horizon");
         let (name, uuid, mode, conn) = {
             let g = &self.guests[i];
             (g.name.clone(), g.uuid, g.game_mode, g.conn)
@@ -3222,7 +3294,19 @@ impl Hub {
             .clock_ids
             .iter()
             .map(|&id| {
-                if id == overworld {
+                if let Some(&(total_ticks, partial_tick, clock_rate)) = self
+                    .sync
+                    .dynamic
+                    .name("minecraft:world_clock", id)
+                    .and_then(|name| self.clocks.get(name))
+                {
+                    play::ClockState {
+                        clock: id,
+                        total_ticks,
+                        partial_tick,
+                        rate: clock_rate,
+                    }
+                } else if id == overworld {
                     play::ClockState {
                         clock: id,
                         total_ticks: self.overworld_day.unwrap_or(world.day_time),
@@ -3357,17 +3441,26 @@ impl Hub {
             self.handle_net_event(event, credit, ctx, &mut events, &mut credits);
         }
         // keepConnectionAlive's timeout: close a kicked client still unread a second later.
+        // The singleplayer owner answers no keep-alives, so it reads its kick reason instead.
         if self.ticks.is_multiple_of(20) {
             for g in &self.guests {
-                if g.participates_online() && !g.left_reason.is_empty() && g.sender.timed_out() {
+                if g.participates_online()
+                    && !g.left_reason.is_empty()
+                    && self.singleplayer_owner != Some(g.uuid)
+                    && g.sender.timed_out()
+                {
                     g.sender.close();
                 }
             }
             let silent: Vec<u32> = self
                 .guests
                 .iter()
+                // keepConnectionAlive never times out the singleplayer owner (`!isSingleplayerOwner()`).
                 .filter(|g| {
-                    g.participates_online() && g.left_reason.is_empty() && g.sender.timed_out()
+                    g.participates_online()
+                        && g.left_reason.is_empty()
+                        && self.singleplayer_owner != Some(g.uuid)
+                        && g.sender.timed_out()
                 })
                 .map(|g| g.conn)
                 .collect();
@@ -5194,8 +5287,22 @@ impl Hub {
             shoulder_meta(state, g.shoulders);
         }
         self.entity_placed_scratch = placed;
-        let mut entities: Vec<&EntityState> =
+        // `entity_set_disguise`: the clients are told the entities as the type a mod chose.
+        let base_entities: Vec<&EntityState> =
             states[..state_len].iter().chain(ctx.entities).collect();
+        let disguised = self.disguised_states(base_entities.iter().copied());
+        let mut entities: Vec<&EntityState> = if disguised.is_empty() {
+            base_entities
+        } else {
+            let by_id: crate::fast_hash::FxHashMap<i32, &EntityState> =
+                disguised.iter().map(|d| (d.id, d)).collect();
+            base_entities
+                .iter()
+                .map(|e| by_id.get(&e.id).copied().unwrap_or(e))
+                .collect()
+        };
+        // Only this dimension's repairs are taken; another dimension's stay pending.
+        let disguise_dirty = self.take_disguise_dirty_for(&entities);
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
             .entities
@@ -5230,6 +5337,9 @@ impl Hub {
             (dimension, &mut views),
         );
         level.range_percent = Some(self.entity_range_percent);
+        if !disguise_dirty.is_empty() {
+            level.repair(&disguise_dirty, &mut viewers);
+        }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {
             entity_type(types, sync, kind)
@@ -5669,12 +5779,11 @@ impl Hub {
             .grant_tick(state.progress, grant, task.now_millis)
     }
 
-    /// Apply a completion's rewards after the hook, using the live progress.
+    /// Apply rewards for the grant that completed the advancement, after its hook returns.
     pub fn reward_native_tick(
         &mut self,
         task: &TickGrants,
         grant: &super::advancements::CriterionGrant,
-        was_done: bool,
         owners: &mut AdvancementOwners<'_>,
     ) {
         let Some(i) = self.advancement_task_guest(task) else {
@@ -5683,13 +5792,12 @@ impl Hub {
         let Some(state) = owners.state(&mut self.guests, i) else {
             return;
         };
-        if let Some(add) = task.sync.advancements.reward_tick(
-            &task.sync,
-            state.progress,
-            state.book,
-            grant,
-            was_done,
-        ) {
+        // The caller admits only the completing grant that survived its listeners.
+        if let Some(add) =
+            task.sync
+                .advancements
+                .reward_tick(&task.sync, state.progress, state.book, grant)
+        {
             self.guests[i].send(&raw(ids::RECIPE_BOOK_ADD, add));
         }
     }
@@ -7794,7 +7902,7 @@ pub(crate) fn stonecutter_table(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// `AgeableMob.DATA_BABY_ID` in an entity state's meta (absent: grown up).
 fn entity_is_baby(e: &EntityState) -> bool {
@@ -7853,14 +7961,20 @@ fn solid_entity_supports_feet(e: &EntityState, at: [f64; 3], player_width: f32) 
     let (half, top_lo, top_hi) = match e.kind.as_str() {
         "minecraft:happy_ghast" => {
             // `HappyGhast.canBeCollidedWith`: a baby happy ghast (a ghastling)
-            // is never collidable, so lenient floating's wider reach must not
-            // spare a player standing where an adult's top would be.
-            if entity_is_baby(e) {
+            // or a dead one is never collidable, so lenient floating's wider
+            // reach must not spare a player standing where an adult's top
+            // would be.
+            if entity_is_baby(e) || !living_entity_alive(e) {
                 return false;
             }
             (2.0, 4.0, 4.0)
         }
         "minecraft:shulker" => {
+            // `Shulker.canBeCollidedWith` is `isAlive()`: a dead shulker is
+            // never collidable, even under lenient floating's wider reach.
+            if !living_entity_alive(e) {
+                return false;
+            }
             // A peeking shulker extends up to +0.5 blocks.
             (0.5, 1.0, 1.5)
         }
@@ -8008,10 +8122,35 @@ mod solid_entity_floating_tests {
             vec![(16, 0, Value::Bool(true))],
         );
         assert!(!solid_entity_supports_feet(&baby, [10.0, 104.0, 20.0], 0.6));
+        // A dead happy ghast is never collidable either
+        // (`HappyGhast.canBeCollidedWith`: `!isBaby() && isAlive()`), even at
+        // the adult's top under lenient floating's reach.
+        let dead_ghast = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!solid_entity_supports_feet(
+            &dead_ghast,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
 
         let shulker = state("minecraft:shulker", [0.0, 80.0, 0.0], vec![]);
         assert!(solid_entity_supports_feet(&shulker, [0.0, 81.0, 0.0], 0.6));
         assert!(solid_entity_supports_feet(&shulker, [0.0, 81.5, 0.0], 0.6));
+        // A dead shulker is never collidable (`Shulker.canBeCollidedWith`
+        // is `isAlive()`), even at its top under lenient floating's reach.
+        let dead_shulker = state(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!solid_entity_supports_feet(
+            &dead_shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
         assert!(!solid_entity_supports_feet(&shulker, [0.0, 83.0, 0.0], 0.6));
 
         let boat = state("minecraft:oak_boat", [5.0, 70.0, 5.0], vec![]);
@@ -8215,17 +8354,11 @@ mod guest_lookup_and_sync_hidden_tests {
         )
     }
 
-    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
-    /// and a test clock (2).
-    fn hub_with_clock_ids() -> Hub {
+    fn hub_with_named_clocks(names: &[&str]) -> Hub {
         let mut sync = data::SyncData::empty();
         sync.dynamic.registries.insert(
             "minecraft:world_clock".to_string(),
-            vec![
-                ("minecraft:overworld".to_string(), None),
-                ("minecraft:the_end".to_string(), None),
-                ("minecraft:test_clock".to_string(), None),
-            ],
+            names.iter().map(|&name| (name.to_string(), None)).collect(),
         );
         let sync = Arc::new(sync);
         let net = NetConfig {
@@ -8266,6 +8399,16 @@ mod guest_lookup_and_sync_hidden_tests {
         )
     }
 
+    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
+    /// and a test clock (2).
+    fn hub_with_clock_ids() -> Hub {
+        hub_with_named_clocks(&[
+            "minecraft:overworld",
+            "minecraft:the_end",
+            "minecraft:test_clock",
+        ])
+    }
+
     /// `ServerClockInstance.packNetworkState`: the full sync packet carries each
     /// clock instance's partial tick (and rate), not a 0 partial.
     #[test]
@@ -8286,6 +8429,81 @@ mod guest_lookup_and_sync_hidden_tests {
         assert_eq!(by_id[&0], (0.37, 1.0), "the overworld clock");
         assert_eq!(by_id[&1], (0.61, 1.0), "the end clock");
         assert_eq!(by_id[&2], (0.53, 2.0), "the level clock");
+    }
+
+    /// `time_packet` / `time_packet_for` builds the LAN join full-sync `SetTime`
+    /// packet (sent in `send_level_info` and on clock mutations). Every registered
+    /// world clock must carry its own `(total_ticks, partial_tick, rate)` rather than
+    /// falling back to End values when neither Overworld nor the active level clock.
+    #[test]
+    fn lan_join_full_sync_time_packet_carries_every_clocks_total_partial_and_fractional_rate() {
+        let mut hub = hub_with_named_clocks(&[
+            "minecraft:overworld",
+            "minecraft:the_end",
+            "minecraft:test_clock",
+            "custom:lunar",
+        ]);
+        hub.overworld_day = Some(1000);
+        hub.overworld_partial = 0.37;
+        hub.end_partial = 0.61;
+        hub.level_clock = Some(("minecraft:test_clock".to_string(), 1.25, 0.25));
+        hub.clocks
+            .insert("minecraft:overworld".to_string(), (1000, 0.37, 1.0));
+        hub.clocks
+            .insert("minecraft:the_end".to_string(), (500, 0.61, 0.75));
+        hub.clocks
+            .insert("minecraft:test_clock".to_string(), (2400, 0.25, 1.25));
+        hub.clocks
+            .insert("custom:lunar".to_string(), (777, 0.53, 2.5));
+
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 2400;
+        world.end_clock = 500;
+        world.game_time = 9000;
+
+        let triples = |packet: C| -> std::collections::HashMap<i32, (i64, f32, f32)> {
+            let C::SetTime(set_time) = packet else {
+                panic!("a SetTime packet");
+            };
+            assert_eq!(set_time.game_time, 9000);
+            set_time
+                .clocks
+                .into_iter()
+                .map(|c| (c.clock, (c.total_ticks, c.partial_tick, c.rate)))
+                .collect()
+        };
+
+        let by_id = triples(hub.time_packet(&world, 1.0));
+        assert_eq!(by_id[&0], (1000, 0.37, 1.0), "overworld clock");
+        assert_eq!(
+            by_id[&1],
+            (500, 0.61, 0.75),
+            "end clock with fractional rate"
+        );
+        assert_eq!(by_id[&2], (2400, 0.25, 1.25), "active level clock");
+        assert_eq!(
+            by_id[&3],
+            (777, 0.53, 2.5),
+            "non-active custom clock keeps its own total, partial, and fractional rate"
+        );
+
+        // Per-player `time_override` still adjusts only the visible level clock.
+        let relative = triples(hub.time_packet_for(&world, 1.0, Some((100, true))));
+        assert_eq!(
+            relative[&2],
+            (2500, 0.25, 1.25),
+            "relative override on visible clock"
+        );
+        assert_eq!(relative[&3], (777, 0.53, 2.5), "custom clock untouched");
+
+        let fixed = triples(hub.time_packet_for(&world, 1.0, Some((6000, false))));
+        assert_eq!(
+            fixed[&2],
+            (6000, 0.25, 0.0),
+            "fixed override freezes visible clock"
+        );
+        assert_eq!(fixed[&1], (500, 0.61, 0.75), "end clock untouched");
+        assert_eq!(fixed[&3], (777, 0.53, 2.5), "custom clock untouched");
     }
 
     /// `modifyClock`: a partial reset whose total moved within the tick's

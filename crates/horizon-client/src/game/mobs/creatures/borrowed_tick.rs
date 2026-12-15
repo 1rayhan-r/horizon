@@ -164,7 +164,6 @@ impl Game<'_> {
         let mut index = std::mem::take(&mut self.creatures.tick_index);
         index.clear();
         index.reserve(original_len);
-        let mut difficulty_by_chunk = std::mem::take(&mut self.creatures.tick_difficulty);
         let mut villager_slots = std::mem::take(&mut self.creatures.tick_villager_slots);
         villager_slots.clear();
         let mut village = horizon_client::mobs::village_index::VillageIndex::default();
@@ -232,7 +231,10 @@ impl Game<'_> {
                     Some(world_items!(self)),
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
-                );
+                )
+                .with_attributes(&self.motion.attributes)
+                .with_epoch(self.native_lifecycle.epoch())
+                .with_entity_attachments(&self.entity_attachments);
                 let path_changes = horizon_client::mobs::collision_changes(&base, &path_writes);
                 laps.lap("creature_prepare");
                 // Read once per pass, not once per mob: the subscription sets
@@ -241,12 +243,18 @@ impl Game<'_> {
                 let despawn_listened = mod_api::__private::listened(mod_api::HookId::MobDespawn);
                 let target_change_listened =
                     mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
-                // One difficulty per chunk and biome per pass: the clock and
-                // the inhabited time do not change while the mobs tick, and
-                // the moon is sampled from the biome at each mob's position
+                // One difficulty per chunk and biome: the clock and the
+                // inhabited time do not change while the mobs tick, and the
+                // moon is sampled from the biome at each mob's position
                 // (`moon_brightness_at`), so the biome joins the chunk in
                 // the cache key below.
-                difficulty_by_chunk.clear();
+                let mut cached_difficulty: Option<
+                    ((i32, i32, Option<u16>), spawning::LocalDifficulty),
+                > = None;
+                // The moon brightness of each biome sampled this tick: the
+                // environment sample depends only on the biome, the clocks and
+                // the weather, not on where in a chunk the mob is.
+                let mut cached_moon: Vec<(u16, Option<f32>)> = Vec::new();
                 while cursor < original_len {
                     let slot = cursor;
                     let i = match &positions {
@@ -550,12 +558,26 @@ impl Game<'_> {
                         .get(&chunk_key)
                         .map(|chunk| chunk.biome(bx, by, bz));
                     let difficulty_key = (chunk_key.0, chunk_key.1, biome);
-                    let difficulty = match difficulty_by_chunk.get(&difficulty_key) {
-                        Some(&difficulty) => difficulty,
-                        None => {
-                            let difficulty =
-                                self.local_difficulty([m.position.x, m.position.y, m.position.z]);
-                            difficulty_by_chunk.insert(difficulty_key, difficulty);
+                    let difficulty = match cached_difficulty {
+                        Some((key, difficulty)) if key == difficulty_key => difficulty,
+                        _ => {
+                            let at = [m.position.x, m.position.y, m.position.z];
+                            let moon = match biome {
+                                Some(biome) => {
+                                    match cached_moon.iter().find(|(id, _)| *id == biome) {
+                                        Some((_, moon)) => *moon,
+                                        None => {
+                                            let moon =
+                                                self.moon_brightness_at(&self.world, self.dim, at);
+                                            cached_moon.push((biome, moon));
+                                            moon
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+                            let difficulty = self.local_difficulty_with_moon(at, moon);
+                            cached_difficulty = Some((difficulty_key, difficulty));
                             difficulty
                         }
                     };
@@ -706,15 +728,18 @@ impl Game<'_> {
                     };
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
+                    let pos = mobs[i].position;
                     let sampled = if resuming {
-                        if horizon_threads::work::sampling() {
-                            horizon_threads::work::set_entity(horizon_threads::work::entity_id(
-                                &mobs[i].kind.id,
-                            ));
-                        }
+                        horizon_threads::work::set_chunk(
+                            horizon_core::jmath::floor_i32(pos.x) >> 4,
+                            horizon_core::jmath::floor_i32(pos.z) >> 4,
+                        );
+                        horizon_threads::work::set_entity(horizon_threads::work::entity_id(
+                            &mobs[i].kind.id,
+                        ));
                         resume_sampled.take()
                     } else {
-                        super::super::tick_profile::start_mob(&mobs[i].kind)
+                        super::super::tick_profile::start_mob(&mobs[i].kind, pos)
                     };
                     let run_tick = || {
                         if resuming {
@@ -764,6 +789,7 @@ impl Game<'_> {
                                     mobs[i].id,
                                 );
                                 dispatch_panic = Some(payload);
+                                horizon_threads::work::clear_work();
                                 break;
                             }
                         };
@@ -1121,7 +1147,6 @@ impl Game<'_> {
         self.creatures.tick_keep = keep;
         self.creatures.tick_grid = grid;
         self.creatures.tick_index = index;
-        self.creatures.tick_difficulty = difficulty_by_chunk;
         self.creatures.tick_villager_slots = villager_slots;
         self.creatures.tick_solid_slots = solid_slots;
         self.creatures.tick_species_slots = species_slots;
