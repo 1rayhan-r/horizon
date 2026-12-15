@@ -2777,11 +2777,6 @@ impl<R: RandomSource> Context<'_, R> {
             "attacker" => p.damage.as_ref()?.source.as_ref(),
             "direct_attacker" => p.damage.as_ref()?.direct.as_ref(),
             "attacking_player" => p.player.as_ref(),
-            // A vehicle's save, from the entity it carries
-            // (`LootEntity.vehicle`, captured at this entity's capture
-            // sites): no vanilla `EntityTarget` names it, but the carried
-            // save reads the same way `this`'s does.
-            "vehicle" => p.this.vehicle.as_deref(),
             _ => None,
         }
     }

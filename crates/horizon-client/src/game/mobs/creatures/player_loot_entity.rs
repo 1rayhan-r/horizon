@@ -81,8 +81,9 @@ fn with_selected_item(
 }
 
 /// A boat vehicle's `Entity.saveWithoutId` (`Boat.to_nbt` over its recorded
-/// UUID and loaded compound), for a `copy_custom_data` that reads the
-/// vehicle. Without a recorded UUID there is no save to carry.
+/// UUID and loaded compound), carried on the vehicle loot entity as a
+/// mob's save is on its own. Without a recorded UUID there is no save to
+/// carry.
 fn boat_loot_nbt(
     b: &crate::game::boats::Boat,
     uuid: Option<[i32; 4]>,
@@ -627,68 +628,25 @@ mod vehicle_loot_tests {
         assert!(resolve_vehicle_loot_entity(None, &mobs, &[], &[], |_| false, |_| false).is_none());
     }
 
-    /// Boat and cart vehicles carry their saves (`to_nbt` minus `id`) as
-    /// the vehicle a `copy_custom_data` copies from: a loaded field on the
-    /// boat/cart rides its raw compound into the copy.
+    /// Boat and cart vehicles carry their saves (`to_nbt` minus `id`) on
+    /// the vehicle loot entity `vehicle_loot_entity` captures: the save
+    /// keeps its UUID and whatever the loaded compound held, and drops
+    /// `id`. (No `EntityTarget` names the vehicle in vanilla, so the
+    /// capture is asserted directly here, not through a copy.)
     #[test]
     fn boat_and_cart_vehicles_carry_their_saves() {
         use super::{boat_loot_nbt, cart_loot_nbt};
-        use horizon_core::random::LegacyRandom;
-
-        let dir = tempfile::tempdir().unwrap();
-        let tables = dir.path().join("data/minecraft/loot_table/test");
-        std::fs::create_dir_all(&tables).unwrap();
-        std::fs::write(dir.path().join("items.json"), "{}").unwrap();
-        std::fs::write(
-            tables.join("vehicle_copy.json"),
-            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
-                "modifier":{"type":"minecraft:copy_custom_data",
-                 "source":{"type":"minecraft:context","target":"vehicle"},
-                 "ops":[{"source":"marker","target":"copied","op":"replace"}]}}]}]}"#,
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(dir.path()).unwrap();
-        let data = LootData::load(
-            dir.path(),
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
+        use horizon_core::nbt::Tag;
 
         let (raw, _) = horizon_core::nbt::parse_snbt("{marker:{x:1}}").unwrap();
-        let copies = |vehicle: horizon_world::loot::LootEntity| {
-            let rider = Mob::new(
-                1,
-                test_mob_type("minecraft:zombie", Species::Zombie, false),
-                Vec3::new(1.0, 64.0, 2.0),
-                0.0,
-            );
-            let entity = drops::loot_entity(&rider, Some(vehicle));
-            let params = horizon_world::loot::EntityLootParams {
-                this: entity,
-                ..Default::default()
-            };
-            let items =
-                data.roll_entity("minecraft:test/vehicle_copy", &mut LegacyRandom::new(1), &params);
-            let tag = items[0]
-                .components
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "minecraft:custom_data")
-                .and_then(|(_, v)| v.clone())
-                .expect("custom_data copied from the vehicle");
-            horizon_core::json_nbt::tag_to_json(&tag).unwrap()
-        };
+        let (marker, _) = horizon_core::nbt::parse_snbt("{x:1}").unwrap();
 
         let boat = Boat::new(10, "oak".into(), Vec3::new(1.0, 64.0, 2.0), 0.0);
         let nbt = boat_loot_nbt(&boat, Some([1, 2, 3, 4]), Some(&raw)).expect("boat save");
         assert!(nbt.get("id").is_none(), "saveWithoutId: {nbt:?}");
-        assert_eq!(copies(horizon_world::loot::LootEntity {
-            kind: boat.entity_type(),
-            living: false,
-            nbt: Some(nbt),
-            ..Default::default()
-        }), serde_json::json!({"copied": {"x": 1}}));
+        assert_eq!(nbt.get("UUID"), Some(&Tag::IntArray(vec![1, 2, 3, 4])), "{nbt:?}");
+        assert_eq!(nbt.get("marker"), Some(&marker), "loaded field retained: {nbt:?}");
+        assert!(nbt.get("Pos").is_some(), "live position saved: {nbt:?}");
         assert!(
             boat_loot_nbt(&boat, None, Some(&raw)).is_none(),
             "no recorded UUID, no save"
@@ -697,15 +655,33 @@ mod vehicle_loot_tests {
         let cart = Minecart::new(20, CartKind::Rideable, Vec3::new(5.0, 64.0, -3.0));
         let nbt = cart_loot_nbt(&cart, Some([5, 6, 7, 8]), Some(&raw)).expect("cart save");
         assert!(nbt.get("id").is_none(), "saveWithoutId: {nbt:?}");
-        assert_eq!(copies(horizon_world::loot::LootEntity {
-            kind: cart.kind.id().to_owned(),
-            living: false,
-            nbt: Some(nbt),
-            ..Default::default()
-        }), serde_json::json!({"copied": {"x": 1}}));
+        assert_eq!(nbt.get("UUID"), Some(&Tag::IntArray(vec![5, 6, 7, 8])), "{nbt:?}");
+        assert_eq!(nbt.get("marker"), Some(&marker), "loaded field retained: {nbt:?}");
+        assert!(nbt.get("Pos").is_some(), "live position saved: {nbt:?}");
         assert!(
             cart_loot_nbt(&cart, None, Some(&raw)).is_none(),
             "no recorded UUID, no save"
         );
+
+        // The capture rides the vehicle slot of the rider's loot entity,
+        // where `vehicle_loot_entity` puts it.
+        let rider = Mob::new(
+            1,
+            test_mob_type("minecraft:zombie", Species::Zombie, false),
+            Vec3::new(1.0, 64.0, 2.0),
+            0.0,
+        );
+        let mut vehicle =
+            resolve_vehicle_loot_entity(Some(10), &[], &[boat], &[], |_| false, |_| false)
+                .expect("boat vehicle should resolve");
+        vehicle.nbt = boat_loot_nbt(
+            &Boat::new(10, "oak".into(), Vec3::new(1.0, 64.0, 2.0), 0.0),
+            Some([1, 2, 3, 4]),
+            Some(&raw),
+        );
+        let entity = drops::loot_entity(&rider, Some(vehicle));
+        let carried = entity.vehicle.expect("vehicle carried").nbt.expect("vehicle save");
+        assert_eq!(carried.get("marker"), Some(&marker), "{carried:?}");
+        assert!(carried.get("id").is_none(), "{carried:?}");
     }
 }
