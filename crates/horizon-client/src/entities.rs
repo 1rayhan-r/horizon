@@ -2333,15 +2333,18 @@ impl ArmorStand {
     pub fn tick_effects(&mut self) {
         for slot in 0..self.effects.len() {
             let effect = self.effects[slot].id;
-            // tickServer: no remaining duration ticks nothing (not even the
-            // hidden chain); the retain below drops it.
-            if self.effects[slot].duration == 0 {
+            // `hasRemainingDuration`: infinite (-1) or positive. Anything
+            // else (0, or a loaded negative such as i32::MIN) ticks nothing
+            // (not even the hidden chain) and the retain below drops it;
+            // decrementing it would wrap MIN to MAX.
+            let duration = self.effects[slot].duration;
+            if duration != -1 && duration <= 0 {
                 continue;
             }
             if let Some(hidden) = self.effect_chains.iter_mut().find(|e| e.id == effect) {
                 hidden.tick_down();
             }
-            if self.effects[slot].duration != -1 {
+            if duration > 0 {
                 self.effects[slot].duration -= 1;
             }
             if self.effects[slot].duration == 0

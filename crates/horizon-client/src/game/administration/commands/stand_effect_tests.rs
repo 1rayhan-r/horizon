@@ -96,6 +96,33 @@ fn effect_give_applies_to_a_stand_and_counts_it_beside_a_mob() {
     assert!(game.armor_stands[0].has_effect("minecraft:unluck"));
 }
 
+/// The saved `burning_time` entry of the summoned stand, if its map has
+/// packed one (`LivingEntity.addAdditionalSaveData`'s `attributes`).
+fn saved_burning_time(game: &Game<'_>) -> Option<horizon_core::nbt::Tag> {
+    let stand = &game.armor_stands[0];
+    let tag = horizon_client::entity_nbt::armor_stand_to_nbt(
+        stand,
+        [0; 4],
+        game.persist.raw.get(&stand.id),
+    );
+    tag.get("attributes")
+        .and_then(|attrs| match attrs {
+            horizon_core::nbt::Tag::List(list) => list.iter().find(|a| {
+                horizon_client::save::text(a.get("id")).as_deref()
+                    == Some("minecraft:burning_time")
+            }),
+            _ => None,
+        })
+        .cloned()
+}
+
+fn saved_burning_time_base(game: &Game<'_>) -> Option<f64> {
+    saved_burning_time(game).map(|entry| match entry.get("base") {
+        Some(horizon_core::nbt::Tag::Double(bits)) => f64::from_bits(*bits),
+        other => panic!("burning_time base: {other:?}"),
+    })
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_failed_burning_time_modifier_remove_registers_it_on_a_stand() {
@@ -103,23 +130,6 @@ fn a_failed_burning_time_modifier_remove_registers_it_on_a_stand() {
     let mut game = game(&mut resources);
     summon(&mut game);
     let stand_uuid = "0000006f-0000-0000-0000-000000000001";
-    let saved_burning_time = |game: &Game<'_>| {
-        let stand = &game.armor_stands[0];
-        let tag = horizon_client::entity_nbt::armor_stand_to_nbt(
-            stand,
-            [0; 4],
-            game.persist.raw.get(&stand.id),
-        );
-        tag.get("attributes")
-            .and_then(|attrs| match attrs {
-                horizon_core::nbt::Tag::List(list) => list.iter().find(|a| {
-                    horizon_client::save::text(a.get("id")).as_deref()
-                        == Some("minecraft:burning_time")
-                }),
-                _ => None,
-            })
-            .cloned()
-    };
     assert!(
         saved_burning_time(&game).is_none(),
         "a fresh stand has packed no burning_time instance"
@@ -148,5 +158,43 @@ fn a_failed_burning_time_modifier_remove_registers_it_on_a_stand() {
         entry.get("base"),
         Some(&horizon_core::nbt::Tag::Double(1.0f64.to_bits())),
         "at the supplier's base: {entry:?}"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn burning_time_base_reset_registers_nothing_fresh_but_clears_an_override() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    let stand_uuid = "0000006f-0000-0000-0000-000000000001";
+    // `AttributeMap.resetBaseValue` on an absent instance is a no-op that
+    // still reports success: a fresh stand packs no entry afterwards.
+    let (ok, said) = run(
+        &mut game,
+        &format!("attribute {stand_uuid} minecraft:burning_time base reset"),
+    );
+    assert!(ok, "{said}");
+    assert!(
+        saved_burning_time(&game).is_none(),
+        "the fresh reset registered no instance"
+    );
+    // With an override in place the instance exists, and the reset clears
+    // its base to the supplier default (1.0), entry included.
+    let (ok, said) = run(
+        &mut game,
+        &format!("attribute {stand_uuid} minecraft:burning_time base set 3.0"),
+    );
+    assert!(ok, "{said}");
+    assert_eq!(saved_burning_time_base(&game), Some(3.0));
+    let (ok, said) = run(
+        &mut game,
+        &format!("attribute {stand_uuid} minecraft:burning_time base reset"),
+    );
+    assert!(ok, "{said}");
+    assert_eq!(
+        saved_burning_time_base(&game),
+        Some(1.0),
+        "the reset cleared the override to the default"
     );
 }

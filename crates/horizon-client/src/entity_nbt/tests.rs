@@ -2454,6 +2454,21 @@ fn a_stand_saves_and_loads_its_active_effects() {
     assert_eq!(cleared.get("active_effects"), None);
 }
 #[test]
+fn a_stand_with_a_min_duration_effect_loads_and_drops_it_without_ticking() {
+    // `MobEffectInstance.tickServer` returns false before counting down when
+    // the duration has nothing left (`hasRemainingDuration`: infinite or
+    // positive only); a loaded i32::MIN must drop, not wrap to MAX.
+    let input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:armor_stand",Pos:[2.5d,200d,4.5d],active_effects:[{id:"minecraft:speed",duration:-2147483648,hidden_effect:{duration:-2147483648}}]}"#).unwrap().0;
+    let mut stand = armor_stand_from_nbt(&input, 7).unwrap();
+    assert_eq!(stand.effects[0].duration, i32::MIN);
+    stand.tick_effects();
+    assert!(stand.effects.is_empty(), "the spent effect dropped");
+    assert!(
+        stand.effect_chains.is_empty(),
+        "its hidden chain went with it"
+    );
+}
+#[test]
 fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
     let raw = Tag::compound([
         ("Pos", doubles(&[0.0, 0.0, 0.0])),

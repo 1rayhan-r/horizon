@@ -141,12 +141,15 @@ impl EffectInstance {
         self.client_blend = (self.client_blend.1, !self.ends_within(0));
     }
     /// Counts down this instance and its hidden chain without promoting it.
+    /// Saturating: a loaded `i32::MIN` duration would wrap to `MAX` (or panic
+    /// in checked builds) on a plain decrement; it stays put for the caller
+    /// to drop.
     pub fn tick_down(&mut self) {
         if let Some(h) = self.hidden.as_mut() {
             h.tick_down();
         }
         if !self.infinite() {
-            self.duration -= 1;
+            self.duration = self.duration.saturating_sub(1);
         }
     }
     fn downgrade(&mut self) {
