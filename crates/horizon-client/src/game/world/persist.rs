@@ -745,8 +745,10 @@ impl Game<'_> {
                 if text(tag.get("id")).as_deref() == Some("minecraft:hopper")
                     && self.data_block_name([p.0, p.1, p.2]) == "minecraft:hopper"
                 {
-                    self.hoppers
-                        .insert(*p, super::machines::HopperState::load(tag));
+                    self.hoppers.insert(
+                        self.world.block_entities.stored(*p),
+                        super::machines::HopperState::load(tag),
+                    );
                 }
             }
         }
@@ -1741,7 +1743,7 @@ impl Game<'_> {
     /// Detach a travelling entity without discarding its in-memory attachments.
     pub(super) fn detach_entity(&mut self, id: u32) {
         self.persist.score_destroyed.remove(&id);
-        self.persist.uuids.remove(&id);
+        self.preserve_hurt_by_uuid_on_departure(id);
         self.persist.raw.remove(&id);
         self.last_hurt_by_player.remove(&id);
     }

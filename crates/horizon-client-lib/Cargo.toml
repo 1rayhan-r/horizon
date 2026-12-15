@@ -241,6 +241,10 @@ name = "save_codec_bench"
 path = "../horizon-client/examples/save_codec_bench.rs"
 
 [[example]]
+name = "section_pack_bench"
+path = "../horizon-client/examples/section_pack_bench.rs"
+
+[[example]]
 name = "shared_json_startup_profile"
 path = "../horizon-client/examples/shared_json_startup_profile.rs"
 
@@ -263,6 +267,10 @@ path = "../horizon-client/examples/probe/main.rs"
 [[test]]
 name = "load_defaults"
 path = "../horizon-client/tests/load_defaults.rs"
+
+[[test]]
+name = "custom_bundle_wire"
+path = "../horizon-client/tests/custom_bundle_wire.rs"
 
 [[test]]
 name = "custom_component_api"

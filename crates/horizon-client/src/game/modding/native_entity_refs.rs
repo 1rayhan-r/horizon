@@ -8,6 +8,8 @@
 //! copy: the local player and the entities the server told it of, in the level
 //! it shows. The entities are those of the level in place (the one a hook runs
 //! in) and the server's players, whatever their level.
+#[path = "native_entity_refs/death_loot.rs"]
+mod death_loot;
 #[cfg(test)]
 #[path = "native_entity_refs/display_query_tests.rs"]
 mod display_query_tests;
@@ -30,8 +32,8 @@ use horizon_core::geometry::{Aabb, Vec3};
 use horizon_items::items::ItemStack;
 use horizon_world::registry::BlockStateId;
 use mod_api::{
-    BlockFace, BlockShapeKind, BlockUpdateFlags, ClipBlock, ClipFluid, ClipHit, DimensionKey,
-    EntityRayHit, EntityRef, LevelRef, NeighbourUpdate,
+    BlockFace, BlockShapeKind, BlockUpdateFlags, ClipBlock, ClipFluid, ClipHit, CollisionContext,
+    DimensionKey, EntityRayHit, EntityRef, LevelRef, NeighbourUpdate,
 };
 
 /// The engine's direction of a mod API block face.
@@ -762,6 +764,104 @@ impl Game<'_> {
         }
         changed.then_some(drops)
     }
+    /// `level_destroy_block` with `breaker` as the breaking entity
+    /// (`Level.destroyBlock(pos, dropResources, entity)`), attributed on `block_drops`,
+    /// the enchanted block loot roll and the `minecraft:block_destroy` game event.
+    pub(super) fn level_destroy_block_with_entity(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        drop: bool,
+        breaker: Option<EntityRef>,
+        tool: Option<&ItemStack>,
+        collect: bool,
+    ) -> Option<Vec<ItemStack>> {
+        if !self.native_level_write_allowed(level, pos) || self.dim.key() != level.dimension() {
+            return None;
+        }
+        let breaker_target = match breaker {
+            Some(entity) => {
+                let target = self.native_entity_target(entity)?;
+                if self.target_level(target).key() != level.dimension() {
+                    return None;
+                }
+                Some(target)
+            }
+            None => None,
+        };
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let (changed, mut drops) = self.with_level(|b, level, ticks| {
+            level.drop_tool = Some(((pos[0], pos[1], pos[2]), tool.cloned()));
+            level.drop_entity = breaker;
+            level.drop_breaker_at = breaker.map(|_| at);
+            level.drop_into = collect.then(Vec::new);
+            let changed = b.destroy_block_with_entity(level, ticks, at, drop, breaker.is_some());
+            (changed, level.drop_into.take().unwrap_or_default())
+        });
+        // The primary `block_destroy` event is posted when the queued level events
+        // process, with this breaker as its source; the neighbour events the break
+        // cascades post sourceless from inside the update, as in vanilla.
+        match breaker_target {
+            Some(Target::Guest(conn)) if self.lan_acting != Some(conn) => {
+                let processed = self.as_guest(conn, |g| {
+                    g.with_sculk_actor(Some(horizon_client_core::who::EventSource::Player), |g| {
+                        let _ = g.process_level_events();
+                    });
+                });
+                if processed.is_none() {
+                    // The guest scope refused: the events still post as the guest's.
+                    self.with_sculk_actor(
+                        Some(horizon_client_core::who::EventSource::Player),
+                        |g| {
+                            let _ = g.process_level_events();
+                        },
+                    );
+                }
+            }
+            other => {
+                let actor = match other {
+                    Some(Target::Player | Target::Guest(_)) => {
+                        Some(horizon_client_core::who::EventSource::Player)
+                    }
+                    Some(Target::Mob(id)) => Some(horizon_client_core::who::EventSource::Mob(id)),
+                    Some(
+                        Target::Item(id)
+                        | Target::Orb(id)
+                        | Target::Projectile(id)
+                        | Target::Stand(id)
+                        | Target::Frame(id)
+                        | Target::Painting(id)
+                        | Target::Boat(id)
+                        | Target::Cart(id)
+                        | Target::Other(id)
+                        | Target::Fangs(id)
+                        | Target::Crystal(id)
+                        | Target::Dragon(id)
+                        | Target::DragonPart(id)
+                        | Target::Tnt(id)
+                        | Target::Cushion(id)
+                        | Target::Falling(id)
+                        | Target::Rocket(id)
+                        | Target::Trident(id)
+                        | Target::Spawner(id)
+                        | Target::Cloud(id)
+                        | Target::General(id)
+                        | Target::Hook(id)
+                        | Target::Knot(id),
+                    ) => Some(horizon_client_core::who::EventSource::Entity(id)),
+                    None => None,
+                };
+                self.with_sculk_actor(actor, |g| {
+                    let _ = g.process_level_events();
+                });
+            }
+        }
+        if changed && collect && self.provenance_on() {
+            use horizon_core::provenance::{Actor, MintSource};
+            self.provenance_minted(&mut drops, MintSource::BlockBreak, Actor::Server, pos);
+        }
+        changed.then_some(drops)
+    }
 
     /// Send `ServerLevel.destroyBlockProgress` in this level: stages 0..9 show a crack,
     /// any other stage removes it. A machine uses a stable negative breaker id.
@@ -1047,6 +1147,24 @@ impl Game<'_> {
         };
         Some(self.state_shape_boxes(world, anims, state, pos, kind))
     }
+    /// Clip a ray against collider or outline shapes, without fluids, in the world
+    /// `native_level_view_world` reads, with an empty collision context. The legacy
+    /// form of `level_clip_typed`: a miss answers the miss hit, and an unloaded
+    /// column, a stale level or a non-finite ray answers None.
+    pub(super) fn level_clip(
+        &self,
+        level: LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+        blocks: ClipBlock,
+        fluids: ClipFluid,
+    ) -> Option<ClipHit> {
+        Self::clip_outcome_to_legacy_hit(
+            self.level_clip_typed(level, from, to, blocks, fluids, CollisionContext::Empty),
+            from,
+            to,
+        )
+    }
 
     /// Gameplay's face support in the current or a parked server level, including
     /// live block entities for dynamic shapes. None for stale or closed levels,
@@ -1087,75 +1205,6 @@ impl Game<'_> {
             mod_api::SupportType::Center => b.is_face_sturdy_center(state, direction),
             mod_api::SupportType::Rigid => b.is_face_sturdy_rigid(state, direction),
             _ => unreachable!("mod_api::SupportType: unhandled variant"),
-        })
-    }
-
-    /// Clip an empty-context ray against collider or outline shapes, without fluids, in the
-    /// world `native_level_view_world` reads. None on failed reads, dynamic shapes, invalid
-    /// rays or traversal limits.
-    pub(super) fn level_clip(
-        &self,
-        level: LevelRef,
-        from: [f64; 3],
-        to: [f64; 3],
-        blocks: ClipBlock,
-        fluids: ClipFluid,
-    ) -> Option<ClipHit> {
-        use horizon_client::collisions::SceneCollisions;
-        use horizon_core::geometry::Direction;
-        use horizon_world::{
-            collision_context::CollisionContext,
-            world_ray::{RayBlockMode, RayFluidMode, clip_world},
-        };
-        let world = self.native_level_view_world(level)?;
-        let mut rays = super::explosion::ColliderRays {
-            scene: SceneCollisions {
-                world,
-                binding: self.collision,
-                subject: None,
-            },
-            context: CollisionContext::empty(false),
-            clip_data: Some(super::explosion::ClipData {
-                facts: self.res.facts(),
-                behaviours: self.res.behaviours(),
-                tables: &self.pack.context.tables,
-                registry: self.pack.assets.registry,
-            }),
-        };
-        let mode = match blocks {
-            ClipBlock::Collider => RayBlockMode::Collider,
-            ClipBlock::Outline => RayBlockMode::Outline,
-            _ => unreachable!("ClipBlock: unhandled variant"),
-        };
-        let fluid = match fluids {
-            ClipFluid::None => RayFluidMode::None,
-            _ => unreachable!("ClipFluid: unhandled variant"),
-        };
-        let result = clip_world(
-            &mut rays,
-            Vec3::new(from[0], from[1], from[2]),
-            Vec3::new(to[0], to[1], to[2]),
-            mode,
-            fluid,
-            4096,
-        )
-        .ok()?;
-        let h = result.hit;
-        let face = match h.direction {
-            Direction::Down => BlockFace::Down,
-            Direction::Up => BlockFace::Up,
-            Direction::North => BlockFace::North,
-            Direction::South => BlockFace::South,
-            Direction::West => BlockFace::West,
-            Direction::East => BlockFace::East,
-        };
-        Some(ClipHit {
-            miss: result.miss,
-            block: [h.block.x, h.block.y, h.block.z],
-            face,
-            location: [h.location.x, h.location.y, h.location.z],
-            inside: h.inside,
-            world_border: false,
         })
     }
 
@@ -4591,7 +4640,10 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn level_clip_reads_parked_world_and_refuses_unloaded() {
         use horizon_client::chunk::Chunk;
-        use mod_api::{BlockFace as Face, ClipBlock as Block, ClipFluid as Fluid};
+        use mod_api::{
+            BlockFace as Face, ClipBlock as Block, ClipError, ClipFluid as Fluid, ClipOutcome,
+            CollisionContext,
+        };
         use std::sync::Arc;
         with_game(|game| {
             game.world
@@ -4608,63 +4660,102 @@ pub(super) mod tests {
             let from = [0.5, 64.5, 0.5];
             let to = [2.5, 64.5, 0.5];
             for mode in [Block::Collider, Block::Outline] {
-                let hit = level.clip(game, from, to, mode, Fluid::None).unwrap();
+                let ClipOutcome::Hit(hit) = level
+                    .clip_typed(game, from, to, mode, Fluid::None, CollisionContext::Empty)
+                    .unwrap()
+                else {
+                    panic!("expected clip hit");
+                };
                 assert!(!hit.miss);
                 assert_eq!(hit.block, [1, 64, 0]);
                 assert_eq!(hit.face, Face::West);
                 assert_eq!(hit.location, [1.0, 64.5, 0.5]);
                 assert!(!hit.inside && !hit.world_border);
             }
-            assert!(
-                level
-                    .clip(
-                        game,
-                        [15.5, 64.5, 0.5],
-                        [17.5, 64.5, 0.5],
-                        Block::Collider,
-                        Fluid::None
-                    )
-                    .is_none()
+            assert_eq!(
+                level.clip_typed(
+                    game,
+                    [15.5, 64.5, 0.5],
+                    [17.5, 64.5, 0.5],
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                ),
+                Ok(ClipOutcome::Unloaded { at: [16, 64, 0] })
             );
-            let miss = level
-                .clip(
+            assert_eq!(
+                level.clip_typed(
                     game,
                     [0.5, 67.5, 0.5],
                     [2.5, 67.5, 0.5],
                     Block::Collider,
                     Fluid::None,
-                )
-                .unwrap();
-            assert!(miss.miss);
-            let inside = level
-                .clip(
+                    CollisionContext::Empty,
+                ),
+                Ok(ClipOutcome::Miss)
+            );
+            // Cells outside build height inside a loaded column read as air.
+            assert_eq!(
+                level.clip_typed(
+                    game,
+                    [0.5, f64::from(game.world.top_y()) + 5.5, 0.5],
+                    [2.5, f64::from(game.world.top_y()) + 5.5, 0.5],
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                ),
+                Ok(ClipOutcome::Miss)
+            );
+            let ClipOutcome::Hit(inside) = level
+                .clip_typed(
                     game,
                     [1.5, 64.5, 0.5],
                     [2.5, 64.5, 0.5],
                     Block::Collider,
                     Fluid::None,
+                    CollisionContext::Empty,
                 )
-                .unwrap();
+                .unwrap()
+            else {
+                panic!("expected inside clip hit");
+            };
             assert!(inside.inside && !inside.miss);
-            assert!(
-                level
-                    .clip(
-                        game,
-                        [f64::NAN, 64.0, 0.0],
-                        to,
-                        Block::Collider,
-                        Fluid::None
-                    )
-                    .is_none()
+            assert_eq!(
+                level.clip_typed(
+                    game,
+                    [f64::NAN, 64.0, 0.0],
+                    to,
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                ),
+                Err(ClipError::NonFiniteRay)
+            );
+            assert_eq!(
+                level.clip_typed(
+                    game,
+                    from,
+                    [f64::INFINITY, 64.0, 0.0],
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                ),
+                Err(ClipError::NonFiniteRay)
             );
             let stale = mod_api::LevelRef::new(
                 mod_api::WorldEpoch::new(level.epoch().get() + 1),
                 level.dimension(),
             );
-            assert!(
-                stale
-                    .clip(game, from, to, Block::Collider, Fluid::None)
-                    .is_none()
+            assert_eq!(
+                stale.clip_typed(
+                    game,
+                    from,
+                    to,
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                ),
+                Err(ClipError::StaleLevel)
             );
             use horizon_world::world_ray::RayWorld;
             let mut ordinary = super::super::explosion::ColliderRays {
@@ -4699,9 +4790,19 @@ pub(super) mod tests {
             let b = facts.outline[0];
             let y = 64.0 + offset[1] + (b[1] + b[4]) / 2.0;
             let z = 4.0 + offset[2] + (b[2] + b[5]) / 2.0;
-            let plant_hit = level
-                .clip(game, [3.0, y, z], [5.0, y, z], Block::Outline, Fluid::None)
-                .unwrap();
+            let ClipOutcome::Hit(plant_hit) = level
+                .clip_typed(
+                    game,
+                    [3.0, y, z],
+                    [5.0, y, z],
+                    Block::Outline,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                )
+                .unwrap()
+            else {
+                panic!("expected plant outline hit");
+            };
             assert_eq!(plant_hit.block, [4, 64, 4]);
             assert!((plant_hit.location[0] - (4.0 + offset[0] + b[0])).abs() < 1e-9);
             let cauldron = game
@@ -4711,29 +4812,41 @@ pub(super) mod tests {
                 .default_state("minecraft:cauldron")
                 .unwrap();
             game.world.set(0, 64, 2, cauldron).unwrap();
-            let bowl = level
-                .clip(
+            let ClipOutcome::Hit(bowl) = level
+                .clip_typed(
                     game,
                     [0.5, 65.27, 0.5],
                     [0.5, 64.85, 3.5],
                     Block::Outline,
                     Fluid::None,
+                    CollisionContext::Empty,
                 )
-                .unwrap();
+                .unwrap()
+            else {
+                panic!("expected cauldron outline hit");
+            };
             assert!(!bowl.miss);
             assert_eq!(bowl.block, [0, 64, 2]);
             assert_eq!(bowl.face, Face::Up);
+            super::super::native_clip::assert_entity_collision_context_clips(game, level);
             assert!(
                 game.enter_command_level(super::super::Dim::Nether)
                     .is_some()
             );
-            assert_eq!(
-                level
-                    .clip(game, from, to, Block::Collider, Fluid::None)
-                    .unwrap()
-                    .block,
-                [1, 64, 0]
-            );
+            let ClipOutcome::Hit(parked) = level
+                .clip_typed(
+                    game,
+                    from,
+                    to,
+                    Block::Collider,
+                    Fluid::None,
+                    CollisionContext::Empty,
+                )
+                .unwrap()
+            else {
+                panic!("expected parked world hit");
+            };
+            assert_eq!(parked.block, [1, 64, 0]);
         });
     }
 
@@ -5292,6 +5405,338 @@ pub(super) mod tests {
             game.level_destroy_block(level, [0, 64, 0], true, None, false)
                 .is_none()
         );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn destroy_block_passes_breaker_to_loot_and_game_event() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::mobs::Mob;
+        use horizon_client_core::who::Who;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{
+            BlockDropsEvent, BlockUpdateFlags, EnchantedBlockLootEvent, EntityRef, Flow, HookId,
+            Hooks, LevelHost, VanillaGameEventEvent, WorldEpoch,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Capture {
+            breakers: Arc<Mutex<Vec<Option<EntityRef>>>>,
+            causes: Arc<Mutex<Vec<Option<u32>>>>,
+            loot_entities: Arc<Mutex<Vec<Option<u32>>>>,
+        }
+        impl Hooks for Capture {
+            fn subscribed(&self) -> &'static [Option<HookId>] {
+                &[
+                    Some(HookId::BlockDrops),
+                    Some(HookId::VanillaGameEvent),
+                    Some(HookId::EnchantedBlockLoot),
+                ]
+            }
+            fn block_drops(&self, _: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+                self.breakers.lock().unwrap().push(event.breaker_entity);
+                Flow::Continue
+            }
+            fn vanilla_game_event(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut VanillaGameEventEvent<'_>,
+            ) -> Flow {
+                if event.event == "minecraft:block_destroy" {
+                    self.causes.lock().unwrap().push(event.cause);
+                }
+                Flow::Continue
+            }
+            fn enchanted_block_loot(
+                &self,
+                _: &dyn LevelHost,
+                event: &mut EnchantedBlockLootEvent<'_>,
+            ) {
+                self.loot_entities
+                    .lock()
+                    .unwrap()
+                    .push(event.entity.map(|entity| entity.id()));
+            }
+        }
+
+        let breakers = Arc::new(Mutex::new(Vec::new()));
+        let causes = Arc::new(Mutex::new(Vec::new()));
+        let loot_entities = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "capture_destroy_breaker",
+            Box::new(Capture {
+                breakers: Arc::clone(&breakers),
+                causes: Arc::clone(&causes),
+                loot_entities: Arc::clone(&loot_entities),
+            }),
+        )]
+        .into();
+
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                // The server write path and a loaded chunk, as the level tests
+                // above set up: without them no placement below can land.
+                game.options.dedicated = Some(Vec::new());
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let level = game.level(game.dim.id()).unwrap();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                let air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap();
+                let flags = BlockUpdateFlags::NEIGHBORS;
+                let pos = [2, 64, 2];
+
+                // Spawn a resident mob to act as the breaker.
+                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                game.mobs
+                    .push(Mob::new(77, kind.clone(), Vec3::new(2.5, 65.0, 2.5), 0.0));
+                let mob = game.entity(77).unwrap();
+
+                // Stale epoch breaker is refused without breaking the block.
+                assert_eq!(game.level_set_block(level, pos, stone, flags), Ok(true));
+                let stale_breaker = EntityRef::new(WorldEpoch::new(level.epoch().get() + 1), 77);
+                assert!(
+                    game.level_destroy_block_with_entity(
+                        level,
+                        pos,
+                        true,
+                        Some(stale_breaker),
+                        None,
+                        true
+                    )
+                    .is_none()
+                );
+                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), stone);
+
+                // Non-existent entity id is refused without breaking the block.
+                let missing = EntityRef::new(level.epoch(), 9999);
+                assert!(
+                    game.level_destroy_block_with_entity(
+                        level,
+                        pos,
+                        true,
+                        Some(missing),
+                        None,
+                        true
+                    )
+                    .is_none()
+                );
+                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), stone);
+
+                // Resident mob breaker passes breaker_entity to block_drops, the
+                // mob to the enchanted loot read, and attributes the primary
+                // minecraft:block_destroy game event to that mob; the torch it
+                // cascades off posts sourceless.
+                let torch = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:torch")
+                    .unwrap();
+                assert_eq!(
+                    game.level_set_block(level, [2, 65, 2], torch, flags),
+                    Ok(true)
+                );
+                super::super::sculk::TEST_POSTED_EVENTS
+                    .with(|events| *events.borrow_mut() = Some(Vec::new()));
+                causes.lock().unwrap().clear();
+                let drops = game
+                    .level_destroy_block_with_entity(level, pos, true, Some(mob), None, true)
+                    .expect("resident breaker should destroy the block");
+                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), air);
+                assert!(
+                    drops
+                        .iter()
+                        .any(|stack| &*stack.item == "minecraft:cobblestone")
+                );
+                // The cascaded torch break follows with no breaker, as its
+                // game event posts sourceless below.
+                assert_eq!(*breakers.lock().unwrap(), vec![Some(mob), None]);
+                // The torch's event queues inside the block write, ahead of the
+                // primary event the break then posts.
+                assert_eq!(*causes.lock().unwrap(), vec![None, Some(77)]);
+                super::super::sculk::TEST_POSTED_EVENTS.with(|events| {
+                    let posted = events.borrow();
+                    let posted = posted.as_ref().unwrap();
+                    assert!(posted.contains(&(
+                        "minecraft:block_destroy",
+                        [2.5, 64.5, 2.5],
+                        Some(Who::Mob(77))
+                    )));
+                    assert!(posted.contains(&("minecraft:block_destroy", [2.5, 65.5, 2.5], None)));
+                });
+
+                // The enchanted block loot read names the breaker as its entity.
+                let gravel = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:gravel")
+                    .unwrap();
+                let mut fortune =
+                    horizon_client::items::ItemStack::new("minecraft:iron_pickaxe", 1);
+                fortune.enchant("minecraft:fortune", 3);
+                assert_eq!(game.level_set_block(level, pos, gravel, flags), Ok(true));
+                loot_entities.lock().unwrap().clear();
+                assert!(
+                    game.level_destroy_block_with_entity(
+                        level,
+                        pos,
+                        true,
+                        Some(mob),
+                        Some(&fortune),
+                        true
+                    )
+                    .is_some()
+                );
+                let reads = loot_entities.lock().unwrap();
+                assert!(
+                    !reads.is_empty() && reads.iter().all(|entity| *entity == Some(77)),
+                    "enchanted reads named {reads:?}, not the mob breaker"
+                );
+                drop(reads);
+
+                // A resident item breaker keeps its full entity source on the
+                // primary event (cause is the item's id), not a living actor.
+                // The chorus flower's loot table requires `this` to be present.
+                let registry = game.pack.assets.registry;
+                let end_stone = registry.default_state("minecraft:end_stone").unwrap();
+                let flower = registry.default_state("minecraft:chorus_flower").unwrap();
+                assert_eq!(
+                    game.level_set_block(level, [2, 63, 2], end_stone, flags),
+                    Ok(true)
+                );
+                assert_eq!(game.level_set_block(level, pos, flower, flags), Ok(true));
+                game.spawn_item(
+                    horizon_client::items::ItemStack::new("minecraft:stone", 1),
+                    [3.5, 65.0, 2.5],
+                    [0.0; 3],
+                    0,
+                );
+                let item_id = game.dropped.last().unwrap().id;
+                let item = game.entity(item_id).unwrap();
+                breakers.lock().unwrap().clear();
+                causes.lock().unwrap().clear();
+                let drops = game
+                    .level_destroy_block_with_entity(level, pos, true, Some(item), None, true)
+                    .unwrap();
+                assert_eq!(drops.len(), 1);
+                assert_eq!(&*drops[0].item, "minecraft:chorus_flower");
+                assert_eq!(*breakers.lock().unwrap(), vec![Some(item)]);
+                assert_eq!(*causes.lock().unwrap(), vec![Some(item_id)]);
+
+                // Without a breaker the same flower drops nothing and the event has no cause.
+                breakers.lock().unwrap().clear();
+                causes.lock().unwrap().clear();
+                assert_eq!(game.level_set_block(level, pos, flower, flags), Ok(true));
+                super::super::sculk::TEST_POSTED_EVENTS
+                    .with(|events| *events.borrow_mut() = Some(Vec::new()));
+                let drops = game
+                    .level_destroy_block_with_entity(level, pos, true, None, None, true)
+                    .unwrap();
+                assert!(drops.is_empty());
+                assert_eq!(*breakers.lock().unwrap(), vec![None]);
+                assert_eq!(*causes.lock().unwrap(), vec![None]);
+                super::super::sculk::TEST_POSTED_EVENTS.with(|events| {
+                    assert!(events.borrow().as_ref().unwrap().contains(&(
+                        "minecraft:block_destroy",
+                        [2.5, 64.5, 2.5],
+                        None
+                    )));
+                });
+                super::super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = None);
+
+                // A breaker resident in another dimension refuses without breaking.
+                assert_eq!(game.level_set_block(level, pos, stone, flags), Ok(true));
+                let original = game.dim;
+                game.enter_command_level(super::super::Dim::Nether).unwrap();
+                game.mobs
+                    .push(Mob::new(78, kind.clone(), Vec3::new(2.5, 65.0, 2.5), 0.0));
+                let nether_mob = game.entity(78).unwrap();
+                game.enter_command_level(original).unwrap();
+                assert!(
+                    game.level_destroy_block_with_entity(
+                        level,
+                        pos,
+                        true,
+                        Some(nether_mob),
+                        None,
+                        true
+                    )
+                    .is_none()
+                );
+                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), stone);
+            });
+
+            // A guest player breaker attributes the event as the player's, inside
+            // the guest's own scope.
+            with_game(|game| {
+                use crate::game::native_item_places::tests::open_to_lan;
+                use crate::game::native_sound_refs::tests::guest;
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                open_to_lan(game);
+                let (guest, _receiver) = guest(7, 99, [2.5, 64.0, 1.5]);
+                let guest_id = guest.entity_id as u32;
+                game.lan.as_mut().unwrap().hub.guests.push(guest);
+                let level = game.level(game.dim.id()).unwrap();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                let air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap();
+                let pos = [2, 64, 2];
+                assert_eq!(
+                    game.level_set_block(level, pos, stone, BlockUpdateFlags::NEIGHBORS),
+                    Ok(true)
+                );
+                let breaker = game.entity(guest_id).unwrap();
+                breakers.lock().unwrap().clear();
+                causes.lock().unwrap().clear();
+                super::super::sculk::TEST_POSTED_EVENTS
+                    .with(|events| *events.borrow_mut() = Some(Vec::new()));
+                assert!(
+                    game.level_destroy_block_with_entity(
+                        level,
+                        pos,
+                        true,
+                        Some(breaker),
+                        None,
+                        true
+                    )
+                    .is_some()
+                );
+                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), air);
+                assert_eq!(*breakers.lock().unwrap(), vec![Some(breaker)]);
+                assert_eq!(*causes.lock().unwrap(), vec![Some(guest_id)]);
+                super::super::sculk::TEST_POSTED_EVENTS.with(|events| {
+                    assert!(events.borrow().as_ref().unwrap().contains(&(
+                        "minecraft:block_destroy",
+                        [2.5, 64.5, 2.5],
+                        Some(Who::Player)
+                    )));
+                });
+                super::super::sculk::TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = None);
+            });
+        });
     }
 
     #[test]

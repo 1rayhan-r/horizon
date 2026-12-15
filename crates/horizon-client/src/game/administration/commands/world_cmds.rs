@@ -740,6 +740,7 @@ impl Game<'_> {
             }
             hurt
         });
+        self.settle_creaking_hurt(id);
         // `getDamageAfterMagicAbsorb` and `actuallyHurt` credit the causing `ServerPlayer`
         // (`by <player>`), the player in place here, with what Resistance and absorption took.
         if damage.attacker == Some(Who::Player) {
@@ -2597,7 +2598,8 @@ impl Game<'_> {
                     TeleportMotion::Stop,
                 )?
             {
-                self.teleport_to(t, to, None, false);
+                // SpreadPlayersCommand passes resetCamera=true.
+                self.teleport_to(t, to, None, false, true);
                 self.teleport_stops(t);
             }
             let closest = points
@@ -2874,7 +2876,12 @@ mod tests {
     fn a_liquid_ground_is_unsafe_for_spreadplayers_even_in_the_teleport_tag() {
         assert!(!spread_position_safe("minecraft:water", 63, 64, true));
         assert!(!spread_position_safe("minecraft:lava", 63, 64, true));
-        assert!(!spread_position_safe("minecraft:bubble_column", 63, 64, true));
+        assert!(!spread_position_safe(
+            "minecraft:bubble_column",
+            63,
+            64,
+            true
+        ));
         assert!(spread_position_safe("minecraft:stone", 63, 64, true));
         assert!(!spread_position_safe("minecraft:stone", 63, 64, false));
         assert!(!spread_position_safe("minecraft:stone", 64, 64, true));

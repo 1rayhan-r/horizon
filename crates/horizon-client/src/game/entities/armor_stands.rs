@@ -767,8 +767,8 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, a) in self.armor_stands.iter().enumerate() {
-            // Minecraft.pick never hits the camera entity it looks from.
-            if a.marker || self.remote_camera_id() == Some(a.id) {
+            // Minecraft.pick never hits the camera entity or its vehicle chain.
+            if a.marker || self.same_camera_vehicle_chain(a.id) {
                 continue;
             }
             let b = a.bounds();
@@ -1013,6 +1013,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_armor_stand(i)
+    }
+
+    pub(super) fn strike_armor_stand(&mut self, i: usize) -> bool {
         // Quarantine keeps a held stack on the stand, which a second punch would break.
         let mut worn = self.armor_stands[i].equipment.iter().flatten();
         if worn.any(|stack| self.quarantine_holds(stack)) {
@@ -1407,6 +1411,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
+                || a.effects.iter().any(|e| e.duration > 0)
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1420,6 +1425,18 @@ impl Game<'_> {
                 }
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
+                }
+                // `LivingEntity.tickEffects`: durations count down (an
+                // infinite -1 never expires) and spent effects drop out.
+                if a.effects.iter().any(|e| e.duration > 0) {
+                    for e in &mut a.effects {
+                        if e.duration > 0 {
+                            e.duration -= 1;
+                        }
+                    }
+                    a.effects.retain(|e| e.duration != 0);
+                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
+                    a.hidden_effects.retain(|h| live.contains(h));
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)

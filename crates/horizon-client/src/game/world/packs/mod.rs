@@ -558,6 +558,11 @@ impl Game<'_> {
         self.mods.root_feature_flags = root_feature_flags;
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
+        if let Some(remote) = &mut self.remote
+            && let Some(env) = &mut remote.level_environment
+        {
+            env.reload_packs(&remote.level, self.pack.environment_of(&remote.level));
+        }
         self.settings.packs_override_leaves = Some(self.pack.packs_override_leaves);
         let skip = self
             .settings
@@ -569,6 +574,7 @@ impl Game<'_> {
         self.dynamic_textures.rebind(&mut self.gui.atlas);
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         // The new atlas's skin and map slots are blank: players and maps
         // upload into it again instead of naming sprites it does not have.
         self.skin_slots.forget();

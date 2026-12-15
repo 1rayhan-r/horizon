@@ -1177,7 +1177,7 @@ pub fn mob_to_nbt(
                 );
             }
             if id == "minecraft:piglin" {
-                crate::mobs::piglin::write_guarded_anger(m, map);
+                crate::mobs::piglin::write_brain(m, map);
                 // InventoryCarrier.writeInventoryToTag.
                 map.insert(
                     "Inventory".into(),
@@ -2442,10 +2442,13 @@ fn mob_from_nbt_at(
             | crate::mobs::Species::PiglinBrute
             | crate::mobs::Species::Hoglin
     ) {
+        if tag.get("Brain").is_some() {
+            crate::mobs::piglin::delay_sensors(&mut m);
+        }
         m.extra.flag2 = flag(tag, "IsImmuneToZombification");
         m.extra.counter2 = number(tag.get("TimeInOverworld")).unwrap_or(0) as i32;
         if m.species() == crate::mobs::Species::Piglin {
-            crate::mobs::piglin::read_guarded_anger(&mut m, tag);
+            crate::mobs::piglin::read_brain(&mut m, tag);
         }
         if m.species() == crate::mobs::Species::Hoglin {
             m.extra.cannot_be_hunted = flag(tag, "CannotBeHunted");
@@ -4124,6 +4127,30 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     if let Tag::Compound(map) = &mut tag {
         a.equipment.store(map);
     }
+    // LivingEntity.addAdditionalSaveData: `active_effects` only when there
+    // are any. (Hidden chains are not modeled on stands.)
+    if let Tag::Compound(map) = &mut tag {
+        if a.effects.is_empty() {
+            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        } else {
+            let effects = a.effects.iter().map(|effect| {
+                let mut e = vec![("id", string(crate::brewing::namespaced(effect.id)))];
+                if effect.amplifier != 0 {
+                    e.push((
+                        "amplifier",
+                        Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
+                    ));
+                }
+                e.push(("duration", Tag::Int(effect.duration)));
+                if a.hidden_effects.contains(&effect.id) {
+                    e.push(("show_particles", Tag::Byte(0)));
+                }
+                e.push(("show_icon", Tag::Byte(i8::from(effect.show_icon))));
+                Tag::compound(e)
+            });
+            map.insert("active_effects".into(), Tag::List(effects.collect()));
+        }
+    }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
     for (key, value) in [
         ("Small", a.small),
@@ -4253,6 +4280,27 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
         a.equipment = horizon_items::equipment::Equipment::read(eq);
     }
     a.live.load(tag.get("attributes"), |_| true);
+    // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the
+    // last entry of an effect winning (hidden chains are not modeled).
+    if let Some(Tag::List(effects)) = tag.get("active_effects") {
+        for e in effects {
+            let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
+                continue;
+            };
+            let effect = crate::brewing::namespaced(def.id);
+            let duration = number(e.get("duration")).unwrap_or(0) as i32;
+            let amplifier = saved_amplifier(e);
+            let particles = number(e.get("show_particles")) != Some(0);
+            let mut stored = crate::mobs::StoredEffect::new(effect, duration, amplifier);
+            stored.show_icon = number(e.get("show_icon")).map_or(particles, |v| v != 0);
+            a.effects.retain(|x| x.id != effect);
+            a.effects.push(stored);
+            a.hidden_effects.retain(|h| *h != effect);
+            if !particles {
+                a.hidden_effects.push(effect);
+            }
+        }
+    }
     a.small = flag(tag, "Small");
     a.show_arms = flag(tag, "ShowArms");
     a.disabled_slots = number(tag.get("DisabledSlots")).unwrap_or(0) as i32;

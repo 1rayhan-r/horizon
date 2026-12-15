@@ -79,6 +79,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_fill_gradient(&mut *self.surface, rect, top, bottom)
     }
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        let translation = self.translation();
+        self.game
+            .native_triangles(&mut *self.surface, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
@@ -306,7 +311,9 @@ impl DrawContext for GameDrawContext<'_, '_> {
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         let rect = self.translated_rect(field.rect);
-        let inside_clip = self.clips.contains([self.game.cursor.0, self.game.cursor.1]);
+        let inside_clip = self
+            .clips
+            .contains([self.game.cursor.0, self.game.cursor.1]);
         self.game
             .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
     }
@@ -566,6 +573,14 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     }
     fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
         self.game.native_world_draw_text(&mut *self.surface, text)
+    }
+    fn prepared_text(
+        &mut self,
+        text: PreparedWorldTextRef,
+        placement: &WorldTextPlacement,
+    ) -> Result<(), PreparedWorldTextError> {
+        self.game
+            .native_world_draw_prepared_text(&mut *self.surface, text, placement)
     }
     fn pipeline_quads(
         &mut self,

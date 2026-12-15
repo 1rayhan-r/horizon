@@ -1442,6 +1442,12 @@ impl Game<'_> {
                     _ if !hurts => {}
                     EntityHandle::Mob(i) => {
                         let hurtable = teams_allow(self, self.mob_team(self.mobs[i].id));
+                        // The player behind a crystal's or a deflected
+                        // fireball's blast (`fight.blast_by`): its `explosion`
+                        // damage source names them, for mobs too, not only
+                        // the dragon's kill credit. Read before `m` borrows
+                        // the mob.
+                        let blast_by_player = self.crystal_blast_player().is_some();
                         let m = &mut self.mobs[i];
                         // The exploding mob is the damage source's entity, so
                         // victims it kills drop its charged-creeper loot
@@ -1459,6 +1465,11 @@ impl Game<'_> {
                                 .map(|_| Who::Player)
                                 .or_else(|| {
                                     let player = self.combat.blast_owner_player
+                                        && self.combat.explicit_explosion_cause.is_none();
+                                    player.then_some(Who::Player)
+                                })
+                                .or_else(|| {
+                                    let player = blast_by_player
                                         && self.combat.explicit_explosion_cause.is_none();
                                     player.then_some(Who::Player)
                                 })
@@ -1508,6 +1519,7 @@ impl Game<'_> {
                             (amount, source),
                         );
                         self.mobs[i].indirect_blast = false;
+                        self.settle_creaking_hurt(victim);
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;
@@ -3533,10 +3545,7 @@ mod shulker_lock_drop_tests {
                 };
                 assert_eq!(slots[0].as_ref().unwrap().count, 3);
                 assert_eq!(slots[26].as_ref().unwrap().count, 5);
-                assert_eq!(
-                    game.world.block_names.get(&key),
-                    Some(&Tag::String("Box".into()))
-                );
+                assert_eq!(game.world.block_name(key), Some(&Tag::String("Box".into())));
             }
             let start = game.dropped.len();
             match route {

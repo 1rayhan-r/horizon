@@ -2774,6 +2774,7 @@ dependencies = [
  "horizon-mod-package",
  "horizon-protocol",
  "horizon-theme",
+ "horizon-world",
  "serde_json",
  "tempfile",
  "winresource",
@@ -2823,6 +2824,7 @@ name = "horizon-hdr"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "log",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

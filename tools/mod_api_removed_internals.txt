@@ -205,6 +205,8 @@ horizon_client::game::prediction::close  #21543
 horizon_client::game::prediction::entity_near  #21543
 horizon_client::game::prediction::excused  #21543
 horizon_client::game::prediction::player_near  #21543
+horizon_client::game::load_conditions::Game<'_>::condition_root_needs_reload  #19801
+horizon_client::game::mods::Game<'_>::stage_enabled_inventory  #19801
 horizon_client_lib::save::SessionLock  #19801
 horizon_client::game::native_feature_types::FLAGS_WARNED  #21607
 horizon_client_render::gfx::Renderer::mesh_visible_scratch  kind=field  #11045
@@ -251,12 +253,16 @@ horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
 horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
 horizon_client::game::perspective::Game<'_>::snap_player_model_pitch  kind=method  #23289
 horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
+horizon_client::game::native_fluid_render::draw_fluid_box  #22697
+horizon_client::game::native_fluid_render::fluid_visual  #22697
 horizon_client::game::dragon::Dragon::hurt_part_from  cfg=  #22721
 horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
 horizon_client::game::pick_entity::Game<'_>::entity_pick_result  #22774
 horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
 horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
 horizon_client::game::dedicated::Game<'_>::online_player  #16619
+horizon_client::game::Game<'_>::orb_geometry  #22815
+horizon_client::game::tnt::Game<'_>::tnt_geometry  #22815
 horizon_client::game::native_entity_invulnerable::Game<'_>::saved_invulnerable_flag  #22673
 horizon_client::game::native_entity_invulnerable::Game<'_>::set_saved_invulnerable_flag  #22673
 horizon_client::game::native_entity_state::Body::Other::0  #22673
@@ -266,3 +272,6 @@ horizon_client::game::combat::AirMemo::n  kind=field  #23664
 horizon_client::game::combat::AirMemo::sums  kind=field  #23664
 horizon_client::game::explosion::Game<'_>::air_memo_clear  #23664
 horizon_client::game::levels::Game<'_>::wait_for_ticket_chunks  #24140
+horizon_client::game::Game<'_>::gui_metrics  kind=method  #11857
+horizon_client::game::Game<'_>::hud_into  kind=method  #11857
+horizon_client::game::Game<'_>::hud_layers_into  kind=method  #11857
