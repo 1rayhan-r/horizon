@@ -70,13 +70,30 @@ impl Frustum {
             + w
     }
     /// Whether the camera-relative box `min..max` is at least partly inside.
+    /// The side and depth planes go first: they are the ones that cull
+    /// (off-screen left/right, behind the near plane), so most misses stop
+    /// after one group instead of paying for the top/bottom group too.
     #[inline]
     pub fn intersects(&self, min: Vec3, max: Vec3) -> bool {
         let (min, max) = self.bent(min, max);
-        let d03 = Self::eval4(
+        let d = Self::eval4(
             [
                 self.planes[0],
                 self.planes[1],
+                self.planes[4],
+                self.planes[5],
+            ],
+            min,
+            max,
+            true,
+        );
+        if d.cmplt(Vec4::ZERO).any() {
+            return false;
+        }
+        let d = Self::eval4(
+            [
+                self.planes[2],
+                self.planes[3],
                 self.planes[2],
                 self.planes[3],
             ],
@@ -84,21 +101,7 @@ impl Frustum {
             max,
             true,
         );
-        if d03.cmplt(Vec4::ZERO).any() {
-            return false;
-        }
-        let d45 = Self::eval4(
-            [
-                self.planes[4],
-                self.planes[5],
-                self.planes[4],
-                self.planes[5],
-            ],
-            min,
-            max,
-            true,
-        );
-        !d45.cmplt(Vec4::ZERO).any()
+        !d.cmplt(Vec4::ZERO).any()
     }
     /// Whether a camera-relative sphere is at least partly inside. Frustum
     /// planes are normalized, so each test needs only one dot product and a
@@ -113,28 +116,28 @@ impl Frustum {
             return self.warped(None).intersects(min, max);
         }
         let limit = Vec4::splat(-radius);
-        let d03 = Self::eval4_point(
+        let d = Self::eval4_point(
             [
                 self.planes[0],
                 self.planes[1],
+                self.planes[4],
+                self.planes[5],
+            ],
+            center,
+        );
+        if d.cmplt(limit).any() {
+            return false;
+        }
+        let d = Self::eval4_point(
+            [
+                self.planes[2],
+                self.planes[3],
                 self.planes[2],
                 self.planes[3],
             ],
             center,
         );
-        if d03.cmplt(limit).any() {
-            return false;
-        }
-        let d45 = Self::eval4_point(
-            [
-                self.planes[4],
-                self.planes[5],
-                self.planes[4],
-                self.planes[5],
-            ],
-            center,
-        );
-        !d45.cmplt(limit).any()
+        !d.cmplt(limit).any()
     }
     /// Depth clip planes alone: X/Y projection jitter cannot change this test.
     /// Retaining side-of-screen geometry makes this safe before TAA selects a phase.
@@ -164,10 +167,24 @@ impl Frustum {
     #[inline]
     pub fn contains(&self, min: Vec3, max: Vec3) -> bool {
         let (min, max) = self.bent(min, max);
-        let d03 = Self::eval4(
+        let d = Self::eval4(
             [
                 self.planes[0],
                 self.planes[1],
+                self.planes[4],
+                self.planes[5],
+            ],
+            min,
+            max,
+            false,
+        );
+        if !d.cmpge(Vec4::ZERO).all() {
+            return false;
+        }
+        let d = Self::eval4(
+            [
+                self.planes[2],
+                self.planes[3],
                 self.planes[2],
                 self.planes[3],
             ],
@@ -175,21 +192,7 @@ impl Frustum {
             max,
             false,
         );
-        if !d03.cmpge(Vec4::ZERO).all() {
-            return false;
-        }
-        let d45 = Self::eval4(
-            [
-                self.planes[4],
-                self.planes[5],
-                self.planes[4],
-                self.planes[5],
-            ],
-            min,
-            max,
-            false,
-        );
-        d45.cmpge(Vec4::ZERO).all()
+        d.cmpge(Vec4::ZERO).all()
     }
     /// Whether the camera-relative `point` is on or inside every plane (vanilla's
     /// `Frustum.pointInFrustum`). A point that is not finite is kept: a test that cannot
@@ -200,28 +203,28 @@ impl Frustum {
             return true;
         }
         let point = self.warp.map_or(point, |w| w.point(point));
-        let d03 = Self::eval4_point(
+        let d = Self::eval4_point(
             [
                 self.planes[0],
                 self.planes[1],
+                self.planes[4],
+                self.planes[5],
+            ],
+            point,
+        );
+        if !d.cmpge(Vec4::ZERO).all() {
+            return false;
+        }
+        let d = Self::eval4_point(
+            [
+                self.planes[2],
+                self.planes[3],
                 self.planes[2],
                 self.planes[3],
             ],
             point,
         );
-        if !d03.cmpge(Vec4::ZERO).all() {
-            return false;
-        }
-        let d45 = Self::eval4_point(
-            [
-                self.planes[4],
-                self.planes[5],
-                self.planes[4],
-                self.planes[5],
-            ],
-            point,
-        );
-        d45.cmpge(Vec4::ZERO).all()
+        d.cmpge(Vec4::ZERO).all()
     }
     /// The same frustum seen from a camera moved `blocks` back along the view direction
     /// (vanilla's `Frustum.offset`): the sides open up near the camera and the near plane
