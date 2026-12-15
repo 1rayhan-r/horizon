@@ -98,14 +98,22 @@ impl TrialSpawnerLevel for GameLevel<'_, '_> {
             .block_collision_boxes(block[0], block[1], block[2])
             .is_empty()
     }
-    fn loot_items(&self, table: &str, seed: i64) -> Vec<ItemStack> {
+    fn loot_items(&self, table: &str, seed: i64, pos: [i32; 3]) -> Vec<ItemStack> {
         let Some(loot) = self.game.server_loot.get() else {
             return Vec::new();
         };
-        loot.roll_split(table, &mut LegacyRandom::new(seed))
-            .iter()
-            .map(horizon_client::structure_blocks::loot_item_with_components)
-            .collect()
+        // The roll's place at the spawner: its level facts for the table's
+        // conditions (`roll_split` reads no place of its own).
+        let place = self.game.loot_place_at(
+            [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5],
+            None,
+        );
+        horizon_world::loot::with_native_loot_place(place, || {
+            loot.roll_split(table, &mut LegacyRandom::new(seed))
+                .iter()
+                .map(horizon_client::structure_blocks::loot_item_with_components)
+                .collect()
+        })
     }
     fn seed(&self) -> i64 {
         self.game.level.seed
@@ -225,16 +233,24 @@ impl Game<'_> {
                 uuids.push((added.id, uuid));
                 Some(uuid)
             };
+            // The reward rolls' place at the spawner: its level facts for
+            // their conditions (`roll_split` reads no place of its own).
+            let place = self.loot_place_at(
+                [f64::from(key.0) + 0.5, f64::from(key.1) + 0.5, f64::from(key.2) + 0.5],
+                None,
+            );
             // TrialSpawner.ejectReward: the table's items, each thrown up out
             // of the spawner (DefaultDispenseItemBehavior.spawnItem, accuracy 2).
             let mut eject = |table: &str, random: &mut LevelRandom| {
                 let Some(loot) = &loot else {
                     return false;
                 };
-                let drops = match loot.random_sequence(table) {
-                    Some(s) => loot.roll_split(table, sequences.get(s, seed)),
-                    None => loot.roll_split(table, random),
-                };
+                let drops = horizon_world::loot::with_native_loot_place(place.clone(), || {
+                    match loot.random_sequence(table) {
+                        Some(s) => loot.roll_split(table, sequences.get(s, seed)),
+                        None => loot.roll_split(table, random),
+                    }
+                });
                 for stack in &drops {
                     // The power, which only scales the direction's x and z (0 going up).
                     random.next_double();

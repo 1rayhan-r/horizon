@@ -735,16 +735,22 @@ impl Game<'_> {
             // or the level random if the table has no sequence.
             let luck = hook.luck as f32 + owner_luck;
             let table = catch_loot_table(&loot, hook.medium.as_ref());
-            let items = fishing_loot(
-                &loot,
-                table,
-                &mut self.rand_sequences,
-                &mut self.world.random,
-                self.level.seed,
-                luck,
-                biome.as_deref(),
-                hook.open_water,
-            );
+            // The roll's place at the hook: its level facts for the table's
+            // conditions (the roll still names its biome explicitly).
+            let place =
+                self.loot_place_at([hook.position.x, hook.position.y, hook.position.z], None);
+            let items = horizon_world::loot::with_native_loot_place(place, || {
+                fishing_loot(
+                    &loot,
+                    table,
+                    &mut self.rand_sequences,
+                    &mut self.world.random,
+                    self.level.seed,
+                    luck,
+                    biome.as_deref(),
+                    hook.open_water,
+                )
+            });
             let mut caught: Vec<ItemStack> = items
                 .into_iter()
                 .map(|stack| {

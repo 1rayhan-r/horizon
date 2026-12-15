@@ -368,7 +368,7 @@ impl super::GameLevel<'_> {
     /// facts at `ORIGIN` for its `location_check`s, so capture them here as
     /// `Game::loot_place_at` does for a player's open. Structures and the
     /// smokey fact stay uncaptured: this level carries neither.
-    fn unpack_place(
+    pub(super) fn unpack_place(
         &self,
         origin: [f64; 3],
         at: (i32, i32, i32),
@@ -384,8 +384,9 @@ impl super::GameLevel<'_> {
         });
         let packed = loaded.then(|| self.world.light(at.0, at.1, at.2));
         // The named clocks' totals this tick (`ClockManager.getTotalTicks`):
-        // what `time_check` and timeline attributes read. This level carries
-        // no scoreboard, so `entity_scores` stays uncaptured here.
+        // what `time_check` and timeline attributes read. The scoreboard and
+        // command storage this level lends snapshot likewise, for
+        // `entity_scores` and a `storage` provider.
         let clocks: Vec<(String, i64)> =
             self.clock_times.iter().map(|(n, t)| (n.clone(), *t)).collect();
         // `Level.environmentAttributes().getValue` at the origin, as
@@ -436,6 +437,8 @@ impl super::GameLevel<'_> {
             fluid_captured: state.is_some(),
             clocks: Some(clocks),
             environment_attributes: Some(environment_attributes),
+            scoreboard: Some(crate::game::loot_scoreboard_snapshot(self.board)),
+            storage: Some(crate::game::loot_storage_snapshot(self.storage)),
             ..Default::default()
         }
     }

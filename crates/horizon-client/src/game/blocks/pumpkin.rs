@@ -43,7 +43,10 @@ impl Game<'_> {
         // (no pickup delay).
         let (dx, dz) = (f64::from(dx), f64::from(dz));
         let table = "minecraft:carve/pumpkin";
-        let mut drops = self.sequence_loot(table, table, Some(shears));
+        let place = self.loot_place_at(pos.map(|c| f64::from(c) + 0.5), None);
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.sequence_loot(table, table, Some(shears))
+        });
         let origin = pos.map(|c| f64::from(c) + 0.5);
         let player = Some(self.native_acting_id());
         self.native_use_drops(

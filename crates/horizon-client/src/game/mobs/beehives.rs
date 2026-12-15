@@ -377,11 +377,15 @@ impl Game<'_> {
             .map(|p| [p.position.x, p.position.y, p.position.z]);
         if shears {
             // dropHoneycomb (harvest/beehive), the shear sound, hurtAndBreak.
-            for stack in self.sequence_loot(
-                "minecraft:harvest/beehive",
-                "minecraft:harvest/beehive",
-                Some(held),
-            ) {
+            let place = self.loot_place_at(pos.map(|c| f64::from(c) + 0.5), None);
+            let drops = horizon_world::loot::with_native_loot_place(place, || {
+                self.sequence_loot(
+                    "minecraft:harvest/beehive",
+                    "minecraft:harvest/beehive",
+                    Some(held),
+                )
+            });
+            for stack in drops {
                 self.pop_resource(pos, stack);
             }
             self.audio

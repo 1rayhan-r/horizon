@@ -2100,11 +2100,15 @@ impl Game<'_> {
         // BeehiveBlock.dropHoneycomb (harvest/beehive), then
         // releaseBeesAndResetHoneyLevel and the shear event.
         let p = [target.0, target.1, target.2];
-        for stack in self.sequence_loot(
-            "minecraft:harvest/beehive",
-            "minecraft:harvest/beehive",
-            None,
-        ) {
+        let place = self.loot_place_at(p.map(|c| f64::from(c) + 0.5), None);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.sequence_loot(
+                "minecraft:harvest/beehive",
+                "minecraft:harvest/beehive",
+                None,
+            )
+        });
+        for stack in drops {
             self.pop_resource(p, stack);
         }
         if let Some(reset) = self.with_props(state, &[("honey_level", "0")]) {
@@ -2304,11 +2308,14 @@ impl Game<'_> {
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
-                let drops = self.sequence_loot(
-                    "minecraft:shearing/sheep",
-                    &format!("minecraft:shearing/sheep/{color}"),
-                    Some(shears),
-                );
+                let place = self.loot_place_at([at.x, at.y, at.z], None);
+                let drops = horizon_world::loot::with_native_loot_place(place, || {
+                    self.sequence_loot(
+                        "minecraft:shearing/sheep",
+                        &format!("minecraft:shearing/sheep/{color}"),
+                        Some(shears),
+                    )
+                });
                 for stack in drops {
                     for _ in 0..stack.count {
                         let one = ItemStack {
@@ -2342,11 +2349,14 @@ impl Game<'_> {
                     entity_id,
                     None,
                 );
-                let drops = self.sequence_loot(
-                    "minecraft:shearing/bogged",
-                    "minecraft:shearing/bogged",
-                    Some(shears),
-                );
+                let place = self.loot_place_at([at.x, at.y, at.z], None);
+                let drops = horizon_world::loot::with_native_loot_place(place, || {
+                    self.sequence_loot(
+                        "minecraft:shearing/bogged",
+                        "minecraft:shearing/bogged",
+                        Some(shears),
+                    )
+                });
                 for stack in drops {
                     self.spawn_at_location(at, height, stack);
                 }
@@ -2360,11 +2370,14 @@ impl Game<'_> {
                     None,
                 );
                 self.mobs[i].extra.sheared = true;
-                let drops = self.sequence_loot(
-                    "minecraft:shearing/snow_golem",
-                    "minecraft:shearing/snow_golem",
-                    Some(shears),
-                );
+                let place = self.loot_place_at([at.x, at.y, at.z], None);
+                let drops = horizon_world::loot::with_native_loot_place(place, || {
+                    self.sequence_loot(
+                        "minecraft:shearing/snow_golem",
+                        "minecraft:shearing/snow_golem",
+                        Some(shears),
+                    )
+                });
                 for stack in drops {
                     self.spawn_at_location(at, eye, stack);
                 }
@@ -2499,12 +2512,15 @@ impl Game<'_> {
             let at = self.mobs[i].position;
             let (id, kind) = (self.mobs[i].id, self.mobs[i].kind.id.clone());
             let target = self.mob_loot_entity(&self.mobs[i]);
-            let mut drops = self.sequence_loot_entity_interact(
-                "minecraft:brush/armadillo",
-                Some(&stack),
-                Some(&target),
-                None,
-            );
+            let place = self.loot_place_at([at.x, at.y, at.z], None);
+            let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+                self.sequence_loot_entity_interact(
+                    "minecraft:brush/armadillo",
+                    Some(&stack),
+                    Some(&target),
+                    None,
+                )
+            });
             // The interact-drop route the player brush takes, with the
             // armadillo as its entity and no brusher: a dispenser has none.
             self.native_use_drops(

@@ -395,14 +395,40 @@ impl Game<'_> {
 }
 
 impl PiglinLevel for Game<'_> {
-    fn piglin_barter_items(&mut self) -> Vec<ItemStack> {
+    fn piglin_barter_items(&mut self, index: usize) -> Vec<ItemStack> {
         let items = world_items!(self);
         let table = "minecraft:gameplay/piglin_bartering";
         let sequence = items
             .loot_sequence(table)
             .unwrap_or_else(|| "minecraft:gameplay/piglin_bartering".to_owned());
+        // The piglin as `this` at its place: its holder and the level's
+        // facts for the table's conditions, behind the loot data's matcher.
+        // (Read before the roll's random is taken from the sequences.)
+        let piglin = self.mobs.get(index).map(|m| self.mob_loot_entity(m));
+        let data = self.server_loot.get();
+        let place = piglin
+            .as_ref()
+            .and_then(|p| p.position)
+            .map(|at| self.loot_place_at(at, None));
         let random = self.rand_sequences.get(&sequence, self.level.seed);
-        items.loot_table(table, false, None, random)
+        let mut roll = |items: &Items, this: Option<&horizon_world::loot::LootEntity>| {
+            match (this, &data) {
+                (Some(this), Some(data)) => {
+                    let matcher = |p: &serde_json::Value,
+                                   e: &horizon_world::loot::LootEntity| {
+                        data.entity_matches(p, Some(e))
+                    };
+                    items.loot_table_with_target(table, false, None, this, &matcher, random)
+                }
+                _ => items.loot_table(table, false, None, random),
+            }
+        };
+        match place {
+            Some(place) => {
+                horizon_world::loot::with_native_loot_place(place, || roll(&items, piglin.as_ref()))
+            }
+            None => roll(&items, piglin.as_ref()),
+        }
     }
     fn res_items(&self) -> &Items {
         self.res.items()

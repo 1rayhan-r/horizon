@@ -324,6 +324,11 @@ impl Game<'_> {
     /// reloadable loot registry. `dropBlockLoot` keeps the mined block's components.
     pub(super) fn cmd_loot(&mut self, id: &str, ctx: &Context) -> R<i32> {
         let keep_empty = ctx.literals.iter().any(|literal| literal == "replace");
+        // The rolls' place at the command source: its level facts (weather,
+        // clocks, scoreboard, storage, environment) for their conditions,
+        // as `LootContext.getLevel` gives a loot command's roll.
+        let source = self.command_source.unwrap_or_else(|| self.player_source());
+        let place = self.loot_place_at(source.pos, None);
         // The drops.
         let (drops, table): (Vec<ItemStack>, Option<String>) = match id {
             "loot.loot" | "loot.fish" => {
@@ -343,23 +348,25 @@ impl Game<'_> {
                     } else {
                         None
                     };
-                    let drops = match json["random_sequence"].as_str() {
-                        Some(sequence) => {
-                            let random = self.rand_sequences.get(sequence, self.level.seed);
-                            world_items!(self).inline_loot_table_for_command(
+                    let drops = horizon_world::loot::with_native_loot_place(place.clone(), || {
+                        match json["random_sequence"].as_str() {
+                            Some(sequence) => {
+                                let random = self.rand_sequences.get(sequence, self.level.seed);
+                                world_items!(self).inline_loot_table_for_command(
+                                    &json,
+                                    held.as_ref(),
+                                    random,
+                                    keep_empty,
+                                )
+                            }
+                            None => world_items!(self).inline_loot_table_for_command(
                                 &json,
                                 held.as_ref(),
-                                random,
+                                &mut self.world.random,
                                 keep_empty,
-                            )
+                            ),
                         }
-                        None => world_items!(self).inline_loot_table_for_command(
-                            &json,
-                            held.as_ref(),
-                            &mut self.world.random,
-                            keep_empty,
-                        ),
-                    };
+                    });
                     (drops, None)
                 } else {
                     if !world_items!(self).has_loot_table(table) {
@@ -370,26 +377,28 @@ impl Game<'_> {
                     } else {
                         None
                     };
-                    let items = world_items!(self);
-                    let drops = match items.loot_sequence(table) {
-                        Some(seq) => {
-                            let random = self.rand_sequences.get(&seq, self.level.seed);
-                            items.loot_table_for_command(
+                    let sequence = world_items!(self).loot_sequence(table);
+                    let drops = horizon_world::loot::with_native_loot_place(place.clone(), || {
+                        match sequence.as_deref() {
+                            Some(seq) => {
+                                let random = self.rand_sequences.get(seq, self.level.seed);
+                                world_items!(self).loot_table_for_command(
+                                    table,
+                                    false,
+                                    held.as_ref(),
+                                    random,
+                                    keep_empty,
+                                )
+                            }
+                            None => world_items!(self).loot_table_for_command(
                                 table,
                                 false,
                                 held.as_ref(),
-                                random,
+                                &mut self.world.random,
                                 keep_empty,
-                            )
+                            ),
                         }
-                        None => items.loot_table_for_command(
-                            table,
-                            false,
-                            held.as_ref(),
-                            &mut self.world.random,
-                            keep_empty,
-                        ),
-                    };
+                    });
                     (drops, None)
                 }
             }

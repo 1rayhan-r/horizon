@@ -1947,14 +1947,23 @@ impl Game<'_> {
                     origin: Some([stand.position.x, stand.position.y, stand.position.z]),
                     ..Default::default()
                 };
-                match loot.random_sequence(table) {
-                    Some(sequence) => loot.roll_entity(
-                        table,
-                        self.rand_sequences.get(sequence, self.level.seed),
-                        &params,
-                    ),
-                    None => loot.roll_entity(table, &mut self.world.random, &params),
-                }
+                // The roll's place at the stand: its level facts (weather,
+                // clocks, scoreboard, storage, environment) for the table's
+                // conditions, as a mob death's place gives them.
+                let place = self.loot_place_at(
+                    [stand.position.x, stand.position.y, stand.position.z],
+                    None,
+                );
+                horizon_world::loot::with_native_loot_place(place, || {
+                    match loot.random_sequence(table) {
+                        Some(sequence) => loot.roll_entity(
+                            table,
+                            self.rand_sequences.get(sequence, self.level.seed),
+                            &params,
+                        ),
+                        None => loot.roll_entity(table, &mut self.world.random, &params),
+                    }
+                })
             },
         );
         self.drop_death_items(

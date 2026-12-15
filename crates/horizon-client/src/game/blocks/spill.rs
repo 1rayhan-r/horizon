@@ -667,6 +667,25 @@ impl GameLevel<'_> {
         state: BlockStateId,
         table: &'static str,
     ) {
+        // As `roll_block_loot`: capture this level's place at the block when
+        // the caller wrapped none around the roll.
+        if horizon_world::loot::current_native_loot_place().is_none() {
+            let at = (pos.x, pos.y, pos.z);
+            let biome = self
+                .world
+                .chunks
+                .get(&(at.0 >> 4, at.1 >> 4))
+                .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)).name.clone());
+            let place = self.unpack_place(
+                [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5],
+                at,
+                biome,
+                None,
+            );
+            return horizon_world::loot::with_native_loot_place(place, || {
+                self.drop_interact_loot(pos, state, table)
+            });
+        }
         let drops = self.items.interact_loot(
             table,
             self.registry,
@@ -1266,8 +1285,37 @@ impl Game<'_> {
         pos: [i32; 3],
         state: BlockStateId,
         entity: Option<u32>,
-        roll: BlockLootRoll<'_>,
+        mut roll: BlockLootRoll<'_>,
     ) -> Vec<ItemStack> {
+        // `THIS_ENTITY`'s holder for an `entity_scores`/`score` condition on
+        // `this`: the acting player's name, else the entity's UUID text.
+        let holder = match entity {
+            Some(id) if i64::from(id) == i64::from(self.native_clicker().1) => {
+                Some(self.acting_player_name().to_owned())
+            }
+            Some(id) => self
+                .persist
+                .uuids
+                .get(&id)
+                .map(|u| horizon_client::save::uuid_text(*u)),
+            None => None,
+        };
+        if roll.score_holder.is_none() {
+            roll.score_holder = holder;
+        }
+        // A roll nobody wrapped (a `/loot … mine`, a level-side break) still
+        // reads the level's facts: capture the place at the block here,
+        // inside the caller's place when it already captured a richer one.
+        if horizon_world::loot::current_native_loot_place().is_none() {
+            let place = self.loot_place_with_block(
+                pos.map(|c| f64::from(c) + 0.5),
+                None,
+                Some(state),
+            );
+            return horizon_world::loot::with_native_loot_place(place, || {
+                self.roll_block_loot(pos, state, entity, roll)
+            });
+        }
         if mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot) {
             let at = BlockPos::new(pos[0], pos[1], pos[2]);
             let entity = self.loot_entity_ref(entity);

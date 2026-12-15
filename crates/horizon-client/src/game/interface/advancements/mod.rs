@@ -1699,7 +1699,13 @@ impl Game<'_> {
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
         else {
-            return world_items!(self).loot_table(table, false, None, &mut self.world.random);
+            // No player to stand at: the command source's place still gives
+            // the roll its level facts.
+            let source = self.command_source.unwrap_or_else(|| self.player_source());
+            let place = self.loot_place_at(source.pos, None);
+            return horizon_world::loot::with_native_loot_place(place, || {
+                world_items!(self).loot_table(table, false, None, &mut self.world.random)
+            });
         };
         let place = self.loot_place_at(at, None);
         let this = self.killer_loot_entity(None);

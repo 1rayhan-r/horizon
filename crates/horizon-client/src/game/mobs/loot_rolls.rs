@@ -107,6 +107,31 @@ impl Game<'_> {
             held,
             keep_empty,
         } = kill;
+        // The roll's place at the target: its level facts for the table's
+        // conditions, as a death's place gives them (the target's position,
+        // else the acting player's).
+        if horizon_world::loot::current_native_loot_place().is_none() {
+            let at = self.target_position(target).or_else(|| {
+                self.player
+                    .as_ref()
+                    .map(|p| [p.position.x, p.position.y, p.position.z])
+            });
+            if let Some(at) = at {
+                let place = self.loot_place_at(at, None);
+                let kill = KillRoll {
+                    kind,
+                    table,
+                    target,
+                    killer,
+                    by_player,
+                    held,
+                    keep_empty,
+                };
+                return horizon_world::loot::with_native_loot_place(place, || {
+                    self.roll_kill_loot(kill)
+                });
+            }
+        }
         // LootCommand.dropKillLoot supplies the selected live mob as THIS_ENTITY.
         let live_target = match target {
             Target::Mob(id) => self

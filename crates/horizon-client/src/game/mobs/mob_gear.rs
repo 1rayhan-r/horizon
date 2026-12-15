@@ -43,13 +43,21 @@ impl Game<'_> {
             ..EntityLootParams::default()
         };
         let seed = self.level.seed;
-        let stacks = match loot.random_sequence(&name) {
-            Some(sequence) => {
-                let random = self.rand_sequences.get(sequence, seed);
-                loot.roll_entity(&name, random, &params)
+        // The roll's place at the mob: its level facts for the table's
+        // conditions, as a death's place gives them.
+        let place = self.loot_place_at(
+            [m.position.x, m.position.y, m.position.z],
+            None,
+        );
+        let stacks = horizon_world::loot::with_native_loot_place(place, || {
+            match loot.random_sequence(&name) {
+                Some(sequence) => {
+                    let random = self.rand_sequences.get(sequence, seed);
+                    loot.roll_entity(&name, random, &params)
+                }
+                None => loot.roll_entity(&name, &mut self.world.random, &params),
             }
-            None => loot.roll_entity(&name, &mut self.world.random, &params),
-        };
+        });
         let mut inserted: Vec<usize> = Vec::new();
         for stack in stacks.iter().filter(|s| !s.is_empty()) {
             // `resolveSlot`: an `equippable` item goes in its own slot, any

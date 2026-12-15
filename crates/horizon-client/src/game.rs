@@ -390,6 +390,12 @@ struct GameLevel<'w> {
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
     /// for the level's timeline environment attributes.
     clock_times: std::collections::HashMap<String, i64>,
+    /// The game's scoreboard (`ServerLevel.getScoreboard`), lent so a
+    /// level-side loot roll's place snapshot reads it (`entity_scores`).
+    board: &'w horizon_client::scoreboard::Scoreboard,
+    /// The game's command storage (`getCommandStorage`), lent likewise for
+    /// a `storage` number provider's read.
+    storage: &'w horizon_client::command_storage::CommandStorage,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -2499,6 +2505,48 @@ fn rolled_camera(rotation: glam::Quat, roll: f32) -> glam::Quat {
         rotation * glam::Quat::from_rotation_z(-roll.to_radians())
     }
 }
+
+/// `ServerLevel.getScoreboard` as a loot roll reads it: the objectives
+/// that exist and each holder's scores in them, snapshotted for
+/// `entity_scores` and a `score` provider.
+pub(in crate::game) fn loot_scoreboard_snapshot(
+    board: &horizon_client::scoreboard::Scoreboard,
+) -> std::sync::Arc<horizon_world::loot::LootScoreboard> {
+    std::sync::Arc::new(horizon_world::loot::LootScoreboard {
+        objectives: board.objectives.iter().map(|o| o.name.clone()).collect(),
+        scores: board
+            .scores
+            .iter()
+            .map(|(holder, scores)| {
+                (
+                    holder.clone(),
+                    scores
+                        .iter()
+                        .map(|(objective, score)| (objective.clone(), score.value))
+                        .collect(),
+                )
+            })
+            .collect(),
+    })
+}
+
+/// `MinecraftServer.getCommandStorage` as a loot roll reads it: every
+/// storage id's compound, snapshotted for a `storage` provider.
+pub(in crate::game) fn loot_storage_snapshot(
+    storage: &horizon_client::command_storage::CommandStorage,
+) -> std::sync::Arc<std::collections::HashMap<String, horizon_core::nbt::Tag>> {
+    std::sync::Arc::new(
+        storage
+            .keys()
+            .into_iter()
+            .map(|id| {
+                let contents = storage.get(&id);
+                (id, contents)
+            })
+            .collect(),
+    )
+}
+
 impl Game<'_> {
     /// The level in place, by the identifier it is actually named: a remote
     /// client's level as its server named it, else this game's dimension
@@ -2977,30 +3025,10 @@ impl Game<'_> {
         // `ServerLevel.getScoreboard` as this roll reads it: the objectives
         // that exist and each holder's scores in them (`entity_scores` and a
         // `score` provider read this snapshot).
-        let scoreboard = std::sync::Arc::new(horizon_world::loot::LootScoreboard {
-            objectives: self
-                .score
-                .board
-                .objectives
-                .iter()
-                .map(|o| o.name.clone())
-                .collect(),
-            scores: self
-                .score
-                .board
-                .scores
-                .iter()
-                .map(|(holder, scores)| {
-                    (
-                        holder.clone(),
-                        scores
-                            .iter()
-                            .map(|(objective, score)| (objective.clone(), score.value))
-                            .collect(),
-                    )
-                })
-                .collect(),
-        });
+        let scoreboard = loot_scoreboard_snapshot(&self.score.board);
+        // `MinecraftServer.getCommandStorage` as this roll reads it: every
+        // storage id's compound, for a `storage` provider's id-and-path read.
+        let storage = loot_storage_snapshot(&self.score.storage);
         // `Level.environmentAttributes().getValue` of every registered
         // attribute at the origin, sampled as `level_environment_float`
         // samples one: the level's stack over the one biome there (no
@@ -3085,6 +3113,7 @@ impl Game<'_> {
             smokey: loaded.then(|| self.smokey_at(pos)),
             clocks: Some(clocks),
             scoreboard: Some(scoreboard),
+            storage: Some(storage),
             environment_attributes: Some(environment_attributes),
         }
     }
@@ -3421,6 +3450,8 @@ impl Game<'_> {
             darken,
             environment,
             clock_times,
+            board: &self.score.board,
+            storage: &self.score.storage,
             raining: rain > 0.2,
             thundering: thunder > 0.9,
             enabled_features: self

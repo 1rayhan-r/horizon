@@ -363,9 +363,14 @@ pub trait TrialSpawnerLevel: SpawnerLevel {
     fn entity_box(&self, uuid: Uuid) -> Option<([f64; 3], f32)>;
     /// The block's collision shape is empty.
     fn no_block_collision(&self, block: [i32; 3]) -> bool;
-    /// `LootTable.getRandomItems` of `table` seeded with `seed` (an empty
-    /// context, stacks split).
-    fn loot_items(&self, table: &str, seed: i64) -> Vec<crate::items::ItemStack>;
+    /// `LootTable.getRandomItems` of `table` seeded with `seed` at the
+    /// spawner block `pos` (an empty context, stacks split).
+    fn loot_items(
+        &self,
+        table: &str,
+        seed: i64,
+        pos: [i32; 3],
+    ) -> Vec<crate::items::ItemStack>;
     /// `getSeed`.
     fn seed(&self) -> i64;
 }
@@ -811,7 +816,7 @@ impl TrialSpawnerExt for TrialSpawner {
                 (pos[2] as f32 / 30.0).floor() as i32,
             );
             let table = &self.active_config().items_to_drop_when_ominous;
-            let drops = l.loot_items(table, l.seed().wrapping_add(cell.pack()));
+            let drops = l.loot_items(table, l.seed().wrapping_add(cell.pack()), pos);
             if !drops.is_empty() {
                 self.dispensing = Some(drops);
             }

@@ -2309,30 +2309,37 @@ impl Game<'_> {
             .iter()
             .find(|m| m.id == mob)
             .map(|m| self.mob_loot_entity(m));
-        let stacks = match (loot, this) {
-            (Some(loot), Some(this)) if loot.has_table(table) => {
-                let params = EntityLootParams {
-                    origin: this.position,
-                    this,
-                    ..EntityLootParams::default()
-                };
-                let seed = self.level.seed;
-                // LootContext.Builder.create: the level's random with no sequence.
-                let rolled = match loot.random_sequence(table) {
-                    Some(id) => loot.roll_entity(table, self.rand_sequences.get(id, seed), &params),
-                    None => loot.roll_entity(table, &mut self.world.random, &params),
-                };
-                rolled
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(from_loot)
-                    .collect()
+        // The roll's place at the mob: its level facts for the table's
+        // conditions, in whichever engine rolls it.
+        let place = self.loot_place_at(at, None);
+        let stacks = horizon_world::loot::with_native_loot_place(place, || {
+            match (loot, this) {
+                (Some(loot), Some(this)) if loot.has_table(table) => {
+                    let params = EntityLootParams {
+                        origin: this.position,
+                        this,
+                        ..EntityLootParams::default()
+                    };
+                    let seed = self.level.seed;
+                    // LootContext.Builder.create: the level's random with no sequence.
+                    let rolled = match loot.random_sequence(table) {
+                        Some(id) => {
+                            loot.roll_entity(table, self.rand_sequences.get(id, seed), &params)
+                        }
+                        None => loot.roll_entity(table, &mut self.world.random, &params),
+                    };
+                    rolled
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(from_loot)
+                        .collect()
+                }
+                _ => self
+                    .res
+                    .items()
+                    .loot_table(table, false, None, &mut self.world.random),
             }
-            _ => self
-                .res
-                .items()
-                .loot_table(table, false, None, &mut self.world.random),
-        };
+        });
         let dropped = !stacks.is_empty();
         for d in stacks {
             // The ItemEntity constructor's motion, from the entity's own
@@ -8166,7 +8173,10 @@ impl Game<'_> {
             LevelSound::new(sound, [at.x, at.y, at.z], 1.0, 1.0).in_source(SoundSource::Players);
         self.play_bound_sound(shear, mob.0, None);
         self.mobs[index].extra.sheared = true;
-        let mut stacks = self.sequence_loot(table, table, tool.as_ref());
+        let place = self.loot_place_at([at.x, at.y, at.z], None);
+        let mut stacks = horizon_world::loot::with_native_loot_place(place, || {
+            self.sequence_loot(table, table, tool.as_ref())
+        });
         let origin = [at.x, at.y, at.z];
         let player = Some(self.native_acting_id());
         self.native_use_drops(
@@ -8205,12 +8215,15 @@ impl Game<'_> {
         // entity and the brushing player the interacting entity.
         let target = self.mob_loot_entity(&self.mobs[index]);
         let interacting = self.killer_loot_entity(None);
-        let mut stacks = self.sequence_loot_entity_interact(
-            table,
-            tool.as_ref(),
-            Some(&target),
-            Some(&interacting),
-        );
+        let place = self.loot_place_at(feet, None);
+        let mut stacks = horizon_world::loot::with_native_loot_place(place, || {
+            self.sequence_loot_entity_interact(
+                table,
+                tool.as_ref(),
+                Some(&target),
+                Some(&interacting),
+            )
+        });
         let kind = super::native_hooks::mob_kind(&self.mobs[index]);
         let player = Some(self.native_acting_id());
         self.native_use_drops(

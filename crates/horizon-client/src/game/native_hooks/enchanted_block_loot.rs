@@ -25,6 +25,26 @@ impl GameLevel<'_> {
         entity: Option<EntityRef>,
         roll: BlockLootRoll<'_>,
     ) -> Vec<ItemStack> {
+        // A roll nobody wrapped (a level-side break) still reads the level's
+        // facts: capture this level's place at the block here, inside the
+        // caller's richer place when one was already captured around it.
+        if horizon_world::loot::current_native_loot_place().is_none() {
+            let at = (pos.x, pos.y, pos.z);
+            let biome = self
+                .world
+                .chunks
+                .get(&(at.0 >> 4, at.1 >> 4))
+                .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)).name.clone());
+            let place = self.unpack_place(
+                [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5],
+                at,
+                biome,
+                None,
+            );
+            return horizon_world::loot::with_native_loot_place(place, || {
+                self.roll_block_loot(pos, state, entity, roll)
+            });
+        }
         let (items, registry, seed) = (self.items, self.registry, self.seed);
         if !self.native_authoritative
             || !mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot)

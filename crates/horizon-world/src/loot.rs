@@ -267,6 +267,11 @@ pub struct LootPlace {
     /// None when the place captured no level environment, so those checks
     /// fail there.
     pub environment_attributes: Option<Vec<(String, crate::environment_attributes::Value)>>,
+    /// The server's command storage as the roll reads it, by storage id
+    /// (`Server.getCommandStorage`): what a `storage` number provider reads
+    /// (`StoredNumberAccess` by id and NBT path). None when the place
+    /// captured no storage, so such a provider reads its fallback there.
+    pub storage: Option<Arc<std::collections::HashMap<String, Tag>>>,
 }
 
 /// The scoreboard a loot roll reads, as [`LootPlace`] captured it: the
@@ -4557,6 +4562,17 @@ mod level_fact_condition_tests {
     fn int_value_check_evaluates_providers() {
         let place = || LootPlace {
             scoreboard: Some(std::sync::Arc::new(scoreboard())),
+            storage: Some(std::sync::Arc::new(
+                [(
+                    "minecraft:test".to_owned(),
+                    Tag::compound([
+                        ("value", Tag::Int(7)),
+                        ("nested", Tag::compound([("value", Tag::Int(3))])),
+                    ]),
+                )]
+                .into_iter()
+                .collect(),
+            )),
             ..LootPlace::default()
         };
         let constant = table(
@@ -4577,8 +4593,9 @@ mod level_fact_condition_tests {
             &[],
         );
         assert!(
-            !rolls(&div_zero, None),
-            "an erroring provider fails closed, not as 0"
+            rolls(&div_zero, None),
+            "IntRangePredicate.test reads through getInt, which catches the \
+             ArithmeticException and reads 0"
         );
         let fixed = table(
             "intscorefixed",
@@ -4594,6 +4611,59 @@ mod level_fact_condition_tests {
         assert!(
             rolls(&fallback, Some(place())),
             "a missing score reads the fallback"
+        );
+        // A bare-string target is the inline context form: the holder of the
+        // entity that target names. Bound, it reads that entity's score;
+        // unbound, it reads the fallback (constant 0 when absent).
+        let context = table(
+            "intscorecontext",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:score","target":"this","score":"kills","fallback":{"type":"minecraft:constant","value":0}},"test":5}"#,
+            &[],
+        );
+        let mut this = LootEntity::new("minecraft:zombie");
+        this.score_holder = Some("Holder".to_owned());
+        let params = EntityLootParams {
+            this,
+            ..EntityLootParams::default()
+        };
+        assert!(
+            entity_rolls(&context, Some(place()), &params),
+            "the inline context target reads this entity's holder"
+        );
+        assert!(
+            !rolls(&context, Some(place())),
+            "unbound, the context target reads the fallback"
+        );
+        let context_default = table(
+            "intscorecontextdefault",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:score","target":"this","score":"kills"},"test":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&context_default, Some(place())),
+            "an absent fallback defaults to constant 0"
+        );
+        let stored = table(
+            "intstorage",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:storage","storage":"minecraft:test","path":"nested.value","fallback":{"type":"minecraft:constant","value":0}},"test":3}"#,
+            &[],
+        );
+        assert!(
+            rolls(&stored, Some(place())),
+            "storage reads by id and path from the captured place"
+        );
+        let stored_missing = table(
+            "intstoragemissing",
+            r#"{"type":"minecraft:int_value_check","value":{"type":"minecraft:storage","storage":"minecraft:test","path":"nope"},"test":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&stored_missing, Some(place())),
+            "a missing value reads the default fallback 0"
+        );
+        assert!(
+            rolls(&stored_missing, None),
+            "no captured storage reads the default fallback 0"
         );
         let registered = table(
             "intregistered",
@@ -4677,6 +4747,16 @@ mod level_fact_condition_tests {
         assert!(
             !rolls(&env_bool, Some(place())),
             "a boolean attribute has no float conversion (vanilla throws)"
+        );
+        let infinite = table(
+            "floatinfinite",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:div","left":{"type":"minecraft:constant","value":1},"right":{"type":"minecraft:constant","value":0}},"test":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&infinite, None),
+            "FloatRangePredicate.test reads through getFloat, which maps a \
+             non-finite result to 0.0"
         );
     }
 

@@ -1797,6 +1797,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: None,
             this_entity: false,
+            this_score_holder: None,
             entity_levels: None,
             block_levels: None,
             target: None,
@@ -1913,6 +1914,7 @@ impl Items {
         random: &mut impl RandomSource,
         sequences: Option<(&mut crate::random_sequences::RandomSequences, i64)>,
     ) -> Vec<ItemStack> {
+        let dynamic = roll.dynamic;
         let drops = self.block_drops_raw(registry, state, roll, random, sequences);
         if !drops.iter().any(|d| d.item.starts_with(DYNAMIC)) {
             return drops;
@@ -1921,7 +1923,7 @@ impl Items {
             .into_iter()
             .flat_map(|d| {
                 if d.item.starts_with(DYNAMIC) {
-                    roll.dynamic.to_vec()
+                    dynamic.to_vec()
                 } else {
                     vec![d]
                 }
@@ -1945,7 +1947,8 @@ impl Items {
         roll: BlockLootRoll<'_>,
         random: &mut R,
     ) -> Vec<ItemStack> {
-        self.roll_block_table_at(table, block, properties, roll, random, roll.location)
+        let location = roll.location;
+        self.roll_block_table_at(table, block, properties, roll, random, location)
     }
     fn roll_block_table_at<R: RandomSource>(
         &self,
@@ -1967,6 +1970,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: roll.explosion,
             this_entity: roll.breaker,
+            this_score_holder: roll.score_holder.as_deref(),
             entity_levels: None,
             block_levels: roll.levels.map(|_| &ask as &LootLevels<'_, R>),
             target: None,
@@ -2116,6 +2120,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: None,
             this_entity,
+            this_score_holder: None,
             entity_levels: None,
             block_levels: None,
             target: slots.this,
@@ -2155,6 +2160,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: None,
             this_entity: false,
+            this_score_holder: None,
             entity_levels: None,
             block_levels: None,
             target: None,
@@ -2187,6 +2193,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: None,
             this_entity: false,
+            this_score_holder: None,
             entity_levels: None,
             block_levels: None,
             target: None,
@@ -2327,6 +2334,7 @@ impl Items {
             luck: 0.0,
             explosion_radius: None,
             this_entity: false,
+            this_score_holder: None,
             entity_levels: levels,
             block_levels: None,
             target,
@@ -2433,7 +2441,7 @@ pub type LootLevels<'a, R> = dyn Fn(&mut R, &str, u32) -> u32 + 'a;
 pub type BlockLootLevels<'a> = dyn Fn(&str, u32) -> u32 + 'a;
 /// What a block's table rolls with, beside the block (`LootParams` as
 /// `BlockState.getDrops` is given them).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct BlockLootRoll<'a> {
     /// Location predicate reader for command block loot, absent for ordinary breaks.
     pub location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
@@ -2449,6 +2457,10 @@ pub struct BlockLootRoll<'a> {
     pub explosion: Option<f32>,
     /// `LootContextParams.THIS_ENTITY` is set (a player broke the block).
     pub breaker: bool,
+    /// The breaker's scoreboard holder name (`Entity.getScoreHolder`), for
+    /// an `entity_scores` condition or `score` provider on `this`: a block
+    /// roll binds no entity target, only its holder. None names no holder.
+    pub score_holder: Option<String>,
     /// Asked at each level `ApplyBonusCount` and `BonusLevelTableCondition`
     /// read, in the roll's order; none keeps the tool's.
     pub levels: Option<&'a BlockLootLevels<'a>>,
@@ -2481,6 +2493,9 @@ struct LootContext<'a, R> {
     explosion_radius: Option<f32>,
     /// `LootContextParams.THIS_ENTITY` is set (a player broke the block).
     this_entity: bool,
+    /// The breaker's scoreboard holder for a block roll's `this` (no entity
+    /// target is bound there): what `entity_scores`/`score` on `this` read.
+    this_score_holder: Option<&'a str>,
     /// Asked only at entity enchantment readers; None keeps vanilla's level.
     entity_levels: Option<&'a LootLevels<'a, R>>,
     /// Asked only at block enchantment readers; None keeps vanilla's level.
@@ -2519,7 +2534,12 @@ impl<R: RandomSource> horizon_world::loot::ProviderHost<R> for ProviderHostAdapt
             "interacting_entity" => self.ctx.interact_actor,
             _ => None,
         };
+        // A block roll binds no `this` target, only the breaker's holder.
         slot.and_then(|(e, _)| e.score_holder.clone())
+            .or_else(|| match target {
+                "this" => self.ctx.this_score_holder.map(str::to_owned),
+                _ => None,
+            })
     }
     fn eval_condition(&mut self, c: &Value) -> bool {
         self.ctx.condition(c, self.random)
@@ -2779,7 +2799,12 @@ impl<R: RandomSource> LootContext<'_, R> {
                     "interacting_entity" => self.interact_actor,
                     _ => None,
                 };
-                let holder = slot.and_then(|(e, _)| e.score_holder.as_deref());
+                let holder = slot.and_then(|(e, _)| e.score_holder.as_deref()).or(
+                    match c["entity"].as_str().unwrap_or("this") {
+                        "this" => self.this_score_holder,
+                        _ => None,
+                    },
+                );
                 horizon_world::loot::entity_scores_matches(
                     c,
                     holder,
@@ -5394,6 +5419,7 @@ mod tests {
             luck: 0.0,
             explosion_radius: None,
             this_entity: false,
+            this_score_holder: None,
             entity_levels: None,
             block_levels: None,
             target: None,
@@ -5527,6 +5553,32 @@ mod tests {
                 "test":5})),
             1
         );
+        // The bare-string target is the inline context form: same holder.
+        assert_eq!(
+            drops(json!({"type":"minecraft:int_value_check",
+                "value":{"type":"minecraft:score",
+                    "target":"this",
+                    "score":"kills"},
+                "test":5})),
+            1
+        );
+        // Unbound (no target slot), it reads the default fallback constant 0.
+        let unbound = ctx(&items, None, &props, "");
+        assert_eq!(
+            with_native_loot_place(place.clone(), || {
+                unbound
+                    .evaluate(
+                        &condition_table(json!({"type":"minecraft:int_value_check",
+                            "value":{"type":"minecraft:score",
+                                "target":"this",
+                                "score":"kills"},
+                            "test":0})),
+                        &mut random,
+                    )
+                    .len()
+            }),
+            1
+        );
     }
 
     /// `IntValueCheck` evaluates the shared providers (`add`, a failing
@@ -5555,8 +5607,8 @@ mod tests {
                     "left":{"type":"minecraft:constant","value":1},
                     "right":{"type":"minecraft:constant","value":0}},
                 "test":0})),
-            0,
-            "an erroring provider fails closed, not as 0"
+            1,
+            "the safe read (getInt) catches the ArithmeticException as 0"
         );
     }
 

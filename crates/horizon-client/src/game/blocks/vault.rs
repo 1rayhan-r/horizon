@@ -108,6 +108,12 @@ impl Game<'_> {
         );
         let mut sequences = std::mem::take(&mut self.rand_sequences);
         let loot = self.server_loot.get();
+        // The reward rolls' place at the vault: its level facts for their
+        // conditions (`roll_split` reads no place of its own).
+        let place = self.loot_place_at(
+            [f64::from(key.0) + 0.5, f64::from(key.1) + 0.5, f64::from(key.2) + 0.5],
+            None,
+        );
         let players = Players {
             time: self.world.game_time,
             game: self,
@@ -122,10 +128,12 @@ impl Game<'_> {
                 let Some(loot) = &loot else {
                     return Vec::new();
                 };
-                let drops = match loot.random_sequence(table).filter(|_| sequence) {
-                    Some(s) => loot.roll_split(table, sequences.get(s, seed)),
-                    None => loot.roll_split(table, random),
-                };
+                let drops = horizon_world::loot::with_native_loot_place(place.clone(), || {
+                    match loot.random_sequence(table).filter(|_| sequence) {
+                        Some(s) => loot.roll_split(table, sequences.get(s, seed)),
+                        None => loot.roll_split(table, random),
+                    }
+                });
                 drops
                     .iter()
                     .map(horizon_client::structure_blocks::loot_item_with_components)

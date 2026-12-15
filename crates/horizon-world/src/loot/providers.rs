@@ -4,22 +4,29 @@
 //! (`super::Context::condition` and the items engine's `LootContext::condition`)
 //! through the [`ProviderHost`] trait each engine answers.
 //!
-//! Vanilla reads a provider with `getIntUnsafe`/`getFloatUnsafe`, which throw
-//! `ArithmeticException` on overflow, division by zero and the like. Neither
-//! loot engine has a throw path (a bad provider elsewhere already reads as 0),
-//! so an erroring or unsupported provider here is `None`: the condition fails
-//! closed, and a registered provider id nobody loaded is `None` too. The
-//! arithmetic mirrors the `/execute store …` compute evaluator's
-//! (`commands/compute.rs`), which is the same javap-derived semantics.
+//! The evaluator mirrors vanilla's `getIntUnsafe`/`getFloatUnsafe`, including
+//! which failures throw: arithmetic overflow, division by zero and the like
+//! are `ArithmeticException`s ([`Fail::Threw`]), while an unknown type, a
+//! missing field, an unregistered provider id, a wrong-kind environment
+//! attribute or an empty weighted list throw other exceptions or fail the
+//! codec ([`Fail::Failed`]). The public entries are the *safe* reads vanilla's
+//! range predicates use (`IntRangePredicate.test(ctx, provider)` calls
+//! `getInt`, which catches `ArithmeticException` and reads 0; `getFloat`
+//! also reads 0 for a non-finite result): a thrown provider reads 0/0.0, a
+//! failed one fails the condition (the Horizon analogue of its table never
+//! loading). Other paths (the engines' `int()`/`float()` number reading for
+//! functions) keep their existing lenient behaviour and do not use this
+//! evaluator's safe reads.
 //!
 //! Facts of the level come from the roll's captured [`LootPlace`] (see
 //! [`super::with_native_loot_place`]): with no captured place the weather,
-//! clock, scoreboard and environment facts are uncaptured and those checks
-//! fail, except that a `score`/`storage` provider then reads its `fallback`, as
-//! it does for a missing score. The `storage` provider never reaches command
-//! storage (a loot place carries none), so it always reads its fallback.
+//! clock, scoreboard, environment and storage facts are uncaptured and those
+//! checks fail, except that a `score`/`storage` provider then reads its
+//! `fallback` (constant 0 when the field is absent, as vanilla's
+//! `optionalFieldOf` defaults it), as it does for a missing score or value.
 use super::{LootPlace, int_bounds, level_value, next_int};
 use crate::environment_attributes::Value as EnvValue;
+use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -49,6 +56,16 @@ pub trait ProviderHost<R: RandomSource> {
     fn float_providers(&self) -> &HashMap<String, Value>;
 }
 
+/// How an unsafe provider read failed, mirroring vanilla's throw taxonomy:
+/// `Threw` is an `ArithmeticException` (the safe read catches it as 0);
+/// `Failed` is anything else (a codec failure, an `IllegalStateException`
+/// from a wrong-kind conversion or an empty weighted list, our depth guard),
+/// which the safe read does not catch.
+enum Fail {
+    Threw,
+    Failed,
+}
+
 /// A provider type name without its namespace, as the name-codec reads it (a
 /// bare name is `minecraft:`'s; another namespace's is a mod kind, which this
 /// evaluator does not know).
@@ -67,14 +84,36 @@ fn provider_id(id: &str) -> String {
     }
 }
 
-/// `ContextIntProvider.getIntUnsafe` of `v` in this roll; `None` where vanilla
-/// throws or the provider reads a fact the roll did not capture.
+/// `ContextIntProvider.getInt` of `v` in this roll: the safe read the
+/// `int_value_check` range test uses. A provider that throws an
+/// `ArithmeticException` reads 0; one that fails otherwise (unknown type,
+/// missing field, unregistered id) is `None`, and the condition fails.
 pub fn eval_int_provider<R: RandomSource, H: ProviderHost<R>>(
     host: &mut H,
     place: Option<&LootPlace>,
     v: &Value,
 ) -> Option<i32> {
-    int_at(host, place, v, 0)
+    match int_at(host, place, v, 0) {
+        Ok(x) => Some(x),
+        Err(Fail::Threw) => Some(0),
+        Err(Fail::Failed) => None,
+    }
+}
+
+/// `ContextFloatProvider.getFloat` of `v` in this roll: the safe read the
+/// `float_value_check` range test uses. A provider that throws, or yields a
+/// non-finite float, reads 0.0; one that fails otherwise is `None`.
+pub fn eval_float_provider<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    place: Option<&LootPlace>,
+    v: &Value,
+) -> Option<f32> {
+    match float_at(host, place, v, 0) {
+        Ok(x) if x.is_finite() => Some(x),
+        Ok(_) => Some(0.0),
+        Err(Fail::Threw) => Some(0.0),
+        Err(Fail::Failed) => None,
+    }
 }
 
 fn int_at<R: RandomSource, H: ProviderHost<R>>(
@@ -82,27 +121,31 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
     place: Option<&LootPlace>,
     v: &Value,
     depth: u32,
-) -> Option<i32> {
+) -> Result<i32, Fail> {
     if depth > MAX_DEPTH {
-        return None;
+        return Err(Fail::Failed);
     }
     let d = depth + 1;
     match v {
-        Value::Number(n) => Some(
-            n.as_i64()
-                .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64) as i32,
-        ),
+        Value::Number(n) => {
+            Ok(n.as_i64()
+                .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64) as i32)
+        }
         Value::String(id) => {
             // Cloned: the recursive call mutably borrows the host.
-            let def = host.int_providers().get(&provider_id(id))?.clone();
+            let def = host
+                .int_providers()
+                .get(&provider_id(id))
+                .ok_or(Fail::Failed)?
+                .clone();
             int_at(host, place, &def, d)
         }
         Value::Object(_) => {
             let field = |host: &mut H, k: &str| match v.get(k) {
                 Some(x) => int_at(host, place, x, d),
-                None => None,
+                None => Err(Fail::Failed),
             };
-            let inputs = |host: &mut H| -> Option<Vec<i32>> {
+            let inputs = |host: &mut H| -> Result<Vec<i32>, Fail> {
                 let list: Vec<Value> = match v.get("inputs") {
                     Some(Value::Array(a)) => a.clone(),
                     Some(other) => vec![other.clone()],
@@ -111,8 +154,8 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 list.iter().map(|x| int_at(host, place, x, d)).collect()
             };
             // `ContextIntProvider.longToIntSafe`.
-            let safe = |x: i64| i32::try_from(x).ok();
-            Some(match provider_type(v) {
+            let safe = |x: i64| i32::try_from(x).map_err(|_| Fail::Threw);
+            Ok(match provider_type(v) {
                 "constant" => field(host, "value")?,
                 "uniform" => {
                     let min = field(host, "min")?;
@@ -121,37 +164,46 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 }
                 "binomial" => {
                     let n = field(host, "n")?;
-                    let p = float_at(host, place, v.get("p")?, d)?;
+                    // `getFloatOrThrow`: a non-finite probability throws.
+                    let p = float_at(host, place, v.get("p").ok_or(Fail::Failed)?, d)?;
                     if !p.is_finite() {
-                        return None;
+                        return Err(Fail::Threw);
                     }
                     (0..n).filter(|_| host.rand().next_float() < p).count() as i32
                 }
                 "score" => {
-                    let objective = v["score"].as_str()?;
-                    let holder = score_name(host, &v["target"])?;
-                    match place
-                        .and_then(|p| p.scoreboard.as_deref())
-                        .and_then(|b| b.score(&holder, objective))
-                    {
+                    let objective = v["score"].as_str().ok_or(Fail::Failed)?;
+                    let target = v.get("target").ok_or(Fail::Failed)?;
+                    let holder = score_name(host, target);
+                    let found = holder.as_deref().and_then(|h| {
+                        place
+                            .and_then(|p| p.scoreboard.as_deref())
+                            .and_then(|b| b.score(h, objective))
+                    });
+                    match found {
                         Some(score) => score,
-                        None => int_at(host, place, v.get("fallback")?, d)?,
+                        // Missing holder, objective or score reads the fallback.
+                        None => fallback_int(host, place, v, d)?,
                     }
                 }
-                "storage" => int_at(host, place, v.get("fallback")?, d)?,
+                "storage" => match storage_tag(place, v).and_then(tag_int_value) {
+                    Some(n) => n,
+                    None => fallback_int(host, place, v, d)?,
+                },
                 "environment_attribute" => {
-                    let id = v["attribute"].as_str()?;
+                    let id = v["attribute"].as_str().ok_or(Fail::Failed)?;
                     // Only the `integer` attribute type converts to int in
                     // vanilla; every attribute Horizon registers is another
-                    // type, whose `toInt` throws.
+                    // type, whose `toInt` throws (not an ArithmeticException,
+                    // so the safe read does not catch it).
                     let _ = (id, place);
-                    return None;
+                    return Err(Fail::Failed);
                 }
                 "from_float" => {
-                    let f = float_at(host, place, v.get("input")?, d)?;
+                    let f = float_at(host, place, v.get("input").ok_or(Fail::Failed)?, d)?;
                     // `ContextIntProvider.floatToIntSafe`.
                     if !f.is_finite() {
-                        return None;
+                        return Err(Fail::Threw);
                     }
                     safe(f as i64)?
                 }
@@ -164,7 +216,7 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 "avg" => {
                     let xs = inputs(host)?;
                     if xs.is_empty() {
-                        return None;
+                        return Err(Fail::Threw);
                     }
                     let sum: i64 = xs.iter().map(|&x| i64::from(x)).sum();
                     safe(sum / xs.len() as i64)?
@@ -174,14 +226,14 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 "sub" => {
                     let a = field(host, "left")?;
                     let b = field(host, "right")?;
-                    a.checked_sub(b)?
+                    a.checked_sub(b).ok_or(Fail::Threw)?
                 }
                 "div" | "mod" | "floor_div" | "floor_mod" => {
                     let ty = provider_type(v);
                     let a = field(host, "left")?;
                     let b = field(host, "right")?;
                     if b == 0 {
-                        return None;
+                        return Err(Fail::Threw);
                     }
                     match ty {
                         // Java `idiv`/`irem`: `MIN_VALUE / -1` wraps.
@@ -194,7 +246,7 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                         }
                         _ => {
                             if a == i32::MIN && b == -1 {
-                                return None;
+                                return Err(Fail::Threw);
                             }
                             a.div_euclid(b) - if b < 0 && a.rem_euclid(b) != 0 { 1 } else { 0 }
                         }
@@ -205,43 +257,60 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                     let exp = field(host, "exponent")?;
                     // `Math.powExact`: 0^0 and a negative exponent throw.
                     if (base == 0 && exp == 0) || exp < 0 {
-                        return None;
+                        return Err(Fail::Threw);
                     }
-                    base.checked_pow(exp as u32)?
+                    base.checked_pow(exp as u32).ok_or(Fail::Threw)?
                 }
-                "abs" => field(host, "input")?.checked_abs()?,
-                "negate" => field(host, "input")?.checked_neg()?,
+                "abs" => field(host, "input")?.checked_abs().ok_or(Fail::Threw)?,
+                "negate" => field(host, "input")?.checked_neg().ok_or(Fail::Threw)?,
                 "conditional" => {
-                    let branch = if host.eval_condition(v.get("condition")?) {
-                        v.get("on_true")?
+                    let branch = if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
+                        v.get("on_true")
                     } else {
-                        v.get("on_false")?
-                    };
+                        v.get("on_false")
+                    }
+                    .ok_or(Fail::Failed)?;
                     int_at(host, place, branch, d)?
                 }
                 "number_dispatcher" => {
-                    let selected = dispatcher_branch(host, v)?;
+                    let selected = dispatcher_branch(host, v).ok_or(Fail::Failed)?;
                     int_at(host, place, selected, d)?
                 }
                 "weighted_list" => {
-                    let picked = weighted_pick(host, v)?;
+                    let picked = weighted_pick(host, v).ok_or(Fail::Failed)?;
                     int_at(host, place, picked, d)?
                 }
-                _ => return None,
+                _ => return Err(Fail::Failed),
             })
         }
-        _ => None,
+        _ => Err(Fail::Failed),
     }
 }
 
-/// `ContextFloatProvider.getFloatUnsafe` of `v` in this roll; `None` under the
-/// same fail-closed rule as [`eval_int_provider`].
-pub fn eval_float_provider<R: RandomSource, H: ProviderHost<R>>(
+/// A `score`/`storage` provider's `fallback`, or the codec's default
+/// constant 0 when the field is absent (`optionalFieldOf` of `exactly(0)`).
+fn fallback_int<R: RandomSource, H: ProviderHost<R>>(
     host: &mut H,
     place: Option<&LootPlace>,
     v: &Value,
-) -> Option<f32> {
-    float_at(host, place, v, 0)
+    depth: u32,
+) -> Result<i32, Fail> {
+    match v.get("fallback") {
+        Some(f) => int_at(host, place, f, depth),
+        None => Ok(0),
+    }
+}
+
+fn fallback_float<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    place: Option<&LootPlace>,
+    v: &Value,
+    depth: u32,
+) -> Result<f32, Fail> {
+    match v.get("fallback") {
+        Some(f) => float_at(host, place, f, depth),
+        None => Ok(0.0),
+    }
 }
 
 fn float_at<R: RandomSource, H: ProviderHost<R>>(
@@ -249,23 +318,27 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
     place: Option<&LootPlace>,
     v: &Value,
     depth: u32,
-) -> Option<f32> {
+) -> Result<f32, Fail> {
     if depth > MAX_DEPTH {
-        return None;
+        return Err(Fail::Failed);
     }
     let d = depth + 1;
     match v {
-        Value::Number(n) => Some(n.as_f64().unwrap_or(0.0) as f32),
+        Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0) as f32),
         Value::String(id) => {
-            let def = host.float_providers().get(&provider_id(id))?.clone();
+            let def = host
+                .float_providers()
+                .get(&provider_id(id))
+                .ok_or(Fail::Failed)?
+                .clone();
             float_at(host, place, &def, d)
         }
         Value::Object(_) => {
             let field = |host: &mut H, k: &str| match v.get(k) {
                 Some(x) => float_at(host, place, x, d),
-                None => None,
+                None => Err(Fail::Failed),
             };
-            let inputs = |host: &mut H| -> Option<Vec<f32>> {
+            let inputs = |host: &mut H| -> Result<Vec<f32>, Fail> {
                 let list: Vec<Value> = match v.get("inputs") {
                     Some(Value::Array(a)) => a.clone(),
                     Some(other) => vec![other.clone()],
@@ -273,7 +346,7 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                 };
                 list.iter().map(|x| float_at(host, place, x, d)).collect()
             };
-            Some(match provider_type(v) {
+            Ok(match provider_type(v) {
                 "constant" => field(host, "value")?,
                 "uniform" => {
                     let min = field(host, "min")?;
@@ -286,17 +359,20 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                 }
                 "enchantment_level" => level_value(&v["amount"], host.enchant_level()),
                 "environment_attribute" => {
-                    let id = v["attribute"].as_str()?;
-                    let sampled = environment_sample(place, id)?;
+                    let id = v["attribute"].as_str().ok_or(Fail::Failed)?;
+                    let sampled = environment_sample(place, id).ok_or(Fail::Failed)?;
                     match sampled {
                         EnvValue::Float(f) => *f,
                         // Only float/angle attribute types convert; the rest throw.
-                        _ => return None,
+                        _ => return Err(Fail::Failed),
                     }
                 }
-                "storage" => float_at(host, place, v.get("fallback")?, d)?,
+                "storage" => match storage_tag(place, v).and_then(tag_float_value) {
+                    Some(n) => n,
+                    None => fallback_float(host, place, v, d)?,
+                },
                 "from_int" => {
-                    let x = int_at(host, place, v.get("input")?, d)?;
+                    let x = int_at(host, place, v.get("input").ok_or(Fail::Failed)?, d)?;
                     x as f32
                 }
                 "add" => inputs(host)?.iter().fold(0.0f32, |a, &x| a + x),
@@ -343,25 +419,26 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                 "sin" => horizon_core::geometry::trig::sin(f64::from(field(host, "input")?)),
                 "cos" => horizon_core::geometry::trig::cos(f64::from(field(host, "input")?)),
                 "conditional" => {
-                    let branch = if host.eval_condition(v.get("condition")?) {
-                        v.get("on_true")?
+                    let branch = if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
+                        v.get("on_true")
                     } else {
-                        v.get("on_false")?
-                    };
+                        v.get("on_false")
+                    }
+                    .ok_or(Fail::Failed)?;
                     float_at(host, place, branch, d)?
                 }
                 "number_dispatcher" => {
-                    let selected = dispatcher_branch(host, v)?;
+                    let selected = dispatcher_branch(host, v).ok_or(Fail::Failed)?;
                     float_at(host, place, selected, d)?
                 }
                 "weighted_list" => {
-                    let picked = weighted_pick(host, v)?;
+                    let picked = weighted_pick(host, v).ok_or(Fail::Failed)?;
                     float_at(host, place, picked, d)?
                 }
-                _ => return None,
+                _ => return Err(Fail::Failed),
             })
         }
-        _ => None,
+        _ => Err(Fail::Failed),
     }
 }
 
@@ -413,12 +490,14 @@ fn weighted_pick<'v, R: RandomSource, H: ProviderHost<R>>(
     None
 }
 
-/// A `score` provider's target holder: a fixed name (a bare string, or
-/// `{"type":"fixed","name":…}`), or the holder of a context entity
-/// (`{"type":"context","target":…}`).
+/// A `score` provider's target holder, as `ScoreboardNameProviders.CODEC`
+/// reads it: `either(INLINE, TYPED)`, so a bare string is the inline
+/// *context* form (an `EntityTarget` name whose holder the host resolves),
+/// and the typed forms are `{"type":"fixed","name":…}` (a holder name) and
+/// `{"type":"context","target":…}`.
 fn score_name<R: RandomSource, H: ProviderHost<R>>(host: &H, target: &Value) -> Option<String> {
     match target {
-        Value::String(name) => Some(name.clone()),
+        Value::String(name) => host.score_holder(name),
         Value::Object(_) => match provider_type(target) {
             "fixed" => target["name"].as_str().map(str::to_owned),
             "context" => host.score_holder(target["target"].as_str()?),
@@ -426,6 +505,121 @@ fn score_name<R: RandomSource, H: ProviderHost<R>>(host: &H, target: &Value) -> 
         },
         _ => None,
     }
+}
+
+/// The tag a `storage` provider's `StoredNumberAccess` reads: the first
+/// `NbtPath` match in the captured command storage's compound for `storage`,
+/// when the place captured one (see [`LootPlace::storage`]).
+fn storage_tag<'p>(place: Option<&'p LootPlace>, v: &Value) -> Option<&'p Tag> {
+    let id = v["storage"].as_str()?;
+    let path = v["path"].as_str()?;
+    let root = place?.storage.as_ref()?.get(id)?;
+    nbt_path_get(root, path)
+}
+
+/// `StoredNumberAccess.getNumericTag`'s path read, over the shapes a storage
+/// provider names: dotted compound keys (bare or quoted) with optional
+/// `[index]` list steps. The full `NbtPath` grammar (wildcards, filters,
+/// recursion) is not evaluated: an unsupported path reads as no match, so
+/// the provider uses its fallback, as it does for a missing value.
+fn nbt_path_get<'a>(root: &'a Tag, path: &str) -> Option<&'a Tag> {
+    if path.is_empty() {
+        return Some(root);
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    let mut cur = root;
+    let mut first = true;
+    while i < bytes.len() {
+        if !first {
+            if bytes[i] != b'.' {
+                return None;
+            }
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+        }
+        first = false;
+        if bytes[i] != b'[' {
+            let key = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let key = path[start..i].to_owned();
+                i += 1;
+                key
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                    i += 1;
+                }
+                if start == i {
+                    return None;
+                }
+                path[start..i].to_owned()
+            };
+            cur = cur.get(&key)?;
+        }
+        while i < bytes.len() && bytes[i] == b'[' {
+            i += 1;
+            let start = i;
+            if i < bytes.len() && bytes[i] == b'-' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if start == i || i >= bytes.len() || bytes[i] != b']' {
+                return None;
+            }
+            let index: i32 = path[start..i].parse().ok()?;
+            i += 1;
+            let Tag::List(items) = cur else { return None };
+            let idx = if index < 0 {
+                items.len() as i32 + index
+            } else {
+                index
+            };
+            if idx < 0 || idx as usize >= items.len() {
+                return None;
+            }
+            cur = &items[idx as usize];
+        }
+    }
+    Some(cur)
+}
+
+/// `Number.intValue` of a numeric tag.
+fn tag_int_value(tag: &Tag) -> Option<i32> {
+    Some(match tag {
+        Tag::Byte(v) => i32::from(*v),
+        Tag::Short(v) => i32::from(*v),
+        Tag::Int(v) => *v,
+        Tag::Long(v) => *v as i32,
+        Tag::Float(bits) => f32::from_bits(*bits) as i32,
+        Tag::Double(bits) => f64::from_bits(*bits) as i32,
+        _ => return None,
+    })
+}
+
+/// `Number.floatValue` of a numeric tag.
+fn tag_float_value(tag: &Tag) -> Option<f32> {
+    Some(match tag {
+        Tag::Byte(v) => f32::from(*v),
+        Tag::Short(v) => f32::from(*v),
+        Tag::Int(v) => *v as f32,
+        Tag::Long(v) => *v as f32,
+        Tag::Float(bits) => f32::from_bits(*bits),
+        Tag::Double(bits) => f64::from_bits(*bits) as f32,
+        _ => return None,
+    })
 }
 
 /// The environment attribute value a place captured for `id` (with or without
@@ -582,8 +776,13 @@ mod tests {
                 floats: HashMap::new(),
             }
         }
+        /// The safe read (`getInt`): thrown providers read 0.
         fn int(&mut self, v: &Value) -> Option<i32> {
             eval_int_provider(self, None, v)
+        }
+        /// The unsafe read (`getIntUnsafe`): thrown providers are `Threw`.
+        fn int_unsafe(&mut self, v: &Value) -> Result<i32, Fail> {
+            int_at(self, None, v, 0)
         }
     }
     impl ProviderHost<LegacyRandom> for Stub {
@@ -629,11 +828,24 @@ mod tests {
         ] {
             assert_eq!(stub.int(&binary(ty, a, b)), Some(want), "{ty}({a}, {b})");
         }
-        assert_eq!(stub.int(&binary("floor_div", i32::MIN, -1)), None);
-        assert_eq!(stub.int(&binary("floor_div", 1, 0)), None);
+        assert!(matches!(
+            stub.int_unsafe(&binary("floor_div", i32::MIN, -1)),
+            Err(Fail::Threw)
+        ));
+        assert!(matches!(
+            stub.int_unsafe(&binary("floor_div", 1, 0)),
+            Err(Fail::Threw)
+        ));
+        assert_eq!(
+            stub.int(&binary("floor_div", 1, 0)),
+            Some(0),
+            "the safe read"
+        );
     }
 
-    /// The `*Exact` providers refuse overflow instead of wrapping.
+    /// The `*Exact` providers refuse overflow instead of wrapping; the safe
+    /// read (`IntRangePredicate.test` through `getInt`) catches that throw
+    /// and reads 0.
     #[test]
     fn exact_arithmetic_refuses_overflow() {
         let mut stub = Stub::new();
@@ -643,21 +855,23 @@ mod tests {
                 "exponent": {"type": "minecraft:constant", "value": exp}})
         };
         assert_eq!(stub.int(&pow(2, 10)), Some(1024));
-        assert_eq!(stub.int(&pow(2, 31)), None, "Math.powExact overflows");
-        assert_eq!(stub.int(&pow(0, 0)), None);
-        assert_eq!(stub.int(&binary("sub", i32::MIN, 1)), None);
+        assert!(matches!(stub.int_unsafe(&pow(2, 31)), Err(Fail::Threw)));
+        assert_eq!(stub.int(&pow(2, 31)), Some(0), "Math.powExact overflows");
+        assert_eq!(stub.int(&pow(0, 0)), Some(0));
+        assert_eq!(stub.int(&binary("sub", i32::MIN, 1)), Some(0));
         assert_eq!(
             stub.int(&binary("div", i32::MIN, -1)),
             Some(i32::MIN),
             "Java idiv wraps here"
         );
+        assert_eq!(stub.int(&binary("div", 1, 0)), Some(0));
         let avg = json!({"type": "minecraft:avg", "inputs": [
             {"type": "minecraft:constant", "value": 1},
             {"type": "minecraft:constant", "value": 2}]});
         assert_eq!(stub.int(&avg), Some(1), "long division truncates");
         let abs_min = json!({"type": "minecraft:abs",
             "input": {"type": "minecraft:constant", "value": i32::MIN}});
-        assert_eq!(stub.int(&abs_min), None);
+        assert_eq!(stub.int(&abs_min), Some(0));
     }
 
     #[test]
@@ -673,7 +887,28 @@ mod tests {
             "distribution": [
                 {"data": {"type": "minecraft:constant", "value": 6}, "weight": 1}]});
         assert_eq!(stub.int(&weighted), Some(6));
+        // An empty weighted list throws IllegalStateException, which the safe
+        // read does not catch: the condition fails.
         let empty = json!({"type": "minecraft:weighted_list", "distribution": []});
+        assert!(matches!(stub.int_unsafe(&empty), Err(Fail::Failed)));
         assert_eq!(stub.int(&empty), None);
+    }
+
+    /// A storage path reads compound keys and list indices; anything else is
+    /// no match.
+    #[test]
+    fn storage_paths_read_keys_and_indices() {
+        use horizon_core::nbt::Tag;
+        let root = Tag::compound([
+            ("nested", Tag::compound([("value", Tag::Int(7))])),
+            ("list", Tag::List(vec![Tag::Int(1), Tag::Long(2)])),
+        ]);
+        assert_eq!(nbt_path_get(&root, "nested.value"), Some(&Tag::Int(7)));
+        assert_eq!(nbt_path_get(&root, "list[1]"), Some(&Tag::Long(2)));
+        assert_eq!(nbt_path_get(&root, "list[-1]"), Some(&Tag::Long(2)));
+        assert_eq!(nbt_path_get(&root, "missing"), None);
+        assert_eq!(nbt_path_get(&root, "list[*]"), None);
+        assert_eq!(tag_int_value(&Tag::Long(2)), Some(2));
+        assert_eq!(tag_int_value(&Tag::Double(f64::to_bits(2.9))), Some(2));
     }
 }

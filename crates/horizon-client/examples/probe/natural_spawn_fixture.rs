@@ -455,7 +455,12 @@ impl TrialSpawnerLevel for World<'_> {
             .collision_shape(&mut scene, state, block)
             .map_or(true, |shape| shape.is_empty())
     }
-    fn loot_items(&self, table: &str, seed: i64) -> Vec<horizon_client::items::ItemStack> {
+    fn loot_items(
+        &self,
+        table: &str,
+        seed: i64,
+        _pos: [i32; 3],
+    ) -> Vec<horizon_client::items::ItemStack> {
         let Some(loot) = &self.loot else {
             return Vec::new();
         };
