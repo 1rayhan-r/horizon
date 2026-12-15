@@ -1,13 +1,27 @@
 //! `ExperienceOrbRenderer`: camera-facing orb billboard, or a mod's registered
 //! `minecraft:experience_orb` renderer (`register_entity_renderers`) when present.
 use super::Game;
+use horizon_client::entities::ExperienceOrb;
 use horizon_client::mesher::Vertex;
+
+/// One orb's frame: the orb, the pose the frame draws it at, the pose history
+/// `EntityRenderState::position_at` resamples, and the frame's partial tick.
+pub(crate) struct OrbFrame<'a> {
+    pub orb: &'a ExperienceOrb,
+    /// `interpolated_position`: where the pose stack starts.
+    pub at: [f64; 3],
+    /// `previous_position`: the pose `position_at` starts from.
+    pub previous: [f64; 3],
+    /// `position`: the pose `position_at` reaches at partial tick 1.
+    pub position: [f64; 3],
+    pub partial: f32,
+}
 
 impl Game<'_> {
     pub(super) fn orb_geometry<'a>(
         &self,
         camera: glam::DVec3,
-        orbs: impl Iterator<Item = (&'a horizon_client::entities::ExperienceOrb, [f64; 3], f32)>,
+        orbs: impl Iterator<Item = OrbFrame<'a>>,
         orb_view: Option<&horizon_client::gfx::JoinedFrusta>,
         out: &mut Vec<Vertex>,
     ) {
@@ -29,7 +43,14 @@ impl Game<'_> {
         );
         let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        for (o, at, partial) in orbs {
+        for OrbFrame {
+            orb: o,
+            at,
+            previous,
+            position,
+            partial,
+        } in orbs
+        {
             let p = glam::DVec3::new(at[0], at[1] + 0.1, at[2]) - camera;
             let c = p.as_vec3();
             if orb_view.is_some_and(|view| {
@@ -55,8 +76,8 @@ impl Game<'_> {
                         age: o.ticks as f32 + partial,
                         yaw: o.rotation[0],
                         pitch: o.rotation[1],
-                        position: [o.position.x, o.position.y, o.position.z],
-                        previous_position: [o.previous.x, o.previous.y, o.previous.z],
+                        position,
+                        previous_position: previous,
                         interpolated_position: at,
                         rotation: o.rotation,
                         // An orb stores no previous rotation: its frame repeats the current one.

@@ -6030,7 +6030,13 @@ impl Game<'_> {
                 o.previous.y + (o.position.y - o.previous.y) * alpha,
                 o.previous.z + (o.position.z - o.previous.z) * alpha,
             ];
-            (o, at, alpha as f32)
+            entities::orb_draw::OrbFrame {
+                orb: o,
+                at,
+                previous: [o.previous.x, o.previous.y, o.previous.z],
+                position: [o.position.x, o.position.y, o.position.z],
+                partial: alpha as f32,
+            }
         });
         self.orb_geometry(camera, live, orb_view, &mut out);
         laps.lap("eg_orbs");
@@ -6268,7 +6274,15 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:experience_orb");
         // ItemPickupParticle: the render state extracted at partial tick 1.
         let taken = self.pickups.live.iter().filter_map(|p| match &p.taken {
-            pickups::Taken::Orb(o) => Some((&**o, pickups::position(p, alpha), 1.0)),
+            // The taken orb is frozen, but its pose history follows the pickup
+            // flight so `position_at(partial)` lands on the drawn position.
+            pickups::Taken::Orb(o) => Some(entities::orb_draw::OrbFrame {
+                orb: o,
+                at: pickups::position(p, alpha),
+                previous: pickups::position(p, 0.0),
+                position: pickups::position(p, alpha),
+                partial: 1.0,
+            }),
             _ => None,
         });
         self.orb_geometry(camera, taken, None, out);
