@@ -1509,7 +1509,7 @@ impl Game<'_> {
         // tick spent or promoted: the stand's effect attribute modifiers
         // follow its effects (the tick may have dropped or replaced one).
         if let Some(id) = effect_sync_id {
-            self.sync_stand_effect_modifiers(id, false);
+            self.sync_stand_effect_modifiers(id, None);
         }
         // ArmorStand.travel: a marker or a NoGravity stand does not move.
         // The pass's grid holds the boxes that stop a stand's move (a
@@ -2220,8 +2220,8 @@ impl Game<'_> {
     /// `MobEffectInstance.tickServer` for a stand's content-mod effects, as
     /// `ai::tick_effects` asks `ModEffectTicks` for a mob's: shouldApply and
     /// apply through the same `mod_effect_tick` the mob path uses, its
-    /// heal/hurt changes landed on the stand (hurt through its own damage
-    /// entry, so a refused damage type does nothing), and a refused effect
+    /// heal changes landed on the stand and its hurt changes admitted by
+    /// `ArmorStand.hurtServer` (`mod_hurt_stand`), and a refused effect
     /// marked spent so the stand tick drops it before counting down.
     /// `ticks` is (registry index, count, amplifier, effect id) per effect.
     fn tick_stand_mod_effects(
@@ -2272,15 +2272,10 @@ impl Game<'_> {
                             a.health = (a.health + amount).clamp(0.0, max_health);
                         }
                     }
-                    // An unregistered damage type hurts nothing.
+                    // Through hurtServer admission, as a mob's hurt is:
+                    // a refused source deals nothing (see `mod_hurt_stand`).
                     mod_api::EffectTickChange::Hurt(source, amount) => {
-                        let registry = &self.motion.health.damage;
-                        if registry.id(&source).is_some()
-                            && let Some(i) =
-                                self.armor_stands.iter().position(|a| a.id == stand_id)
-                        {
-                            self.cause_stand_damage(i, amount, &source, 0);
-                        }
+                        self.mod_hurt_stand(stand_id, &source, amount);
                     }
                     _ => {}
                 }
@@ -2292,6 +2287,18 @@ impl Game<'_> {
                 e.duration = 0;
             }
         }
+    }
+
+    /// A mod effect's Hurt change on a stand, through
+    /// `ArmorStand.hurtServer` admission (`command_damage_stand`'s tag
+    /// gates, as `/damage` asks it): a refused source — magic, wither, and
+    /// every type outside the explosion/ignites/burns/can-break/always-kills
+    /// tags — deals nothing; an admitted source acts with hurtServer's own
+    /// fixed amounts and break/kill handling (the change's amount unused,
+    /// as vanilla's hurtServer ignores it for a stand). An unregistered
+    /// damage type hurts nothing, as on the mob path.
+    pub(in crate::game) fn mod_hurt_stand(&mut self, stand_id: u32, source: &str, _amount: f32) {
+        let _ = self.command_damage_stand(stand_id, source, None);
     }
 
     /// `LivingEntity.onEffectAdded` / `onEffectUpdated` / `onEffectsRemoved`
@@ -2309,12 +2316,13 @@ impl Game<'_> {
     /// table, so what this applied is recorded on the stand
     /// (`effect_modifiers`) and read back here as removal candidates: a
     /// cleared or spent mod effect's modifier leaves with it instead of
-    /// leaking into the save. `top_up_absorption` is the give path's word
-    /// that an absorption effect was just (re)added: only then does the
-    /// amount top up (`AbsorptionMobEffect.onEffectStarted`); every other
-    /// reconcile only clamps it to the remaining maximum, so consumed
-    /// absorption stays consumed.
-    pub(in crate::game) fn sync_stand_effect_modifiers(&mut self, id: u32, top_up_absorption: bool) {
+    /// leaking into the save. `absorption_grant` is the give path's word
+    /// that an absorption effect was just given (its incoming amplifier):
+    /// vanilla's `addEffect` calls `onEffectStarted` on every accepted
+    /// give — new, replacing, or hidden-weaker alike — topping the amount
+    /// up to the incoming grant, clamped to the active maximum; every
+    /// other reconcile only clamps, so consumed absorption stays consumed.
+    pub(in crate::game) fn sync_stand_effect_modifiers(&mut self, id: u32, absorption_grant: Option<i32>) {
         const KIND: &str = "minecraft:armor_stand";
         // The effects `effects::effect_modifier` knows a modifier for: their
         // attributes are the ones a spent effect can leave a modifier on.
@@ -2515,10 +2523,10 @@ impl Game<'_> {
                 .map(|v| v as f32)
                 .unwrap_or(0.0)
                 .max(0.0);
-            if top_up_absorption
-                && let Some(effect) = a.effects.iter().find(|e| e.id == "minecraft:absorption")
+            if let Some(grant_amplifier) = absorption_grant
+                && a.effects.iter().any(|e| e.id == "minecraft:absorption")
             {
-                let grant = 4.0 * (effect.amplifier + 1) as f32;
+                let grant = 4.0 * (grant_amplifier + 1) as f32;
                 a.absorption_amount = a
                     .absorption_amount
                     .max(grant)

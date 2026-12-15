@@ -439,6 +439,19 @@ fn an_absorption_is_topped_up_only_when_given() {
         game.armor_stands[0].absorption_amount, 8.0,
         "the stronger re-give tops up to its grant"
     );
+    // A weaker re-give the active instance refuses as a replacement (it
+    // only refreshes the hidden chain, so the command fails) still tops
+    // up: vanilla's addEffect fires onEffectStarted on every accepted
+    // give, with the incoming amplifier's grant.
+    game.armor_stands[0].absorption_amount = 1.0;
+    let _ = run(
+        &mut game,
+        &format!("effect give {stand_uuid} minecraft:absorption infinite"),
+    );
+    assert_eq!(
+        game.armor_stands[0].absorption_amount, 4.0,
+        "topped up to the incoming (weaker) grant, under the active maximum"
+    );
 }
 
 /// A content-mod effect's declared modifier is applied to a stand like a
@@ -470,7 +483,7 @@ fn a_mod_effects_modifier_leaves_a_stand_with_the_effect() {
     // command's stand arms do it, through the same reconcile.
     let stand_id = game.armor_stands[0].id;
     assert!(game.armor_stands[0].add_effect_with("testfx:slow_bind", -1, 0, false, true));
-    game.sync_stand_effect_modifiers(stand_id, false);
+    game.sync_stand_effect_modifiers(stand_id, None);
     let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance registered");
     assert_eq!(
         packed_modifier(&entry, "testfx:effect.slow_bind"),
@@ -478,7 +491,7 @@ fn a_mod_effects_modifier_leaves_a_stand_with_the_effect() {
         "the mod effect's permanent modifier, packed: {entry:?}"
     );
     assert!(game.armor_stands[0].retain_effects(|e| e.id != "testfx:slow_bind"));
-    game.sync_stand_effect_modifiers(stand_id, false);
+    game.sync_stand_effect_modifiers(stand_id, None);
     let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance stays made");
     assert_eq!(
         packed_modifier(&entry, "testfx:effect.slow_bind"),
@@ -487,7 +500,7 @@ fn a_mod_effects_modifier_leaves_a_stand_with_the_effect() {
     );
     // And on expiry: given for a second, spent after its 20 ticks.
     assert!(game.armor_stands[0].add_effect_with("testfx:slow_bind", 20, 0, false, true));
-    game.sync_stand_effect_modifiers(stand_id, false);
+    game.sync_stand_effect_modifiers(stand_id, None);
     let entry = saved_entry(&game, "minecraft:movement_speed").expect("instance made again");
     assert_eq!(
         packed_modifier(&entry, "testfx:effect.slow_bind"),
@@ -559,5 +572,33 @@ fn an_effects_modifier_swaps_on_promotion_and_health_boost_clamps_on_clear() {
     assert_eq!(
         game.armor_stands[0].health, 20.0,
         "the lowered maximum cuts the health"
+    );
+}
+
+/// A mod effect's Hurt change on a stand goes through
+/// `ArmorStand.hurtServer` admission, as a mob's hurt does: refused
+/// damage types (magic, wither) deal nothing whatever the amount, an
+/// admitted burns type applies hurtServer's fixed 4.0, and a
+/// bypasses-invulnerability type kills the stand outright.
+#[test]
+#[ignore = "daily"]
+fn a_mod_hurts_a_stand_only_through_hurtserver_admission() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    summon(&mut game);
+    let stand_id = game.armor_stands[0].id;
+    game.mod_hurt_stand(stand_id, "minecraft:magic", 100.0);
+    assert_eq!(game.armor_stands[0].health, 20.0, "magic is refused");
+    game.mod_hurt_stand(stand_id, "minecraft:wither", 100.0);
+    assert_eq!(game.armor_stands[0].health, 20.0, "wither is refused");
+    game.mod_hurt_stand(stand_id, "minecraft:on_fire", 1.0);
+    assert_eq!(
+        game.armor_stands[0].health, 16.0,
+        "burns stands take hurtServer's fixed 4.0, not the change's amount"
+    );
+    game.mod_hurt_stand(stand_id, "minecraft:generic_kill", 1.0);
+    assert!(
+        game.armor_stands.is_empty(),
+        "a bypasses-invulnerability type kills the stand"
     );
 }

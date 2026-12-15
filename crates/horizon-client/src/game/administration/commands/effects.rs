@@ -205,14 +205,16 @@ impl Game<'_> {
                         Some((new, changed, at)) => {
                             // `LivingEntity.onEffectAdded` / `onEffectUpdated`:
                             // the stand's effect attribute modifiers follow
-                            // the add (a hidden-only update changes none),
-                            // and a just-(re)added absorption tops its
-                            // amount up as no other give does.
-                            if changed {
-                                self.sync_stand_effect_modifiers(
-                                    id,
-                                    name == "minecraft:absorption",
-                                );
+                            // the add (a hidden-only update changes none).
+                            // An accepted absorption give also reconciles
+                            // when the active instance is unchanged:
+                            // vanilla's addEffect fires onEffectStarted on
+                            // every accepted give, topping the amount up
+                            // to the incoming grant.
+                            let absorption_grant =
+                                (name == "minecraft:absorption").then_some(amplifier);
+                            if changed || absorption_grant.is_some() {
+                                self.sync_stand_effect_modifiers(id, absorption_grant);
                             }
                             if new
                                 && changed
@@ -290,7 +292,7 @@ impl Game<'_> {
                     // `LivingEntity.onEffectsRemoved`: the removed effects'
                     // attribute modifiers leave the stand's map with them.
                     if changed {
-                        self.sync_stand_effect_modifiers(id, false);
+                        self.sync_stand_effect_modifiers(id, None);
                     }
                     changed
                 }

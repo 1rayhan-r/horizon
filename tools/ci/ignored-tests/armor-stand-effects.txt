@@ -8,3 +8,4 @@ horizon-client game::commands::world_cmds::stand_effect_tests::an_infinite_regen
 horizon-client game::commands::world_cmds::stand_effect_tests::an_absorption_is_topped_up_only_when_given lib daily resources
 horizon-client game::commands::world_cmds::stand_effect_tests::a_mod_effects_modifier_leaves_a_stand_with_the_effect lib daily resources
 horizon-client game::commands::world_cmds::stand_effect_tests::an_effects_modifier_swaps_on_promotion_and_health_boost_clamps_on_clear lib daily resources
+horizon-client game::commands::world_cmds::stand_effect_tests::a_mod_hurts_a_stand_only_through_hurtserver_admission lib daily resources
