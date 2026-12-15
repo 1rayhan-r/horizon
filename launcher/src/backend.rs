@@ -3222,21 +3222,33 @@ pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    // The effective value is the last line's (as `configured_api` and the game read it):
+    // an earlier manual choice a later `auto` overrode does not block the switch.
+    let mut effective: Option<String> = None;
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim() == "graphicsApi" {
+                effective = Some(value.trim().to_owned());
+            }
+        }
+    }
+    if effective.is_some_and(|v| !v.eq_ignore_ascii_case("auto")) {
+        return Ok(false);
+    }
     let mut lines: Vec<String> = Vec::new();
-    let mut found = false;
+    let mut placed = false;
     for line in text.lines() {
         match line.split_once(':') {
-            Some((key, value)) if key.trim() == "graphicsApi" => {
-                if !value.trim().eq_ignore_ascii_case("auto") {
-                    return Ok(false);
+            Some((key, _)) if key.trim() == "graphicsApi" => {
+                if !placed {
+                    lines.push(format!("graphicsApi:{api}"));
+                    placed = true;
                 }
-                found = true;
-                lines.push(format!("graphicsApi:{api}"));
             }
             _ => lines.push(line.to_owned()),
         }
     }
-    if !found {
+    if !placed {
         lines.push(format!("graphicsApi:{api}"));
     }
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -3997,7 +4009,7 @@ pub fn nightly_downgrade(
         .iter()
         .filter(|v| crate::nightly::date_of(v).is_some())
         .filter(|v| compare_catalog_versions(&release.tag, v, releases).is_lt())
-        .max_by(|a, b| compare_versions(a, b))?;
+        .max_by(|a, b| compare_catalog_versions(a, b, releases))?;
     Some(crate::i18n::trf(
         "{tag} is older than {newest}, which is installed: installing it as a rollback. The selection \
          only moves to it when you pick it.",
@@ -5385,6 +5397,34 @@ mod tests {
         assert!(nightly_downgrade(&releases[0], &releases, &[earlier.into()]).is_none());
     }
 
+    #[test]
+    fn the_downgrade_warning_names_the_catalog_newest_installed_build() {
+        let asset = "horizon-linux-x86_64.tar.gz";
+        let tag = |tag: &str, title: &str| serde_json::json!({"tag_name": tag, "name": title, "assets": [{"name": asset, "size": 1}]});
+        let list = listed(&serde_json::json!([
+            tag("nightly", "Nightly 2026-12-06 · bbbbbbb"),
+            tag("nightly-2026-12-06-ccccccc", "Nightly 2026-12-06 · ccccccc"),
+            tag("nightly-2026-12-06-aaaaaaa", "Nightly 2026-12-06 · aaaaaaa"),
+        ]));
+        let releases = game_releases_with(&list, Some(asset), None);
+        // Installing the oldest build of the day while the catalog-newest
+        // (listed first) and a middle build are installed: the warning names
+        // the catalog-newest, not the last same-day build in the list.
+        let warning = nightly_downgrade(
+            &releases[2],
+            &releases,
+            &[
+                "nightly-2026-12-06-bbbbbbb".into(),
+                "nightly-2026-12-06-ccccccc".into(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            warning.contains("older than nightly-2026-12-06-bbbbbbb"),
+            "{warning}"
+        );
+    }
+
     use std::cmp::Ordering::*;
     use std::ffi::OsStr;
 
@@ -6471,6 +6511,27 @@ pub fn {f}("
         assert_eq!(
             fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
             "sky:false\ngraphicsApi:dx12\nfog:true\n"
+        );
+        // Duplicate lines: the last one is the effective value, as everywhere else.
+        fs::write(
+            home.join(GRAPHICS_FILE),
+            "graphicsApi:vulkan\ngraphicsApi:auto\n",
+        )
+        .unwrap();
+        assert_eq!(switch_from_auto(&home, "dx12"), Ok(true));
+        assert_eq!(
+            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
+            "graphicsApi:dx12\n"
+        );
+        fs::write(
+            home.join(GRAPHICS_FILE),
+            "graphicsApi:auto\ngraphicsApi:vulkan\n",
+        )
+        .unwrap();
+        assert_eq!(switch_from_auto(&home, "dx12"), Ok(false));
+        assert_eq!(
+            fs::read_to_string(home.join(GRAPHICS_FILE)).unwrap(),
+            "graphicsApi:auto\ngraphicsApi:vulkan\n"
         );
         let _ = fs::remove_dir_all(&home);
     }

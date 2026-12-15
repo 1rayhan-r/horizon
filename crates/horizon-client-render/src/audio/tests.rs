@@ -394,6 +394,7 @@ fn channel(samples: Vec<f32>, linear: Option<f32>, at: [f32; 3], looping: bool) 
         unmuffled: false,
         played: None,
         rising: false,
+        binaural: None,
     }
 }
 
@@ -588,6 +589,153 @@ fn stereo_panning_matches_openal_soft() {
             assert!((g - e).abs() < 1e-4, "{right} {up} {forward}: {gains:?}");
         }
     }
+}
+
+/// Peak frame and signed amplitude from OpenAL Soft 1.25.2's stereo
+/// ALC_SOFT_loopback, float mono unit impulse, HRTF on, limiter off.
+#[test]
+fn directional_audio_matches_openal_loopback() {
+    for (rate, at, expected) in [
+        (48_000, [-1., 0., 0.], [(41, 0.0897553), (1, 0.5347016)]),
+        (44_100, [-1., 0., 0.], [(37, 0.0916212), (1, 0.5072676)]),
+        (96_000, [-1., 0., 0.], [(54, 0.0918561), (2, 0.5347109)]),
+        (48_000, [0., 0., 1.], [(27, 0.2986616); 2]),
+        (48_000, [0., 0., -1.], [(19, 0.2096281); 2]),
+        (48_000, [0., 1., 0.], [(8, 0.2767663); 2]),
+        (48_000, [0., -1., 0.], [(8, 0.3461636); 2]),
+        (48_000, [-1., 0.5, 2.], [(31, 0.1608168), (17, 0.4221221)]),
+    ] {
+        let mut m = Mixer::default();
+        let mut impulse = channel(vec![1.0], None, at, false);
+        impulse.samples.as_mut().unwrap().1 = rate;
+        m.channels.insert(1, impulse);
+        m.hrtf.enabled = true;
+        m.prepare_hrtf(2, rate);
+        let mut output = [0.0; 512];
+        // The source is already over when the far ear receives the impulse.
+        for buffer in output.chunks_mut(14) {
+            mix(&mut m, buffer, 2, rate);
+        }
+        for (ear, (index, level)) in expected.into_iter().enumerate() {
+            let (i, &v) = output[ear..]
+                .iter()
+                .step_by(2)
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .unwrap();
+            assert_eq!(i, index, "{rate} Hz, {at:?}, ear {ear}");
+            assert!(
+                (v - level).abs() < 1e-5,
+                "{rate} Hz, {at:?}, ear {ear}: {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn directional_audio_uses_the_nearest_camera_and_keeps_stereo_direct() {
+    let mut m = Mixer::default();
+    m.listeners.insert(1, ([9., 0., 0.], 180., 0.));
+    // Put the positional impulse one frame after the direct stereo sample.
+    m.channels
+        .insert(1, channel(vec![0., 1.], Some(2.), [10., 0., 0.], false));
+    m.channels.insert(
+        2,
+        stereo_channel(vec![0.4, -0.3, 0., 0.], None, [0.; 3], false),
+    );
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    let mut output = [0.0; 256];
+    mix(&mut m, &mut output, 2, 48_000);
+    assert_eq!(&output[..2], &[0.4, -0.3]);
+    // The guest faces north and the source is east (right), at half gain.
+    assert!((output[5] - 0.5347016 * 0.5).abs() < 1e-5);
+    assert!((output[84] - 0.0897553 * 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn directional_audio_switches_a_playing_channel_back_to_plain_panning() {
+    let mut audio = Audio::silent(&ResourceSource::indexed(Default::default()));
+    let mut samples = vec![0.0; 384];
+    for i in [0, 128, 256] {
+        samples[i] = 1.0;
+    }
+    audio
+        .backend
+        .mixer
+        .lock()
+        .unwrap()
+        .channels
+        .insert(1, channel(samples, None, [0., 0., 1.], false));
+    let mut plain = [0.; 256];
+    audio.mix_buffer(&mut plain, 2, 48_000);
+    assert_eq!(&plain[..2], &[0.5956608; 2]);
+    let mut out = [0.; 256];
+    audio.set_directional_audio(true);
+    audio.mix_buffer(&mut out, 2, 48_000);
+    assert!((out[54] - 0.2986616).abs() < 1e-5);
+    audio.set_directional_audio(false);
+    audio.mix_buffer(&mut out, 2, 48_000);
+    assert_eq!(out, plain);
+}
+
+#[test]
+fn directional_audio_a_turn_crossfades_without_losing_the_delayed_ear() {
+    let mut m = Mixer::default();
+    let mut samples = vec![0.; 400];
+    samples[0] = 1.;
+    samples[1] = 0.5;
+    samples[200] = 1.;
+    m.channels
+        .insert(1, channel(samples, None, [-1., 0., 0.], false));
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    let mut output = [0.0; 640];
+    mix(&mut m, &mut output[..2], 2, 48_000);
+    m.listener_yaw = 180.;
+    mix(&mut m, &mut output[2..], 2, 48_000);
+    // Two adjacent impulses still reach the old far ear, not the new near ear.
+    assert_eq!(output[2], 0.);
+    assert!(output[82].abs() > 0.01);
+    assert!((output[400 + 2] - 0.5347016).abs() < 1e-5);
+    assert!((output[400 + 83] - 0.0897553).abs() < 1e-5);
+}
+
+#[test]
+fn directional_audio_new_voice_burst_starts_at_zero_while_the_old_one_rings() {
+    let mut m = Mixer::default();
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    let at = Some([-24., 0., 0.]);
+    // At 2:1, the first chunk overshoots by one input sample. Skip that
+    // sample in the next queued chunk, but not after the queue runs dry.
+    assert!(m.push_mod_audio("voice", 1, &[1.], 96_000, at));
+    assert!(m.push_mod_audio("voice", 1, &[1., 0.], 96_000, at));
+    let mut out = [0.; 256];
+    mix(&mut m, &mut out[..8], 2, 48_000);
+    assert!(m.push_mod_audio("voice", 1, &[0.5], 96_000, at));
+    mix(&mut m, &mut out[8..], 2, 48_000);
+
+    // KEMAR at +90°, half distance gain. The near ear hears tap 1 of
+    // the new burst over tap 5 of the old one; the old far ear peaks later.
+    assert!((out[3] - 0.5347016 * 0.5).abs() < 1e-5);
+    assert!((out[11] - (0.0472661 * 0.5 + 0.5347016 * 0.25)).abs() < 1e-5);
+    assert!((out[82] - 0.0897553 * 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn directional_audio_drains_positioned_voice_after_its_chunk_finishes() {
+    let mut m = Mixer::default();
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    assert!(m.push_mod_audio("voice", 1, &[1.], 48_000, Some([-24., 0., 0.])));
+    assert!(m.push_mod_audio("voice", 2, &[0.2], 48_000, None));
+    let mut out = [0.; 256];
+    mix(&mut m, &mut out[..8], 2, 48_000);
+    mix(&mut m, &mut out[8..], 2, 48_000);
+    assert_eq!(out[0], 0.2);
+    assert!((out[3] - 0.5347016 * 0.5).abs() < 1e-5);
+    assert!((out[82] - 0.0897553 * 0.5).abs() < 1e-5);
 }
 
 #[test]
@@ -1162,7 +1310,10 @@ fn output_devices_are_looked_at_again_only_when_the_cards_change() {
 }
 
 /// The mixer live without an output device, and the button click's event: a sound
-/// holds a channel, and a stopped channel is let go at the next update.
+/// holds a channel, and a stopped channel is let go at the next update. The click
+/// is decoded already, so a play attaches on the spot: unseeded, the decoder
+/// thread's failed attach (there is no such file) stops the channel and races the
+/// test thread's ticks, reaping it before its asserts under load.
 fn live_audio() -> Audio {
     let mut audio = Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
         (Path::new("/nonexistent/horizon-test-assets")).to_path_buf(),
@@ -1174,6 +1325,7 @@ fn live_audio() -> Audio {
     );
     audio.engine.loaded = true;
     audio.backend.live = true;
+    audio.insert_cached_sound("minecraft:gui/button", vec![0.0; 4800], 48_000, 1);
     audio
 }
 
@@ -1250,13 +1402,6 @@ fn a_mod_sound_fades_to_its_volume_and_a_fade_to_zero_stops_it() {
 fn a_repeating_mod_sound_waits_between_its_repeats_and_plays_again() {
     use mod_api::SoundState::*;
     let mut audio = live_audio();
-    // Seed the cache so each start attaches synchronously: with no file to
-    // decode, the decoder thread's failed attach would otherwise race the
-    // tick loop and can stop the repeat's fresh channel before tick 30.
-    audio.backend.cache.lock().unwrap().insert(
-        "minecraft:gui/button".to_owned(),
-        Some((Arc::new(vec![0.0; 64]), 48_000, 1)),
-    );
     let ctx = TickContext::default();
     let click = mod_api::SoundPlay::ui("minecraft:ui.button.click").looping(2);
     let sound = audio.play_mod_sound(&click, 0);
@@ -1360,13 +1505,16 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
     audio.engine.registry.add_file(
         "minecraft",
         br#"{"music.game": {"sounds": [{"name": "music/game/calm1", "stream": true}]},
-             "music.menu": {"sounds": [{"name": "music/menu/menu1", "stream": true}]},
+             "music.menu": {"sounds": ["music/menu/menu1"]},
              "block.stone.break": {"sounds": ["dig/stone1"]}}"#,
         &|_, _| true,
     );
-    // Decoded already, so it starts at once. The music is streamed, as vanilla's, and its
-    // files never load here: `arrive` stands in for a stream arriving.
+    // Decoded already, so they start at once: the stone and the track already
+    // playing. The game music is streamed, as vanilla's, and its files never
+    // load here: `arrive` stands in for a stream arriving. The playing track is
+    // not streamed, or its worker thread's failed attach would race `arrive`.
     audio.insert_cached_sound("minecraft:dig/stone1", vec![0.1; 4800], 48_000, 1);
+    audio.insert_cached_sound("minecraft:music/menu/menu1", vec![0.1; 4800], 48_000, 1);
     let state = |audio: &Audio, id: InstanceId| -> Option<State> {
         let channel = audio.engine.channel(id)?;
         let mixer = audio.backend.mixer.lock().unwrap();
@@ -1381,8 +1529,7 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
         let instance = SoundInstance::for_music(event, LegacyRandom::new(1));
         audio.play_instance(instance, true).0
     };
-    let track = music(&mut audio, "minecraft:music.game");
-    arrive(&audio, track);
+    let track = music(&mut audio, "minecraft:music.menu");
     let stone = mod_api::SoundPlay::at(
         "minecraft:block.stone.break",
         mod_api::SoundSource::Blocks,
@@ -1410,7 +1557,7 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
 
     // Tracks started meanwhile start paused, once their stream arrives.
     let arrives = music(&mut audio, "minecraft:music.game");
-    let late = music(&mut audio, "minecraft:music.menu");
+    let late = music(&mut audio, "minecraft:music.game");
     assert_eq!(state(&audio, arrives), Some(State::Held));
     assert_eq!(state(&audio, late), Some(State::Held));
     arrive(&audio, arrives);
@@ -1563,8 +1710,8 @@ fn a_new_volume_glides_and_a_stopped_channel_fades_out() {
     }
     assert!((last - 0.25).abs() < 1e-3, "arrived at {last}");
     // Stopped: it fades from where it played, and is gone once silent.
-    let c = mixer.channels.remove(&1).expect("playing");
-    mixer.released.extend(Released::from(&c));
+    let mut c = mixer.channels.remove(&1).expect("playing");
+    mixer.released.extend(Released::from(&mut c));
     mix(&mut mixer, &mut out, 2, 48_000);
     let (end, most) = jumps(&out, last);
     assert!(most < 0.005, "a step of {most} as it stopped");
