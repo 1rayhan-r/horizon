@@ -2733,9 +2733,9 @@ fn mob_from_nbt_at(
     // poses a mob without its own sleep state `SLEEPING` (`DATA_POSE`),
     // as its species' reads above leave it; the first tick then puts it
     // in the bed or wakes it (`LivingEntity.baseTick`). Villagers,
-    // wandering traders and mannequins keep their own paths, as do a fox
-    // (its `isSleeping` is its flag) and a warden or breeze (their poses
-    // live in their own fields); see `mobs::sync::generic_sleeping`.
+    // wandering traders and mannequins keep their own paths, as does a
+    // warden or breeze (their poses live in their own fields); see
+    // `mobs::sync::generic_sleeping`.
     if crate::mobs::sync::generic_sleeping(&m) {
         m.extra.pose = crate::mobs::sync::SLEEPING;
     }

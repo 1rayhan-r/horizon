@@ -210,10 +210,11 @@ mod tests {
     /// `LivingEntity.readAdditionalSaveData`: a present `sleeping_pos`
     /// poses a mob without its own sleep state `SLEEPING` beside the bed
     /// it loaded (`DATA_POSE` index 6 and its box), and saves the bed
-    /// back; absent or malformed leaves it standing. A fox keeps its
-    /// standing pose beside its loaded bed, its `isSleeping` being its
-    /// own flag. The first tick that puts a generic sleeper in its bed
-    /// or wakes it is in `mobs::ai`'s bed tests.
+    /// back; absent or malformed leaves it standing. A fox poses
+    /// `SLEEPING` too: its flag sleeping never touches the pose, so the
+    /// super read's pose stands (its tick bed check still reads the
+    /// flag, in `mobs::ai`). The first tick that puts a generic sleeper
+    /// in its bed or wakes it is in `mobs::ai`'s bed tests.
     #[test]
     fn a_generic_mob_loaded_asleep_poses_sleeping() {
         let cow = load_as(
@@ -261,8 +262,16 @@ mod tests {
             Species::Fox,
         );
         assert_eq!(fox.extra.sleeping_pos, Some([3, 64, -7]));
-        assert_eq!(fox.pose(), mod_api::Pose::Standing);
-        assert_eq!(crate::mobs::sync::pose_id(&fox), 0);
+        assert_eq!(fox.pose(), mod_api::Pose::Sleeping);
+        assert_eq!(
+            crate::mobs::sync::pose_id(&fox),
+            crate::mobs::sync::SLEEPING
+        );
+        let (w, h, e) = fox.dims();
+        assert!(
+            close(w, 0.2) && close(h, 0.2) && close(e, 0.2),
+            "fox asleep: {w}x{h}x{e}"
+        );
     }
 
     /// Missing or malformed `sleeping_pos` loads awake, and a mob with no

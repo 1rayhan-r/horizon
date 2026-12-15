@@ -50,15 +50,14 @@ pub fn loaded_sleeping_pos(m: &Mob) -> Option<[i32; 3]> {
 
 /// Whether a mob without its own sleep or pose fields poses `SLEEPING`
 /// on its loaded `sleeping_pos` (`LivingEntity.readAdditionalSaveData`
-/// sets `DATA_POSE` to `SLEEPING`), as a plain species does. A fox's
-/// `isSleeping` is its own flag, and a warden's and a breeze's poses live
-/// in their own fields with no `SLEEPING` translation, so those keep
-/// their pose beside the loaded bed.
+/// sets `DATA_POSE` to `SLEEPING`), as a plain species does — a fox
+/// included: its flag sleeping never touches the pose, so the super
+/// read's pose stands until `stopSleeping`. A warden's and a breeze's
+/// poses live in their own fields with no `SLEEPING` translation, so
+/// those keep their pose beside the loaded bed.
 pub fn generic_sleeping(m: &Mob) -> bool {
-    !matches!(
-        m.species(),
-        Species::Fox | Species::Warden | Species::Breeze
-    ) && loaded_sleeping_pos(m).is_some()
+    !matches!(m.species(), Species::Warden | Species::Breeze)
+        && loaded_sleeping_pos(m).is_some()
 }
 
 /// `Entity.DATA_POSE` (index 6) of a mob of a server: the pose its species
