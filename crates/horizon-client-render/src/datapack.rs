@@ -956,6 +956,8 @@ impl DataStore {
             for f in pack.list_kinds(&[
                 "advancement",
                 "banner_pattern",
+                "context_float_provider",
+                "context_int_provider",
                 "damage_type",
                 "data_maps",
                 "dialog",
