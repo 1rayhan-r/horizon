@@ -70,6 +70,16 @@ macro_rules! world_biomes {
         }
     };
 }
+/// Converts a wire/protocol signed entity id to its bit-exact `u32` form.
+pub(in crate::game) const fn wire_entity_id_to_u32(id: i32) -> u32 {
+    u32::from_ne_bytes(id.to_ne_bytes())
+}
+
+/// Converts a `u32` entity id to its bit-exact wire/protocol `i32` form.
+pub(in crate::game) const fn entity_id_to_wire(id: u32) -> i32 {
+    i32::from_ne_bytes(id.to_ne_bytes())
+}
+
 /// The world's packs' content files, as a field-level borrow (see the macros).
 fn pack_files(world_tables: &Option<Arc<WorldTables>>) -> horizon_world::loot::PackOverlay<'_> {
     match world_tables {
@@ -2070,9 +2080,18 @@ struct Game<'a> {
     /// (`LocalPlayer.raycastHitResult`: a spear's `attack_range`), before the
     /// tick's number keys change it.
     tick_mob: Option<Option<(usize, f64, [f64; 3])>>,
-    /// Number keys since the last tick (`keyHotbarSlots[i].consumeClick`):
-    /// `Minecraft.handleKeybinds` selects them after the tick's pick.
-    hotbar_presses: horizon_client::input_queue::InputQueue<usize>,
+    /// Number keys queued by mods via `ClientHost::click_mapping`: FIFO, 64 per drain, 1,024 max.
+    hotbar_presses: horizon_client::input_queue::InputQueue<(u64, usize)>,
+    /// Physical keyboard/gamepad hotbar number keys (`keyHotbarSlots[i].consumeClick`):
+    /// `Minecraft.handleKeybinds` visits slots `0..9` in ascending order, at most once per slot
+    /// per tick.
+    physical_hotbar_presses: horizon_client::input_queue::HotbarQueue,
+    /// Shared arrival order for physical and mod clicks.
+    hotbar_seq: u64,
+    physical_hotbar_stamps: [std::collections::VecDeque<u64>; 9],
+    /// Set while a mod's `ClientHost::click_mapping` runs `key_pressed`: its number keys
+    /// queue into `hotbar_presses` instead of `physical_hotbar_presses`.
+    mod_hotbar_click: bool,
     /// `Player.entityInteractionRange` and `blockInteractionRange`, refreshed
     /// each tick from the attribute (a server's reach modifier, creative's
     /// +2): the pick helpers' `&self` reach.
@@ -4842,7 +4861,15 @@ impl Game<'_> {
             });
         }
         let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-        if self.res.facts().get(state).hardness < 0.0 {
+        // An unbreakable block counts its destroy ticks without a swing, unless a
+        // block part answers its dig: the answer replaces the whole rule, hardness
+        // included, so an answered dig there runs the normal path below.
+        let answered = if self.res.facts().get(state).hardness < 0.0 {
+            self.destroy_progress_answered(hit.pos)
+        } else {
+            None
+        };
+        if self.res.facts().get(state).hardness < 0.0 && answered.is_none() {
             // The server still counts its destroy ticks on an unbreakable block.
             let m = self.mining.as_mut().ok_or("mining")?;
             m.per_tick = 0.0;
@@ -4851,7 +4878,10 @@ impl Game<'_> {
             self.destroy_progress_event(pos, hit.face, ticks);
             return Ok(());
         }
-        let progress = self.destroy_progress(hit.pos);
+        let progress = match answered {
+            Some(progress) => progress,
+            None => self.destroy_progress(hit.pos),
+        };
         self.swing_arm();
         let m = self.mining.as_mut().ok_or("mining")?;
         m.per_tick = progress;
@@ -7284,6 +7314,7 @@ impl Game<'_> {
     pub(super) fn clear_entities(&mut self) {
         self.clear_pending_mob_actions();
         self.mobs.clear();
+        self.last_hurt_by_player.clear();
         self.dropped.clear();
         self.orbs.clear();
         self.creatures.projectiles.clear();
@@ -8358,7 +8389,7 @@ impl Game<'_> {
         self.pitch = 0.0;
         if self.lan_acting.is_none() {
             self.previous_position = at;
-            self.snap_player_model_pitch();
+            self.snap_player_model_rotation();
         }
         self.occupy_bed(head);
         true
@@ -8406,7 +8437,7 @@ impl Game<'_> {
             self.pitch = 0.0;
             if self.lan_acting.is_none() {
                 self.previous_position = at;
-                self.snap_player_model_pitch();
+                self.snap_player_model_rotation();
             }
         }
     }
@@ -8439,7 +8470,7 @@ impl Game<'_> {
             }
             // LivingEntity.tick: a sleeper's xRot is 0.
             self.pitch = 0.0;
-            self.snap_player_model_pitch();
+            self.snap_player_model_rotation();
         }
         // ServerLevel.tick: once enough of the players have slept 100 ticks,
         // skip to morning if `advance_time` is on, wake everyone, and
@@ -10179,6 +10210,47 @@ impl Game<'_> {
         if !self.key_focus_quiet() {
             narrator::narrate_input(&mut self.narration, &event, self.cursor);
         }
+        // MouseHandler.onButton: a mouse-bound global key (fullscreen,
+        // screenshot) is taken before the screen, the grab or any mapping
+        // sees the press, as the keyboard's are above. Vanilla sets its
+        // active button before that dispatch, so a taken press still drags.
+        // This sits above the loading and pending-save gates below for the
+        // same reason the keyboard globals sit above them: vanilla calls
+        // `handleGlobalKeyPress` from `onButton` whatever screen is up, so
+        // a mouse-bound global key fires there too. The one exception is an
+        // overlay: `onButton` only calls it when `overlay() == null`, so
+        // while the pack reload's `LoadingOverlay` is up a mouse-bound
+        // global key waits (the keyboard's still fire — `KeyboardHandler`
+        // has no such guard); the press is still tracked above, as vanilla
+        // sets its active button before that check.
+        if let WindowEvent::MouseInput { state, button, .. } = &event
+            && !self.pad_synthetic_input()
+        {
+            let pressed = *state == ElementState::Pressed;
+            if pressed {
+                self.track_drag_button(*button, true);
+                if self.pack_reload.is_none() && self.global_mouse_press(*button) {
+                    return;
+                }
+            } else {
+                // Any release ends the drag, as vanilla clears its active
+                // button in `onButton` before the overlay guard — including
+                // a release a gate below drops before its own tracking runs.
+                self.track_drag_button(*button, false);
+            }
+            // `MouseHandler.onButton`'s `KeyMapping.set(mouseKey, pressed)`:
+            // a mouse-bound debug modifier is down while its button is held,
+            // on both edges and whatever gate below drops the press next
+            // (the keyboard's debug keys above already track theirs there),
+            // so `global_mouse_press` never reads a stale `modifier_down`
+            // for a press made while a gate was up. A taken global press
+            // returned above without registering, as before.
+            self.debug_keys.mouse_button(
+                &self.settings.keys,
+                &horizon_client::keybinds::mouse_name(*button),
+                pressed,
+            );
+        }
         // FileFixerProgressScreen: Cancel is the only way out (`shouldCloseOnEsc`
         // is false), so it takes the pointer and Escape does nothing.
         if let Some(starting) = &self.integrated_starting
@@ -10276,27 +10348,18 @@ impl Game<'_> {
                     if let Err(error) = self.render_closing_save() {
                         self.error = Some(error.into());
                         self.exit_on_error(event_loop);
+                    } else {
+                        // The keyboard's and now the mouse's global keys sit
+                        // above this gate, so a screenshot accepted here is
+                        // read back on these frames; complete it as the
+                        // normal redraw does, or a quit would drop it before
+                        // `save_screenshot` ever starts its write.
+                        self.complete_screenshot_result();
                     }
                 }
                 _ => {}
             }
             return;
-        }
-        // MouseHandler.onButton: a mouse-bound global key (fullscreen,
-        // screenshot) is taken before the screen, the grab or any mapping
-        // sees the press, as the keyboard's are above. Vanilla sets its
-        // active button before that dispatch, so a taken press still drags.
-        if let WindowEvent::MouseInput {
-            state: ElementState::Pressed,
-            button,
-            ..
-        } = &event
-            && !self.pad_synthetic_input()
-        {
-            self.track_drag_button(*button, true);
-            if self.global_mouse_press(*button) {
-                return;
-            }
         }
         // ScreenEvent.KeyPressed.Pre: the open screen hears of the key before
         // it acts on it, and a cancelled press goes no further — no focus
@@ -11605,47 +11668,14 @@ impl Game<'_> {
                         server.set_legacy_rules(self.settings.extras.pvp.combat.rules);
                     }
                     self.clock.end_frame(self.pause);
-                    self.poll_screenshot_writes();
                     self.poll_panorama();
-                    let mut consumed = !self.ui.screenshot_messages.is_empty();
-                    let finished = self
-                        .renderer
-                        .as_mut()
-                        .and_then(|r| r.screenshot_result.take())
-                        .and_then(|result| match result {
-                            Ok(pending) => self.save_screenshot(pending),
-                            Err(error) => {
-                                let result = Err(error);
-                                self.finish_screenshot(&result, None);
-                                Some(result)
-                            }
-                        });
-                    if let Some(result) = &finished
-                        && let Some(pending) = self.pending_screenshot.take()
-                    {
-                        let _ = pending.reply.send(
-                            match result {
-                                Ok([w, h]) => {
-                                    serde_json::json!({ "ok": true, "width": w, "height": h })
-                                }
-                                Err(e) => serde_json::json!({ "error": e }),
-                            }
-                            .to_string(),
-                        );
-                        consumed = true;
-                    }
+                    self.complete_screenshot_result();
                     if let Some(result) =
                         self.renderer.as_mut().and_then(|r| r.capture_result.take())
                         && let Some(reply) = self.pending_render_capture.take()
                     {
                         let value = result.unwrap_or_else(|e| serde_json::json!({ "error": e }));
                         let _ = reply.send(value.to_string());
-                    }
-                    // A result nobody asked for was the world icon's
-                    // (`tick_world_icon`): a failure tries again a second
-                    // later, as `tryTakeScreenshotIfNeeded` does.
-                    if !consumed && let Some(Err(error)) = finished {
-                        log::warn!("Horizon: couldn't save the world icon: {error}");
                     }
                     if rendered {
                         if let Some(presented) = presented_elapsed {
@@ -12419,6 +12449,12 @@ impl<'a> Game<'a> {
             tick_hit: Default::default(),
             tick_mob: None,
             hotbar_presses: horizon_client::input_queue::InputQueue::new(hand::HOTBAR_PRESSES),
+            physical_hotbar_presses: horizon_client::input_queue::HotbarQueue::new(
+                hand::PHYSICAL_HOTBAR_PRESSES,
+            ),
+            hotbar_seq: 0,
+            physical_hotbar_stamps: std::array::from_fn(|_| Default::default()),
+            mod_hotbar_click: false,
             entity_reach: 3.0,
             block_reach: 4.5,
             client_targeting: Default::default(),

@@ -232,7 +232,7 @@ pub(super) fn mob_slot_item(m: &Mob, slot: Slot) -> Option<Arc<str>> {
     }
 }
 /// `LivingEntity.canUseSlot` and its overrides.
-fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
+pub(in crate::game) fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
     let s = m.species();
     let grown = m.alive() && !m.is_baby();
     match s {
@@ -251,6 +251,13 @@ fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
         Species::SulfurCube | Species::HappyGhast if slot == Slot::Body => grown,
         _ => true,
     }
+}
+/// `mob_can_use_slot` for the `EquipmentSlot` ordinal a command addresses.
+pub(in crate::game) fn mob_can_use_equipment_slot(m: &Mob, index: usize) -> bool {
+    horizon_items::equipment::SLOT_NAMES
+        .get(index)
+        .and_then(|name| Slot::from_name(name))
+        .is_some_and(|slot| mob_can_use_slot(m, slot))
 }
 /// `Mob.canDispenserEquipIntoSlot` and its overrides.
 fn mob_can_dispenser_equip(m: &Mob, slot: Slot) -> bool {
@@ -1433,6 +1440,12 @@ impl Game<'_> {
                 shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
+                if shot.arrow.is_some() {
+                    // AbstractArrow's pickup constructor: the dispensed
+                    // stack's CAN_BREAK component becomes the predicate.
+                    // Thrown items and fireballs take none at spawn.
+                    shot.apply_can_break_from_stack(&one);
+                }
                 if let Some(a) = shot.arrow.as_mut() {
                     a.set_item(&one);
                     a.pickup = horizon_client::arrows::Pickup::Allowed;
