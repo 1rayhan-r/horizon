@@ -289,9 +289,11 @@ pub(super) struct Creatures {
     pub(super) tick_keep: Vec<bool>,
     pub(super) tick_grid: horizon_client::mobs::seen_grid::SeenGrid,
     pub(super) tick_index: horizon_client::fast_hash::FxHashMap<u32, u32>,
-    /// Per-chunk local difficulties of the last creature pass (see `borrowed_tick.rs`).
+    /// Per-chunk-and-biome local difficulties of the last creature pass (see
+    /// `borrowed_tick.rs`); the biome is in the key because the moon sampled
+    /// for a chunk's difficulty comes from the biome at the mob's position.
     pub(super) tick_difficulty:
-        horizon_client::fast_hash::FxHashMap<(i32, i32), spawning::LocalDifficulty>,
+        horizon_client::fast_hash::FxHashMap<(i32, i32, Option<u16>), spawning::LocalDifficulty>,
     pub(super) tick_villager_slots: Vec<u32>,
     pub(super) tick_solid_slots: Vec<u32>,
     pub(super) tick_species_slots: horizon_client::mobs::species_slots::SpeciesSlots,

@@ -241,9 +241,11 @@ impl Game<'_> {
                 let despawn_listened = mod_api::__private::listened(mod_api::HookId::MobDespawn);
                 let target_change_listened =
                     mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
-                // One difficulty per chunk per pass: the clock, the inhabited
-                // time and the moon do not change while the mobs tick (the
-                // single-entry cache this replaces already keyed by chunk).
+                // One difficulty per chunk and biome per pass: the clock and
+                // the inhabited time do not change while the mobs tick, and
+                // the moon is sampled from the biome at each mob's position
+                // (`moon_brightness_at`), so the biome joins the chunk in
+                // the cache key below.
                 difficulty_by_chunk.clear();
                 while cursor < original_len {
                     let slot = cursor;
@@ -541,12 +543,19 @@ impl Game<'_> {
                     // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
                     // not the local player's (a server thread has no player).
                     let chunk_key = (bx >> 4, bz >> 4);
-                    let difficulty = match difficulty_by_chunk.get(&chunk_key) {
+                    let by = m.position.y.floor() as i32;
+                    let biome = self
+                        .world
+                        .chunks
+                        .get(&chunk_key)
+                        .map(|chunk| chunk.biome(bx, by, bz));
+                    let difficulty_key = (chunk_key.0, chunk_key.1, biome);
+                    let difficulty = match difficulty_by_chunk.get(&difficulty_key) {
                         Some(&difficulty) => difficulty,
                         None => {
                             let difficulty =
                                 self.local_difficulty([m.position.x, m.position.y, m.position.z]);
-                            difficulty_by_chunk.insert(chunk_key, difficulty);
+                            difficulty_by_chunk.insert(difficulty_key, difficulty);
                             difficulty
                         }
                     };
