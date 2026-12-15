@@ -85,6 +85,11 @@ pub mod settings {
     pub use horizon_hooks::settings::{Store, register};
 }
 
+/// Generic sound controls shared with the engine (`horizon_hooks::sound`).
+pub mod sound {
+    pub use horizon_hooks::sound::{mod_audio_gain, set_mod_audio_gain};
+}
+
 /// Settings pages a crate adds to the options screens (docs/layers.md, "Platform registries").
 pub mod pages {
     pub use horizon_hooks::pages::{Act, Label, Page, Place, Row, connect, register};
@@ -99,6 +104,12 @@ pub mod actions {
 /// registries").
 pub mod lang {
     pub use horizon_hooks::lang::{Files, register};
+}
+
+/// How the game draws a few things a crate may change, per player (`horizon_hooks::look`):
+/// vanilla's until set.
+pub mod look {
+    pub use horizon_hooks::look::{Chat, Frame, Look, update};
 }
 
 /// Drawing on the HUD (docs/layers.md, "Platform registries").

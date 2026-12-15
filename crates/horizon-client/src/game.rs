@@ -388,8 +388,11 @@ struct GameLevel<'w> {
     positions: piston_carry_state::PositionState<'w>,
     border: &'w horizon_core::geometry::border::BorderGeometry,
     world: &'w mut World,
+    /// `ClientLevel.random` (`particles.level_random`), lent to client-side hooks.
+    client_random: &'w mut horizon_core::random::LegacyRandom,
     command_block_transition: Option<command_blocks::CommandBlockTransition>,
     redstone_experiments: bool,
+    exploits: horizon_server_files::exploits::Exploits,
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
@@ -399,7 +402,7 @@ struct GameLevel<'w> {
     environment: &'w Environment,
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
     /// for the level's timeline environment attributes.
-    clock_times: std::collections::HashMap<String, i64>,
+    clock_times: Vec<(&'w str, i64)>,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -598,11 +601,7 @@ impl GameLevel<'_> {
             .chain(b.boats.iter().map(boats::Boat::bounds))
             .chain(self.crystals.iter().map(dragon::Crystal::bounds))
             .chain(b.tnts.iter().map(tnt::PrimedTnt::bounds))
-            .chain(
-                b.falling
-                    .iter()
-                    .map(|f| horizon_client::falling_block::bounds(f.position)),
-            )
+            .chain(b.falling.iter().map(FallingBlock::bounds))
             .collect()
     }
 }
@@ -647,10 +646,36 @@ struct FallingBlock {
     damage: horizon_client::falling_block::Damage,
     /// The UUID and compound it was loaded with, kept while it moves.
     saved: Option<Box<([i32; 4], horizon_core::nbt::Tag)>>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 horizon_mod_runtime::impl_attachment_lifetime!(FallingBlock);
 
 impl FallingBlock {
+    /// Vanilla `[width, height, eye_height]` (`EntityType.FALLING_BLOCK`).
+    fn vanilla_dims(&self) -> [f32; 3] {
+        [0.98_f32, 0.98_f32, 0.98_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    fn bounds(&self) -> Aabb {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
+        let p = self.position;
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
+        )
+    }
     /// Where `FallingBlockRenderer` draws the block's model corner, `alpha`
     /// into the tick: centred on the entity, then moved by `offset`, the
     /// block's random model offset (`ModelBlockRenderer.tesselateBlock`:
@@ -1003,6 +1028,8 @@ impl FallingVertexCache {
 struct Game<'a> {
     /// What ticking by regions keeps (`regions.rs`).
     regions: regions::RegionState,
+    /// Opt-in `[exploits]` toggles from `server.toml` (all `true` by default for 1:1 vanilla parity).
+    pub(in crate::game) exploits: horizon_server_files::exploits::Exploits,
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
     res: Arc<Resources>,
     rest_loader: Option<WorldRestLoader>,
@@ -1352,6 +1379,11 @@ struct Game<'a> {
     error: Option<held_error::HeldError>,
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
+    /// Chunk save seals wait until the player files for the same world save are durable.
+    pending_provenance_saves: Vec<(
+        horizon_core::provenance::Place,
+        Vec<horizon_core::provenance::Held>,
+    )>,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -1718,6 +1750,9 @@ struct Game<'a> {
     spectated_camera_last: std::cell::Cell<Option<(u32, horizon_client::camera::CameraEntity)>>,
     /// `LocalPlayer.experienceDisplayStartTick`: (last progress, seen a change, tick).
     experience_display: (f32, bool, u64),
+    /// The mods pinning the experience bar (`set_experience_bar_pinned`):
+    /// calling-mod ids, counted only while the owner is an enabled mod.
+    experience_bar_pins: Vec<&'static str>,
     boats: horizon_client::join_seq::JoinList<boats::Boat, false>,
     /// The boats a mob's lead can hang on, for this tick's mob ticks.
     leash_boats: Vec<(u32, horizon_client::mobs::leash::HolderState)>,
@@ -3376,10 +3411,10 @@ impl Game<'_> {
             .carts
             .iter()
             .map(|c| {
-                let p = c.position;
+                let bounds = c.bounds();
                 (
-                    [p.x - 0.49, p.y, p.z - 0.49],
-                    [p.x + 0.49, p.y + 0.7, p.z + 0.49],
+                    bounds.min_position().components(),
+                    bounds.max_position().components(),
                 )
             })
             .collect();
@@ -3395,8 +3430,8 @@ impl Game<'_> {
                 (b.min_position().components(), b.max_position().components())
             })
             .collect();
-        let guest_boxes = if players {
-            self.lan_block_trigger_boxes()
+        let (guest_boxes, guest_fire, guest_hooks, guest_containers) = if players {
+            self.lan_level_guests()
         } else {
             Default::default()
         };
@@ -3409,22 +3444,14 @@ impl Game<'_> {
             .iter()
             .filter(|_| !spectator)
             .map(|p| [p.position.x, p.position.y, p.position.z])
-            .chain(self.lan.iter().filter(|_| players).flat_map(|h| {
-                h.hub
-                    .guests
-                    .simulation_iter()
-                    .filter(|g| h.hub.here(g) && !g.spectator())
-                    .map(|g| g.position)
-            }))
+            .chain(guest_fire)
             .collect();
         let mut trigger_hooks: Vec<(Aabb, bool)> = self
             .hook
             .iter()
             .map(|h| (h.bounds(), h.applies_block_effects()))
             .collect();
-        if players {
-            self.lan_hook_triggers(&mut trigger_hooks);
-        }
+        trigger_hooks.extend(guest_hooks);
         // EntityType.LIGHTNING_BOLT: 0 x 0.
         let trigger_extras: Vec<Aabb> = self
             .bolts
@@ -3439,18 +3466,12 @@ impl Game<'_> {
         // double chest answers for both halves (`ChestBlockEntity$1` takes a
         // `CompoundContainer`), and a spectator's menu counts for nothing.
         let mut open_containers: Vec<(i32, i32, i32)> = Vec::new();
-        for key in self.container.into_iter().filter(|_| !spectator).chain(
-            self.lan
-                .iter()
-                .filter(|_| players)
-                .flat_map(|h| {
-                    h.hub
-                        .guests
-                        .simulation_iter()
-                        .filter(|g| h.hub.here(g) && !g.spectator())
-                })
-                .filter_map(|g| g.menu.as_ref().and_then(|m| m.pos)),
-        ) {
+        for key in self
+            .container
+            .into_iter()
+            .filter(|_| !spectator)
+            .chain(guest_containers)
+        {
             open_containers.push(key);
             if let Some(other) = self.chest_other_half(key) {
                 open_containers.push(other);
@@ -3466,17 +3487,21 @@ impl Game<'_> {
         let environment = self.res.environment_of(&self.dimension_type().id);
         // The clocks a timeline layer may read: the active and End clocks and
         // every clock this world has met, at this tick's totals.
-        let mut clock_times: std::collections::HashMap<String, i64> = Default::default();
-        for name in [
-            self.active_clock().to_owned(),
-            "minecraft:the_end".to_owned(),
-        ] {
-            let total = self.named_clock_time(&name);
-            clock_times.insert(name, total);
-        }
+        let mut clock_times: Vec<(&str, i64)> =
+            Vec::with_capacity(self.ui.command_clocks.len() + 2);
+        let active = if self.ui.active_clock.is_empty() {
+            // `OVERWORLD_CLOCK` (game/interface/chat.rs).
+            "minecraft:overworld"
+        } else {
+            &self.ui.active_clock
+        };
+        clock_times.push((active, self.named_clock_time(active)));
+        clock_times.push((
+            "minecraft:the_end",
+            self.named_clock_time("minecraft:the_end"),
+        ));
         for name in self.ui.command_clocks.keys() {
-            let total = self.named_clock_time(name);
-            clock_times.insert(name.clone(), total);
+            clock_times.push((name, self.named_clock_time(name)));
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let mut level = GameLevel {
@@ -3496,6 +3521,7 @@ impl Game<'_> {
                 .enabled_features
                 .iter()
                 .any(|feature| feature == "minecraft:redstone_experiments"),
+            exploits: self.exploits,
             cart_boxes,
             item_frames: &self.item_frames,
             carts: &mut self.carts,
@@ -3505,6 +3531,7 @@ impl Game<'_> {
             trigger_hooks,
             trigger_extras,
             world: &mut self.world,
+            client_random: self.particles.level_random(),
             facts: self.res.facts(),
             collision: self.collision,
             events: &mut self.level_events,
@@ -4346,6 +4373,7 @@ impl Game<'_> {
                         stuck: Vec3::ZERO,
                         damage,
                         saved: None,
+                        size_answer: None,
                     });
                 }
                 LevelEvent::Player { pos, effect, .. } => match effect {
@@ -5406,7 +5434,7 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::General)?;
             horizon_client::spans::time("tick_general", || self.tick_general())?;
             // Orbs, primed TNT and falling blocks still to tick, in join order.
-            self.run_ordered_ticks(horizon_client::join_seq::JoinSeq::MAX, false)?;
+            self.finish_ordered_ticks()?;
             horizon_client::spans::time("tick_experience", || self.tick_experience());
             // Merged, despawned or picked up.
             span("mods_leaves_flush", || self.native_leaves_flush());
@@ -5741,6 +5769,7 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:evoker_fangs");
         self.lit(&mut out, |g, o| g.fangs_geometry(camera, alpha, o));
         self.block_item_display_geometry(camera, alpha, &mut out);
+        self.general_entity_geometry(camera, alpha, &mut out);
         laps.lap("eg_players");
         let mut see_through = std::mem::take(&mut self.see_through_vertices);
         see_through.clear();
@@ -6716,8 +6745,7 @@ impl Game<'_> {
         self.ambience.clear(&mut self.audio);
         // updateLevelInEngines(null): every sound stops; the music manager
         // lets go of its track.
-        self.music.stop_playing(None, &mut self.audio);
-        self.audio.stop_all();
+        self.stop_audio_for_close();
         if self.remote.is_some() {
             self.world_icon = None;
             return self.leave_server(None);
@@ -8649,8 +8677,7 @@ impl Game<'_> {
             ),
         };
         pr.lap("pr_camera");
-        self.audio
-            .set_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
+        self.update_audio_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
         pr.lap("pr_listener");
         let block = [
             camera.x.floor() as i32,
@@ -9302,7 +9329,7 @@ impl Game<'_> {
             outline,
             outline_after_terrain,
             outline_high_contrast: self.settings.file.bool("highContrastBlockOutline"),
-            pvp: self.pvp_render_frame(),
+            look: self.pvp_render_frame(),
             debug_lines: &debug_lines,
             debug_lines_on_top: &debug_lines_on_top,
             debug_crosshair: &debug_crosshair,
@@ -11368,6 +11395,7 @@ impl<'a> Game<'a> {
         );
         let resource_source = pack.source.clone();
         let mut game = Game {
+            exploits: Default::default(),
             structure_spawns: horizon_client::mobs::spawn_selection::StructureSpawns::load(
                 &options.resources,
             ),
@@ -11555,6 +11583,7 @@ impl<'a> Game<'a> {
             error: None,
             message: None,
             save,
+            pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,
@@ -11753,6 +11782,7 @@ impl<'a> Game<'a> {
             spectated_effect_active: false,
             spectated_camera_last: std::cell::Cell::new(None),
             experience_display: Default::default(),
+            experience_bar_pins: Vec::new(),
             boats: Default::default(),
             leash_boats: Vec::new(),
             stand_targets: Vec::new(),
@@ -12243,13 +12273,13 @@ pub(crate) fn run_with(
     {
         log::warn!("Mod dimensions already installed; keeping the first table");
     }
-    // Their chunk generators and biome sources, which those levels' and the packs' stems name,
-    // and density function types, which the packs' density JSON names, and feature types, which
-    // the packs' features name.
+    // Their chunk generators, biome sources, density functions, feature types,
+    // and custom holder-set kinds, which data packs name.
     native_chunk_generator::install();
     native_biome_source::install();
     native_density_function::install();
     native_feature_types::install();
+    native_holder_set_kinds::install();
     mods::register_components(&vanilla_root)?;
     mods::register_standalone_models(options.execution_role);
     mods::register_layer_definitions(options.execution_role, &vanilla_root);
