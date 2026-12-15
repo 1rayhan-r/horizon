@@ -41,10 +41,11 @@ fn admin_lines(lines: &[Value]) -> Vec<&Value> {
 
 /// A dedicated server of the world in `dir`, with the operators Alice (conn
 /// 1) and Bob (conn 7): each one's connection, as its packets are sent.
-pub(in crate::game) fn server_with_two_operators(
+pub(in crate::game) fn server_with_two_operators<'a>(
     dir: &std::path::Path,
-) -> (Game<'static>, mpsc::Receiver<Out>, mpsc::Receiver<Out>) {
-    let mut game = crate::game::native_machines::tests::server_game();
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> (Game<'a>, mpsc::Receiver<Out>, mpsc::Receiver<Out>) {
+    let mut game = crate::game::native_machines::tests::server_game(resources);
     game.options.execution_role = ExecutionRole::DedicatedServer;
     game.world_root = dir.to_path_buf();
     game.save = Arc::new(horizon_client::save::SaveDir::new(
@@ -123,6 +124,12 @@ pub(in crate::game) fn server_with_two_operators(
         game.lan.as_mut().unwrap().hub.guests.push(guest);
         receivers.push(rx);
     }
+    // The hand-inserted connections 1 and 7 were never taken from the shared
+    // allocator, which still starts at 1: reserve past them so a later
+    // allocation (`fake_player`, a real join) cannot reuse Alice's or Bob's
+    // connection and have a kick for it resolve to the wrong guest.
+    let shared = &game.lan.as_ref().unwrap().hub.lan.shared;
+    while matches!(shared.next_id(), Some(id) if id <= 7) {}
     let bob = receivers.pop().unwrap();
     let alice = receivers.pop().unwrap();
     (game, alice, bob)
@@ -152,7 +159,9 @@ pub(in crate::game) fn world(name: &str) -> std::path::PathBuf {
 #[test]
 #[ignore = "daily"]
 fn a_guests_save_all_reaches_the_other_operators() {
-    let (mut game, alice, bob) = server_with_two_operators(&world("save-all-success"));
+    let mut resources = None;
+    let (mut game, alice, bob) =
+        server_with_two_operators(&world("save-all-success"), &mut resources);
     let mut ran = None;
     // `broadcastToAdmins`: a player's source logs the line to a dedicated
     // server's console too (`log_admin_commands`).
@@ -188,7 +197,8 @@ fn a_guests_save_all_reaches_the_other_operators() {
 #[ignore = "daily"]
 fn a_failed_save_fails_at_the_source_only() {
     let dir = world("save-all-failure");
-    let (mut game, alice, bob) = server_with_two_operators(&dir);
+    let mut resources = None;
+    let (mut game, alice, bob) = server_with_two_operators(&dir, &mut resources);
     // level.dat cannot be written: its folder is a file.
     let blocked = dir.join("blocked");
     std::fs::write(&blocked, b"").unwrap();
@@ -241,7 +251,9 @@ fn a_failed_save_fails_at_the_source_only() {
 #[test]
 #[ignore = "daily"]
 fn every_source_of_a_guests_save_all_keeps_its_feedback() {
-    let (mut game, _alice, bob) = server_with_two_operators(&world("save-all-two-sources"));
+    let mut resources = None;
+    let (mut game, _alice, bob) =
+        server_with_two_operators(&world("save-all-two-sources"), &mut resources);
     let mut ran = None;
     let console = dedicated::capture_log(|| {
         ran = Some(
@@ -290,7 +302,9 @@ fn every_source_of_a_guests_save_all_keeps_its_feedback() {
 #[test]
 #[ignore = "daily"]
 fn a_save_all_keeps_the_feedback_rule_of_its_command() {
-    let (mut game, _alice, bob) = server_with_two_operators(&world("save-all-feedback-rule"));
+    let mut resources = None;
+    let (mut game, _alice, bob) =
+        server_with_two_operators(&world("save-all-feedback-rule"), &mut resources);
     // What `/save-all` records while it runs, with the rule on...
     let deferred = game.deferred_save_all();
     // ...and the rest of the turn turning it off.

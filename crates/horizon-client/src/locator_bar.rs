@@ -7,7 +7,7 @@
 use crate::hud_layout::{Blend, GuiDraw};
 use horizon_assets::animation::{AnimationClip, AnimationMetadata};
 use horizon_assets::resource_source::ResourceSource;
-use horizon_core::geometry::trig;
+use horizon_core::{geometry::trig, identifier::Identifier};
 use horizon_protocol::packets::play::{
     TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
 };
@@ -133,10 +133,11 @@ impl SpriteFrames {
 /// plus the animations of the bar's own sprites (the arrows blink).
 #[derive(Clone, Debug, Default)]
 pub struct WaypointStyles(
-    HashMap<String, WaypointStyle>,
+    HashMap<Identifier, WaypointStyle>,
     HashMap<String, SpriteFrames>,
 );
 impl WaypointStyles {
+    /// `WaypointStyleManager.apply`: index the loaded styles by resource key.
     pub fn load(root: &ResourceSource) -> Self {
         let mut frames = HashMap::new();
         let mc_base = "assets/minecraft/textures/gui/sprites/";
@@ -175,12 +176,16 @@ impl WaypointStyles {
                 else {
                     continue;
                 };
+                let Ok(id) = Identifier::from_parts(&namespace, name) else {
+                    log::warn!("Horizon: invalid waypoint style id {namespace}:{name}");
+                    continue;
+                };
                 if let Some(style) = root
                     .read_to_string(&path)
                     .ok()
                     .and_then(|text| WaypointStyle::parse(&text))
                 {
-                    out.insert(format!("{namespace}:{name}"), style);
+                    out.insert(id, style);
                 } else {
                     log::warn!("Horizon: invalid waypoint style {path}");
                 }
@@ -196,16 +201,11 @@ impl WaypointStyles {
         }
         d
     }
-    /// `get`: the style, or the missing one.
-    pub fn get(&self, id: &str) -> Cow<'_, WaypointStyle> {
-        let id = if id.contains(':') {
-            Cow::Borrowed(id)
-        } else {
-            Cow::Owned(format!("minecraft:{id}"))
-        };
-        self.0
-            .get(&*id)
-            .map_or_else(|| Cow::Owned(WaypointStyle::missing()), Cow::Borrowed)
+    /// `WaypointStyleManager.get`: the style, or the missing one.
+    pub fn get(&self, id: &Identifier) -> &WaypointStyle {
+        static MISSING: std::sync::LazyLock<WaypointStyle> =
+            std::sync::LazyLock::new(WaypointStyle::missing);
+        self.0.get(id).unwrap_or_else(|| &MISSING)
     }
 }
 
@@ -577,7 +577,7 @@ mod tests {
         TrackedWaypoint {
             operation,
             id: WaypointId::Uuid(id),
-            style: "minecraft:default".into(),
+            style: Identifier::parse("minecraft:default").unwrap(),
             color: None,
             target,
         }
@@ -613,7 +613,9 @@ mod tests {
         ]));
         let styles = WaypointStyles::load(&source);
         assert_eq!(
-            styles.get("example:nested/custom").sprite(0.0),
+            styles
+                .get(&Identifier::parse("example:nested/custom").unwrap())
+                .sprite(0.0),
             "hud/locator_bar_dot/a"
         );
         assert_eq!(styles.1["hud/locator_bar_dot/a"].region(1), [1, 2, 0, 1]);
@@ -660,7 +662,9 @@ mod tests {
         assert!(WaypointStyle::parse(r#"{"sprites":[":empty_ns"]}"#).is_none());
         assert!(WaypointStyle::parse(r#"{"sprites":["ns:"]}"#).is_none());
         assert_eq!(
-            WaypointStyles::default().get("minecraft:none").sprite(5.0),
+            WaypointStyles::default()
+                .get(&Identifier::parse("minecraft:none").unwrap())
+                .sprite(5.0),
             "hud/locator_bar_dot/missingno"
         );
     }
@@ -724,7 +728,7 @@ mod tests {
     fn dots_sit_on_the_bar_by_angle() {
         let styles = WaypointStyles(
             [(
-                "minecraft:default".to_owned(),
+                Identifier::parse("minecraft:default").unwrap(),
                 WaypointStyle {
                     near_distance: 128,
                     far_distance: 332,
@@ -786,6 +790,102 @@ mod tests {
             panic!();
         };
         assert_eq!(x, 209 + 43);
+    }
+
+    /// `LocatorBar.extractRenderState` hangs on `Minecraft.getCameraEntity()`:
+    /// while spectating a mob far from the player, bearing and distance come
+    /// from the mob, the mob's own dot hides, and the local player's dot
+    /// still draws. Unspecced, the player's own dot hides instead.
+    #[test]
+    fn a_spectated_camera_measures_from_its_entity() {
+        let styles = WaypointStyles(
+            [(
+                Identifier::parse("minecraft:default").unwrap(),
+                WaypointStyle {
+                    near_distance: 128,
+                    far_distance: 332,
+                    sprites: vec![
+                        "hud/locator_bar_dot/default_0".into(),
+                        "hud/locator_bar_dot/default_1".into(),
+                        "hud/locator_bar_dot/default_2".into(),
+                        "hud/locator_bar_dot/default_3".into(),
+                    ],
+                },
+            )]
+            .into(),
+            HashMap::new(),
+        );
+        let project = |p: [f64; 3]| [p[0], p[1], 0.5];
+        let entity = |_: u128| None;
+        // The spectated mob stands 100 blocks ahead of the player, looking +z.
+        let spectated = View {
+            gui_width: 427,
+            gui_height: 240,
+            camera_uuid: 77,
+            camera_entity_pos: [0.5, 64.0, 100.5],
+            camera_pos: [0.5, 65.62, 100.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 70.0,
+            project: &project,
+            entity: &entity,
+            styles: &styles,
+            tick: 0,
+        };
+        let mut w = ClientWaypoints::default();
+        // The mob's own waypoint (ahead of its camera) is hidden.
+        w.apply(&tracked(
+            waypoint_operation::TRACK,
+            77,
+            WaypointTarget::Block([0, 65, 140]),
+        ));
+        // The player's own waypoint is drawn; from the mob it is 40 blocks
+        // ahead (the near sprite), not 140 from the player (the far sprite).
+        w.apply(&tracked(
+            waypoint_operation::TRACK,
+            9,
+            WaypointTarget::Block([0, 65, 140]),
+        ));
+        // Behind the spectated camera: not drawn, though ahead of the player.
+        w.apply(&tracked(
+            waypoint_operation::TRACK,
+            3,
+            WaypointTarget::Block([0, 65, -40]),
+        ));
+        let draws = w.draw(&spectated);
+        assert_eq!(draws.len(), 1, "{draws:?}");
+        let GuiDraw::Sprite { sprite, x, .. } = &draws[0] else {
+            panic!("{draws:?}");
+        };
+        assert_eq!(sprite.as_ref(), "hud/locator_bar_dot/default_0");
+        assert_eq!(*x, 209);
+
+        // Unspecced: the player's camera identity, its own dot hidden, and
+        // the same block 140 blocks away takes the far sprite.
+        let own = View {
+            camera_uuid: 9,
+            camera_entity_pos: [0.5, 64.0, 0.5],
+            camera_pos: [0.5, 65.62, 0.5],
+            ..spectated
+        };
+        let mut w = ClientWaypoints::default();
+        w.apply(&tracked(
+            waypoint_operation::TRACK,
+            9,
+            WaypointTarget::Block([0, 65, 40]),
+        ));
+        w.apply(&tracked(
+            waypoint_operation::TRACK,
+            77,
+            WaypointTarget::Block([0, 65, 140]),
+        ));
+        let draws = w.draw(&own);
+        assert_eq!(draws.len(), 1, "{draws:?}");
+        let GuiDraw::Sprite { sprite, x, .. } = &draws[0] else {
+            panic!("{draws:?}");
+        };
+        assert_eq!(sprite.as_ref(), "hud/locator_bar_dot/default_1");
+        assert_eq!(*x, 209);
     }
 
     #[test]

@@ -70,6 +70,7 @@ pub mod food_properties;
 pub mod food_storage;
 pub mod free_space;
 pub mod fs_sync;
+pub mod gameplay_facts;
 pub mod ground_support;
 pub mod heightmap;
 pub mod holder_set;
@@ -141,6 +142,8 @@ pub mod tag_layers;
 pub mod teleport_consume;
 #[cfg(test)]
 mod test_log;
+#[cfg(test)]
+pub(crate) mod test_prepared;
 pub mod tick_data;
 pub mod use_remainder;
 pub mod view_direction;

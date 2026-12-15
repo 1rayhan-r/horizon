@@ -92,7 +92,7 @@ impl Game<'_> {
                 // creative, picked from the inventory (`pick_into_inventory`).
                 if let Some(entity) = self.pick_entity_hit() {
                     // handlePickItemFromEntity: the entity's pick result.
-                    if let Some(stack) = entity.and_then(|id| self.entity_pick_result(id)) {
+                    if let Some(stack) = entity.and_then(|id| self.pick_result_of(id)) {
                         let infinite = self.creative;
                         self.pick_into_inventory(&stack, infinite);
                     }
@@ -157,7 +157,12 @@ impl Game<'_> {
             Ok(code) => match toggle_slot(code) {
                 Some(slot) => self.toggles.0[slot].click(),
                 None => {
-                    if let Err(error) = self.key_pressed(code, code) {
+                    // A number key goes through `key_pressed` like any other, with its guards;
+                    // `press_hotbar_slot` reads the flag to queue it FIFO.
+                    self.mod_hotbar_click = true;
+                    let pressed = self.key_pressed(code, code);
+                    self.mod_hotbar_click = false;
+                    if let Err(error) = pressed {
                         log::warn!("click_mapping {key}: {error:#}");
                     }
                 }

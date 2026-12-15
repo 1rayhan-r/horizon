@@ -175,7 +175,8 @@ enum SamplerKind {
     Nearest,
     Repeat,
     NearestRepeat,
-    /// The block atlas: nearest texels, blended between the two nearest levels.
+    /// The block atlas: nearest texels, blended between the two nearest levels; linear with the
+    /// player's anisotropy when anisotropic filtering is on (`atlas_sampler_descriptor`).
     Atlas,
     /// colortex buffers: linear, blended between the two nearest levels.
     Buffer,
@@ -195,7 +196,8 @@ impl SamplerKind {
             | Source::WaterMask => Self::Nearest,
             Source::Noise => Self::Repeat,
             Source::Shadow | Source::ShadowDepth(_, true) => Self::Comparison,
-            // Blocks look as the game draws them: nearest texels. Between levels, Iris 1.11.7
+            // Blocks look as the game draws them: nearest texels without anisotropic filtering,
+            // the player's anisotropy (linear) with it (#23294). Between levels, Iris 1.11.7
             // blends `gtexture`'s two nearest (our probe packs, #9307: a read at level 1.25 is
             // levels 1 and 2 mixed 3:1).
             Source::Atlas if filtering => Self::Atlas,
@@ -504,7 +506,8 @@ struct Pass {
     /// (`RenderTypes.waterMask`: depth only, so no water shows inside a hull).
     water_mask: Option<Slot<wgpu::RenderPipeline>>,
     /// The beam program without depth writes, for the beams' translucent glow
-    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline.
+    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline. The
+    /// block program's also blends, for banner patterns (`ExtraPipeline::TranslucentPart`).
     no_depth_write: Option<Slot<wgpu::RenderPipeline>>,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
@@ -628,8 +631,8 @@ struct Targets {
 pub(super) struct World<'a> {
     /// The block atlas and its size.
     pub atlas: Option<(wgpu::TextureView, [u32; 2])>,
-    /// Of a stitched block atlas, each sprite layer's place (`PackAtlas::rects_table`); empty
-    /// for a grid.
+    /// Each sprite's place for storage-backed programs (`PackAtlas::rects_table`);
+    /// empty when attributes supply the material instead.
     pub sprite_rects: &'a [u32],
     pub material_maps: Option<[wgpu::TextureView; 2]>,
     pub lightmap: wgpu::TextureView,
@@ -776,7 +779,9 @@ pub struct PackPost {
     down: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     /// The per-draw uniforms of gbuffers programs.
     draws: DrawUniforms,
-    /// Set 3 of flat terrain: an unknown-source fallback and immutable state/sprite tables.
+    /// On devices using the attribute stream, resolve model/fluid ids at upload.
+    pub(super) attribute_ids: Option<Vec<i32>>,
+    /// Set 3 of pulled terrain: an unknown-source fallback and immutable state/sprite tables.
     /// Each page's bind group tracks both its vertex buffer and optional source sidecar.
     block_ids: Option<(wgpu::BindGroupLayout, wgpu::Buffer, wgpu::Buffer)>,
     page_groups: HashMap<u32, (wgpu::Buffer, Option<wgpu::Buffer>, wgpu::BindGroup)>,
@@ -841,6 +846,8 @@ pub struct PackPost {
     repeat: wgpu::Sampler,
     nearest_repeat: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
+    /// The anisotropy `atlas_sampler` was made with: 1 unless anisotropic filtering is on.
+    atlas_anisotropy: u16,
     /// colortex buffers' (`SamplerKind::Buffer`).
     buffer_sampler: wgpu::Sampler,
     /// None when it would write nothing: colortex0 holds integers and there is no depth to copy
@@ -1094,6 +1101,30 @@ fn sampler(
         min_filter: filter,
         ..Default::default()
     })
+}
+
+/// The block atlas's sampler: nearest texels, blended between the two nearest levels, as our
+/// probe packs read `gtexture` without anisotropic filtering (#9307). With anisotropic filtering
+/// on, the filters and anisotropy follow vanilla's `LevelRenderer.chunkLayerSampler`: linear,
+/// with the player's anisotropy (#23294); the repeat addressing stays as it was. wgpu requires
+/// every filter to be linear when the anisotropy is above 1.
+fn atlas_sampler_descriptor(anisotropy: u16) -> wgpu::SamplerDescriptor<'static> {
+    let anisotropy = anisotropy.max(1);
+    let filter = if anisotropy > 1 {
+        wgpu::FilterMode::Linear
+    } else {
+        wgpu::FilterMode::Nearest
+    };
+    wgpu::SamplerDescriptor {
+        label: Some("Shader pack atlas"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: anisotropy,
+        ..Default::default()
+    }
 }
 
 /// Runs `create` and returns its validation error, if any, or the backend's (a shader the
@@ -1424,6 +1455,9 @@ struct Resources<'a> {
     storable: u16,
     /// Shadow buffers whose actual format supports storage binding on this device.
     shadow_storable: u16,
+    /// Buffer formats this adapter can't blend though every device may (`Rgba8Snorm` on
+    /// llvmpipe): their outputs draw unblended rather than fail the program.
+    unblendable: Vec<wgpu::TextureFormat>,
     /// The buffers of a three-channel format (`rgb`): they have no alpha to write, and read 1.
     rgb: u16,
     /// The bits per channel a buffer of a small packed format keeps ([`packed::bits`]).
@@ -1481,6 +1515,9 @@ enum ExtraPipeline {
     WaterMask,
     /// `Pass::no_depth_write`.
     NoDepthWrite,
+    /// `Pass::no_depth_write`, blending as `RenderPipelines.BANNER_PATTERN` does where the
+    /// program has no `blend.*` of its own (`PostProgram::vanilla_translucent_parts`).
+    TranslucentPart,
 }
 
 /// A pipeline, made once: `Pipeline`'s, filled by its `Job`.
@@ -2085,7 +2122,22 @@ fn build_pass(
             let blendable = format
                 .guaranteed_format_features(features)
                 .flags
-                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                && !pack.unblendable.contains(&format);
+            let wants = own.map_or(p.blend, |(_, b)| *b).is_some()
+                || (extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts);
+            if wants && pack.unblendable.contains(&format) {
+                let name = if p.group.shadow() {
+                    "shadowcolor"
+                } else {
+                    "colortex"
+                };
+                let note =
+                    format!("{name}{buffer} ({format:?}) can't blend on this GPU; drawn unblended");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             if let (Some(t), Some(b)) = (&mut state, own.map_or(p.blend, |(_, b)| *b))
                 && blendable
             {
@@ -2248,11 +2300,34 @@ fn build_pass(
                 },
             )
         });
-        // The beam glow's pipeline: the same program, without depth writes.
-        let no_depth_write = (extra == ExtraPipeline::NoDepthWrite).then(|| {
+        // The beam glow's pipeline: the same program, without depth writes. Banner patterns'
+        // too (`RenderPipelines.BANNER_PATTERN`), blending translucently where the program has
+        // no `blend.*` of its own, a buffer's own `blend.<program>.<buffer>` kept; with one, Iris
+        // overrides only the blend.
+        let translucent = extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts;
+        let no_depth_write = matches!(
+            extra,
+            ExtraPipeline::NoDepthWrite | ExtraPipeline::TranslucentPart
+        )
+        .then(|| {
+            let blend = blend_state(horizon_shaders::TRANSLUCENT_BLEND);
+            let targets = (job.targets.iter().enumerate())
+                .map(|(l, t)| {
+                    let (own, blendable) = own_blends.get(l).copied().unwrap_or((None, false));
+                    t.clone().map(|t| wgpu::ColorTargetState {
+                        blend: if translucent {
+                            own.or(blendable.then_some(blend))
+                        } else {
+                            t.blend
+                        },
+                        ..t
+                    })
+                })
+                .collect();
             pack.render_pipeline(
                 device,
                 RenderJob {
+                    targets,
                     depth_stencil: job.depth_stencil.clone().map(|d| wgpu::DepthStencilState {
                         depth_write_enabled: Some(false),
                         ..d
@@ -2371,20 +2446,11 @@ fn build_compute(
     custom: &[(String, String)],
     pack: &Resources<'_>,
 ) -> Option<Pass> {
-    if let Some(request) = c.indirect {
-        if !pack.gpu.indirect {
-            notes.push(format!(
-                "{name}: skipped: this GPU cannot dispatch indirect compute"
-            ));
-            return None;
-        }
-        if !pack.buffers.has(request.buffer) {
-            notes.push(format!(
-                "{name}: skipped: indirect buffer {} has no `bufferObject.{}`",
-                request.buffer, request.buffer
-            ));
-            return None;
-        }
+    if let Some(reason) =
+        indirect::compute_skip_reason(device, &c, pack.gpu.indirect, |id| pack.buffers.has(id))
+    {
+        notes.push(format!("{name}: skipped: {reason}"));
+        return None;
     }
     let index = |name: &str, ty: &str| {
         pack_uniforms::index(name).or_else(|| custom_index(custom, name, ty))
@@ -2540,6 +2606,30 @@ impl PackPost {
     /// bind groups are kept once made). A missing one reads as the dummy (flat, no specular).
     pub fn set_paged_maps(&mut self, maps: [Option<wgpu::TextureView>; 2]) {
         self.paged_maps = maps;
+    }
+
+    /// The player's Texture Filtering and Max Anisotropy (`Renderer::set_texture_filtering`):
+    /// the block atlas's sampler takes the anisotropy when the filtering is anisotropic (else
+    /// 1), the cached bind groups, which name the old sampler, are made again, and the cached
+    /// shadow map is drawn again (its alpha-tested cutouts read the atlas; #23294). The stitched
+    /// atlas is padded for the anisotropy too: `Renderer` reloads the pack where it had to be
+    /// made for other padding.
+    pub fn set_texture_filtering(
+        &mut self,
+        device: &wgpu::Device,
+        filtering: u32,
+        anisotropy: u16,
+    ) {
+        let anisotropy = if filtering == 2 { anisotropy.max(1) } else { 1 };
+        if anisotropy == self.atlas_anisotropy {
+            return;
+        }
+        self.atlas_anisotropy = anisotropy;
+        self.atlas_sampler = device.create_sampler(&atlas_sampler_descriptor(anisotropy));
+        self.forget_groups();
+        // `run_shadow` skips the pass while its key matches; the map it kept was drawn with the
+        // old sampler. The next shadow pass must draw again; unchanged settings keep the cache.
+        self.shadow_cache = ShadowCache::default();
     }
 
     /// Builds the pipelines of `post` for a screen of `screen` format. An error when the pack
@@ -2751,6 +2841,14 @@ impl PackPost {
                     .filter(|&i| gpu.storable(adapter, formats[i], features))
                     .fold(0, |mask, i| mask | 1 << i)
             }),
+            unblendable: (formats.iter().chain(shadow_formats.iter().flatten()))
+                .copied()
+                .filter(|&f| {
+                    gpu.adapter_formats
+                        && !(adapter.get_texture_format_features(f).flags)
+                            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                })
+                .collect(),
             rgb,
             packed,
             released: std::cell::Cell::new(("", 0)),
@@ -2760,11 +2858,11 @@ impl PackPost {
                 .fold(0, |m, n| m | 1 << n),
             jobs: defer.then(Default::default),
         };
-        // Flat terrain resolves each quad's source state against the current pack.
+        // Both pulling paths use the same set 3. Only flat draws use the origin table.
         let block_ids = world
             .terrain
             .as_ref()
-            .filter(|g| g.table.is_some())
+            .filter(|_| !world.sprite_rects.is_empty())
             .map(|_| {
                 block_ids(device, queue, world.block_ids, world.sprite_rects).ok_or_else(|| {
                     Refused {
@@ -3017,9 +3115,11 @@ impl PackPost {
         let mut kind = 0;
         let entity_passes = programs.map(|p| {
             // The entity program draws the boats, and their water patches (`Draw::water_mask`);
-            // the beam program the beams' cores, and their glow (`Draw::beam_glow`).
+            // the beam program the beams' cores, and their glow (`Draw::no_depth_write`); the
+            // block program block entities, and banner patterns after them.
             extra_next.set(match kind {
                 super::pack_entities::ENTITY => ExtraPipeline::WaterMask,
+                super::pack_entities::BLOCK => ExtraPipeline::TranslucentPart,
                 super::pack_entities::BEAM => ExtraPipeline::NoDepthWrite,
                 _ => ExtraPipeline::None,
             });
@@ -3570,6 +3670,7 @@ impl PackPost {
             mips_valid: 0,
             down,
             draws,
+            attribute_ids: None,
             block_ids,
             page_groups: HashMap::new(),
             gui_size: world.gui_size,
@@ -3680,13 +3781,8 @@ impl PackPost {
             ),
             repeat: sampler(device, wgpu::FilterMode::Linear, wgpu::AddressMode::Repeat),
             nearest_repeat: sampler(device, wgpu::FilterMode::Nearest, wgpu::AddressMode::Repeat),
-            atlas_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Shader pack atlas"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                ..Default::default()
-            }),
+            atlas_sampler: device.create_sampler(&atlas_sampler_descriptor(1)),
+            atlas_anisotropy: 1,
             buffer_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Shader pack buffers"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -4305,12 +4401,13 @@ impl PackPost {
             let mut draws = geometry
                 .draws
                 .iter()
-                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.beam_glow)
+                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.no_depth_write)
                 .peekable();
             // The beams' glow after their cores, without depth writes: what lies behind it
-            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`).
+            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`). Banner
+            // patterns likewise after the flags (`RenderTypes.bannerPattern`).
             let glows: Vec<_> = (geometry.draws.iter())
-                .filter(|d| d.pack && d.program == program && d.beam_glow)
+                .filter(|d| d.pack && d.program == program && d.no_depth_write)
                 .collect();
             let masks: Vec<_> = (geometry.draws.iter())
                 .filter(|d| d.pack && d.program == program && d.water_mask)
@@ -4717,6 +4814,17 @@ impl PackPost {
         self.uniforms.shadow.sun_path_rotation
     }
 
+    /// `depthtex0` as the last frame left it: GL's rows and depth (`pack_primitives`).
+    pub fn depth_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.depth_texture)
+    }
+
+    /// Whether `depthtex0` holds the scene's depth. A pack that draws no geometry and reads
+    /// no depth never writes it.
+    pub fn writes_depth(&self) -> bool {
+        self.blit_depth
+    }
+
     /// Whether the pack draws the first-person hand itself.
     pub fn has_hand(&self) -> bool {
         self.hand.is_some()
@@ -4994,6 +5102,18 @@ impl PackPost {
         let mut sizes = pass.writes.iter().map(|&(_, b)| targets.sizes[b]);
         let first = sizes.next();
         !pass.group.shadow() && pass.group != Group::Final && sizes.any(|s| Some(s) != first)
+    }
+
+    pub(super) fn with_attribute_ids(mut self, ids: impl FnOnce() -> Vec<i32>) -> Self {
+        if self.block_ids.is_none()
+            && (self.terrain.is_some()
+                || self.terrain_cutout.is_some()
+                || self.water.is_some()
+                || self.has_shadow())
+        {
+            self.attribute_ids = Some(ids());
+        }
+        self
     }
 
     /// Whether the pack draws terrain itself, or has nothing draw it.
@@ -5901,6 +6021,33 @@ mod tests {
         );
     }
 
+    /// The block atlas's sampler: nearest texels without anisotropic filtering (our probe packs,
+    /// #9307), vanilla's linear anisotropic sampler with it (#23294).
+    #[test]
+    fn atlas_sampler_follows_the_anisotropy() {
+        use super::atlas_sampler_descriptor;
+        let plain = atlas_sampler_descriptor(1);
+        assert_eq!(plain.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(plain.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(plain.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+        assert_eq!(plain.anisotropy_clamp, 1);
+        assert_eq!(plain.address_mode_u, wgpu::AddressMode::Repeat);
+        assert_eq!(plain.address_mode_v, wgpu::AddressMode::Repeat);
+        for anisotropy in [2, 4, 8, 16] {
+            let d = atlas_sampler_descriptor(anisotropy);
+            // wgpu refuses anisotropy above 1 unless every filter is linear.
+            assert_eq!(d.mag_filter, wgpu::FilterMode::Linear, "{anisotropy}");
+            assert_eq!(d.min_filter, wgpu::FilterMode::Linear, "{anisotropy}");
+            assert_eq!(
+                d.mipmap_filter,
+                wgpu::MipmapFilterMode::Linear,
+                "{anisotropy}"
+            );
+            assert_eq!(d.anisotropy_clamp, anisotropy, "{anisotropy}");
+            assert_eq!(d.address_mode_u, wgpu::AddressMode::Repeat, "{anisotropy}");
+        }
+    }
+
     /// Two textures with a sampler each become two textures sharing one sampler variable.
     #[test]
     fn samplers_of_a_kind_share_one_variable() {
@@ -6050,6 +6197,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6143,6 +6291,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             released: std::cell::Cell::new(("", 0)),
             stand_ins: &stand_ins,
@@ -6223,6 +6372,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6368,6 +6518,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6677,7 +6828,7 @@ mod tests {
             })
         };
         // The beam program's own pipeline writes depth (the core); its `no_depth_write` one
-        // (the glow, `Draw::beam_glow`) does not.
+        // (the glow, `Draw::no_depth_write`) does not.
         let beam_far = make_pipeline("vs_beam_far", true);
         let water_near = make_pipeline("vs_water_near", true);
         let core_near = make_pipeline("vs_core_near", true);
@@ -6864,6 +7015,9 @@ mod integer_colortex0_tests;
 
 #[cfg(test)]
 mod atlas_mip_tests;
+
+#[cfg(test)]
+mod atlas_filter_tests;
 
 #[cfg(test)]
 mod wrong_type_uniform_tests;

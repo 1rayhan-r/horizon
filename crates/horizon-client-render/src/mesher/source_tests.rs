@@ -5,14 +5,14 @@ use horizon_world::registry::BlockRegistry;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
+pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let path = std::env::temp_dir().join(format!(
         "terrain-source-{}-{}",
         std::process::id(),
@@ -87,6 +87,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -103,6 +104,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -244,7 +246,14 @@ fn a_dispatched_mesh_keeps_streaming_busy_until_its_result_is_adopted() {
     let mut world = World::new(BlockStateId(0), 0);
     for z in -1..=1 {
         for x in -1..=1 {
-            streaming.insert_remote(&mut world, Chunk::empty(x, z));
+            // The centre section holds a block: an all-air section resolves
+            // inline on the update thread and never dispatches a job
+            // (#17408), so it cannot keep the streamer busy this way.
+            let mut chunk = Chunk::empty(x, z);
+            if (x, z) == (0, 0) {
+                chunk.set(0, -64, 0, 1);
+            }
+            streaming.insert_remote(&mut world, chunk);
         }
     }
     world.dirty_sections.clear();
@@ -541,6 +550,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -557,6 +567,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -909,6 +920,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -925,6 +937,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -1210,6 +1223,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -1226,6 +1240,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,

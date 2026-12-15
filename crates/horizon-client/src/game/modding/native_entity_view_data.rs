@@ -51,7 +51,10 @@ fn fits_frame(packet: &C) -> bool {
 impl Game<'_> {
     /// The entity's data entries as `data` names them, ordered by index as the client reads
     /// them, or why there are none.
-    pub(super) fn entity_view_values(&self, data: &EntityViewData) -> Result<Vec<(u8, i32, Value)>, Error> {
+    pub(super) fn entity_view_values(
+        &self,
+        data: &EntityViewData,
+    ) -> Result<Vec<(u8, i32, Value)>, Error> {
         if data.custom_name.is_some() && data.remove_custom_name {
             return Err(Error::Conflict);
         }
@@ -103,7 +106,7 @@ impl Game<'_> {
         if epoch != Some(entity.epoch()) || self.native_entity_target(entity).is_none() {
             return Err(Error::StaleEntity);
         }
-        let id = i32::try_from(entity.id()).map_err(|_| Error::StaleEntity)?;
+        let id = super::entity_id_to_wire(entity.id());
         let values = self.entity_view_values(&data)?;
         let packet = C::SetEntityData(play::SetEntityData { id, values });
         if !fits_frame(&packet) {

@@ -17,6 +17,8 @@ pub use snapshots::{
     FireworkShapeIngredient, RecipeRule, RecipeSnapshot, RecipeTemplate, RecipeTrimPattern,
 };
 mod cooking;
+mod dye_mix;
+pub use dye_mix::apply_dyes;
 mod ingredient;
 pub mod mod_kinds;
 pub mod native_hooks;
@@ -453,7 +455,7 @@ impl Special {
     /// its layout, its result as the button shows it, and every stack the
     /// result display cycles through when it is more than that one
     /// (`SlotDisplay.resolveForStacks`).
-    pub fn book_displays(&self) -> Vec<BookDisplay> {
+    pub fn book_displays(&self, items: &Items) -> Vec<BookDisplay> {
         use crate::recipe_book::Display;
         let first_of =
             |all: &Vec<ItemStack>, single: ItemStack| all.first().cloned().unwrap_or(single);
@@ -502,25 +504,10 @@ impl Special {
                 result,
             } => {
                 // DyedSlotDemo: the targets cycle fastest, 16 stacks at most.
-                let (targets, dyes) = (&target.order, &dye.order);
-                let all: Vec<ItemStack> = (0..targets.len() * dyes.len())
-                    .map(|i| {
-                        let mut made = result.create();
-                        made.item = Arc::from(targets[i % targets.len()].as_str());
-                        let name = dyes[i / targets.len()].trim_start_matches("minecraft:");
-                        let color = crate::block_entity_render::DYES
-                            .iter()
-                            .find(|(c, _)| name.strip_suffix("_dye") == Some(c))
-                            .map_or(crate::block_entity_render::DYES[0].1, |d| d.1);
-                        made.data_mut().dyed_color = Some(color as i32);
-                        made
-                    })
-                    .take(16)
-                    .collect();
-                let first = result.create();
+                let all = crate::recipe_book::dyed_recipe_preview(target, dye, result, items);
                 vec![shown(
                     Display::Shapeless(vec![target.clone(), dye.clone()]),
-                    first_of(&all, first),
+                    first_of(&all, result.create()),
                     all,
                 )]
             }
@@ -706,12 +693,9 @@ impl Context<'_> {
     fn facts(&self, stack: &ItemStack) -> Option<&crate::items::ItemInfo> {
         self.recipes.items.get(&stack.item)
     }
-    /// `itemStack.has(DataComponents.DYE)`.
+    /// `itemStack.get(DataComponents.DYE)` (`None` when absent or removed).
     fn dye(&self, stack: &ItemStack) -> Option<usize> {
-        let dye = self.facts(stack)?.dye.as_deref()?;
-        crate::block_entity_render::DYES
-            .iter()
-            .position(|(name, _)| *name == dye)
+        self.recipes.dye_color(stack).map(usize::from)
     }
     fn max_stack(&self, item: &str) -> u32 {
         self.recipes.items.get(item).map_or(64, |f| f.max_stack)
@@ -1251,33 +1235,6 @@ impl Special {
         (made.count > 0 && made.count <= ctx.max_stack(&made.item)).then_some(made)
     }
 }
-/// `DyedItemColor.applyDyes` over dye indexes.
-pub fn apply_dyes(current: Option<i32>, dyes: &[usize]) -> i32 {
-    let (mut r, mut g, mut b, mut intensity, mut n) = (0i32, 0i32, 0i32, 0i32, 0i32);
-    let mut add = |rgb: u32| {
-        let (red, green, blue) = (
-            (rgb >> 16 & 255) as i32,
-            (rgb >> 8 & 255) as i32,
-            (rgb & 255) as i32,
-        );
-        intensity += red.max(green.max(blue));
-        r += red;
-        g += green;
-        b += blue;
-        n += 1;
-    };
-    if let Some(c) = current {
-        add(c as u32);
-    }
-    for d in dyes {
-        add(crate::block_entity_render::DYES[*d].1);
-    }
-    let (red, green, blue) = (r / n, g / n, b / n);
-    let average = intensity as f32 / n as f32;
-    let result = red.max(green.max(blue)) as f32;
-    let scale = |c: i32| (c as f32 * average / result) as i32;
-    scale(red) << 16 | scale(green) << 8 | scale(blue)
-}
 #[derive(Clone, Debug)]
 pub struct Cooking {
     /// The recipe's file name (its id without namespace).
@@ -1354,6 +1311,7 @@ pub struct Recipes {
     // Pin the two immutable tables from this load, without retaining unrelated
     // loot, tags or registries. A later load can publish its own generation.
     items: Arc<HashMap<Arc<str>, crate::items::ItemInfo>>,
+    dye_items: [Vec<Arc<str>>; 16],
     prototypes: Arc<crate::item_data::ItemPrototypes>,
     /// The `#minecraft:curse` enchantments.
     curses: HashSet<String>,
@@ -1738,6 +1696,7 @@ impl Recipes {
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
+            dye_items: Default::default(),
             prototypes: Default::default(),
             curses: HashSet::new(),
             cook_index: std::sync::OnceLock::new(),
@@ -2119,6 +2078,7 @@ impl Recipes {
                 .collect(),
             meta,
             items: items.items.clone(),
+            dye_items: dye_mix::build_dye_items(items),
             prototypes: items.component_defaults.clone(),
             curses,
             cook_index: Default::default(),
@@ -2373,6 +2333,36 @@ mod tests {
             .map(|r| r.id.as_str())
             .collect();
         assert_eq!(ids, ["minecraft:bare", "minecraft:empty"]);
+    }
+
+    #[test]
+    fn an_ordinary_datapack_rejects_legacy_ingredient_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("data/minecraft/recipe");
+        fs::create_dir_all(&folder).unwrap();
+        for (name, ingredient) in [
+            ("item", r#"{"item":"minecraft:stone"}"#),
+            ("tag", r#"{"tag":"minecraft:planks"}"#),
+        ] {
+            fs::write(
+                folder.join(format!("{name}.json")),
+                format!(
+                    r#"{{"type":"minecraft:crafting_shapeless","ingredients":[{ingredient}],"result":{{"id":"minecraft:stick"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        let items = Items::for_tests(Default::default());
+        let recipes = Recipes::load(
+            root.path(),
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+
+        assert!(recipes.crafting.is_empty());
     }
 
     /// ItemStackTemplate.apply applies the result patch after the input patch.
@@ -3013,6 +3003,7 @@ mod tests {
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
+            dye_items: Default::default(),
             prototypes: Default::default(),
             curses: HashSet::new(),
             cook_index: Default::default(),
@@ -3463,6 +3454,7 @@ mod tests {
             by_type: HashMap::new(),
             meta: HashMap::new(),
             items: Default::default(),
+            dye_items: Default::default(),
             prototypes: Default::default(),
             curses: HashSet::new(),
             cook_index: Default::default(),
