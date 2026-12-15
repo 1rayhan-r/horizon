@@ -2835,7 +2835,9 @@ mod tests {
             handshake::Serverbound::decode(id, &payload).unwrap()
         });
         let _ = super::ping(&format!("panel@127.0.0.1:{port}"), Duration::from_secs(2));
-        let handshake::Serverbound::Intention(intention) = probe.join().unwrap();
+        let handshake::Serverbound::Intention(intention) = probe.join().unwrap() else {
+            panic!("expected an intention handshake");
+        };
         assert_eq!(intention.host, "127.0.0.1?_id=panel");
         assert_eq!(intention.port, port);
         assert_eq!(intention.intent, handshake::STATUS);
