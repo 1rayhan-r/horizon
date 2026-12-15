@@ -670,8 +670,9 @@ pub fn level_value_checked(v: &Value, level: i32) -> Option<f32> {
         Value::Number(n) => n.as_f64().unwrap_or(0.) as f32,
         Value::Object(_) => match v["type"].as_str().unwrap_or("") {
             "minecraft:linear" => {
-                level_value_checked(&v["base"], level)?
-                    + level_value_checked(&v["per_level_above_first"], level) * (level - 1) as f32
+                let base = level_value_checked(&v["base"], level)?;
+                let per_level = level_value_checked(&v["per_level_above_first"], level)?;
+                base + per_level * (level - 1) as f32
             }
             "minecraft:constant" => level_value_checked(&v["value"], level)?,
             "minecraft:clamped" => {
@@ -684,8 +685,9 @@ pub fn level_value_checked(v: &Value, level: i32) -> Option<f32> {
                 value.clamp(min, max)
             }
             "minecraft:fraction" => {
-                level_value_checked(&v["numerator"], level)?
-                    / level_value_checked(&v["denominator"], level)?
+                let numerator = level_value_checked(&v["numerator"], level)?;
+                let denominator = level_value_checked(&v["denominator"], level)?;
+                numerator / denominator
             }
             "minecraft:levels_squared" => {
                 (level * level) as f32 + v["added"].as_f64().unwrap_or(0.) as f32
