@@ -252,7 +252,7 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in directory.iterdir()), ["food.json"])
             self.assertEqual(json.loads((directory / "food.json").read_text(encoding="utf-8")),
                              {"dependencies": ["tools/lab.py", "crates/horizon-world/src/food.rs"],
-                              "artifacts": [WORLD], "tests": [["-p", "horizon-world", "--lib"]]})
+                              "artifacts": [WORLD], "tests": [["-p", "horizon-world", "--lib"]], "seconds": 3})
 
     def test_an_incomplete_export_writes_nothing(self):
         food = {"status": "pass", "dependencies": ["tools/lab.py"], "artifacts": [WORLD]}
