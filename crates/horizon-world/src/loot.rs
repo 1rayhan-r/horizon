@@ -4777,6 +4777,16 @@ mod level_fact_condition_tests {
             "FloatRangePredicate.test reads through getFloat, which maps a \
              non-finite result to 0.0"
         );
+        let nan_max = table(
+            "floatnanmax",
+            r#"{"type":"minecraft:float_value_check","value":{"type":"minecraft:max","inputs":[{"type":"minecraft:pow","base":{"type":"minecraft:constant","value":0},"exponent":{"type":"minecraft:constant","value":0}},{"type":"minecraft:constant","value":5}]},"test":0}"#,
+            &[],
+        );
+        assert!(
+            rolls(&nan_max, None),
+            "Maximum folds with Math.max, which propagates the pow(0,0) NaN \
+             into the safe read's 0.0 instead of swallowing it for 5.0"
+        );
     }
 
     #[test]

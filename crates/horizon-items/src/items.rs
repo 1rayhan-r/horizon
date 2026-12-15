@@ -5639,6 +5639,15 @@ mod tests {
                 "test":-1.0})),
             1
         );
+        assert_eq!(
+            drops(json!({"type":"minecraft:float_value_check",
+                "value":{"type":"minecraft:div",
+                    "left":{"type":"minecraft:constant","value":1},
+                    "right":{"type":"minecraft:constant","value":0}},
+                "test":0.0})),
+            1,
+            "the safe read (getFloat) maps the non-finite quotient to 0.0"
+        );
     }
 
     /// `EnvironmentAttributeCheck` compares the captured place's sampled

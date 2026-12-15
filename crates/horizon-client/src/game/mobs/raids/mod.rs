@@ -1363,10 +1363,15 @@ impl Game<'_> {
     }
     /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
     pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3]) {
-        let drops = self
-            .res
-            .items()
-            .loot_table(table, false, None, &mut self.world.random);
+        // The roll's place at the gift's origin, as a death's place: its
+        // level facts (weather, clocks, scoreboard, storage, environment)
+        // for the table's conditions.
+        let place = self.loot_place_at(from, None);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.res
+                .items()
+                .loot_table(table, false, None, &mut self.world.random)
+        });
         let d = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]).normalize();
         for stack in drops {
             self.spawn_item(stack, from, [d.x * 0.3, d.y * 0.3, d.z * 0.3], 10);
