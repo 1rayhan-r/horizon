@@ -227,9 +227,22 @@ impl Game<'_> {
                 }
             }
             // A stand and the dragon hold the shared `Equipment`: every slot.
+            // Vanilla range order (SlotRanges): weapon.mainhand/offhand,
+            // then armor.* as HEAD, CHEST, LEGS, FEET, BODY — the head is
+            // unrestricted, so a wildcard replace reaches it first.
             Owner::Entity(target @ (Target::Stand(id) | Target::Dragon(id))) => {
-                for (i, key) in horizon_items::equipment::SLOT_NAMES.iter().enumerate() {
-                    let aliases: &[&str] = match *key {
+                for i in [
+                    horizon_items::equipment::MAINHAND,
+                    horizon_items::equipment::OFFHAND,
+                    horizon_items::equipment::HEAD,
+                    horizon_items::equipment::CHEST,
+                    horizon_items::equipment::LEGS,
+                    horizon_items::equipment::FEET,
+                    horizon_items::equipment::BODY,
+                    horizon_items::equipment::SADDLE,
+                ] {
+                    let key = horizon_items::equipment::SLOT_NAMES[i];
+                    let aliases: &[&str] = match key {
                         "mainhand" => &["weapon", "weapon.mainhand"],
                         "offhand" => &["weapon.offhand"],
                         "feet" => &["armor.feet"],
@@ -512,7 +525,21 @@ impl Game<'_> {
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())
                 .flatten(),
-            Slot::Block(p, i) => self.loot_inventory_item((p[0], p[1], p[2]), *i),
+            Slot::Block(p, i) => {
+                if *i == 0 && let Some(tag) = self.pot_tag(*p) {
+                    let had_loot = self
+                        .pot_data(*p)
+                        .is_some_and(|t| t.get("LootTable").is_some());
+                    let item = self.pot_item_for_transfer(&tag);
+                    if had_loot {
+                        let mut tag = tag;
+                        self.pot_store((p[0], p[1], p[2]), &mut tag, item.clone());
+                    }
+                    item
+                } else {
+                    self.loot_inventory_item((p[0], p[1], p[2]), *i)
+                }
+            }
         }
     }
     pub(in crate::game) fn slot_accepts(&self, s: &Slot, stack: Option<&ItemStack>) -> bool {
@@ -529,6 +556,11 @@ impl Game<'_> {
         self.block_can_place(*p, *i, stack.unwrap_or(&air))
     }
     fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
+        // A decorated pot is a one-slot ContainerSingleItem kept in its
+        // saved tag, outside world.block_entities.
+        if self.pot_data(p).is_some() {
+            return Some(1);
+        }
         let size = match self.world.block_entities.get(&(p[0], p[1], p[2]))? {
             BlockEntity::Mod(m) if m.id().is_empty() => 0,
             BlockEntity::Mod(_) => self
@@ -590,7 +622,17 @@ impl Game<'_> {
                 m.items[i] = stack;
             }
             Some(entity) => entity.slots_mut()[i] = stack,
-            None => return false,
+            None => {
+                if i != 0 {
+                    return false;
+                }
+                let Some(mut tag) = self.pot_tag(p) else {
+                    return false;
+                };
+                self.pot_store(key, &mut tag, stack);
+                self.container_changed(key);
+                return true;
+            }
         }
         if let Some(slot) = shelf_slot {
             self.chiseled_bookshelf_update_state(p, slot);

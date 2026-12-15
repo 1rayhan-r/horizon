@@ -966,9 +966,13 @@ fn generic(m: &mut Mob) {
             g.add(2, Breed::new(1.0));
             g.add(3, Tempt::new(1.25, m.kind.food.clone(), false));
             g.add(4, FollowParent::new(1.25));
+            // `SetWalkTargetFromLookTarget.create(1.0, 3)` shares the idle
+            // movement RunOne with the stroll; ahead of it here.
+            g.add(5, super::goat::WalkToLookTarget { target_block: None });
             g.add(5, Stroll::avoiding_water(1.0));
             g.add(6, LookAtPlayer::new(6.0));
-            g.add(7, RandomLookAround::default());
+            // No RandomLookAround: GoatAi's idle list has none (its only
+            // look is the sometimes-look at a player, above).
             return;
         }
         g.add(0, Float);
@@ -1278,8 +1282,7 @@ fn ai_and_finish_tick(
         }
         walk_and_freeze(m, w, level, events);
         push_entities(m, w, level, events);
-        ageable_step(m, w, level, events);
-        animal_step(m, events);
+        ageable_animal_step(m, w, level, events);
         if m.species() == Species::Chicken {
             // Chicken.aiStep runs without AI too: the wings, the slowed fall
             // (a chicken summoned falling stops by 0.6 a tick) and the eggs.
@@ -2596,7 +2599,9 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
         Species::Villager if m.extra.flag2 => "entity.villager.trade",
         // WanderingTrader.getAmbientSound: only the trade branch, it never sleeps.
         Species::WanderingTrader if m.extra.flag2 => "entity.wandering_trader.trade",
-        Species::Bat if m.extra.flag && m.random.next_int_bound(4).unwrap_or(1) != 0 => return,
+        Species::Bat if super::bat::resting(m) && m.random.next_int_bound(4).unwrap_or(1) != 0 => {
+            return;
+        }
         Species::Allay if m.extra.main_hand_id().is_some() => "entity.allay.ambient_with_item",
         // Strider.getAmbientSound: quiet while panicking or tempted.
         Species::Strider if m.ai.panicking || m.ai.goals.is_running("Tempt") => return,
@@ -2637,43 +2642,24 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
 fn turtle_ambient_silent(m: &Mob) -> bool {
     m.fluids.in_water || !m.on_ground || m.is_baby()
 }
-/// `Animal.aiStep`: age-based love clearing and countdown, following the age step.
-/// Both the normal and NoAI paths run it after the age step.
-fn animal_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.alive() {
-        if m.extra.age != 0 {
-            m.extra.in_love = 0;
-        }
-        if m.extra.in_love > 0 {
-            m.extra.in_love -= 1;
-            if m.extra.in_love % 10 == 0 {
-                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
-                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
-                let r = &mut m.random;
-                let velocity = [
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                ];
-                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
-                let y = m.position.y + h * r.next_double() + 0.5;
-                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
-                events.push(MobEvent::ParticleAt {
-                    kind: "heart",
-                    at: [x, y, z],
-                    velocity,
-                });
-            }
-        }
-    }
-}
-/// `AgeableMob.aiStep` runs even when `Mob.serverAiStep` is disabled.
-fn ageable_step(
+/// `AgeableMob.aiStep` then `Animal.aiStep`, in that order on both the normal
+/// and NoAI paths. The common adult case (age 0, no love, no particle timer)
+/// is a no-op in both halves whatever the species or liveness -- `canAgeUp`
+/// needs a baby and the breeding pause needs a positive age -- so it returns
+/// before either species test; everything else runs the steps unchanged.
+fn ageable_animal_step(
     m: &mut Mob,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) {
+    if m.extra.forced_age_timer == 0
+        && m.extra.age == 0
+        && m.extra.in_love == 0
+        && m.extra.age_lock_particle_timer == 0
+    {
+        return;
+    }
     // AgeableMob.aiStep: a forced age-up's particles (`sendParticles`, so the
     // players are sent them), then the age.
     if m.extra.forced_age_timer > 0 {
@@ -2697,7 +2683,8 @@ fn ageable_step(
     // AgeableMob.aiStep: an age counts only for its subclasses (a tadpole
     // counts its own age up, a zombie's baby age never moves). `canAgeUp`:
     // a baby grows unless an age lock holds it; a breeding pause counts down.
-    if m.alive() && super::finalize::ageable(m.species()) {
+    let ageable = super::finalize::ageable(m.species());
+    if m.alive() && ageable {
         if can_age_up(m) {
             let (bw, bh, _) = m.dims();
             // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
@@ -2724,8 +2711,35 @@ fn ageable_step(
             m.extra.age -= 1;
         }
     }
-    if super::finalize::ageable(m.species()) {
+    if ageable {
         make_age_locked_particle(m, events);
+    }
+    // Animal.aiStep: age-based love clearing and countdown, after the age step.
+    if m.alive() {
+        if m.extra.age != 0 {
+            m.extra.in_love = 0;
+        }
+        if m.extra.in_love > 0 {
+            m.extra.in_love -= 1;
+            if m.extra.in_love % 10 == 0 {
+                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
+                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
+                let r = &mut m.random;
+                let velocity = [
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                ];
+                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
+                let y = m.position.y + h * r.next_double() + 0.5;
+                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
+                events.push(MobEvent::ParticleAt {
+                    kind: "heart",
+                    at: [x, y, z],
+                    velocity,
+                });
+            }
+        }
     }
 }
 
@@ -2871,8 +2885,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     if m.kind.flags.climber {
         m.climbing = m.horizontal_collision;
     }
-    ageable_step(m, w, level, events);
-    animal_step(m, events);
+    ageable_animal_step(m, w, level, events);
     burn_undead(m, w, events);
     species_ai_step(m, w, level, events);
 }
@@ -3570,6 +3583,9 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 /// Mob.checkDespawn, before the tick (players are the only despawn
 /// reference). Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
+    check_despawn_at(m, w.difficulty.effective, w.nearest_player)
+}
+fn check_despawn_at(m: &mut Mob, difficulty: f32, nearest_player: Option<Vec3>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
@@ -3582,10 +3598,10 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
         _ => {}
     }
     // Mob.checkDespawn discards disallowed types even when persistent or NoAI.
-    if w.difficulty.effective == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
+    if difficulty == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
         return false;
     }
-    let Some(p) = w.nearest_player else {
+    let Some(p) = nearest_player else {
         return true;
     };
     let d = m.distance_sqr(p);
@@ -3599,24 +3615,23 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
         || super::raider::keeps_alive(m, d)
         || super::zombie_villager::keeps_alive(m)
         || super::riders::keeps_alive(m));
-    // MobCategory.getDespawnDistance / getNoDespawnDistance
-    let despawn = if m.kind.category == "water_ambient" {
-        64.0
-    } else {
-        128.0
-    };
+    // MobCategory.getDespawnDistance / getNoDespawnDistance (with optional server.toml [entities] overrides)
+    let water_ambient = m.kind.category == "water_ambient";
+    let despawn = f64::from(super::spawn_tuning::despawn_hard_distance(water_ambient));
     if !persistent && d > despawn * despawn && removable {
         return false;
     }
+    let soft = f64::from(super::spawn_tuning::despawn_soft_distance(water_ambient));
+    let soft_sqr = soft * soft;
     if !persistent
         && m.ai.no_action_time > 600
         && m.random.next_int_bound(800).unwrap_or(1) == 0
-        && d > 32.0 * 32.0
+        && d > soft_sqr
         && removable
     {
         return false;
     }
-    if d < 32.0 * 32.0 {
+    if d < soft_sqr {
         m.ai.no_action_time = 0;
     }
     true
@@ -4594,6 +4609,104 @@ mod despawn_tests {
             }
             // A name is not persistence for anything else.
             assert!(!checked("minecraft:zombie", Some("Bubbles")));
+        });
+    }
+
+    #[test]
+    fn custom_despawn_ranges_shrink_hard_and_soft_checks_while_keeping_exempt_mobs() {
+        use crate::mobs::spawn_tuning::with_despawn_ranges;
+        use std::sync::Arc;
+
+        let mob_of = |id: &str, species: Species, category: &str, animal: bool| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let def = Arc::make_mut(&mut kind);
+            def.id = id.into();
+            def.species = species;
+            def.category = category.into();
+            def.flags.animal = animal;
+            Mob::new(1, kind, Vec3::new(0.0, 64.0, 0.0), 0.0)
+        };
+        let player_at = |dist: f64| Some(Vec3::new(dist, 64.0, 0.0));
+
+        // Unpersisted zombie at 85 blocks stays under vanilla (128), despawns immediately under hard = 80.
+        let mut zombie = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+        assert!(check_despawn_at(&mut zombie, 2.0, player_at(85.0)));
+        with_despawn_ranges(Some(28), Some(80), || {
+            let mut z_far = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            assert!(
+                !check_despawn_at(&mut z_far, 2.0, player_at(85.0)),
+                "85 blocks > hard 80 despawns immediately"
+            );
+            let mut z_edge = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            assert!(
+                check_despawn_at(&mut z_edge, 2.0, player_at(80.0)),
+                "exact hard boundary stays (strict >)"
+            );
+
+            // Persistent, leashed, riding, boss, and named aquatic mobs still never despawn.
+            let mut persistent = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            persistent.persistent = true;
+            assert!(check_despawn_at(&mut persistent, 2.0, player_at(85.0)));
+
+            let mut leashed = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            leashed.extra.leash = Some(crate::mobs::leash::Holder::Knot([0, 64, 0]));
+            assert!(check_despawn_at(&mut leashed, 2.0, player_at(85.0)));
+
+            let mut riding = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            riding.extra.mount = Some(99);
+            assert!(check_despawn_at(&mut riding, 2.0, player_at(85.0)));
+
+            let mut wither = mob_of("minecraft:wither", Species::Wither, "monster", false);
+            assert!(check_despawn_at(&mut wither, 2.0, player_at(85.0)));
+
+            let mut named_cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            named_cod.custom_name = Some("Bubbles".into());
+            assert!(check_despawn_at(&mut named_cod, 2.0, player_at(85.0)));
+
+            // Unnamed water_ambient keeps vanilla's 64-block hard cap when hard = 80 (never expanded).
+            let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            assert!(!check_despawn_at(&mut cod, 2.0, player_at(70.0)));
+        });
+
+        // Setting hard < 64 shrinks water_ambient too.
+        with_despawn_ranges(Some(20), Some(48), || {
+            let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            assert!(!check_despawn_at(&mut cod, 2.0, player_at(50.0)));
+        });
+
+        // Soft range: at 30 blocks with no_action_time > 600, vanilla (32) resets no_action_time to 0,
+        // while soft = 28 leaves no_action_time > 600 and rolls the random despawn check.
+        let mut vanilla_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+        vanilla_soft.ai.no_action_time = 601;
+        assert!(check_despawn_at(&mut vanilla_soft, 2.0, player_at(30.0)));
+        assert_eq!(vanilla_soft.ai.no_action_time, 0);
+
+        with_despawn_ranges(Some(28), Some(80), || {
+            let mut inside_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            inside_soft.ai.no_action_time = 601;
+            assert!(check_despawn_at(&mut inside_soft, 2.0, player_at(25.0)));
+            assert_eq!(inside_soft.ai.no_action_time, 0);
+
+            let mut between = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            between.ai.no_action_time = 601;
+            let mut despawned = false;
+            for _ in 0..8000 {
+                if !check_despawn_at(&mut between, 2.0, player_at(30.0)) {
+                    despawned = true;
+                    break;
+                }
+                assert_eq!(between.ai.no_action_time, 601);
+            }
+            assert!(despawned, "idle mob beyond soft=28 eventually despawns");
+        });
+
+        // Soft range may also be widened above vanilla's 32 while staying below hard: at 36 blocks,
+        // soft = 40 resets no_action_time instead of rolling random despawn.
+        with_despawn_ranges(Some(40), None, || {
+            let mut widened = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            widened.ai.no_action_time = 601;
+            assert!(check_despawn_at(&mut widened, 2.0, player_at(36.0)));
+            assert_eq!(widened.ai.no_action_time, 0);
         });
     }
 }
