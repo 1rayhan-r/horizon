@@ -1315,9 +1315,7 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
                 })
             }
             "append" => nbt_path_edit(&mut root, &segs, &mut |node| {
-                let created =
-                    matches!(node, Tag::End) && found.iter().any(|tag| matches!(tag, Tag::List(_)));
-                if created {
+                if matches!(node, Tag::End) {
                     *node = Tag::List(Vec::new());
                 }
                 let Tag::List(values) = node else {
@@ -1331,9 +1329,7 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
                 true
             }),
             "merge" => nbt_path_edit(&mut root, &segs, &mut |node| {
-                let created = matches!(node, Tag::End)
-                    && found.iter().any(|tag| matches!(tag, Tag::Compound(_)));
-                if created {
+                if matches!(node, Tag::End) {
                     *node = Tag::Compound(Default::default());
                 }
                 let Tag::Compound(dst) = node else {

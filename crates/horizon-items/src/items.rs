@@ -941,7 +941,8 @@ fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
         return Some(
             horizon_world::loot::VANILLA_POTIONS
                 .iter()
-                .map(|id| (*id).to_owned())
+                .copied()
+                .map(str::to_owned)
                 .collect(),
         );
     }
