@@ -207,6 +207,64 @@ mod tests {
         assert_eq!(tag.get("pose"), Some(&Tag::String("sleeping".into())));
     }
 
+    /// `LivingEntity.readAdditionalSaveData`: a present `sleeping_pos`
+    /// poses a mob without its own sleep state `SLEEPING` beside the bed
+    /// it loaded (`DATA_POSE` index 6 and its box), and saves the bed
+    /// back; absent or malformed leaves it standing. A fox keeps its
+    /// standing pose beside its loaded bed, its `isSleeping` being its
+    /// own flag. The first tick that puts a generic sleeper in its bed
+    /// or wakes it is in `mobs::ai`'s bed tests.
+    #[test]
+    fn a_generic_mob_loaded_asleep_poses_sleeping() {
+        let cow = load_as(
+            r#"{id:"minecraft:cow",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[I;3,64,-7]}"#,
+            "minecraft:cow",
+            Species::Cow,
+        );
+        assert_eq!(cow.extra.sleeping_pos, Some([3, 64, -7]));
+        assert_eq!(cow.pose(), mod_api::Pose::Sleeping);
+        assert_eq!(
+            crate::mobs::sync::pose_id(&cow),
+            crate::mobs::sync::SLEEPING
+        );
+        let (w, h, e) = cow.dims();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(
+            close(w, 0.2) && close(h, 0.2) && close(e, 0.2),
+            "asleep: {w}x{h}x{e}"
+        );
+        let tag = mob_to_nbt(&cow, [5, 0, 0, 1], None, None, |_| None);
+        assert_eq!(
+            tag.get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![3, 64, -7]))
+        );
+
+        let awake = load_as(
+            r#"{id:"minecraft:cow",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f}"#,
+            "minecraft:cow",
+            Species::Cow,
+        );
+        assert_eq!(awake.pose(), mod_api::Pose::Standing);
+        assert_eq!(crate::mobs::sync::pose_id(&awake), 0);
+        let malformed = load_as(
+            r#"{id:"minecraft:cow",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[I;3,64]}"#,
+            "minecraft:cow",
+            Species::Cow,
+        );
+        assert_eq!(malformed.extra.sleeping_pos, None);
+        assert_eq!(malformed.pose(), mod_api::Pose::Standing);
+        assert_eq!(crate::mobs::sync::pose_id(&malformed), 0);
+
+        let fox = load_as(
+            r#"{id:"minecraft:fox",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[I;3,64,-7]}"#,
+            "minecraft:fox",
+            Species::Fox,
+        );
+        assert_eq!(fox.extra.sleeping_pos, Some([3, 64, -7]));
+        assert_eq!(fox.pose(), mod_api::Pose::Standing);
+        assert_eq!(crate::mobs::sync::pose_id(&fox), 0);
+    }
+
     /// Missing or malformed `sleeping_pos` loads awake, and a mob with no
     /// sleeping position writes no key - a raw-seeded stale copy in the
     /// compound being written over does not come back.

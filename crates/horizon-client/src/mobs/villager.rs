@@ -173,10 +173,61 @@ pub fn start_sleeping(m: &mut Mob, p: [i32; 3], w: &MobWorld, events: &mut Vec<M
 }
 /// `LivingEntity.baseTick`: first-tick `setPosToBed` for a loaded sleeper.
 /// Reuse normal sleep positioning without its motion, memory or bed events.
-pub(super) fn refresh_sleeping_position(m: &mut Mob, w: &MobWorld) {
+/// A mob asleep only on its loaded `sleeping_pos` gets the same first
+/// tick: into the bed when `setPosToBed` succeeds, or `stopSleeping` when
+/// it does not (`lambda$baseTick$0`).
+pub(super) fn refresh_sleeping_position(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if let Some(position) = sleeping_pos(m).and_then(|p| w.sleeping_position(p)) {
         super::living::teleports::set_pos_with(m, position, w.section_writer.clone());
+        return;
     }
+    if let Some(p) = super::sync::loaded_sleeping_pos(m) {
+        match w.sleeping_position(p) {
+            Some(position) => {
+                super::living::teleports::set_pos_with(m, position, w.section_writer.clone());
+            }
+            None => stop_generic_sleeping(m, w, events),
+        }
+    }
+}
+/// `LivingEntity.stopSleeping` for a mob asleep on its loaded
+/// `sleeping_pos`: the bed head gives up its occupant, the sleeper stands
+/// beside the bed (or stays put when no bed stands there), its pose goes
+/// back to standing and the position is cleared.
+pub(super) fn stop_generic_sleeping(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let Some(p) = m.extra.sleeping_pos.take() else {
+        return;
+    };
+    if m.extra.pose == super::sync::SLEEPING {
+        m.extra.pose = super::sync::STANDING;
+    }
+    if !w.block_name(p[0], p[1], p[2]).ends_with("_bed") {
+        return;
+    }
+    events.push(MobEvent::BedOccupied {
+        pos: p,
+        occupied: false,
+    });
+    let level = crate::stand_up::StandUpLevel {
+        world: w.world,
+        registry: w.registry,
+        facts: w.facts,
+        collision: w.collision,
+        block_tags: w.block_tags,
+        border: w.border,
+    };
+    let (width, height, _) = m.awake_dims();
+    let ty = crate::stand_up::StandUpType {
+        width: width as f32,
+        height: height as f32,
+        player: false,
+        fire_immune: m.kind.flags.fire_immune,
+    };
+    let forward = crate::stand_up::bed_forward(w.prop(p[0], p[1], p[2], "facing"));
+    let stand = level
+        .bed_stand_up(ty, p, forward, m.yaw)
+        .unwrap_or_else(|| crate::stand_up::stand_up_fallback(p));
+    set_wake_pose(m, p, stand, w.section_writer.clone());
 }
 /// `LivingEntity.stopSleeping`: the bed is no longer `occupied`, and the
 /// sleeper stands at `AbstractBedBlock.findStandUpPosition` for its yaw,

@@ -1175,6 +1175,16 @@ pub fn tick_until_consumption(
         super::villager::stop_sleeping(m, w, events);
         super::villager_brain::woken(m, w.game_time);
     }
+    // The same bed check for a mob asleep on its loaded sleeping_pos. A
+    // fox's `isSleeping` is its own flag, so its check never reads the
+    // loaded position (its first tick above still does, as vanilla's
+    // `baseTick` reads `getSleepingPos` directly).
+    if m.species() != Species::Fox
+        && let Some(p) = super::sync::loaded_sleeping_pos(m)
+        && !w.block_name(p[0], p[1], p[2]).ends_with("_bed")
+    {
+        super::villager::stop_generic_sleeping(m, w, events);
+    }
     // Fox.aiStep consumes before its super.aiStep, so the hook and its RNG
     // precede goals, travel and block effects at the resumed position.
     if m.species() == Species::Fox
@@ -2147,7 +2157,7 @@ fn base_tick(
     events: &mut Vec<MobEvent>,
 ) -> bool {
     if m.first_tick {
-        super::villager::refresh_sleeping_position(m, w);
+        super::villager::refresh_sleeping_position(m, w, events);
     }
     // Entity.canSpawnSprintParticle / spawnSprintParticle (a dashing cat or
     // ocelot): a server level drops the particle, but its spot is drawn
@@ -5928,6 +5938,113 @@ mod bed_wake_tests {
             !super::super::villager::sleeping(&m),
             "a missing bed wakes a no-AI sleeper"
         );
+    }
+
+    /// A red bed, head at `[0, 64, 0]` facing north, on a stone floor.
+    fn build_bed(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+        );
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for x in 0..12 {
+            for z in 0..12 {
+                world.set(x, 63, z, stone).unwrap();
+            }
+        }
+        let mut bed = registry
+            .state(registry.default_state("minecraft:red_bed").unwrap())
+            .unwrap()
+            .clone();
+        bed.properties.insert("facing".into(), "north".into());
+        bed.properties.insert("occupied".into(), "false".into());
+        for (part, z) in [("head", 0), ("foot", 1)] {
+            bed.properties.insert("part".into(), part.into());
+            world.set(0, 64, z, registry.id(&bed).unwrap()).unwrap();
+        }
+    }
+
+    fn loaded_cow(types: &crate::mobs::MobTypes, w: &MobWorld<'_>) -> Mob {
+        let types = [(
+            "minecraft:cow".to_owned(),
+            std::sync::Arc::new(types.types["minecraft:cow"].clone()),
+        )]
+        .into_iter()
+        .collect();
+        let input = horizon_core::nbt::parse_snbt(
+            r#"{id:"minecraft:cow",Pos:[0.5d,64.5625d,0.5d],Health:10f,NoAI:1b,NoGravity:1b,PersistenceRequired:1b,sleeping_pos:[I;0,64,0],Motion:[0d,0d,0d]}"#,
+        )
+        .unwrap()
+        .0;
+        crate::entity_nbt::mob_from_nbt(&input, &types, 233, Some(w.registry)).unwrap()
+    }
+
+    /// `LivingEntity.baseTick`: a generic mob loaded with a
+    /// `sleeping_pos` in a bed standing there is put in the bed on its
+    /// first tick, still asleep and posed `SLEEPING`, without the bed
+    /// events of `startSleeping`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_generic_loaded_sleeper_is_put_in_its_bed_on_its_first_tick() {
+        let ran = crate::mobs::world::with_built_test_world(&[], build_bed, |w, types| {
+            let mut loaded = loaded_cow(types, w);
+            assert_eq!(
+                loaded.position,
+                Vec3::new(0.5, 64.5625, 0.5),
+                "loading alone must not perform the first-tick correction"
+            );
+            assert!(loaded.first_tick);
+            assert_eq!(loaded.pose(), mod_api::Pose::Sleeping);
+            assert_eq!(
+                super::super::sync::pose_id(&loaded),
+                super::super::sync::SLEEPING
+            );
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(loaded.tick(w, &mut fixture.level(), &mut events));
+            assert_eq!(
+                loaded.position,
+                Vec3::new(0.5, 64.6875, 0.5),
+                "put in its bed on the first tick"
+            );
+            assert_eq!(loaded.extra.sleeping_pos, Some([0, 64, 0]));
+            assert!(super::super::sync::generic_sleeping(&loaded));
+            assert_eq!(loaded.pose(), mod_api::Pose::Sleeping);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::BedOccupied { .. })),
+                "the first-tick refresh runs no startSleeping side effects"
+            );
+        });
+        assert!(ran, "prepared Mob/bed world must actually run");
+    }
+
+    /// `LivingEntity.baseTick`/`tick`: a generic mob loaded with a
+    /// `sleeping_pos` where no bed stands wakes on its first tick: the
+    /// position is cleared and the `SLEEPING` pose goes, so a later save
+    /// writes no stale bed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_generic_loaded_sleeper_wakes_on_its_first_tick_without_a_bed() {
+        let ran = with_test_world(&[], |w, types| {
+            let mut loaded = loaded_cow(types, w);
+            assert_eq!(loaded.pose(), mod_api::Pose::Sleeping);
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(loaded.tick(w, &mut fixture.level(), &mut events));
+            assert_eq!(
+                loaded.extra.sleeping_pos, None,
+                "a missing bed clears the loaded sleeping position"
+            );
+            assert_eq!(loaded.pose(), mod_api::Pose::Standing);
+            assert_eq!(super::super::sync::pose_id(&loaded), 0);
+            assert_eq!(loaded.position, Vec3::new(0.5, 64.5625, 0.5));
+        });
+        assert!(ran, "prepared mob world must actually run");
     }
 }
 

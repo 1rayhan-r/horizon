@@ -1,0 +1,4 @@
+# Prepared-resource tests for a generic mob loaded asleep: its first tick puts it in its bed or wakes it.
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+horizon-client-lib mobs::ai::bed_wake_tests::a_generic_loaded_sleeper_is_put_in_its_bed_on_its_first_tick lib daily resources
+horizon-client-lib mobs::ai::bed_wake_tests::a_generic_loaded_sleeper_wakes_on_its_first_tick_without_a_bed lib daily resources

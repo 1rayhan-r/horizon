@@ -37,6 +37,30 @@ pub const SLIDING: u8 = 15;
 pub const SHOOTING: u8 = 16;
 pub const INHALING: u8 = 17;
 
+/// The bed head a mob loaded asleep lies in (`Extra::sleeping_pos`), for
+/// the mobs whose sleep state is that loaded position alone: not a
+/// villager or wandering trader (their `villager::Ext`), and not a
+/// mannequin (its pose field decides, after the super read set it).
+pub fn loaded_sleeping_pos(m: &Mob) -> Option<[i32; 3]> {
+    match m.species() {
+        Species::Villager | Species::WanderingTrader | Species::Mannequin => None,
+        _ => m.extra.sleeping_pos,
+    }
+}
+
+/// Whether a mob without its own sleep or pose fields poses `SLEEPING`
+/// on its loaded `sleeping_pos` (`LivingEntity.readAdditionalSaveData`
+/// sets `DATA_POSE` to `SLEEPING`), as a plain species does. A fox's
+/// `isSleeping` is its own flag, and a warden's and a breeze's poses live
+/// in their own fields with no `SLEEPING` translation, so those keep
+/// their pose beside the loaded bed.
+pub fn generic_sleeping(m: &Mob) -> bool {
+    !matches!(
+        m.species(),
+        Species::Fox | Species::Warden | Species::Breeze
+    ) && loaded_sleeping_pos(m).is_some()
+}
+
 /// `Entity.DATA_POSE` (index 6) of a mob of a server: the pose its species
 /// keeps in its own fields.
 pub fn pose_id(m: &Mob) -> u8 {
@@ -47,6 +71,9 @@ pub fn pose_id(m: &Mob) -> u8 {
         Species::Frog | Species::Cat | Species::Ocelot | Species::Goat => m.extra.pose,
         // LivingEntity.startSleeping: the pose, with the bed in index 14.
         Species::Villager if villager::sleeping(m) => SLEEPING,
+        // LivingEntity.readAdditionalSaveData: a loaded sleeping_pos poses
+        // a mob without its own pose fields SLEEPING.
+        _ if generic_sleeping(m) => SLEEPING,
         // Mannequin.setPose from its `pose` field.
         Species::Mannequin => m.extra.avatar_pose.id() as u8,
         _ => STANDING,
