@@ -228,10 +228,12 @@ impl Game<'_> {
         // merged over the painting, so a `variant` there replaces the pick (and
         // has to survive, else the use is CONSUME).
         let own = horizon_client::entity_nbt::painting_to_nbt(&candidate, [0; 4], None);
-        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity_by(
             stack,
+            world_items!(self).get(&stack.item),
             "minecraft:painting",
             &own,
+            false,
         );
         if let Some((_, _, Some(variant))) = horizon_client::entity_nbt::painting_from_nbt(&raw)
             && *candidate.variant != *variant
@@ -413,6 +415,7 @@ impl Game<'_> {
     }
     /// BlockAttachedEntity.tick: check survival every 100 ticks.
     pub(super) fn tick_paintings(&mut self) {
+        self.native_painting_sizes();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut i = 0;
@@ -610,6 +613,7 @@ mod tests {
             width: 1,
             height: 1,
             check_interval: 0,
+            size_answer: None,
         };
         let mut f = ItemFrame {
             attachment_lifetime: Default::default(),
@@ -626,6 +630,7 @@ mod tests {
             check_interval: 0,
             custom_name: None,
             random: horizon_core::random::EntityRandom::own(horizon_client::random_source::entity()),
+            size_answer: None,
         };
         for glow in [false, true] {
             f.glow = glow;

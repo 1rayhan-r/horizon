@@ -445,7 +445,8 @@ impl GameLevel<'_> {
     /// survival and entity obstruction checks. A trait mod returns
     /// `Some(Some(state))` to choose a state, `Some(None)` to refuse, or
     /// `None` to leave the answer to the next mod or vanilla.
-    /// Authoritative servers only.
+    /// Asked on both sides: authoritative servers and remote clients during
+    /// dry placement prediction.
     #[inline(always)]
     #[allow(clippy::option_option)]
     pub(in crate::game) fn native_state_for_placement(
@@ -3634,6 +3635,19 @@ impl Game<'_> {
     ) {
         self.fire_release_using(stack, entity, time_left, used);
     }
+    /// NeoForge's `IItemExtension.onStopUsing`: `entity` (`None` for a
+    /// player) stopped using `stack` in `hand` with `time_left` ticks
+    /// remaining (`0` when the use finished naturally). Fires once per
+    /// stop on both sides after the use state is cleared.
+    pub(in crate::game) fn native_on_stop_using(
+        &mut self,
+        stack: &ItemStack,
+        entity: Option<i32>,
+        hand: Hand,
+        time_left: i32,
+    ) {
+        self.fire_on_stop_using(stack, entity, hand, time_left);
+    }
     /// A player breaks the block `state` at `pos`, once the game allowed it
     /// (the held item can break blocks, the debug stick didn't take the
     /// click): where `ServerPlayerGameMode.destroyBlock` starts. Set
@@ -4059,23 +4073,17 @@ impl Game<'_> {
     ) {
         self.fire_entity_mount(call);
     }
-    /// Whether a mod listens to `native_entity_tick_pre` and `native_entity_tick_post`: a mod
-    /// that hooks them hooks this one too and sets `listened` (HEAD, `*listened = true`).
-    /// Without it the game tells no entity's tick, and keeps no list of them. Asked once for
-    /// each family (mobs, items, minecarts, boats) each tick. Server-side.
+    /// Whether a mod listens to `native_entity_tick_pre` / `native_entity_tick_post` (HEAD,
+    /// `*listened = true`). Without it no entity tick is told. Asked once per family per tick.
     pub(in crate::game) fn native_entity_tick_listened(&mut self, listened: &mut bool) {
         self.fire_entity_tick_listened(listened);
     }
-    /// An entity of type `kind` (`minecraft:zombie`, `minecraft:item`) with ID `entity` is
-    /// about to tick in the server level `dimension` (NeoForge's `EntityTickEvent.Pre`, posted
-    /// around `Entity.commonTick` and `tick` in `ServerLevel.tickNonPassenger`). Set `canceled`
-    /// and it does not tick this tick: a mob has no AI, physics or effects, an item no movement,
-    /// ageing or merging, a minecart or boat no motion, and `native_entity_tick_post` is not told.
-    /// Horizon ticks a family of entities together, so mobs and items hear every Pre before the
-    /// first of them ticks; minecarts and boats hear theirs one by one. Told for the mobs, item
-    /// entities, minecarts and boats that tick: those in an entity-ticking chunk, not a player's
-    /// boat or cart (it ticks with the player). Check `kind`; this runs for every ticking entity
-    /// each tick, so keep it cheap. Server-side.
+    /// Entity `entity` of type `kind` is about to tick in `dimension` (`EntityTickEvent.Pre`).
+    /// Setting `canceled` skips its tick (for a player, `ServerPlayer.tick` parts; `doTick`
+    /// still runs) and suppresses `native_entity_tick_post`. Fires per family unless named via
+    /// `entity_tick_each` / `entity_tick_each_entity` (minecarts, boats, general always per
+    /// entity). Covers mobs, items, minecarts, boats, general, players, projectiles, and
+    /// unsimulated entities. Server-side.
     pub(in crate::game) fn native_entity_tick_pre(
         &mut self,
         dimension: &str,
@@ -4085,10 +4093,8 @@ impl Game<'_> {
     ) {
         self.fire_entity_tick_pre(dimension, entity, kind, canceled);
     }
-    /// The entity `entity` of type `kind` ticked in the server level `dimension` (NeoForge's
-    /// `EntityTickEvent.Post`): for each entity `native_entity_tick_pre` let through, after it
-    /// ticked, also one that died or was removed in its tick. Mobs and items hear their Posts
-    /// once the whole family has ticked; minecarts and boats right after their own tick. Server-side.
+    /// Entity `entity` of type `kind` ticked in `dimension` (`EntityTickEvent.Post`), for each
+    /// entity `native_entity_tick_pre` let through (including removed ones). Server-side.
     pub(in crate::game) fn native_entity_tick_post(
         &mut self,
         dimension: &str,
