@@ -1843,14 +1843,34 @@ impl Game<'_> {
                 Vec3::new(x + 1.0, y + 2.0, z + 1.0),
             ));
             self.combat.explosion_direct = Some(c.id);
+            // `EndCrystal.hurtServer`: the blast's damage source is
+            // `explosion(this, source.getEntity())`, so the player who
+            // destroyed the crystal carries its blast.
+            let cause = by.and_then(|who| match who {
+                FightWho::Host => Some(super::explosion::ExplosionCause {
+                    entity: (self.own_entity_id() as u32, self.player_display_text()),
+                    player: true,
+                    guest: None,
+                    species: None,
+                }),
+                FightWho::Guest(conn) => self.player_attacker(Some(conn)).map(|entity| {
+                    super::explosion::ExplosionCause {
+                        entity,
+                        player: true,
+                        guest: Some(conn),
+                        species: None,
+                    }
+                }),
+            });
             // `level.explode(this, ...)`: the crystal is the blast's source.
-            let _ = self.server_explode_from(
+            let _ = self.server_explode_from_cause(
                 at,
                 6.0,
                 interaction,
                 false,
                 super::explosion::ExplosionSource::default()
                     .with_entity(c.id, "minecraft:end_crystal"),
+                cause.map(Some),
             );
             self.combat.explosion_direct = None;
             self.combat.explosion_in_water = false;
@@ -3647,20 +3667,24 @@ impl Game<'_> {
             self.retain_breath_clouds(|c| !c.from_dragon);
         }
     }
+    /// `AreaEffectCloud.tick` for dragon breath. Lingering potions tick separately.
     pub(super) fn tick_breath(&mut self) {
+        self.end_dragon_flame();
+        // `ServerLevel.tick`: a cloud created during the entity pass (by
+        // a fireball impact or a flaming dragon) first ticks next pass.
+        let born = self.ordered.born;
+        let due = |c: &Breath| c.potion.is_none() && c.join < born;
+        if !self.breath_clouds.iter().any(due) {
+            return;
+        }
         // What instant damage reaches: neither creative nor spectator players.
         let players: Vec<FightPlayer> = self
             .fight_players()
             .into_iter()
             .filter(|p| p.alive && !p.creative && !p.spectator)
             .collect();
-        // AreaEffectCloud.serverTick: every living entity, the mobs that
-        // instant damage can affect (`canBeAffected`) too; only while a
-        // breath cloud is there (lingering potions' clouds tick elsewhere).
-        let no_breath = self.breath_clouds.iter().all(|c| c.potion.is_some());
-        let mobs: Vec<(u32, Aabb, Vec3)> = if no_breath {
-            Vec::new()
-        } else {
+        // `AreaEffectCloud.serverTick`: the mobs instant damage can affect too.
+        let mobs: Vec<(u32, Aabb, Vec3)> = {
             let tags = &self.stations().enchantments.entity_tags;
             self.mobs
                 .iter()
@@ -3669,19 +3693,18 @@ impl Game<'_> {
                 .collect()
         };
         let mut harmed: Vec<(FightWho, f32)> = Vec::new();
-        self.end_dragon_flame();
         let mut harmed_mobs: Vec<(u32, i32, [f64; 3])> = Vec::new();
         let ticking = self.entity_ticking_area();
         let mut clouds = self.breath_clouds.lift();
         #[cfg(test)]
         super::entity::taken_pass_tests::after_take(self);
         clouds.retain_mut(|c| {
-            // Lingering potions' clouds tick with the potions.
-            if c.potion.is_some() {
+            if !due(c) || !ticking(c.at[0].floor() as i32, c.at[2].floor() as i32) {
                 return true;
             }
-            if !ticking(c.at[0].floor() as i32, c.at[2].floor() as i32) {
-                return true;
+            // `Entity.baseTick`: fire-immune even when `/data` set Fire.
+            if let Some(raw) = self.persist.raw.get_mut(&c.id) {
+                horizon_client::entity_nbt::clear_positive_fire(raw);
             }
             c.age += 1;
             if breath_expired(c.age, c.duration) {

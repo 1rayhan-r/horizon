@@ -331,6 +331,7 @@ impl Launcher {
                     }
                 }
                 Msg::Updates(Ok(updates)) => {
+                    self.checking_updates = false;
                     self.update_error = None;
                     self.updates = *updates;
                     if self.settings.auto_install() {
@@ -340,7 +341,10 @@ impl Launcher {
                         self.update_launcher(release);
                     }
                 }
-                Msg::Updates(Err(e)) => self.update_error = Some(e),
+                Msg::Updates(Err(e)) => {
+                    self.checking_updates = false;
+                    self.update_error = Some(e);
+                }
                 Msg::NativeRegistryConsent(inventory, reply) => {
                     native_registry_consent::show(window, inventory, reply, cx)
                 }
@@ -402,10 +406,17 @@ impl Launcher {
                                 _ => None,
                             };
                             if let Some(refused) = refused {
-                                let named: Vec<String> = refused
+                                let manifest_names = native_status::enabled_names(home);
+                                let named: Vec<native_consent::NamedMod> = refused
                                     .iter()
                                     .filter(|id| !unreadable.contains(id))
-                                    .cloned()
+                                    .map(|id| {
+                                        let manifest_name = manifest_names
+                                            .iter()
+                                            .find(|(mid, _)| mid == id)
+                                            .map(|(_, name)| name.as_str());
+                                        self.native_mod_named(id, manifest_name)
+                                    })
                                     .collect();
                                 if !named.is_empty() {
                                     self.native_consent_build = None;
@@ -642,6 +653,7 @@ impl Launcher {
                                     .unwrap_or_default();
                                 let has_report = report.is_some();
                                 self.crash = Some(Crash {
+                                    home,
                                     report,
                                     summary,
                                     copied: false,
@@ -692,11 +704,15 @@ impl Launcher {
                 changed = true;
             }
         }
-        if self
-            .checked
-            .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
+        if !self.checking_updates
+            && self
+                .checked
+                .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
         {
             self.check_updates();
+            // The tiles switch to "Checking…": redraw without waiting for
+            // the answer.
+            changed = true;
         }
         // A Play that waited for its version, or for another start (a pre-launch command's
         // Stop among it) to finish, starts as soon as nothing else is starting.
