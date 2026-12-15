@@ -20,6 +20,7 @@
 //!     the client's, so they are not applied, and a warning says so.
 use horizon_core::position::ChunkPos;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -31,7 +32,6 @@ use std::{
     },
     time::Instant,
 };
-use sha2::{Digest, Sha256};
 use {
     horizon_core::nbt::Tag,
     horizon_world::{
@@ -307,7 +307,12 @@ fn median_of(values: &[f64]) -> f64 {
 
 /// Median absolute deviation around `median`.
 fn mad_of(values: &[f64], median: f64) -> f64 {
-    median_of(&values.iter().map(|v| (v - median).abs()).collect::<Vec<_>>())
+    median_of(
+        &values
+            .iter()
+            .map(|v| (v - median).abs())
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Stable Sha256 over canonical chunk bytes, in snapshot field order:
@@ -745,12 +750,8 @@ fn main() -> Result<(), Error> {
         // Fresh generator per repeat so its shared biome/structure caches
         // start cold, as in a fresh process; repeats share only the loaded
         // resources. This also makes --check-hash compare independent runs.
-        let run_generator = OverworldGenerator::for_dimension(
-            data.clone(),
-            seed,
-            "minecraft:normal",
-            &dimension,
-        )?;
+        let run_generator =
+            OverworldGenerator::for_dimension(data.clone(), seed, "minecraft:normal", &dimension)?;
         let run = generate_region(
             &run_generator,
             center,
@@ -770,9 +771,7 @@ fn main() -> Result<(), Error> {
         match &first {
             None => first = Some(run),
             Some(prev) => {
-                if prev.hash_proto != run.hash_proto
-                    || prev.hash_decorated != run.hash_decorated
-                {
+                if prev.hash_proto != run.hash_proto || prev.hash_decorated != run.hash_decorated {
                     hashes_match = false;
                     eprintln!(
                         "hash mismatch on repeat {}: proto {} vs {}, decorated {:?} vs {:?}",
@@ -901,7 +900,12 @@ fn main() -> Result<(), Error> {
         if !dec.stats.skipped.is_empty() {
             println!(
                 "skipped roots: {}",
-                dec.stats.skipped.iter().cloned().collect::<Vec<_>>().join(" ")
+                dec.stats
+                    .skipped
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
         }
     }
