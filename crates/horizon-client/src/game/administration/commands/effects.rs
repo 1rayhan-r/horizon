@@ -148,6 +148,40 @@ impl Game<'_> {
                         }
                     }
                 }
+                Target::Stand(id) => {
+                    // An armor stand is a `LivingEntity`: `giveEffect` asks
+                    // its `addEffect`, whose `canBeAffected` is the tag check.
+                    let name = namespaced(effect.id);
+                    if !self.can_be_affected(Some(id as i32), "minecraft:armor_stand", name) {
+                        tracker.track(t, false);
+                        continue;
+                    }
+                    match self.armor_stands.iter_mut().find(|a| a.id == id) {
+                        Some(a) => {
+                            let new = !a.has_effect(name);
+                            let changed =
+                                a.add_effect_with(name, duration, amplifier, false, particles);
+                            if new
+                                && changed
+                                && let Some(sound) = super::super::potions::sound_on_added(name)
+                            {
+                                let at = [a.position.x, a.position.y, a.position.z];
+                                self.audio.play(sound, Some(at), 1.0, 1.0);
+                            }
+                            self.mod_effect_added(name, Some(id as i32), amplifier, new);
+                            self.effect_added_detail(
+                                name,
+                                Some(id as i32),
+                                amplifier,
+                                duration,
+                                new,
+                                "command",
+                            );
+                            changed
+                        }
+                        None => false,
+                    }
+                }
                 _ => continue,
             };
             tracker.track(t, changed);
@@ -194,6 +228,14 @@ impl Game<'_> {
                     Some(m) => m.retain_effects(|x| e.is_some_and(|e| x.id != namespaced(e.id))),
                     None => false,
                 },
+                (Target::Stand(id), e) => {
+                    match self.armor_stands.iter_mut().find(|a| a.id == id) {
+                        Some(a) => {
+                            a.retain_effects(|x| e.is_some_and(|e| x.id != namespaced(e.id)))
+                        }
+                        None => false,
+                    }
+                }
                 _ => continue,
             };
             tracker.track(t, changed);
