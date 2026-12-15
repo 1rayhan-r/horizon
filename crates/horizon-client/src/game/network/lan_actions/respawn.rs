@@ -509,7 +509,8 @@ impl Game<'_> {
                 let Some(host) = self.lan.as_ref() else {
                     return;
                 };
-                host.hub.system_message_to(message.clone(), |other| {
+                let hidden = host.hub.hidden.contains_key(&uuid);
+                host.hub.system_message_about(uuid, message.clone(), |other| {
                     horizon_client::scoreboard::death_message_reaches(board, &name, other)
                 });
                 if self.is_dedicated_server() {
@@ -520,15 +521,25 @@ impl Game<'_> {
                         serde_json::json!({ "message": text.plain() }),
                     );
                     // Only a message for everyone is logged (`broadcastSystemMessage`).
-                    if board.players_team(&name).is_none_or(|t| {
-                        t.death_message_visibility == horizon_client::scoreboard::Visibility::Always
-                    }) {
+                    if !hidden
+                        && board.players_team(&name).is_none_or(|t| {
+                            t.death_message_visibility
+                                == horizon_client::scoreboard::Visibility::Always
+                        })
+                    {
                         crate::game::dedicated::log(
                             "INFO",
                             &format!("System chat: {}", text.plain()),
                         );
                     }
                 } else if self.player.is_some()
+                    && (!hidden
+                        || self
+                            .level
+                            .player_uuid
+                            .map(horizon_client::lan::playerdata::ints_uuid)
+                            == Some(uuid)
+                        || host.hub.sees(self.ui.registries.permission, uuid))
                     && horizon_client::scoreboard::death_message_reaches(
                         board,
                         &name,
@@ -605,6 +616,24 @@ impl Game<'_> {
             if consumed && catalyst_xp > 0 {
                 self.guest_catalyst_trigger(gi, conn, at);
             }
+            // ServerPlayer.die: a spectator never reaches dropAllDeathLoot. The
+            // experience hook runs before item drops so `living_experience_drop`
+            // precedes `living_drops`; orbs still spawn after the items drop,
+            // and experience the catalyst took does not drop
+            // (`Player.skipDropExperience`).
+            let experience_drop = drops.is_some().then(|| {
+                // LivingEntity.dropExperience: Player.isAlwaysExperienceDropper.
+                let now = self.world.game_time;
+                let attacker = if mod_api::__private::mods().is_empty() {
+                    None
+                } else {
+                    self.guest_combat
+                        .get_mut(&conn)
+                        .and_then(|c| c.take_hurt_by_player(now))
+                        .and_then(|c| self.resolve_player_credit(c).map(|_| c.0))
+                };
+                self.living_experience_drop(id as u32, "minecraft:player", attacker, reward as i32)
+            });
             // ServerPlayer.die: the drops, the deathCount objectives, the
             // experience (`dropAllDeathLoot`), then a kill credit's `killed_by`,
             // awardKillScore and wither rose, then `deaths` and the two timers.
@@ -628,29 +657,10 @@ impl Game<'_> {
                     None,
                 );
             }
-            // ServerPlayer.die: a spectator never reaches dropAllDeathLoot. The
-            // experience the catalyst took does not drop (`Player.skipDropExperience`),
-            // and `dropAllDeathLoot` drops it before the rose.
-            if drops.is_some() {
-                // LivingEntity.dropExperience: Player.isAlwaysExperienceDropper.
-                let now = self.world.game_time;
-                let attacker = if mod_api::__private::mods().is_empty() {
-                    None
-                } else {
-                    self.guest_combat
-                        .get_mut(&conn)
-                        .and_then(|c| c.take_hurt_by_player(now))
-                        .and_then(|c| self.resolve_player_credit(c).map(|_| c.0))
-                };
-                let reward = self.living_experience_drop(
-                    id as u32,
-                    "minecraft:player",
-                    attacker,
-                    reward as i32,
-                );
-                if !consumed {
-                    self.spawn_orbs(at, reward as u32);
-                }
+            if let Some(reward) = experience_drop
+                && !consumed
+            {
+                self.spawn_orbs(at, reward as u32);
             }
             self.guest_killed_player_trigger(conn, at, killing);
             self.guest_award_kill_score(conn, at);

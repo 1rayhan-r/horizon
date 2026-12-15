@@ -867,7 +867,6 @@ pub(super) fn mob_meta_sync(
         }
         // Villager.DATA_VILLAGER_DATA and ZombieVillager's (after Zombie's three).
         "minecraft:villager" | "minecraft:zombie_villager" => {
-            use horizon_client::mobs::render::VILLAGER_TYPES;
             if kind == "minecraft:villager" {
                 unhappy_counter(m, meta, defaults);
             } else {
@@ -877,11 +876,15 @@ pub(super) fn mob_meta_sync(
                 }
                 defaults.push((19, serializer::BOOLEAN, Value::Bool(false)));
             }
-            let villager_type = VILLAGER_TYPES[e.variant as usize % VILLAGER_TYPES.len()];
+            let villager_type = if e.villager_type.is_some() {
+                "minecraft:plains"
+            } else {
+                horizon_client::mobs::villager_types::type_id(m)
+            };
             let profession =
                 horizon_client::mobs::villager::profession_id(e.profession.index().unwrap_or(0));
             if let (Some(t), Some(p)) = (
-                id("minecraft:villager_type", villager_type),
+                sync.id("minecraft:villager_type", villager_type),
                 id("minecraft:villager_profession", profession),
             ) {
                 let index = if kind == "minecraft:villager" { 19 } else { 20 };
@@ -892,6 +895,19 @@ pub(super) fn mob_meta_sync(
                     Value::Ids(vec![t, p, level]),
                 ));
             }
+            use horizon_protocol::entity_data::HORIZON_VILLAGER_TYPE;
+            if let Some(name) = &e.villager_type {
+                meta.push((
+                    HORIZON_VILLAGER_TYPE,
+                    serializer::STRING,
+                    Value::VillagerType(Some(name.clone())),
+                ));
+            }
+            defaults.push((
+                HORIZON_VILLAGER_TYPE,
+                serializer::STRING,
+                Value::VillagerType(None),
+            ));
         }
         // Phantom.ID_SIZE (after Mob's flags).
         "minecraft:phantom" => {
@@ -1587,6 +1603,7 @@ impl Game<'_> {
             idle_states: Default::default(),
             ender_pearls: Vec::new(),
         });
+        self.sync_hub_clocks();
         self.audio.capture = Some(Vec::new());
         Ok(())
     }
@@ -1695,8 +1712,14 @@ impl Game<'_> {
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
-        self.save_leaving_pass(false, &mut panic);
-        self.save_leaving_pass(true, &mut panic);
+        // These are shutdown saves, not individual HostEvent::Left disconnects.
+        // Do not advance player inventories past a failed world save on shutdown.
+        if self.save.storage_failure().is_none() {
+            self.save_leaving_pass(false, &mut panic);
+        }
+        if self.save.storage_failure().is_none() {
+            self.save_leaving_pass(true, &mut panic);
+        }
         if let Some(host) = self.lan.as_ref() {
             for guest in host.hub.guests.iter() {
                 if matches!(self.stop_save(guest.uuid), StopSave::Failed { .. }) {
@@ -1720,6 +1743,9 @@ impl Game<'_> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let count = self.lan.as_ref().map_or(0, |host| host.hub.guests.len());
         for i in 0..count {
+            if self.save.storage_failure().is_some() {
+                break;
+            }
             let Some(guest) = (self.lan.as_ref()).and_then(|host| host.hub.guests.get(i)) else {
                 break;
             };
@@ -2313,9 +2339,16 @@ impl Game<'_> {
                 velocity: [m.velocity.x, m.velocity.y, m.velocity.z],
             };
             let kind = m.kind.id.as_str();
+            // A pending disguise repair forgets the entity from its viewers and drops its
+            // server state, so it must be exported in full (not bare) for the re-pairing;
+            // the range check uses the disguised kind, whose range may be the wider one.
+            let uuid = entity_uuid(m.id);
+            let shown_kind = hub.disguise_of(uuid).unwrap_or(kind);
             let bare = idle
-                && (kept.as_deref_mut()).is_some_and(|k| k.bare(hub, m.id as i32, kind, &place))
-                && !m.needs_sync;
+                && (kept.as_deref_mut())
+                    .is_some_and(|k| k.bare(hub, m.id as i32, shown_kind, &place))
+                && !m.needs_sync
+                && !hub.disguise_repair_pending(uuid);
             let slot = out.as_slice().len();
             let e = out.add(m.id as i32, entity_uuid(m.id), kind);
             e.position = place.position;
@@ -2350,10 +2383,13 @@ impl Game<'_> {
                 on_ground: d.on_ground,
                 velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
             };
+            let uuid = entity_uuid(d.id);
+            let shown_kind = host.hub.disguise_of(uuid).unwrap_or("minecraft:item");
             let bare = idle
                 && (kept.as_deref_mut())
-                    .is_some_and(|k| k.bare(&host.hub, d.id as i32, "minecraft:item", &place))
-                && !d.needs_sync;
+                    .is_some_and(|k| k.bare(&host.hub, d.id as i32, shown_kind, &place))
+                && !d.needs_sync
+                && !host.hub.disguise_repair_pending(uuid);
             let e = out.add(d.id as i32, entity_uuid(d.id), "minecraft:item");
             e.position = place.position;
             (e.yaw, e.pitch, e.head_yaw) = place.rotation;
@@ -2392,6 +2428,7 @@ impl Game<'_> {
             e.idle = idle_at(o.position);
             e.on_ground = o.on_ground;
             e.velocity = [o.velocity.x, o.velocity.y, o.velocity.z];
+            (e.yaw, e.pitch, e.head_yaw) = (o.rotation[0], o.rotation[1], o.rotation[0]);
             // ExperienceOrb.DATA_VALUE.
             e.meta.push((8, serializer::INT, Value::Int(o.value)));
         }
@@ -4281,6 +4318,15 @@ fn equipment_slot_name(slot: horizon_core::equipment_slot::EquipmentSlot) -> &'s
 #[cfg(test)]
 use level_event_targets::level_event_except;
 
+/// `HumanoidArm.BY_ID`: 1 is right, anything else (including 0) is left.
+pub(in crate::game) fn main_hand(id: i32) -> mod_api::MainHand {
+    if id == 1 {
+        mod_api::MainHand::Right
+    } else {
+        mod_api::MainHand::Left
+    }
+}
+
 /// A client's settings as the mod API names them.
 pub(in crate::game) fn client_info(
     i: &horizon_protocol::packets::configuration::ClientInformation,
@@ -4295,11 +4341,7 @@ pub(in crate::game) fn client_info(
         },
         chat_colors: i.chat_colors,
         model_customisation: i.model_customisation,
-        main_hand: if i.main_hand == 1 {
-            mod_api::MainHand::Right
-        } else {
-            mod_api::MainHand::Left
-        },
+        main_hand: main_hand(i.main_hand),
         text_filtering: i.text_filtering,
         allows_listing: i.allows_listing,
         particle_status: match i.particle_status.rem_euclid(3) {

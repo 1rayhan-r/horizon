@@ -827,7 +827,6 @@ fn lease_engine(engine: &Command, data: &Path) -> Result<Vec<crate::run_leases::
 }
 
 fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(), Problem> {
-    use std::io::{BufRead, BufReader, Read};
     let since = log_length(dir);
     let mut child = command
         .stdin(Stdio::null())
@@ -836,18 +835,15 @@ fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(),
         .spawn()
         .map_err(|e| Problem::plain(format!("Couldn't run horizon-server: {e}")))?;
     let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let mut err = child.stderr.take();
+    let err = child.stderr.take();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(e) = &mut err {
-            let _ = e.read_to_string(&mut text);
-        }
+        let text = err.map(crate::process::output_text).unwrap_or_default();
         let _ = tx_err.send(text);
     });
     let (tx_line, rx_line) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for l in crate::process::output_lines(stdout) {
                 if tx_line.send(l).is_err() {
                     break;
                 }
@@ -951,7 +947,10 @@ impl Problem {
                     "Port {port} is already used by another program (maybe another server). Use a free \
                      port instead: friends then add it to the address."
                 ),
-                fix: Some(Fix::UsePort(free_port(port + 1, &[]))),
+                // No verified free port (every candidate taken/unbindable): offer no
+                // suggestion rather than presenting an unverified port as free.
+                fix: free_port(port.checked_add(1).unwrap_or(1024), &ports_taken())
+                    .map(Fix::UsePort),
             };
         }
         if has("no prepared game files") || has("not found next to the resources") {
@@ -1048,17 +1047,26 @@ impl Default for NewServer {
     }
 }
 
-/// A port nobody listens on, from `from` up, and not one of `taken`.
-pub fn free_port(from: u16, taken: &[u16]) -> u16 {
+/// A port nobody listens on, from `from` up, and not one of `taken`; `None` when
+/// no candidate in the searched range is verified free.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
     let bind = if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1")
     {
         "127.0.0.1"
     } else {
         "0.0.0.0"
     };
-    (from..u16::MAX)
-        .find(|p| !taken.contains(p) && std::net::TcpListener::bind((bind, *p)).is_ok())
-        .unwrap_or(from)
+    free_port_by(from, taken, &|p| {
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+/// The search `free_port` runs, with availability asked of `available` (so tests need
+/// no real sockets): from `from` to the top of the range, then from 1024.
+fn free_port_by(from: u16, taken: &[u16], available: &dyn Fn(u16) -> bool) -> Option<u16> {
+    (from..=u16::MAX)
+        .chain(1024..from)
+        .find(|p| !taken.contains(p) && available(*p))
 }
 
 /// The game and panel ports for a new server: distinct — the panel pick
@@ -1240,8 +1248,14 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     Ok(entry)
 }
 
-/// A copy of a world folder, without the lock a running game holds.
-fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy of a world folder, holding its `session.lock` so the game cannot
+/// write it while it is read; the lock file itself stays out of the copy.
+fn copy_world(from: &Path, to: &Path) -> Result<(), String> {
+    let _lock = crate::worlds::lock_world(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    copy_tree(from, to).map_err(|e| e.to_string())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -1251,7 +1265,7 @@ fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let target = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_world(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }
