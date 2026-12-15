@@ -6571,7 +6571,9 @@ mod tests {
             ui.key(&mut s, &atlas, winit::keyboard::KeyCode::KeyR, Some("r")),
             vec![Event::Changed]
         );
-        assert_eq!(key_label(&mut ui, &s).unwrap().0, "R");
+        // R now defaults to Repeat Recipe/Trade, so the mod key conflicts with it
+        // and its label is bracketed, as every conflicting binding's is.
+        assert_eq!(key_label(&mut ui, &s).unwrap().0, "[ R ]");
         let saved = crate::mod_list::ModList::parse(&s.mods.serialize());
         assert_eq!(saved.keys_of("zoom"), vec![("zoom", "key.keyboard.r")]);
     }
