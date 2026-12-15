@@ -119,6 +119,7 @@ mod sprint_probe;
 mod squid_client_probe;
 mod stack_foil_fixture;
 mod stack_mining_probe;
+mod stand_effects_fixture;
 mod storage_menu_fixture;
 mod subtitle_fixture;
 mod tab_list_fixture;
@@ -157,6 +158,7 @@ probes! {
     squid_client_probe,
     creative_mining_probe,
     stack_mining_probe,
+    stand_effects_fixture,
     cushion_placement_probe,
     cauldron_fixture,
     lava_cauldron_item_fixture,
