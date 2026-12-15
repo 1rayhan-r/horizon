@@ -4,6 +4,8 @@
 //! effect attribute modifiers and the HUD effect icons (`Hud.extractEffects`).
 #[path = "potions/cloud_particle.rs"]
 mod cloud_particle;
+#[path = "potions/cloud_water.rs"]
+mod cloud_water;
 use super::{
     Game, Screen,
     combat::PlayerCredit,
@@ -12,6 +14,7 @@ use super::{
     remote_projectiles::cloud_client_tick,
     splash_water::thrown_block_hit,
 };
+pub(in crate::game) use cloud_water::write_cloud_data_fields;
 use horizon_assets::item_model::DisplayContext;
 use horizon_client::health::DamageLevel;
 use horizon_client::join_seq::{JoinSeq, RestoreOrder};
@@ -600,7 +603,7 @@ impl Game<'_> {
                 p.position.y + f64::from(p.dimensions.height) / 2.0,
                 p.position.z,
             ];
-            let look = super::view_vector(self.yaw, self.pitch);
+            let look = super::pick_view_vector(self.yaw, self.pitch);
             // The player's draws come from the world's random.
             let velocities =
                 horizon_client::mobs::infested_silverfish(&mut self.world.random, look);
@@ -2178,22 +2181,7 @@ impl Game<'_> {
         if let Some(raw) = self.persist.raw.get_mut(&c.id) {
             horizon_client::entity_nbt::clear_positive_fire(raw);
         }
-        // `Entity.baseTick` -> `updateFluidInteraction`: a cloud whose box (`radius * 2`
-        // wide, 0.5 high) is in water resets the fall distance it was loaded with.
-        if c.potion.is_some() {
-            let r = f64::from(c.radius);
-            let bounds = Aabb::new(
-                Vec3::new(c.at[0] - r, c.at[1], c.at[2] - r),
-                Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
-            );
-            if self.bounds_in_water(bounds)
-                && let Some(horizon_core::nbt::Tag::Compound(raw)) =
-                    self.persist.raw.get_mut(&c.id)
-                && raw.contains_key(&"fall_distance".into())
-            {
-                raw.insert("fall_distance".into(), horizon_core::nbt::Tag::Double(0.0_f64.to_bits()));
-            }
-        }
+        self.tick_potion_cloud_fluids(c);
         c.age = c.age.wrapping_add(1);
         let Some(potion) = c.potion.as_mut() else {
             return true;
@@ -2398,12 +2386,15 @@ impl Game<'_> {
                             if (*id == "instant_damage") != inverted {
                                 // HealOrHarmMobEffect.applyInstantaneousEffect: indirectMagic(cloud, owner).
                                 let source = Damage::indirect_magic(owner, at);
-                                if m.damage_by(
+                                let hurt = m.damage_by(
                                     crate::game::entity::damage_level_of!(self, scoped),
                                     amount(6),
                                     source,
                                     "minecraft:area_effect_cloud",
-                                ) && owner == Some(Who::Player)
+                                );
+                                self.settle_creaking_hurt(mob);
+                                if hurt
+                                    && owner == Some(Who::Player)
                                     && let Some(uuid) = self.player_uuid_of(guest)
                                 {
                                     self.last_hurt_by_player.insert(
@@ -2845,6 +2836,7 @@ impl Game<'_> {
                         source,
                         "minecraft:splash_potion",
                     );
+                    self.settle_creaking_hurt(id);
                     if hurt
                         && owner.player
                         && let Some(uuid) = self.player_uuid_of(owner.guest)
@@ -3183,6 +3175,7 @@ mod tests {
                     if potion_pass {
                         game.tick_potion_clouds();
                     } else {
+                        game.begin_ordered_ticks();
                         game.tick_breath();
                     }
                 },
@@ -3255,6 +3248,7 @@ mod tests {
             assert_eq!(game.ominous_spawners[0].id, before + 1);
             assert_eq!(game.breath_clouds[1].id, before + 2);
             assert_eq!(game.breath_clouds[2].id, before + 3);
+            game.begin_ordered_ticks();
             game.tick_breath();
             assert_eq!(
                 game.breath_clouds

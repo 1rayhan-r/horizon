@@ -688,8 +688,8 @@ pub(super) fn mob_meta_sync(
         }
         // Bat.DATA_ID_FLAGS: resting in bit 0, flying by default.
         "minecraft:bat" => {
-            if e.flag {
-                meta.push((16, serializer::BYTE, Value::Byte(1)));
+            if e.bat_flags != 0 {
+                meta.push((16, serializer::BYTE, Value::Byte(e.bat_flags)));
             }
             defaults.push((16, serializer::BYTE, Value::Byte(0)));
         }
@@ -1587,6 +1587,7 @@ impl Game<'_> {
             idle_states: Default::default(),
             ender_pearls: Vec::new(),
         });
+        self.sync_hub_clocks();
         self.audio.capture = Some(Vec::new());
         Ok(())
     }
@@ -1695,8 +1696,14 @@ impl Game<'_> {
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
-        self.save_leaving_pass(false, &mut panic);
-        self.save_leaving_pass(true, &mut panic);
+        // These are shutdown saves, not individual HostEvent::Left disconnects.
+        // Do not advance player inventories past a failed world save on shutdown.
+        if self.save.storage_failure().is_none() {
+            self.save_leaving_pass(false, &mut panic);
+        }
+        if self.save.storage_failure().is_none() {
+            self.save_leaving_pass(true, &mut panic);
+        }
         if let Some(host) = self.lan.as_ref() {
             for guest in host.hub.guests.iter() {
                 if matches!(self.stop_save(guest.uuid), StopSave::Failed { .. }) {
@@ -1720,6 +1727,9 @@ impl Game<'_> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let count = self.lan.as_ref().map_or(0, |host| host.hub.guests.len());
         for i in 0..count {
+            if self.save.storage_failure().is_some() {
+                break;
+            }
             let Some(guest) = (self.lan.as_ref()).and_then(|host| host.hub.guests.get(i)) else {
                 break;
             };
@@ -2346,7 +2356,7 @@ impl Game<'_> {
             let idle = idle_at(d.position);
             let place = super::lan_idle::Place {
                 position: [d.position.x, d.position.y, d.position.z],
-                rotation: (0.0, 0.0, 0.0),
+                rotation: (d.rotation[0], d.rotation[1], d.rotation[0]),
                 on_ground: d.on_ground,
                 velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
             };
@@ -2356,6 +2366,7 @@ impl Game<'_> {
                 && !d.needs_sync;
             let e = out.add(d.id as i32, entity_uuid(d.id), "minecraft:item");
             e.position = place.position;
+            (e.yaw, e.pitch, e.head_yaw) = place.rotation;
             e.on_ground = place.on_ground;
             e.velocity = place.velocity;
             (e.idle, e.bare) = (idle, bare);
@@ -4280,6 +4291,15 @@ fn equipment_slot_name(slot: horizon_core::equipment_slot::EquipmentSlot) -> &'s
 #[cfg(test)]
 use level_event_targets::level_event_except;
 
+/// `HumanoidArm.BY_ID`: 1 is right, anything else (including 0) is left.
+pub(in crate::game) fn main_hand(id: i32) -> mod_api::MainHand {
+    if id == 1 {
+        mod_api::MainHand::Right
+    } else {
+        mod_api::MainHand::Left
+    }
+}
+
 /// A client's settings as the mod API names them.
 pub(in crate::game) fn client_info(
     i: &horizon_protocol::packets::configuration::ClientInformation,
@@ -4294,11 +4314,7 @@ pub(in crate::game) fn client_info(
         },
         chat_colors: i.chat_colors,
         model_customisation: i.model_customisation,
-        main_hand: if i.main_hand == 1 {
-            mod_api::MainHand::Right
-        } else {
-            mod_api::MainHand::Left
-        },
+        main_hand: main_hand(i.main_hand),
         text_filtering: i.text_filtering,
         allows_listing: i.allows_listing,
         particle_status: match i.particle_status.rem_euclid(3) {

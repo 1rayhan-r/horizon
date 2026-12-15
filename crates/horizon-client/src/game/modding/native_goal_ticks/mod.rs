@@ -633,6 +633,25 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         ) && self.native_player_controls(mob, target)
     }
 
+    fn mob_pick(
+        &self,
+        mob: &Mob,
+        level: mod_api::LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+    ) -> Option<mod_api::ClipHit> {
+        let (context, subject) = mob.clip_context();
+        let outcome = self.clip_with_context(
+            level,
+            from,
+            to,
+            mod_api::ClipBlock::Outline,
+            mod_api::ClipFluid::None,
+            (context, Some(subject)),
+        );
+        Self::clip_outcome_to_legacy_hit(outcome, from, to)
+    }
+
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>> {
         if self.remote.is_some() {
             return None;
@@ -680,8 +699,16 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         Some(
             self.resolve_player_credit(credit)
                 .and_then(|conn| self.player_entity_id_by_connection(conn))
-                .and_then(|id| u32::try_from(id).ok()),
+                .map(super::wire_entity_id_to_u32),
         )
+    }
+
+    fn living_entity_in_any_dimension(&self, id: u32) -> Option<EntityRef> {
+        Game::living_entity_in_any_dimension(self, id)
+    }
+
+    fn living_entity_by_uuid_in_any_dimension(&self, uuid: [i32; 4]) -> Option<EntityRef> {
+        Game::living_entity_by_uuid_in_any_dimension(self, uuid)
     }
 
     fn mob_target(&self, mob: &Mob, actor: &Mob, world: &MobWorld<'_>) -> Option<LivingRef> {
@@ -702,7 +729,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
                     None => {
                         let host = self.lan.as_ref()?;
                         let conn = host.mob_players.get(&mob.id)?;
-                        u32::try_from(host.hub.guest(*conn)?.entity_id).ok()?
+                        super::wire_entity_id_to_u32(host.hub.guest(*conn)?.entity_id)
                     }
                 };
                 let entity = self.entity(id)?;

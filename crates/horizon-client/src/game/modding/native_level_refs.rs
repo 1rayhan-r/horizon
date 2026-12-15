@@ -18,8 +18,8 @@ use horizon_world::registry::BlockStateId;
 use mod_api::world::mod_chunk_tickets::ModTicket;
 use mod_api::{
     BlockHit, BlockTransformPreview, ChunkDeltaCursor, ChunkDeltas, ChunkRef, ChunkStatus,
-    ChunkTicket, ClipBlock, ClipFluid, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer,
-    MapState, PlayerRef, RespawnData, TicketController, Vec3,
+    ChunkTicket, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer, MapState, PlayerRef,
+    RespawnData, TicketController, Vec3,
 };
 
 fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -496,9 +496,37 @@ impl Game<'_> {
     }
 
     /// The border of a resident server level, through the handle's lifetime check.
+    /// Returns the level's own border (active or parked), not a shared one.
     pub(super) fn level_world_border(&self, level: LevelRef) -> Option<[f64; 4]> {
         self.native_level_world(level)?;
-        Some(self.border.bounds())
+        let dim = super::Dim::from_id(level.dimension_id());
+        if dim == self.dim {
+            Some(self.border.bounds())
+        } else {
+            self.levels.parked_border(dim).map(|b| b.bounds())
+        }
+    }
+    /// `getDamagePerBlock` / `getSafeZone`: how strongly the border damages players past
+    /// the safe zone, and how far outside they are safe.
+    pub(super) fn level_world_border_damage(&self, level: LevelRef) -> Option<(f64, f64)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        if dim == self.dim {
+            Some((self.border.damage_per_block, self.border.safe_zone))
+        } else {
+            self.levels.parked_border(dim).map(|b| (b.damage_per_block, b.safe_zone))
+        }
+    }
+    /// `getWarningBlocks` / `getWarningTime`: how near the border, in blocks, and how soon a
+    /// shrinking border reaches the player, in ticks, before their screen tints red.
+    pub(super) fn level_world_border_warning(&self, level: LevelRef) -> Option<(i32, i32)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        if dim == self.dim {
+            Some((self.border.warning_distance, self.border.warning_time))
+        } else {
+            self.levels.parked_border(dim).map(|b| (b.warning_distance, b.warning_time))
+        }
     }
     /// The world a handle names now, or None for a stale or foreign one.
     pub(super) fn native_level_world(&self, level: LevelRef) -> Option<&World> {
@@ -886,6 +914,12 @@ impl Game<'_> {
     /// the server sent for a column the client holds, of its own level or a viewed one.
     pub(super) fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockStateId> {
         let world = self.native_level_view_world(level)?;
+        if let Some((at, state)) = self.client_block_notice.get()
+            && at == pos
+            && std::ptr::eq(world, &self.world)
+        {
+            return Some(state);
+        }
         let [x, y, z] = pos;
         world.is_loaded_at(x, y, z).then(|| world.block(x, y, z))
     }
@@ -965,6 +999,27 @@ impl Game<'_> {
             );
             Vec3::new(flow.x, flow.y, flow.z)
         })
+    }
+    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
+    /// whether it misses. None on unloaded columns or errors.
+    pub(super) fn level_line_of_sight(
+        &self,
+        level: LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+    ) -> Option<bool> {
+        match self.level_clip_typed(
+            level,
+            from,
+            to,
+            mod_api::ClipBlock::Collider,
+            mod_api::ClipFluid::None,
+            mod_api::CollisionContext::Empty,
+        ) {
+            Ok(mod_api::ClipOutcome::Miss) => Some(true),
+            Ok(mod_api::ClipOutcome::Hit(_)) => Some(false),
+            _ => None,
+        }
     }
     /// The block at `pos` without its properties: `minecraft:oak_stairs`.
     /// None as for `block_state`. API 381.
@@ -1311,17 +1366,6 @@ impl Game<'_> {
             completed =
                 game.brush_block(pos, normal, super::brush::BrushTool::Explicit(tool), true);
         }) && completed
-    }
-    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
-    /// whether it misses. None as for `level_clip`.
-    pub(super) fn level_line_of_sight(
-        &self,
-        level: LevelRef,
-        from: [f64; 3],
-        to: [f64; 3],
-    ) -> Option<bool> {
-        let hit = self.level_clip(level, from, to, ClipBlock::Collider, ClipFluid::None)?;
-        Some(hit.miss)
     }
     /// Whether `level` is a current handle on the server: what the world's own data (its
     /// respawn data and maps, shared by its levels) needs.
@@ -2058,8 +2102,12 @@ mod tests {
             let stale_epoch = WorldEpoch::new(level.epoch().get() + 1);
             let stale = LevelRef::new(stale_epoch, level.dimension());
             assert_eq!(stale.world_border(game), None);
+            assert_eq!(stale.world_border_damage(game), None);
+            assert_eq!(stale.world_border_warning(game), None);
             let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
             assert_eq!(unopened.world_border(game), None);
+            assert_eq!(unopened.world_border_damage(game), None);
+            assert_eq!(unopened.world_border_warning(game), None);
             game.border.set_center([0.0, 0.0]);
             assert_eq!(level.world_border(game), Some([-20.0, -20.0, 20.0, 20.0]));
         });

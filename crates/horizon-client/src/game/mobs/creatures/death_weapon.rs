@@ -90,6 +90,7 @@ impl Game<'_> {
             let events = std::mem::take(&mut self.mobs[index].outbox);
             let _ = self.handle_mob_events(events);
         }
+        self.settle_creaking_hurt(id);
         hurt
     }
     /// What an arrow or a thrown trident hits an entity of type `victim`
@@ -401,25 +402,16 @@ impl Game<'_> {
             match d {
                 drops::Drop::CarriedBlock(state) => {
                     // Enderman.dropCustomDeathLoot: spawnAtLocation for each
-                    // of the carried block's silk-touch drops. The fake axe
-                    // is enchanted through the `enderman_loot_drop` provider
-                    // on the enderman's own random, as vanilla enchants it.
+                    // of the carried block's drops.
                     use horizon_client::mobs::enderman;
-                    let at_pos = [m.position.x, m.position.y, m.position.z];
-                    let mut tool =
-                        horizon_client::items::ItemStack::new("minecraft:diamond_axe", 1);
-                    let special = self.local_difficulty(at_pos).special();
-                    let picked = world_stations!(self).enchantments.enchant_from_provider(
+                    let at = [m.position.x, m.position.y, m.position.z];
+                    let special = self.local_difficulty(at).special();
+                    let tool = enderman::carried_block_tool(
+                        &world_stations!(self).enchantments,
                         world_items!(self),
-                        "minecraft:enderman_loot_drop",
                         &mut m.random,
-                        &tool,
                         special,
                     );
-                    for (enchantment, level) in picked {
-                        tool.enchant(&enchantment, level);
-                    }
-                    let at = [m.position.x, m.position.y, m.position.z];
                     let drops = self.roll_block_loot(
                         at.map(|c| c.floor() as i32),
                         state,
@@ -469,9 +461,10 @@ impl Game<'_> {
             recently_hit: player_killed,
             mint,
         };
+        let experience =
+            experience.map(|reward| self.living_experience_drop(m.id, &kind, player_uuid, reward));
         self.drop_death_items(&dying, stacks, 10, |_| None);
-        if let Some(reward) = experience {
-            let amount = self.living_experience_drop(m.id, &kind, player_uuid, reward);
+        if let Some(amount) = experience {
             self.spawn_orbs(pos, amount as u32);
         }
     }
