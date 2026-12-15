@@ -858,6 +858,27 @@ pub(crate) fn load_tag_lists(
             walk(&dir, &namespace, kind, overlay, &mut raw)?;
         }
     }
+    // Vanilla 26.4's `#jukebox_containers`: the pinned 26.3 data has no such
+    // tag, so seed the blocks a jukebox plays a playlist from. Data packs may
+    // extend or replace it like any vanilla tag.
+    if kind == "block" {
+        raw.entry("minecraft:jukebox_containers".to_owned())
+            .or_insert_with(|| {
+                let values = [
+                    "minecraft:chest",
+                    "minecraft:trapped_chest",
+                    "minecraft:copper_chest",
+                    "minecraft:exposed_copper_chest",
+                    "minecraft:weathered_copper_chest",
+                    "minecraft:oxidized_copper_chest",
+                    "minecraft:waxed_copper_chest",
+                    "minecraft:waxed_exposed_copper_chest",
+                    "minecraft:waxed_weathered_copper_chest",
+                    "minecraft:waxed_oxidized_copper_chest",
+                ];
+                TagLayers::from_file(&serde_json::json!({ "values": values }))
+            });
+    }
     // The packs' entries join the game's own, in pack order; a `replace`
     // file drops what the lower sources put in and `remove` takes entries
     // out (`TagLoader.load` walks the resource stack the same way).

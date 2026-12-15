@@ -330,3 +330,55 @@ fn a_server_chunk_unload_stops_its_jukeboxes_for_the_players_around() {
         ]
     );
 }
+
+/// Vanilla 26.4's jukebox playlist: the container's music discs play in slot
+/// order, skipping gaps and other items, swapping each finished disc with
+/// the next and looping back to the start; with no disc left, the current
+/// record repeats.
+#[test]
+fn a_playlist_plays_chest_discs_in_slot_order_and_loops() {
+    let disc = |id: &str| ItemStack::new(id, 1);
+    let is_disc = |stack: &ItemStack| stack.item.starts_with("minecraft:music_disc_");
+    let mut chest: Vec<Option<ItemStack>> = (0..27).map(|_| None).collect();
+    chest[0] = Some(disc("minecraft:music_disc_13"));
+    chest[1] = Some(disc("minecraft:music_disc_cat"));
+    chest[2] = Some(ItemStack::new("minecraft:gold_ingot", 1));
+    chest[3] = Some(disc("minecraft:music_disc_pigstep"));
+    let (first_slot, first) = super::take_next_disc(&mut chest, None, is_disc).unwrap();
+    assert_eq!(first_slot, 0);
+    let mut record = Some(first);
+    let mut cursor = Some(first_slot);
+    let mut heard = vec![record.as_ref().unwrap().item.to_string()];
+    for _ in 0..3 {
+        assert!(
+            super::swap_next_disc(&mut chest, &mut record, &mut cursor, is_disc),
+            "a queued disc takes the finished one's place"
+        );
+        heard.push(record.as_ref().unwrap().item.to_string());
+    }
+    assert_eq!(
+        heard.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "minecraft:music_disc_13",
+            "minecraft:music_disc_cat",
+            "minecraft:music_disc_pigstep",
+            "minecraft:music_disc_13",
+        ]
+    );
+    assert_eq!(
+        chest[2].as_ref().map(|s| &*s.item),
+        Some("minecraft:gold_ingot"),
+        "a non-disc item stays in its slot"
+    );
+    // A container with no music discs loops the current record.
+    let mut empty: Vec<Option<ItemStack>> = (0..27).map(|_| None).collect();
+    empty[5] = Some(ItemStack::new("minecraft:gold_ingot", 1));
+    let before = record.clone();
+    assert!(!super::swap_next_disc(
+        &mut empty,
+        &mut record,
+        &mut cursor,
+        is_disc
+    ));
+    assert_eq!(record, before);
+}
