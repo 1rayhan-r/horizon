@@ -387,6 +387,8 @@ struct Settings {
 struct Pipeline<R: RandomSource> {
     data: Arc<GeneratorData>,
     seed: i64,
+    /// The level's dimension id (`minecraft:overworld`), threaded into decoration.
+    dimension: Option<String>,
     settings: Settings,
     root: R::Positional,
     router: RouterSamplers,
@@ -801,6 +803,7 @@ where
             flat: None,
             mod_terrain: None,
             recipe: std::sync::OnceLock::new(),
+            dimension: None,
         };
         pipeline.decoration = pipeline
             .data
@@ -834,6 +837,10 @@ where
             }
         }
         Ok(pipeline)
+    }
+    pub(super) fn with_dimension(mut self, dimension: Option<&str>) -> Self {
+        self.dimension = dimension.map(str::to_owned);
+        self
     }
     /// `NoiseBasedChunkGenerator.getOrigin`'s spawn column: the
     /// NoiseSpawnFinder position, or 0 0 when the noise settings have no
@@ -999,6 +1006,8 @@ where
             volume.recycle(climate_buffers);
         }
         fill_result.map_err(stage("biomes"))?;
+        self.apply_mod_biomes(pos, &mut chunk)
+            .map_err(stage("biomes"))?;
         let chunk = Arc::new(chunk);
         self.biome_cache.insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
@@ -1299,24 +1308,19 @@ where
             }
         }
         context.set_lattice(lattice);
-        let filled = match &self.mod_terrain {
-            Some(terrain) if terrain.owns(pos) => terrain.fill(
-                &mut chunk,
-                data.registry,
-                self.seed,
-                [min, height],
-                &center,
-                data,
-            ),
-            _ => fill_noise(
-                &mut chunk,
-                volume,
-                self.router.get(RouterField::FinalDensity).as_ref(),
-                context,
-                aquifer.as_mut(),
-                self.settings.default_block,
-            ),
-        };
+        let mut block_entities = Vec::new();
+        let filled = self
+            .try_fill_mod_terrain(pos, &mut chunk, &mut block_entities, [min, height], &center)
+            .unwrap_or_else(|| {
+                fill_noise(
+                    &mut chunk,
+                    volume,
+                    self.router.get(RouterField::FinalDensity).as_ref(),
+                    context,
+                    aquifer.as_mut(),
+                    self.settings.default_block,
+                )
+            });
         context.clear_lattice();
         filled.map_err(stage("noise"))?;
         let generation = self.generation();
@@ -1420,7 +1424,7 @@ where
             biomes: center,
             data: data.clone(),
             decorated: false,
-            block_entities: Vec::new(),
+            block_entities,
             structure_starts: references,
             own_starts,
             entities: Vec::new(),
@@ -2333,6 +2337,7 @@ where
                 decoration.decorate(
                     &self.data,
                     self.seed,
+                    self.dimension.as_deref(),
                     self.generation(),
                     worker,
                     region,
@@ -3371,10 +3376,9 @@ impl OverworldGenerator {
         };
         match stem["generator"]["type"].as_str() {
             Some("minecraft:noise") => {}
-            // `FlatLevelSource`: a data pack's level stem may be superflat too.
+            // `FlatLevelSource`: a data pack's or mod's level stem may be superflat too.
             Some("minecraft:flat") => {
-                let flat = Self::flat_settings_of(&stem["generator"]["settings"])?;
-                return Self::flat_of_type(data, seed, &flat, with_structures, &stem["type"]);
+                return Self::flat_of_stem(data, seed, dimension, &stem, with_structures);
             }
             other => {
                 return Err(resource(format!(
@@ -3469,6 +3473,7 @@ impl OverworldGenerator {
                     regions.as_deref(),
                 )?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         } else {
@@ -3484,6 +3489,7 @@ impl OverworldGenerator {
                     regions.as_deref(),
                 )?
                 .with_mod_terrain(terrain)?
+                .with_dimension(dimension)
                 .with_recipe(recipe),
             )
         };
@@ -6038,13 +6044,13 @@ mod tests {
         }
     }
 
-    struct SyntheticReuseFixture {
-        data: Arc<GeneratorData>,
+    pub(super) struct SyntheticReuseFixture {
+        pub(super) data: Arc<GeneratorData>,
         registry: &'static BlockRegistry,
         _dir: TempDirGuard,
     }
 
-    fn build_synthetic_reuse_data() -> SyntheticReuseFixture {
+    pub(super) fn build_synthetic_reuse_data() -> SyntheticReuseFixture {
         use horizon_core::geometry::{Axis, VoxelShape};
         use horizon_core::nbt::{JavaString, Limits, NamedTag, Tag, write_named};
         static REGISTRY: OnceLock<&'static BlockRegistry> = OnceLock::new();

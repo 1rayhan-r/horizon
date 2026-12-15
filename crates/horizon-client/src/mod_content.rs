@@ -184,6 +184,17 @@ pub fn fluid_look(id: &str) -> Option<FluidLook> {
         .cloned()
 }
 
+/// A snapshot of every declared fluid look, for a published resource generation: the
+/// geometry built for a pack keeps this copy, so a later reload's staging (which rewrites
+/// [`FLUID_LOOKS`] before the new pack is published, and is not rolled back when a reload
+/// listener fails) cannot pair staged appearances with the still-active atlas.
+pub fn fluid_looks_snapshot() -> BTreeMap<String, FluidLook> {
+    FLUID_LOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// JSON with its object keys in file order, so a rewritten table differs
 /// from the original only by what was added.
 #[derive(Clone, Debug, PartialEq)]
@@ -1026,8 +1037,15 @@ struct NewItem {
     arm_pose: Option<horizon_mod_package::content::ArmPose>,
     /// Explicit standing/wall placement: wall block, attachment direction, hanging sign.
     wall_pair: Option<(String, &'static str, bool)>,
+    /// Own mod block id for a generated `BlockItem`, so `block-behaviours.json`
+    /// points `fields.block` at the mod block even when cloning a template with
+    /// a shared item.
+    generated_block: Option<String>,
     template: Option<String>,
 }
+
+#[path = "mod_content_lang.rs"]
+mod lang_names;
 
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
@@ -1055,6 +1073,8 @@ struct Plan<'a> {
     /// The mods' English names of their items and blocks (`item.<ns>.<path>`,
     /// `block.<ns>.<path>`), for the search tab.
     names: BTreeMap<String, String>,
+    /// Resolved `suspicious_stew_effects` declared by mod blocks, keyed by block id.
+    stew_effects: BTreeMap<String, Vec<(String, i32)>>,
 }
 
 /// Component types present in the vanilla item table.
@@ -1763,6 +1783,7 @@ impl<'a> Plan<'a> {
                         };
                         (wall.clone(), attachment, hanging_sign)
                     }),
+                    generated_block: Some(b.decl.id.clone()),
                     template: None,
                 });
             }
@@ -1786,6 +1807,7 @@ impl<'a> Plan<'a> {
                     block: i.block.clone(),
                     arm_pose: i.arm_pose,
                     wall_pair: None,
+                    generated_block: None,
                     template: i.block.is_none().then(|| i.template.clone()),
                 });
             }
@@ -1795,24 +1817,56 @@ impl<'a> Plan<'a> {
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
         let mut tabs = Vec::new();
-        let mut lang = BTreeMap::new();
         for m in &sorted {
             tabs.extend(m.content.creative_tabs.iter());
-            for ns in &m.content.namespaces {
-                let Ok(bytes) = m.content.file(&format!("assets/{ns}/lang/en_us.json")) else {
-                    continue;
-                };
-                if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-                    lang.extend(map);
+        }
+        let effects = mob_effects(mods);
+        let mut stew_effects = BTreeMap::new();
+        if blocks
+            .iter()
+            .any(|b| !b.decl.suspicious_stew_effects.is_empty())
+        {
+            let mut known_effects: BTreeSet<String> =
+                effects.iter().map(|e| e.id.clone()).collect();
+            if base.join("registries.json").exists() {
+                let registry = read_json(&base.join("registries.json"))?;
+                if let Some(J::Obj(entries)) = registry
+                    .get("minecraft:mob_effect")
+                    .and_then(|r| r.get("entries"))
+                {
+                    known_effects.extend(entries.iter().map(|(id, _)| id.clone()));
                 }
             }
+            for b in &blocks {
+                if b.decl.suspicious_stew_effects.is_empty() {
+                    continue;
+                }
+                let mut resolved = Vec::with_capacity(b.decl.suspicious_stew_effects.len());
+                for entry in &b.decl.suspicious_stew_effects {
+                    let id = if entry.id.contains(':') {
+                        entry.id.clone()
+                    } else {
+                        format!("minecraft:{}", entry.id)
+                    };
+                    if !known_effects.contains(&id) {
+                        return Err(format!(
+                            "{}: suspicious_stew_effects references unknown mob effect {:?}",
+                            b.decl.id, entry.id
+                        )
+                        .into());
+                    }
+                    resolved.push((id, entry.duration));
+                }
+                stew_effects.insert(b.decl.id.clone(), resolved);
+            }
         }
+        let lang = lang_names::for_mods(&sorted);
         let (vanilla_contexts, warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
         Ok(Plan {
             blocks,
             items,
             vanilla_items,
-            effects: mob_effects(mods),
+            effects,
             fluids: fluids(mods),
             entity_types: entity_types(mods),
             block_entity_types: block_entity_types
@@ -1828,6 +1882,7 @@ impl<'a> Plan<'a> {
             sounds,
             tabs,
             names: lang,
+            stew_effects,
         })
     }
 
@@ -1962,6 +2017,12 @@ impl<'a> Plan<'a> {
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
         }
+        if let Some(v) = p.ignited_by_lava {
+            row.set("ignited_by_lava", J::Bool(v));
+        }
+        if let Some(v) = p.replaceable {
+            row.set("replaceable", J::Bool(v));
+        }
         if let Some(shape) = p.render_shape {
             row.set("render_shape", J::Str(shape.name().into()));
         }
@@ -2078,6 +2139,19 @@ impl<'a> Plan<'a> {
             };
             let mut v = v.clone();
             v.rename(&i.rename, false);
+            // A generated `BlockItem` points at its own mod block in `block-behaviours.json`,
+            // even when its template shares an item whose `fields.block` named another block.
+            if !components
+                && let Some(block) = &i.generated_block
+                && matches!(v.get("class"), Some(J::Arr(classes)) if classes.iter().any(|c| matches!(c, J::Str(name) if name == "BlockItem")))
+            {
+                let mut fields = v
+                    .get("fields")
+                    .cloned()
+                    .unwrap_or(J::Obj(Default::default()));
+                fields.set("block", J::Str(block.clone()));
+                v.set("fields", fields);
+            }
             if components {
                 if i.own_item_name {
                     let key = i.rename.to.replacen(':', ".", 1).replace('/', ".");
@@ -2155,6 +2229,23 @@ impl<'a> Plan<'a> {
             "block-behaviours.json" => {
                 states(doc, "states", false, false)?;
                 block_rules::patch_behaviours_states(&self.blocks, doc);
+                if let Some(J::Arr(state_rows)) = doc.at("states") {
+                    for b in &self.blocks {
+                        let Some(instrument) = b.decl.properties.instrument else {
+                            continue;
+                        };
+                        let first = b.rename.first as usize;
+                        for row in &mut state_rows[first..first + b.order.len()] {
+                            let J::Arr(cols) = row else {
+                                return Err("behaviour state row is not an array".into());
+                            };
+                            if cols.len() <= 8 {
+                                cols.resize(9, J::Null);
+                            }
+                            cols[8] = J::Str(instrument.name().into());
+                        }
+                    }
+                }
                 let Some(J::Arr(blocks)) = doc.at("blocks") else {
                     return Err("no blocks".into());
                 };
@@ -2260,8 +2351,16 @@ impl<'a> Plan<'a> {
                         continue;
                     };
                     // Faces beside a block that occludes nothing are drawn (`Block.shouldRenderFace`).
-                    if !model && b.decl.properties.occludes == Some(false) {
-                        entry.set("can_occlude", J::Bool(false));
+                    if !model {
+                        if b.decl.properties.occludes == Some(false) {
+                            entry.set("can_occlude", J::Bool(false));
+                        }
+                        if let Some(skip) = b.decl.properties.skip_same_block_faces {
+                            entry.set(
+                                "rule",
+                                J::Str(if skip { "same_block" } else { "never" }.into()),
+                            );
+                        }
                     }
                     if model && let Some(schema) = entry.get_mut("schema") {
                         for (property_name, property) in &b.decl.state_properties {
@@ -2676,10 +2775,17 @@ impl<'a> Plan<'a> {
                         else {
                             continue;
                         };
-                        if b.decl.properties.occludes == Some(false)
-                            && let Tag::Byte(flags) = &mut v
-                        {
-                            *flags &= !16;
+                        if let Tag::Byte(flags) = &mut v {
+                            if b.decl.properties.occludes == Some(false) {
+                                *flags &= !16;
+                            }
+                            if let Some(replaceable) = b.decl.properties.replaceable {
+                                if replaceable {
+                                    *flags |= 4;
+                                } else {
+                                    *flags &= !4;
+                                }
+                            }
                         }
                         if let (Some(f), Some(slot)) =
                             (b.decl.properties.friction, v.get_mut("friction"))
