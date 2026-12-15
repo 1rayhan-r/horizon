@@ -365,12 +365,7 @@ pub trait TrialSpawnerLevel: SpawnerLevel {
     fn no_block_collision(&self, block: [i32; 3]) -> bool;
     /// `LootTable.getRandomItems` of `table` seeded with `seed` at the
     /// spawner block `pos` (an empty context, stacks split).
-    fn loot_items(
-        &self,
-        table: &str,
-        seed: i64,
-        pos: [i32; 3],
-    ) -> Vec<crate::items::ItemStack>;
+    fn loot_items(&self, table: &str, seed: i64, pos: [i32; 3]) -> Vec<crate::items::ItemStack>;
     /// `getSeed`.
     fn seed(&self) -> i64;
 }

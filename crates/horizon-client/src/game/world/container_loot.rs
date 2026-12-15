@@ -395,7 +395,7 @@ impl super::GameLevel<'_> {
         let biome_map = self
             .world
             .chunks
-            .get(&(at.0 >> 4, at.1 >> 4))
+            .get(&(at.0 >> 4, at.2 >> 4))
             .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)))
             .map(|info| self.environment.biome(&info.name).unwrap_or(&info.attributes));
         let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
