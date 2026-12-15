@@ -17,9 +17,6 @@ mod tests {
     #[test]
     fn unique_partials_differ_per_call() {
         let dir = Path::new("reports");
-        assert_ne!(
-            unique_partial(dir, "a.json"),
-            unique_partial(dir, "a.json")
-        );
+        assert_ne!(unique_partial(dir, "a.json"), unique_partial(dir, "a.json"));
     }
 }
