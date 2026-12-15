@@ -441,12 +441,16 @@ impl Game<'_> {
     fn key_targets(&self) -> Vec<Target> {
         // Advancements' tabs aren't widgets either: vanilla clicks them by hand. Statistics'
         // stay out too until a parity check settles where its tab bar sits in the order.
+        // The creative screen's tabs and item grid and an open recipe book's tabs are the
+        // keyboard's too (26.4), as the controller's focus already had them.
+        let creative = self.title.is_none() && self.screen == Screen::Creative;
         let inventory = self.title.is_none()
             && matches!(
                 self.screen,
                 Screen::Inventory | Screen::Creative | Screen::Advancements | Screen::Stats
             );
-        key_focus::keyboard_targets(self.pad_visible_targets(), inventory)
+        let tabs = !inventory || creative || self.pad_recipe_book_showing();
+        key_focus::keyboard_targets(self.pad_visible_targets(), creative, tabs)
     }
 
     fn pad_visible_targets(&self) -> Vec<Target> {

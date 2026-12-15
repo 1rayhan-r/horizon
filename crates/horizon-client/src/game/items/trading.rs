@@ -765,11 +765,14 @@ impl Game<'_> {
     }
     /// `AbstractButton.keyPressed` on the focused offer button: Enter or
     /// Space presses it again, key repeats included, so holding Space
-    /// refills the payment slots after every trade. Focus stays on the
-    /// button through slot clicks (`ContainerEventHandler.mouseClicked`).
+    /// refills the payment slots after every trade, and so does the Repeat
+    /// Recipe/Trade key (26.4). Focus stays on the button through slot
+    /// clicks (`ContainerEventHandler.mouseClicked`).
     pub(super) fn merchant_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
         use winit::keyboard::KeyCode;
-        if !matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+        if !matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space)
+            && !self.repeat_recipe_trade(key)
+        {
             return false;
         }
         let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref()) else {

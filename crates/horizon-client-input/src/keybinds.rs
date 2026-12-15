@@ -87,6 +87,9 @@ pub const HORIZON_MAPPINGS: &[(&str, &str, &str)] = &[
     // Fullbright (`extras.fullbright`), unbound until a player picks a key: vanilla has only the
     // gamma slider.
     ("key.fullbright", "key.keyboard.unknown", "misc"),
+    // Repeat Recipe/Trade (26.4): repeat the last placed recipe or the focused trade,
+    // with Shift for as many as fit.
+    ("key.repeatRecipeTrade", "key.keyboard.r", "inventory"),
 ];
 /// Active non-vanilla mappings: registered crate mappings, falling back to HORIZON_MAPPINGS if empty.
 fn non_vanilla_mappings()
@@ -770,6 +773,12 @@ mod tests {
         assert!(!keys.changed_from_defaults());
     }
     #[test]
+    fn repeat_recipe_trade_defaults_to_r() {
+        let keys = KeyBinds::default();
+        assert_eq!(keys.get("key.repeatRecipeTrade"), "key.keyboard.r");
+        assert!(all_mappings().any(|m| m.0 == "key.repeatRecipeTrade"));
+    }
+    #[test]
     fn display_names() {
         assert_eq!(display_name("key.keyboard.w").plain(), "W");
         assert_eq!(display_name("key.keyboard.slash").plain(), "/");
@@ -778,11 +787,15 @@ mod tests {
     fn horizon_saved_falls_back_when_no_crates_registered() {
         let mut keys = KeyBinds::default();
         let saved = keys.horizon_saved();
-        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.len(), 3);
         assert_eq!(saved[0], ("key.emote", "key.keyboard.b".to_string()));
         assert_eq!(
             saved[1],
             ("key.fullbright", "key.keyboard.unknown".to_string())
+        );
+        assert_eq!(
+            saved[2],
+            ("key.repeatRecipeTrade", "key.keyboard.r".to_string())
         );
         keys.set("key.emote", "key.keyboard.v");
         let saved_rebound = keys.horizon_saved();
@@ -805,11 +818,13 @@ mod tests {
         assert_eq!(active[1].1, "key.keyboard.x");
         // Verify fallback is empty when registered is provided
         let fallback_only: Vec<_> = active_non_vanilla(&[]).collect();
-        assert_eq!(fallback_only.len(), 2);
+        assert_eq!(fallback_only.len(), 3);
         assert_eq!(fallback_only[0].0, "key.emote");
         assert_eq!(fallback_only[0].1, "key.keyboard.b");
         assert_eq!(fallback_only[1].0, "key.fullbright");
         assert_eq!(fallback_only[1].1, "key.keyboard.unknown");
+        assert_eq!(fallback_only[2].0, "key.repeatRecipeTrade");
+        assert_eq!(fallback_only[2].1, "key.keyboard.r");
     }
     #[test]
     fn only_a_synced_set_changes_keybind_display() {

@@ -3528,7 +3528,7 @@ mod tests {
             .find(|t| t.rect == [x as f32, y as f32, w as f32, h as f32])
             .expect("Leave Bed is a focus target");
         assert_eq!(bed.kind, Kind::Button);
-        assert!(key_focus::keyboard_targets(targets.clone(), false).contains(&bed));
+        assert!(key_focus::keyboard_targets(targets.clone(), false, true).contains(&bed));
         let field = targets
             .iter()
             .copied()
