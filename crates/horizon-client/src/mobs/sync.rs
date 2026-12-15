@@ -56,8 +56,7 @@ pub fn loaded_sleeping_pos(m: &Mob) -> Option<[i32; 3]> {
 /// poses live in their own fields with no `SLEEPING` translation, so
 /// those keep their pose beside the loaded bed.
 pub fn generic_sleeping(m: &Mob) -> bool {
-    !matches!(m.species(), Species::Warden | Species::Breeze)
-        && loaded_sleeping_pos(m).is_some()
+    !matches!(m.species(), Species::Warden | Species::Breeze) && loaded_sleeping_pos(m).is_some()
 }
 
 /// `Entity.DATA_POSE` (index 6) of a mob of a server: the pose its species
