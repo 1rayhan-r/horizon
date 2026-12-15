@@ -3,6 +3,7 @@
 //! powder snow's block-inside effects and freezing. Entity lifecycle, other
 //! block-inside effects and audiovisual event consumers remain separate work.
 mod player_init;
+mod position_observer;
 use crate::{
     Result, assets::Assets, collisions::SceneCollisions, living_attributes::attribute_error,
     world::World,
@@ -23,7 +24,6 @@ use horizon_world::{
     collision_exclusions,
     edge_backoff::{self, EdgeBackoffInput, EdgeBackoffWorld},
     entity_move::{self, CollisionFlags, EntityMoveWorld, MovementHistory, MoverType},
-    entity_obstruction::EntityIdentity,
     ground_support::{GroundState, find_supporting_block},
     living_air::{self, LivingAirWorld},
     living_fall::ImpulseContext,
@@ -43,6 +43,7 @@ use horizon_world::{
     world_movement::MovementRequest,
     worldgen::tags::TagDefinitions,
 };
+pub use position_observer::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -1132,7 +1133,7 @@ impl MotionWorld<'_, '_, '_> {
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
             CollisionEntity {
-                identity: EntityIdentity(0),
+                identity: self.entity_identity(),
                 kind: horizon_world::collision_context::EntityContextKind::Player,
                 y: self.player.position.y,
                 descending: self.player.shift_key_down,
@@ -2937,7 +2938,8 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         self.player.position
     }
     fn set_position(&mut self, p: Vec3) -> Result<()> {
-        self.player.position = p;
+        let from = std::mem::replace(&mut self.player.position, p);
+        position_observer::notify_position_written(from, p, self.player);
         Ok(())
     }
     fn record_movement(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
@@ -3009,7 +3011,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             &mut self.movement_collisions(),
             &self.player.collision_exclusions,
             MovementRequest {
-                entity: EntityIdentity(0),
+                entity: self.entity_identity(),
                 context: self.context(),
                 bounds,
                 movement,
@@ -3301,13 +3303,12 @@ impl MovementEmissionWorld for MotionWorld<'_, '_, '_> {
         if self.resources.crystal_sound.contains(name)
             && tick >= self.player.last_crystal_sound_play_tick + 20
         {
-            // Entity.playAmethystStepSound (the level random stands in for
-            // the entity's).
+            // Entity.playAmethystStepSound
             let elapsed = f64::from(tick - self.player.last_crystal_sound_play_tick);
             let decayed = self.player.crystal_sound_intensity * 0.997_f64.powf(elapsed) as f32;
             let intensity = 1.0_f32.min(decayed + 0.07);
             self.player.crystal_sound_intensity = intensity;
-            let pitch = 0.5 + intensity * self.scene.random.next_float() * 1.2;
+            let pitch = 0.5 + intensity * self.player.random.next_float() * 1.2;
             let volume = 0.1 + intensity * 1.2;
             self.player
                 .events
@@ -3322,8 +3323,7 @@ impl MovementEmissionWorld for MotionWorld<'_, '_, '_> {
     fn next_step(&mut self) -> Result<f32> {
         Ok(self.player.steps.next_step())
     }
-    /// `Entity.waterSwimSound` and `playSwimSound` (the level random stands
-    /// in for the entity's, as for the splash).
+    /// `Entity.waterSwimSound` and `playSwimSound`.
     fn water_swim_sound(&mut self) -> Result<()> {
         let v = self.player.velocity;
         let volume = 1.0_f32.min(
@@ -3331,7 +3331,7 @@ impl MovementEmissionWorld for MotionWorld<'_, '_, '_> {
                 as f32
                 * 0.35,
         );
-        let random = &mut self.scene.random;
+        let random = &mut self.player.random;
         let pitch = 1.0 + (random.next_float() - random.next_float()) * 0.4;
         self.player.events.push(MotionEvent::Swim { volume, pitch });
         Ok(())

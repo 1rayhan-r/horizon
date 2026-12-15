@@ -195,15 +195,8 @@ pub(super) fn is_portal_projectile(p: &horizon_client::projectiles::Projectile) 
 }
 /// Width and height of a projectile that goes through a portal.
 pub(super) fn projectile_box(p: &horizon_client::projectiles::Projectile) -> (f32, f32) {
-    if is_arrow(p) {
-        (
-            horizon_client::arrows::WIDTH,
-            horizon_client::arrows::HEIGHT,
-        )
-    } else {
-        let size = p.kind.size() as f32;
-        (size, size)
-    }
+    let [w, h, _] = p.dims();
+    (w, h)
 }
 /// `Entity.calculatePassengerTransition`: the riders under `tag`'s
 /// `Passengers`, and theirs, keep their place on the vehicle: they move by
@@ -1707,19 +1700,24 @@ impl Game<'_> {
     /// a minecart crosses as a vehicle tree with its riders.
     pub(super) fn lone_traveller_box(&self, id: u32) -> Option<(Vec3, f32, f32)> {
         if let Some(e) = self.dropped.iter().find(|e| e.id == id) {
-            return Some((e.position, 0.25, 0.25));
+            let [width, height, _] = e.dims();
+            return Some((e.position, width, height));
         }
         if let Some(t) = self.tnts.iter().find(|t| t.id == id) {
-            return Some((t.position, 0.98, 0.98));
+            let [width, height, _] = t.dims();
+            return Some((t.position, width, height));
         }
         if let Some(t) = self.tridents.iter().find(|t| t.id == id) {
-            return Some((t.position, 0.5, 0.5));
+            let [width, height, _] = t.dims();
+            return Some((t.position, width, height));
         }
         if let Some(r) = self.rockets.iter().find(|r| r.id == id) {
-            return Some((r.position, 0.25, 0.25));
+            let [width, height, _] = r.dims();
+            return Some((r.position, width, height));
         }
         if let Some(o) = self.orbs.iter().find(|o| o.id == id) {
-            return Some((o.position, 0.5, 0.5));
+            let [width, height, _] = o.dims();
+            return Some((o.position, width, height));
         }
         let entity = self.entity(id)?;
         let target = self.native_entity_target(entity)?;
@@ -3288,6 +3286,130 @@ mod tests {
         let restored = arrival_from_tag(&old_entry).unwrap();
         assert!(restored.plan.end);
         assert!(restored.plan.end_entry);
+    }
+
+    /// `FallingBlockEntity.forceTickAfterTeleportToDuplicate` gated by `[exploits]
+    /// allow_gravity_block_duplication`: when `false`, falling sand that enters an End portal
+    /// transfers to the End once and neither drops as an item nor places a block in the source
+    /// dimension.
+    #[test]
+    #[ignore = "daily"]
+    fn end_portal_falling_block_respects_allow_gravity_block_duplication() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        let registry = game.pack.assets.registry;
+        let air = registry.default_state("minecraft:air").unwrap();
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let sand = registry.default_state("minecraft:sand").unwrap();
+        let end_portal = registry.default_state("minecraft:end_portal").unwrap();
+
+        for allow_dupe in [true, false] {
+            game.exploits.allow_gravity_block_duplication = allow_dupe;
+
+            // Case 1: sand hits stone directly under an end_portal block (cannot place into
+            // end_portal, so vanilla drops a sand item in Overworld AND sends one to the End).
+            game.world.set(0, 60, 0, stone).unwrap();
+            game.world.set(0, 61, 0, end_portal).unwrap();
+            game.world.set(0, 62, 0, air).unwrap();
+            game.portals.sections = Default::default();
+            game.portals.arrivals.clear();
+            game.dropped.clear();
+            game.falling.clear();
+            let at = Vec3::new(0.5, 61.6, 0.5);
+            game.falling.push(crate::game::FallingBlock {
+                on_ground: false,
+                attachment_lifetime: Default::default(),
+                rotation: [0.0; 2],
+                join: Default::default(),
+                id: 0,
+                state: sand,
+                start_pos: BlockPos::new(0, 62, 0),
+                position: at,
+                previous: at,
+                velocity: Vec3::new(0.0, -0.7, 0.0),
+                age: 0,
+                no_gravity: false,
+                portal: Default::default(),
+                drop_item: true,
+                fall_distance: 0.0,
+                stuck: Vec3::ZERO,
+                damage: Default::default(),
+                saved: None,
+                size_answer: None,
+            });
+            game.tick_one_falling(0, &[]).unwrap();
+            assert!(game.falling.is_empty());
+            assert_eq!(game.portals.arrivals.len(), 1);
+            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+            if allow_dupe {
+                assert_eq!(
+                    game.dropped.len(),
+                    1,
+                    "vanilla End-portal gravity-block drop duplication stays intact when true"
+                );
+            } else {
+                assert!(
+                    game.dropped.is_empty(),
+                    "no duplicate item should drop in source dimension when allow_gravity_block_duplication = false"
+                );
+            }
+
+            // Case 2: sand sweeps through end_portal at y=62 and lands in air at y=61 on stone
+            // at y=60 (vanilla places a sand block in Overworld AND sends one to the End).
+            game.world.set(0, 60, 0, stone).unwrap();
+            game.world.set(0, 61, 0, air).unwrap();
+            game.world.set(0, 62, 0, end_portal).unwrap();
+            game.portals.sections = Default::default();
+            game.portals.arrivals.clear();
+            game.dropped.clear();
+            game.falling.clear();
+            let at = Vec3::new(0.5, 62.6, 0.5);
+            game.falling.push(crate::game::FallingBlock {
+                on_ground: false,
+                attachment_lifetime: Default::default(),
+                rotation: [0.0; 2],
+                join: Default::default(),
+                id: 0,
+                state: sand,
+                start_pos: BlockPos::new(0, 63, 0),
+                position: at,
+                previous: at,
+                velocity: Vec3::new(0.0, -1.7, 0.0),
+                age: 0,
+                no_gravity: false,
+                portal: Default::default(),
+                drop_item: true,
+                fall_distance: 0.0,
+                stuck: Vec3::ZERO,
+                damage: Default::default(),
+                saved: None,
+                size_answer: None,
+            });
+            game.tick_one_falling(0, &[]).unwrap();
+            assert!(game.falling.is_empty());
+            assert_eq!(game.portals.arrivals.len(), 1);
+            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+            if allow_dupe {
+                assert_eq!(
+                    game.world.block(0, 61, 0),
+                    sand,
+                    "vanilla End-portal gravity-block placement duplication stays intact when true"
+                );
+            } else {
+                assert_eq!(
+                    game.world.block(0, 61, 0),
+                    air,
+                    "no duplicate block should place in source dimension when allow_gravity_block_duplication = false"
+                );
+                assert!(game.dropped.is_empty());
+            }
+        }
     }
 }
 

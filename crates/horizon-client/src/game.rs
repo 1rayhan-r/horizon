@@ -388,8 +388,11 @@ struct GameLevel<'w> {
     positions: piston_carry_state::PositionState<'w>,
     border: &'w horizon_core::geometry::border::BorderGeometry,
     world: &'w mut World,
+    /// `ClientLevel.random` (`particles.level_random`), lent to client-side hooks.
+    client_random: &'w mut horizon_core::random::LegacyRandom,
     command_block_transition: Option<command_blocks::CommandBlockTransition>,
     redstone_experiments: bool,
+    exploits: horizon_server_files::exploits::Exploits,
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
@@ -598,11 +601,7 @@ impl GameLevel<'_> {
             .chain(b.boats.iter().map(boats::Boat::bounds))
             .chain(self.crystals.iter().map(dragon::Crystal::bounds))
             .chain(b.tnts.iter().map(tnt::PrimedTnt::bounds))
-            .chain(
-                b.falling
-                    .iter()
-                    .map(|f| horizon_client::falling_block::bounds(f.position)),
-            )
+            .chain(b.falling.iter().map(FallingBlock::bounds))
             .collect()
     }
 }
@@ -647,10 +646,36 @@ struct FallingBlock {
     damage: horizon_client::falling_block::Damage,
     /// The UUID and compound it was loaded with, kept while it moves.
     saved: Option<Box<([i32; 4], horizon_core::nbt::Tag)>>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 horizon_mod_runtime::impl_attachment_lifetime!(FallingBlock);
 
 impl FallingBlock {
+    /// Vanilla `[width, height, eye_height]` (`EntityType.FALLING_BLOCK`).
+    fn vanilla_dims(&self) -> [f32; 3] {
+        [0.98_f32, 0.98_f32, 0.98_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    fn bounds(&self) -> Aabb {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
+        let p = self.position;
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
+        )
+    }
     /// Where `FallingBlockRenderer` draws the block's model corner, `alpha`
     /// into the tick: centred on the entity, then moved by `offset`, the
     /// block's random model offset (`ModelBlockRenderer.tesselateBlock`:
@@ -1003,6 +1028,8 @@ impl FallingVertexCache {
 struct Game<'a> {
     /// What ticking by regions keeps (`regions.rs`).
     regions: regions::RegionState,
+    /// Opt-in `[exploits]` toggles from `server.toml` (all `true` by default for 1:1 vanilla parity).
+    pub(in crate::game) exploits: horizon_server_files::exploits::Exploits,
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
     res: Arc<Resources>,
     rest_loader: Option<WorldRestLoader>,
@@ -1294,6 +1321,10 @@ struct Game<'a> {
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
+    /// The frame rate limit this frame's draw was answered with (`framerate_limit_and_cap`),
+    /// kept so splitscreen pacing and the debug overlay read the same answer instead of asking
+    /// again.
+    framerate_limit_answer: Option<options::FrameLimit>,
     /// The glint clock and options, read once per frame (game/interface/item_draw.rs).
     glint_frame: horizon_client::item_render::GlintFrame,
     /// Mod block entities' kept geometry (game/modding/native_block_entity_draw.rs).
@@ -1348,6 +1379,11 @@ struct Game<'a> {
     error: Option<held_error::HeldError>,
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
+    /// Chunk save seals wait until the player files for the same world save are durable.
+    pending_provenance_saves: Vec<(
+        horizon_core::provenance::Place,
+        Vec<horizon_core::provenance::Held>,
+    )>,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -1642,6 +1678,8 @@ struct Game<'a> {
     tick_chunks: horizon_client::tick_chunk_membership::TickChunkMembership,
     tickets: horizon_client::ticket_levels::ChunkTickets,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
+    /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
+    postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
     /// Falling models by state and selected-model slot list; cleared on pack/atlas replacement.
     falling_vertices: RefCell<FallingVertexCache>,
@@ -1681,6 +1719,9 @@ struct Game<'a> {
     /// The camera the last frame drew from (position, yaw, pitch, fov), for the locator bar.
     locator_camera: Option<([f64; 3], f32, f32, f32)>,
     native_camera_frame: Option<mod_api::Camera>,
+    /// This frame's `resolve_player_skin` override on `player_model`, while it is active
+    /// between its resolution and the restore after hand extraction.
+    local_player_skin_override: Option<native_hooks::ActiveLocalPlayerSkin>,
     /// The yaw and pitch a native mod's camera drew the last frame from (`native_camera_pose`),
     /// none when it drew from vanilla's.
     posed_rotation: Option<(f32, f32)>,
@@ -1709,6 +1750,9 @@ struct Game<'a> {
     spectated_camera_last: std::cell::Cell<Option<(u32, horizon_client::camera::CameraEntity)>>,
     /// `LocalPlayer.experienceDisplayStartTick`: (last progress, seen a change, tick).
     experience_display: (f32, bool, u64),
+    /// The mods pinning the experience bar (`set_experience_bar_pinned`):
+    /// calling-mod ids, counted only while the owner is an enabled mod.
+    experience_bar_pins: Vec<&'static str>,
     boats: horizon_client::join_seq::JoinList<boats::Boat, false>,
     /// The boats a mob's lead can hang on, for this tick's mob ticks.
     leash_boats: Vec<(u32, horizon_client::mobs::leash::HolderState)>,
@@ -3367,10 +3411,10 @@ impl Game<'_> {
             .carts
             .iter()
             .map(|c| {
-                let p = c.position;
+                let bounds = c.bounds();
                 (
-                    [p.x - 0.49, p.y, p.z - 0.49],
-                    [p.x + 0.49, p.y + 0.7, p.z + 0.49],
+                    bounds.min_position().components(),
+                    bounds.max_position().components(),
                 )
             })
             .collect();
@@ -3487,6 +3531,7 @@ impl Game<'_> {
                 .enabled_features
                 .iter()
                 .any(|feature| feature == "minecraft:redstone_experiments"),
+            exploits: self.exploits,
             cart_boxes,
             item_frames: &self.item_frames,
             carts: &mut self.carts,
@@ -3496,6 +3541,7 @@ impl Game<'_> {
             trigger_hooks,
             trigger_extras,
             world: &mut self.world,
+            client_random: self.particles.level_random(),
             facts: self.res.facts(),
             collision: self.collision,
             events: &mut self.level_events,
@@ -4337,6 +4383,7 @@ impl Game<'_> {
                         stuck: Vec3::ZERO,
                         damage,
                         saved: None,
+                        size_answer: None,
                     });
                 }
                 LevelEvent::Player { pos, effect, .. } => match effect {
@@ -5397,7 +5444,7 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::General)?;
             horizon_client::spans::time("tick_general", || self.tick_general())?;
             // Orbs, primed TNT and falling blocks still to tick, in join order.
-            self.run_ordered_ticks(horizon_client::join_seq::JoinSeq::MAX, false)?;
+            self.finish_ordered_ticks()?;
             horizon_client::spans::time("tick_experience", || self.tick_experience());
             // Merged, despawned or picked up.
             span("mods_leaves_flush", || self.native_leaves_flush());
@@ -5732,6 +5779,7 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:evoker_fangs");
         self.lit(&mut out, |g, o| g.fangs_geometry(camera, alpha, o));
         self.block_item_display_geometry(camera, alpha, &mut out);
+        self.general_entity_geometry(camera, alpha, &mut out);
         laps.lap("eg_players");
         let mut see_through = std::mem::take(&mut self.see_through_vertices);
         see_through.clear();
@@ -6707,8 +6755,7 @@ impl Game<'_> {
         self.ambience.clear(&mut self.audio);
         // updateLevelInEngines(null): every sound stops; the music manager
         // lets go of its track.
-        self.music.stop_playing(None, &mut self.audio);
-        self.audio.stop_all();
+        self.stop_audio_for_close();
         if self.remote.is_some() {
             self.world_icon = None;
             return self.leave_server(None);
@@ -8640,8 +8687,7 @@ impl Game<'_> {
             ),
         };
         pr.lap("pr_camera");
-        self.audio
-            .set_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
+        self.update_audio_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
         pr.lap("pr_listener");
         let block = [
             camera.x.floor() as i32,
@@ -8992,6 +9038,12 @@ impl Game<'_> {
         );
         let _projection_frame = world_camera_active.then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
+        // Resolved once here; the HUD's skin resolution re-applies it (see
+        // `reapply_local_player_skin_override`) so previews and world/hand extraction
+        // below all draw the override, and it is restored after the hand.
+        if !title {
+            self.apply_local_player_skin_override();
+        }
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
         let mut hud = self.prepare_frame_hud(size);
         pr.lap("pr_hud");
@@ -9155,6 +9207,7 @@ impl Game<'_> {
             self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
         }
         pr.lap("pr_hand");
+        self.restore_local_player_skin();
         let hud_fov = self.hud_fov_degrees(camera_alpha as f32, camera.to_array());
         let screen = if title {
             Vec::new()
@@ -9286,7 +9339,7 @@ impl Game<'_> {
             outline,
             outline_after_terrain,
             outline_high_contrast: self.settings.file.bool("highContrastBlockOutline"),
-            pvp: self.pvp_render_frame(),
+            look: self.pvp_render_frame(),
             debug_lines: &debug_lines,
             debug_lines_on_top: &debug_lines_on_top,
             debug_crosshair: &debug_crosshair,
@@ -11039,9 +11092,17 @@ impl Game<'_> {
                     }
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
+                    let framerate_limit = if exporting {
+                        options::FrameLimit::UNLIMITED
+                    } else {
+                        self.framerate_limit_and_cap()
+                    };
+                    self.framerate_limit_answer = Some(framerate_limit);
                     let rendered = if exporting {
                         self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
+                    } else if self.skips_render(framerate_limit.value) {
+                        false
                     } else {
                         self.render_and_flip(elapsed)?
                     };
@@ -11122,7 +11183,7 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
-                        self.limit_frame();
+                        self.limit_frame(framerate_limit.value);
                     }
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -11344,6 +11405,7 @@ impl<'a> Game<'a> {
         );
         let resource_source = pack.source.clone();
         let mut game = Game {
+            exploits: Default::default(),
             structure_spawns: horizon_client::mobs::spawn_selection::StructureSpawns::load(
                 &options.resources,
             ),
@@ -11507,6 +11569,7 @@ impl<'a> Game<'a> {
             pad: Default::default(),
             input_source: play_input::input_source(role),
             frames: 0,
+            framerate_limit_answer: None,
             glint_frame: Default::default(),
             kept_block_entities: Default::default(),
             live_scenes: Default::default(),
@@ -11530,6 +11593,7 @@ impl<'a> Game<'a> {
             error: None,
             message: None,
             save,
+            pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,
@@ -11691,6 +11755,7 @@ impl<'a> Game<'a> {
             tick_chunks: Default::default(),
             tickets: Default::default(),
             random_tick_sections: Default::default(),
+            postprocess_ready: Default::default(),
             level_events: Vec::new(),
             falling_vertices: Default::default(),
             falling_slots: Default::default(),
@@ -11716,6 +11781,7 @@ impl<'a> Game<'a> {
             waypoints: Default::default(),
             locator_camera: None,
             native_camera_frame: None,
+            local_player_skin_override: None,
             posed_rotation: None,
             posed_roll: 0.0,
             sequence_frame_roll: None,
@@ -11726,6 +11792,7 @@ impl<'a> Game<'a> {
             spectated_effect_active: false,
             spectated_camera_last: std::cell::Cell::new(None),
             experience_display: Default::default(),
+            experience_bar_pins: Vec::new(),
             boats: Default::default(),
             leash_boats: Vec::new(),
             stand_targets: Vec::new(),
@@ -12216,13 +12283,13 @@ pub(crate) fn run_with(
     {
         log::warn!("Mod dimensions already installed; keeping the first table");
     }
-    // Their chunk generators and biome sources, which those levels' and the packs' stems name,
-    // and density function types, which the packs' density JSON names, and feature types, which
-    // the packs' features name.
+    // Their chunk generators, biome sources, density functions, feature types,
+    // and custom holder-set kinds, which data packs name.
     native_chunk_generator::install();
     native_biome_source::install();
     native_density_function::install();
     native_feature_types::install();
+    native_holder_set_kinds::install();
     mods::register_components(&vanilla_root)?;
     mods::register_standalone_models(options.execution_role);
     mods::register_layer_definitions(options.execution_role, &vanilla_root);

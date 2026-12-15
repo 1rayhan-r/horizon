@@ -99,20 +99,34 @@ def _seconds(value):
         and math.isfinite(value) and value > 0 else None
 
 
+def harness_seconds(name, records):
+    """The seconds a harness last ran in: its record here (by label or base name), else the shared
+    dependency list's, else None when untimed (or its recorded seconds are not a usable timing). Mirrors
+    artifacts()'s lookup."""
+    keys = dict.fromkeys((name, parity.base_name(name)))
+    for key in keys:
+        seconds = _seconds((records.get(key) or {}).get("seconds"))
+        if seconds is not None:
+            return seconds
+    for key in keys:
+        template = parity.SHARED / "dependencies" / f"{key}.json"
+        if template.exists():
+            try:
+                listed = json.loads(template.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            seconds = _seconds(listed.get("seconds")) if isinstance(listed, dict) else None
+            if seconds is not None:
+                return seconds
+    return None
+
+
 def harness_weights(names, records):
-    """{name: seconds} to balance shards by: a harness record's own seconds (parity.py times every harness it
-    finishes), else its shared dependency list's when that carries one. A harness with neither is absent."""
+    """{name: seconds} to balance shards by: harness_seconds for each name. A harness with no usable
+    timing is absent."""
     weights = {}
     for name in names:
-        seconds = _seconds((records.get(name) or {}).get("seconds"))
-        if seconds is None:
-            template = parity.SHARED / "dependencies" / f"{name}.json"
-            if template.exists():
-                try:
-                    listed = json.loads(template.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    listed = None
-                seconds = _seconds(listed.get("seconds")) if isinstance(listed, dict) else None
+        seconds = harness_seconds(name, records)
         if seconds is not None:
             weights[name] = seconds
     return weights
@@ -186,7 +200,7 @@ def _balanced(members, count, cap, weights):
     return [[members[index] for index in sorted(shard)] for shard in shards]
 
 
-def plan(names, groups, count, weights=None):
+def plan(names, groups, count, seconds=None):
     """count shards of names: [(group, [names])], each group's shards together, in GROUPS order.
 
     Every group with harnesses gets a shard of its own while there are enough; the rest go one at a time to the group
@@ -194,19 +208,20 @@ def plan(names, groups, count, weights=None):
     harness (world_spawn#1...) spread over its shards. With fewer shards than groups, whole groups share shards,
     the largest first into the emptiest.
 
-    weights ({name: seconds}, as harness_weights returns) balances by time instead of count: a harness with no
-    timing weighs its group's mean timing (every timed harness's mean, else a nominal figure from SHARD_SIZES,
-    when its group has none), extra shards beyond what the sizes need go to the group whose shards carry the most
-    time each, whole groups are largest by time into the lightest shard, and a group's harnesses split by
-    _balanced. With no weights at all — no harness timed yet — the split is exactly the count-based one above."""
+    seconds ({name: seconds}, as harness_weights returns, None or absent when untimed) balances by time
+    instead of count: a harness with no timing weighs its group's mean timing (every timed harness's mean,
+    else a nominal figure from SHARD_SIZES, when its group has none), extra shards beyond what the sizes need
+    go to the group whose shards carry the most time each, whole groups are largest by time into the lightest
+    shard, and a group's harnesses split by _balanced. With no timings at all — no harness timed yet — the
+    split is exactly the count-based one above."""
     if count < 1:
         raise ValueError("a plan needs at least one shard")
     members = {group: [name for name in names if groups[name] == group] for group in GROUPS}
     present = [group for group in GROUPS if members[group]]
     if not present:
         return [("", [])] * count
-    timed = {name: seconds for name in names
-             if (seconds := _seconds((weights or {}).get(name))) is not None}
+    timed = {name: timing for name in names
+             if (timing := _seconds((seconds or {}).get(name))) is not None}
     group_mean = {group: sum(timed[name] for name in members[group] if name in timed) /
                   sum(name in timed for name in members[group])
                   for group in present if any(name in timed for name in members[group])}
@@ -337,10 +352,10 @@ def main(argv=None):
         print(f"not run here: {name}: {reason}", file=sys.stderr if args.shard else sys.stdout)
     names = [name for name in names if name not in left_out]
     groups = {name: probe_group(artifacts(name, records)) for name in names}
-    weights = harness_weights(names, records)
+    seconds = harness_weights(names, records)
     if args.shard:
         index, count = args.shard
-        for name in plan(names, groups, count, weights)[index - 1][1]:
+        for name in plan(names, groups, count, seconds)[index - 1][1]:
             print(name)
         return 0
     count = shards_needed(names, groups)
@@ -348,7 +363,7 @@ def main(argv=None):
         print(f"{len(names)} harnesses need {count} shards, more than the {MATRIX_LIMIT} jobs GitHub starts from one "
               "matrix: name fewer harnesses", file=sys.stderr)
         return 1
-    shards = plan(names, groups, count, weights) if names else []
+    shards = plan(names, groups, count, seconds) if names else []
     Path(args.plan).write_text(json.dumps({"shards": [{"group": group, "harnesses": harnesses}
                                                       for group, harnesses in shards], "left_out": left_out},
                                           indent=1) + "\n", encoding="utf-8")

@@ -1081,7 +1081,7 @@ impl Game<'_> {
         {
             use horizon_client::furnace::FurnaceCooking;
             let input = furnace.items[0].take();
-            furnace.set_input(&self.loop_context, recipes, input);
+            furnace.set_input(&self.loop_context, recipes, world_items!(self), input);
         }
         if success && was_empty && view.kind == Kind::Hopper {
             let dest = view.parts[0].0;
@@ -3167,6 +3167,7 @@ mod item_column_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
     /// `hopper_suck`'s test: some item box meets the hopper's SUCK_AABB.

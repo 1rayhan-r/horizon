@@ -16,9 +16,11 @@
 use super::{Game, Keys, ray_box};
 use crate::Result;
 use horizon_client::mobs::{Mob, MobEvent, equine, happy_ghast};
-use horizon_client::{keybinds, text::Text};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Serverbound as S};
+
+#[path = "remote_vehicles/passengers.rs"]
+mod passengers;
 
 /// An object under the crosshair: its entity id, how far along the view it
 /// was hit, and where (`EntityHitResult.getLocation` minus the entity's
@@ -61,6 +63,29 @@ impl EntityPick {
             location: self.location,
         }
     }
+}
+
+/// Whether seating `passenger_id` on `vehicle_id` would create a cycle in the
+/// client's riding graph (`Entity.startRiding` ancestor walk).
+fn would_form_client_cycle(
+    passenger_vehicles: &std::collections::HashMap<u32, super::remote::PassengerSeat>,
+    vehicle_id: u32,
+    passenger_id: u32,
+) -> bool {
+    if passenger_id == vehicle_id {
+        return true;
+    }
+    let mut cur = vehicle_id;
+    for _ in 0..=passenger_vehicles.len() {
+        let Some(seat) = passenger_vehicles.get(&cur) else {
+            return false;
+        };
+        if seat.vehicle == passenger_id {
+            return true;
+        }
+        cur = seat.vehicle;
+    }
+    true
 }
 
 impl Game<'_> {
@@ -304,152 +329,117 @@ impl Game<'_> {
         })
     }
 
-    /// `ClientPacketListener.handleSetEntityPassengersPacket`: who rides
-    /// `vehicle` now. The local player gets in or out; mobs and other
-    /// players sit where the server keeps them.
-    pub(super) fn remote_set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
-        let Some(me) = self.remote.as_ref().map(|r| r.entity_id) else {
+    /// Whether `id` names a live entity in the current client level that can
+    /// participate in a `SetPassengers` packet (the local player or a tracked/resident
+    /// entity, never a dragon part).
+    fn client_packet_entity_exists(&self, id: i32) -> bool {
+        let Some(remote) = self.remote.as_ref() else {
+            return false;
+        };
+        if id == remote.entity_id {
+            return true;
+        }
+        if self.level_dragon_part(id as u32).is_some() {
+            return false;
+        }
+        remote.tracked(id).is_some() || self.level_entity(id).is_some()
+    }
+
+    /// `Entity.couldAcceptPassenger` on a client: markers and ominous item
+    /// spawners never accept passengers.
+    fn client_vehicle_accepts_passengers(&self, id: i32) -> bool {
+        let Some(remote) = self.remote.as_ref() else {
+            return false;
+        };
+        if let Some((kind, _)) = remote.tracked(id) {
+            return !matches!(kind, "minecraft:marker" | "minecraft:ominous_item_spawner");
+        }
+        if let Some(target) = self.level_entity(id) {
+            return !matches!(target, super::commands::Target::Spawner(_))
+                && self.target_type(target) != "minecraft:marker";
+        }
+        id == remote.entity_id
+    }
+
+    /// `ClientLevel.addEntity` discards the old entity, detaching both sides
+    /// of its riding links, including when a respawn replaces the local player.
+    pub(super) fn detach_replaced_rider(&mut self, old_id: i32) {
+        let old_u32 = old_id as u32;
+        let Some(remote) = self.remote.as_ref() else {
             return;
         };
-        let vehicle_id = vehicle as u32;
-        // Who rode it before, from the riders-only map, so seating the new
-        // list looks up just them and the listed ids instead of scanning
-        // every tracked entity (thousands of falling blocks included).
-        let previous: Vec<i32> = self
-            .remote
-            .as_ref()
-            .map(|r| {
-                r.passenger_vehicles
-                    .iter()
-                    .filter(|(_, parent)| **parent == vehicle_id)
-                    .map(|(passenger, _)| *passenger as i32)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(r) = self.remote.as_mut() {
-            r.passenger_vehicles
-                .retain(|_, parent| *parent != vehicle_id);
-            for &passenger in passengers {
-                r.passenger_vehicles.insert(passenger as u32, vehicle_id);
-            }
-        }
-        self.remote_seat_passengers(vehicle_id, passengers, &previous);
-        // One set for the loops over every mob, display, armor stand and
-        // interaction below: the server's list can hold many ids.
-        let riders = super::remote::passenger_set(passengers);
-        let player_controls = passengers.first().is_some_and(|&id| {
-            self.remote
-                .as_ref()
-                .is_some_and(|r| r.level_player(id).is_some())
+        let local = old_id == remote.entity_id;
+        let old_vehicle = if local { self.riding.take() } else { None }.or_else(|| {
+            remote
+                .passenger_vehicles
+                .get(&old_u32)
+                .map(|seat| seat.vehicle)
         });
-        // `handleSetEntityPassengersPacket` seats only the entities this
-        // client has: the window's player and the tracked ones.
-        let listed: Vec<u32> = passengers
-            .iter()
-            .filter(|&&p| p == me || self.remote.as_ref().is_some_and(|r| r.tracked(p).is_some()))
-            .map(|&p| p as u32)
-            .collect();
-        if let Some(i) = self.boats.iter().position(|b| b.id == vehicle_id) {
-            self.boats.update(i, |boat| {
-                boat.paddle_controller = player_controls;
-                // AbstractBoat.positionRider seats each by its place in this list.
-                boat.listed_passengers = listed;
-            });
-        }
-
-        for m in &mut self.mobs {
-            // `Entity.isVehicle` (the saddle reins of a ridden horse): the
-            // server sends no rider on the mob itself, only this list.
-            if m.id == vehicle_id {
-                m.extra.rider = passengers.first().map(|&p| p as u32);
+        let mut remaining_first: Option<u32> = None;
+        if let Some(r) = self.remote.as_mut() {
+            r.passenger_vehicles.remove(&old_u32);
+            if local || self.riding == Some(old_u32) {
+                self.riding = None;
+                r.first_passenger = false;
+                r.passenger_index = 0;
             }
-            if m.extra.mount == Some(vehicle_id) && !riders.contains(&(m.id as i32)) {
+            if let Some(vehicle_id) = old_vehicle {
+                remaining_first = r
+                    .passenger_vehicles
+                    .iter()
+                    .filter(|(_, seat)| seat.vehicle == vehicle_id)
+                    .min_by_key(|(id, seat)| (seat.index, **id))
+                    .map(|(&id, _)| id);
+            }
+            r.passenger_vehicles
+                .retain(|_, seat| seat.vehicle != old_u32);
+            for tracked in r.entities.values_mut() {
+                if tracked.vehicle == Some(old_u32) {
+                    tracked.vehicle = None;
+                }
+            }
+        }
+        if let Some(vehicle_id) = old_vehicle {
+            if let Some(i) = self.boats.iter().position(|b| b.id == vehicle_id) {
+                let first_is_player = remaining_first.is_some_and(|id| {
+                    self.remote
+                        .as_ref()
+                        .is_some_and(|r| r.level_player(id as i32).is_some())
+                });
+                self.boats.update(i, |boat| {
+                    boat.listed_passengers.retain(|&p| p != old_u32);
+                    boat.paddle_controller = first_is_player;
+                });
+            }
+            if let Some(m) = self.mob_index.get_mut(&mut self.mobs, vehicle_id) {
+                if local {
+                    m.rider = None;
+                }
+                m.extra.rider = remaining_first;
+            }
+        }
+        for m in &mut self.mobs {
+            if m.extra.rider == Some(old_u32) {
+                m.extra.rider = None;
+            }
+            if m.extra.mount == Some(old_u32) {
                 m.extra.mount = None;
                 m.extra.passenger = false;
-            } else if riders.contains(&(m.id as i32)) {
-                m.extra.mount = Some(vehicle_id);
-                m.extra.passenger = true;
             }
         }
-        for (id, display) in &mut self.text_displays {
-            if riders.contains(id) {
-                display.vehicle = Some(vehicle_id);
-            } else if display.vehicle == Some(vehicle_id) {
+        for display in self.text_displays.values_mut() {
+            if display.vehicle == Some(old_u32) {
                 display.vehicle = None;
             }
         }
-        for a in &mut self.armor_stands {
-            if riders.contains(&(a.id as i32)) {
-                a.vehicle = Some(vehicle_id);
-            } else if a.vehicle == Some(vehicle_id) {
-                a.vehicle = None;
+        for stand in &mut self.armor_stands {
+            if stand.vehicle == Some(old_u32) {
+                stand.vehicle = None;
             }
         }
-        for (&id, i) in &mut self.interactions {
-            if riders.contains(&id) {
-                i.vehicle = Some(vehicle_id);
-            } else if i.vehicle == Some(vehicle_id) {
-                i.vehicle = None;
-            }
-        }
-        let aboard = riders.contains(&me);
-        if aboard && let Some(r) = self.remote.as_mut() {
-            r.first_passenger = passengers.first() == Some(&me);
-            r.passenger_index = passengers.iter().position(|&p| p == me).unwrap_or(0);
-        }
-        if aboard {
-            if self.riding != Some(vehicle_id) {
-                self.riding = Some(vehicle_id);
-                // ClientPacketListener.handleSetEntityPassengersPacket: getting
-                // into a boat (any wood, chest boat or raft) turns the view to
-                // its heading: `yRotO`, `yRot` and `yHeadRot` take its yaw.
-                if let Some(boat) = self.boats.iter().find(|b| b.id == vehicle_id) {
-                    let yaw = boat.yaw;
-                    self.yaw = yaw;
-                    self.rope_rot_old.0 = yaw;
-                    if let Some(m) = self.player_model.as_mut() {
-                        m.previous_yaw = yaw;
-                        m.yaw = yaw;
-                        m.head_yaw = yaw;
-                    }
-                }
-                // ClientPacketListener.handleSetEntityPassengersPacket: boarding says how to get off,
-                // on the overlay and to the narrator.
-                let key = if self.cushions.iter().any(|c| c.id == vehicle_id) {
-                    "mount.sit"
-                } else {
-                    "mount.onboard"
-                };
-                let message = Text::translate(
-                    key,
-                    &[keybinds::display_name(self.settings.keys.get("key.sneak"))],
-                );
-                self.say_system_now(&message);
-                self.titles.set_overlay(message, false);
-                if let Some(i) = self.carts.iter().position(|c| c.id == vehicle_id) {
-                    self.carts.update(i, |c| c.passenger_yaw_delta = 0.0);
-                }
-                if let Some(p) = self.player.as_mut() {
-                    p.velocity = Vec3::ZERO;
-                    p.fall_distance = 0.0;
-                }
-            }
-        } else if self.riding == Some(vehicle_id) {
-            // The server takes the player out, then teleports it.
-            self.riding = None;
-            if let Some(m) = self.mob_index.get_mut(&mut self.mobs, vehicle_id) {
-                m.rider = None;
-            }
-            // HappyGhast.removePassenger: a still timeout of 10 (the server's
-            // STAYS_STILL confirms it), and the rider lands on top of the ghast
-            // (`place_ghast_under`).
-            if let Some(m) = self.mobs.iter_mut().find(|m| {
-                m.id == vehicle_id && m.species() == horizon_client::mobs::Species::HappyGhast
-            }) {
-                m.extra.counter = 10;
-                if let Some(r) = self.remote.as_mut() {
-                    r.ghast_dismount = Some(vehicle_id);
-                }
+        for interaction in self.interactions.values_mut() {
+            if interaction.vehicle == Some(old_u32) {
+                interaction.vehicle = None;
             }
         }
     }
@@ -612,6 +602,10 @@ impl Game<'_> {
             // riding it. Nothing with the id is in the level any more (it
             // died, or the world it rode in was left), so the seat goes.
             self.riding = None;
+            if let Some(r) = self.remote.as_mut() {
+                let me = r.entity_id as u32;
+                r.passenger_vehicles.remove(&me);
+            }
             return Ok(false);
         };
         self.travel_rider(keys)?;
@@ -745,6 +739,7 @@ impl Game<'_> {
                     b.previous = b.position;
                     (b.yaw, b.previous_yaw) = (yaw, yaw);
                     b.pitch = pitch;
+                    b.previous_pitch = pitch;
                 });
             }
             let b = &self.boats[i];
@@ -899,14 +894,15 @@ impl Game<'_> {
         let before = self.step_driven_mount(i);
         let mut mob = self.mobs.remove(i);
         mob.extra.client_side = true;
-        let mut lent = horizon_client::health::LentLevel::take(&mut self.world);
         let mut events = Vec::new();
-        let hooks = self.damage_hooks.client_side();
-        {
-            let world = self.mob_world_base(&[]);
-            let mut level = self.predicting_damage_level(&mut lent, &hooks);
+        self.with_client_motion_random(|game| {
+            let mut lent = horizon_client::health::LentLevel::take(&mut game.world);
+            let hooks = game.damage_hooks.client_side();
+            let world = game.mob_world_base(&[]);
+            let mut level = game.predicting_damage_level(&mut lent, &hooks);
             mob.tick(&world, &mut level, &mut events);
-        }
+            lent.give_back(&mut game.world);
+        });
         if let Some(old) = before {
             let [x, y, z] = old.position;
             mob.previous = Vec3::new(x, y, z);
@@ -915,7 +911,6 @@ impl Game<'_> {
         }
         // Only the server's packets take the mount away.
         mob.removed = false;
-        lent.give_back(&mut self.world);
         self.mobs.insert(i, mob);
         // LocalPlayer.aiStep, after the vehicle's tick.
         if jump > 0.0
@@ -1600,5 +1595,43 @@ mod plugin_seat_tests {
         game.armor_stands.clear();
         assert!(!game.remote_ride(Keys::default(), 0).unwrap());
         assert_eq!(game.riding, None);
+    }
+
+    #[test]
+    fn client_cycle_check_rejects_self_ancestors_and_existing_loops() {
+        use super::super::remote::PassengerSeat;
+        use std::collections::HashMap;
+
+        let mut graph = HashMap::new();
+        graph.insert(
+            2,
+            PassengerSeat {
+                vehicle: 1,
+                index: 0,
+            },
+        );
+        graph.insert(
+            3,
+            PassengerSeat {
+                vehicle: 2,
+                index: 0,
+            },
+        );
+
+        assert!(super::would_form_client_cycle(&graph, 3, 3));
+        assert!(super::would_form_client_cycle(&graph, 3, 2));
+        assert!(super::would_form_client_cycle(&graph, 3, 1));
+        assert!(!super::would_form_client_cycle(&graph, 3, 4));
+        assert!(!super::would_form_client_cycle(&graph, 1, 4));
+
+        // Pre-existing loop terminates and refuses new attachments.
+        graph.insert(
+            1,
+            PassengerSeat {
+                vehicle: 3,
+                index: 0,
+            },
+        );
+        assert!(super::would_form_client_cycle(&graph, 3, 4));
     }
 }

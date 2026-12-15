@@ -36,6 +36,12 @@ impl LevelAccess for GameLevel<'_> {
     fn redstone_experiments(&self) -> bool {
         self.redstone_experiments
     }
+    fn allow_rail_duplication(&self) -> bool {
+        self.exploits.allow_rail_duplication
+    }
+    fn allow_carpet_duplication(&self) -> bool {
+        self.exploits.allow_carpet_duplication
+    }
     fn place_sound_type(
         &self,
         pos: BlockPos,
@@ -673,16 +679,16 @@ impl LevelAccess for GameLevel<'_> {
         fluid: FluidState,
         answer: &mut Option<Option<BlockStateId>>,
     ) {
-        if self.native_authoritative
-            && let Some(fluid) = native_world_read::api_fluid_state(fluid)
-        {
+        // Asked on both sides, as vanilla asks `Block.getStateForPlacement`: a
+        // remote client predicts placement with any local mod part for the block.
+        if let Some(fluid) = native_world_read::api_fluid_state(fluid) {
             self.native_state_for_placement(self.dimension, state, context, fluid, answer);
         }
     }
     fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
-        if self.native_authoritative {
-            self.native_can_survive(self.dimension, pos, state, survives);
-        }
+        // Asked on both sides, as vanilla asks `BlockBehaviour.canSurvive`: a
+        // remote client predicts placement survival with any local mod part.
+        self.native_can_survive(self.dimension, pos, state, survives);
     }
     fn before_can_sustain_plant(
         &self,
@@ -973,7 +979,7 @@ impl LevelAccess for GameLevel<'_> {
         self.world.shape.max_y()
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
-        &mut self.world.random
+        self.native_level_random()
     }
     fn game_time(&self) -> i64 {
         self.world.game_time
@@ -1001,12 +1007,16 @@ impl LevelAccess for GameLevel<'_> {
     /// (no layer answers) leaves the flower as it is.
     fn eyeblossom_open(&self, pos: BlockPos) -> Option<bool> {
         use horizon_world::environment_attributes::Value;
-        let noise = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4)).map(|chunk| {
-            let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
-            self.environment
-                .biome(&info.name)
-                .unwrap_or(&info.attributes)
-        });
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|chunk| {
+                let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
+                self.environment
+                    .biome(&info.name)
+                    .unwrap_or(&info.attributes)
+            });
         let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
         let weather = if self.world.shape.sky_light
             && !self.world.shape.has_ceiling

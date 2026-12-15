@@ -19,6 +19,8 @@ use {
 };
 
 const SECTOR: usize = 4096;
+/// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
+const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
 const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
 
@@ -335,12 +337,44 @@ fn read_header_with(
     }
     Ok((offsets, timestamps))
 }
+/// The `len` inline payload bytes at the file's position: `None` when the
+/// file ends first (a truncated chunk). A real `File`'s `read_to_end`
+/// fills the spare capacity in one read with no zero-fill; the generic
+/// `read_to_end` on a `read`-only reader zeroes and grows instead, so the
+/// test disk loops on its inherent `read` into a zero-filled buffer.
+fn read_payload(file: &mut Disk, len: usize) -> io::Result<Option<Vec<u8>>> {
+    match file {
+        Disk::File(f) => {
+            let mut data = Vec::with_capacity(len);
+            match Read::by_ref(f).take(len as u64).read_to_end(&mut data) {
+                Ok(n) if n == len => Ok(Some(data)),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(test)]
+        Disk::Sim(sim) => {
+            let mut data = vec![0; len];
+            let mut filled = 0;
+            while filled < len {
+                match sim.read(&mut data[filled..]) {
+                    Ok(0) => return Ok(None),
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(Some(data))
+        }
+    }
+}
 /// `RegionFile.getChunkDataInputStream` for the chunk the header puts at
 /// `offset`: a chunk the file cannot deliver is absent (`null`), not an
 /// error, so a reader skips it the way vanilla does instead of giving up on
 /// the whole region.
 fn read_record(
-    file: &mut (impl Read + Seek),
+    file: &mut Disk,
     directory: &Path,
     chunk: ChunkPos,
     offset: u32,
@@ -380,11 +414,9 @@ fn read_record(
         }
         data
     } else {
-        let mut data = vec![0; len - 1];
-        match file.read_exact(&mut data) {
-            Ok(()) => data,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        match read_payload(file, len - 1)? {
+            Some(data) => data,
+            None => return Ok(None),
         }
     };
     Ok(Some(ChunkRecord {
@@ -692,7 +724,6 @@ impl RegionFile {
         let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
         let external_file = external_path(&directory, chunk);
         let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
-        let mut data = Vec::with_capacity(sectors * SECTOR);
         if external {
             // A link at the temporary's name is replaced, never written through; the rename
             // then replaces a link at the `.mcc`'s own name.
@@ -703,28 +734,34 @@ impl RegionFile {
                 self.free(start, sectors);
                 return Err(e);
             }
-            data.extend_from_slice(&1u32.to_be_bytes());
-            data.push(record.compression as u8 | 128);
-        } else {
-            data.extend_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
-            data.push(record.compression as u8);
-            data.extend_from_slice(&record.compressed);
         }
-        data.resize(sectors * SECTOR, 0);
         // The sectors first, then the `.mcc`: until the rename the chunk's
         // stub in memory still names the `.mcc` it had, so a step that fails
-        // leaves the two matched.
-        let written = self
-            .file
-            .seek(SeekFrom::Start((start * SECTOR) as u64))
-            .and_then(|_| self.file.write_all(&data))
-            .and_then(|_| {
-                if external {
-                    fs::rename(&temporary, &external_file)
-                } else {
-                    Ok(())
-                }
-            });
+        // leaves the two matched. Payload streams to the file in fixed pieces
+        // (length+codec head, the compressed bytes, zero pad under one sector)
+        // instead of one sectors-sized Vec copy.
+        let written = (|| {
+            self.file.seek(SeekFrom::Start((start * SECTOR) as u64))?;
+            let mut head = [0u8; 5];
+            if external {
+                head[..4].copy_from_slice(&1u32.to_be_bytes());
+                head[4] = record.compression as u8 | 128;
+                self.file.write_all(&head)?;
+                self.file.write_all(&ZERO_PAD[..SECTOR - 5])?;
+            } else {
+                head[..4].copy_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
+                head[4] = record.compression as u8;
+                self.file.write_all(&head)?;
+                self.file.write_all(&record.compressed)?;
+                let pad = sectors * SECTOR - (5 + record.compressed.len());
+                self.file.write_all(&ZERO_PAD[..pad])?;
+            }
+            if external {
+                fs::rename(&temporary, &external_file)
+            } else {
+                Ok(())
+            }
+        })();
         if let Err(e) = written {
             if external {
                 let _ = fs::remove_file(&temporary);
@@ -1161,7 +1198,7 @@ impl RegionHeader {
         }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         read_record(
-            &mut File::open(&self.path)?,
+            &mut Disk::File(File::open(&self.path)?),
             directory,
             chunk,
             self.offsets[i],

@@ -8,7 +8,7 @@
 //! (vanilla's `LocalChannel`, which an integrated server's player uses).
 use crate::{Error, Result, buf::Reader, crypto::Cfb8, frame};
 use std::{
-    io::{Read, Write},
+    io::{IoSlice, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -84,6 +84,20 @@ impl Write for Stream {
         match self {
             Self::Tcp(s) => s.write(data),
             Self::Memory(p) => p.write(data),
+            Self::Detached => Err(detached()),
+        }
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write_vectored(bufs),
+            Self::Memory(p) => {
+                let mut total = 0;
+                for buf in bufs {
+                    p.write_all(buf)?;
+                    total += buf.len();
+                }
+                Ok(total)
+            }
             Self::Detached => Err(detached()),
         }
     }
@@ -823,6 +837,60 @@ impl ConnWriter {
     }
     /// Send a frame whose contents [`Self::contents`] made for this transport.
     pub fn send_contents(&mut self, contents: &[u8]) -> Result<()> {
+        if self.encrypt.is_none() {
+            // No cipher needs the contiguous frame: the length header (on the
+            // stack) and the contents go out in one vectored write, with no
+            // per-packet allocation or copy of the contents.
+            let mut head = [0u8; 8];
+            let head_len = if self.memory {
+                head.copy_from_slice(&(contents.len() as u64).to_le_bytes());
+                8
+            } else {
+                let mut v = contents.len() as u32;
+                let mut n = 0;
+                loop {
+                    if v & !0x7F == 0 {
+                        head[n] = v as u8;
+                        n += 1;
+                        break;
+                    }
+                    head[n] = (v as u8 & 0x7F) | 0x80;
+                    v >>= 7;
+                    n += 1;
+                }
+                n
+            };
+            self.count_frames(1, (head_len + contents.len()) as i64);
+            let (mut head_at, mut body_at) = (0, 0);
+            while head_at < head_len || body_at < contents.len() {
+                let bufs = [
+                    IoSlice::new(&head[head_at..head_len]),
+                    IoSlice::new(&contents[body_at..]),
+                ];
+                let n = match self.stream.write_vectored(&bufs) {
+                    Ok(n) => n,
+                    // As `write_all` does: an interrupted write wrote
+                    // nothing, so retry with the same offsets instead of
+                    // failing the send.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole frame",
+                    )
+                    .into());
+                }
+                if n <= head_len - head_at {
+                    head_at += n;
+                } else {
+                    body_at += n - (head_len - head_at);
+                    head_at = head_len;
+                }
+            }
+            return Ok(());
+        }
         let mut framed = Vec::with_capacity(contents.len() + 3);
         self.frame_into(contents, &mut framed);
         self.stream.write_all(&framed)?;
@@ -1291,6 +1359,101 @@ mod tests {
         let small = frame::encode(&[7, 9, 8], None).unwrap();
         let mut small_input = &small[..];
         while connection.reader.read_from(&mut small_input).unwrap() > 0 {}
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+    }
+
+    #[test]
+    fn a_buffer_at_or_below_the_release_capacity_is_kept_when_drained() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let body: Vec<u8> = std::iter::once(42)
+            .chain((0..256_000).map(|i| (i % 251) as u8))
+            .collect();
+        let framed = frame::encode(&body, None).unwrap();
+        assert!(framed.len() <= (1 << 20));
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > 0 && capacity <= RELEASE_CAPACITY, "{capacity}");
+        assert_eq!(
+            connection
+                .reader
+                .buffered()
+                .unwrap()
+                .map(|(id, p)| (id, p.len())),
+            Some((42, 256_000))
+        );
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "at or below the release capacity a drained buffer is kept"
+        );
+    }
+
+    #[test]
+    fn a_partially_consumed_buffer_is_not_released() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let big: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let mut body = vec![0xac, 0x02];
+        body.extend_from_slice(&big);
+        let mut framed = frame::encode(&body, None).unwrap();
+        framed.extend(frame::encode(&[7, 9, 8], None).unwrap());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > (1 << 20), "the burst was buffered whole");
+        assert_eq!(connection.reader.buffered().unwrap(), Some((300, big)));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "unconsumed bytes remain, so the buffer is kept"
+        );
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            0,
+            "once the last buffered packet is taken the burst buffer is released"
+        );
+    }
+
+    #[test]
+    fn releasing_the_buffer_does_not_disturb_decryption() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        connection.reader.threshold = Some(256);
+        connection.reader.decrypt = Some(Cfb8::new(&[7; 16], &[9; 16]));
+        let mut writer = writer(true);
+        // Incompressible, so the framed contents themselves pass the release capacity.
+        let mut seed = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..(1 << 20) + 4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut body = vec![42u8];
+        body.extend_from_slice(&payload);
+        let contents = writer.contents(&body).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        assert!(framed.len() > (1 << 20), "{}", framed.len());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert!(connection.reader.buffer.capacity() > (1 << 20));
+        assert_eq!(connection.reader.buffered().unwrap(), Some((42, payload)));
+        assert_eq!(connection.reader.buffer.capacity(), 0);
+        // The cipher state is not in the buffer: the next encrypted packet still reads.
+        let contents = writer.contents(&[7, 9, 8]).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
         assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
     }
 

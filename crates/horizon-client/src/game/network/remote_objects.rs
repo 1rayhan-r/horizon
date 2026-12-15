@@ -118,6 +118,7 @@ impl Game<'_> {
                 random: horizon_core::random::EntityRandom::own(
                     horizon_client::random_source::entity(),
                 ),
+                size_answer: None,
             });
         } else if kind == "minecraft:cushion" {
             // BlockAttachedEntity.pos: `BlockPos.containing` of the spawn.
@@ -131,6 +132,7 @@ impl Game<'_> {
                 color: 0,
                 check_interval: 0,
                 custom_name: None,
+                size_answer: None,
             });
         } else if kind == "minecraft:lightning_bolt" {
             self.spawn_remote_bolt(id, position);
@@ -159,6 +161,7 @@ impl Game<'_> {
                 width,
                 height,
                 check_interval: 0,
+                size_answer: None,
             });
         } else if let Some(type_slot) = super::general::general_type_catalog().slot(kind) {
             let uuid = self.persist.uuids.get(&id).copied().unwrap_or([0; 4]);
@@ -175,6 +178,10 @@ impl Game<'_> {
                     previous: at,
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
+                    previous_rotation: [yaw, pitch],
+                    age: 0,
+                    dimensions_override: None,
+                    render_bounds_override: None,
                     fall_distance: 0.0,
                     payload_version: catalog.payload_version(type_slot),
                     payload_bytes: Vec::new(),
@@ -479,6 +486,7 @@ impl Game<'_> {
                 let from = b.position;
                 b.previous = b.position;
                 b.previous_yaw = b.yaw;
+                b.previous_pitch = b.pitch;
                 // `LinearInterpolationHandler.interpolate`: the rotation moves a
                 // step toward the server's with the position.
                 b.yaw = turn(b.id, b.yaw);

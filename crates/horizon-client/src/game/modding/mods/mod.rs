@@ -82,6 +82,11 @@ pub(super) struct ModsState {
         Arc<std::sync::OnceLock<Result<crate::game::load_conditions::ConditionTable, String>>>,
     pub(super) profession_declarations:
         Arc<std::sync::OnceLock<Vec<(String, mod_api::ProfessionDefinition)>>>,
+    pub(super) villager_type_declarations:
+        Arc<std::sync::OnceLock<Vec<(String, mod_api::VillagerTypeDefinition)>>>,
+    pub(super) villager_types: Arc<
+        std::sync::OnceLock<Result<Arc<horizon_client::mobs::villager_types::Registry>, String>>,
+    >,
     /// Saved switches gate the first data inventory while registration keeps
     /// its existing startup ordering. Runtime dispatch owns later switches.
     pub(super) code_switches: Option<Arc<CodeSwitches>>,
@@ -144,7 +149,7 @@ impl ModsState {
         }
     }
 
-    pub(super) fn code_owner_enabled(&self, owner: &str) -> bool {
+    pub(in crate::game) fn code_owner_enabled(&self, owner: &str) -> bool {
         let initially_disabled = self.code_switches.as_ref().is_some_and(|switches| {
             !switches.applied.load(std::sync::atomic::Ordering::Acquire)
                 && switches.disabled.contains(owner)
