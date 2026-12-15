@@ -191,7 +191,7 @@ use crate::{
 };
 pub use data::MobData;
 use horizon_core::{
-    geometry::{Aabb, Vec3},
+    geometry::{Aabb, ShapeOp, Vec3},
     random::{EntityRandom, LegacyRandom, RandomSource},
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
@@ -668,24 +668,37 @@ impl NamedDamage {
     /// registries hold a handful of ids, so one copy of each is kept for the
     /// rest of the run.
     pub fn registered(catalog: &horizon_world::damage_source::Catalog, name: &str) -> Option<Self> {
+        let id = catalog.id(name)?;
+        let name = Self::intern(name);
+        let tags = Self::TAG_FLAGS
+            .iter()
+            .filter(|(_, tag)| catalog.in_tag(id, tag))
+            .fold(0, |tags, (flag, _)| tags | flag);
+        Some(Self { name, tags })
+    }
+    /// The name interned for the run, as [`Self::registered`] keeps it.
+    fn intern(name: &str) -> &'static str {
         use std::{collections::HashSet, sync::Mutex};
         static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-        let id = catalog.id(name)?;
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
         let names = names.get_or_insert_with(HashSet::new);
-        let name = match names.get(name) {
+        match names.get(name) {
             Some(&found) => found,
             None => {
                 let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
                 names.insert(leaked);
                 leaked
             }
-        };
-        let tags = Self::TAG_FLAGS
-            .iter()
-            .filter(|(_, tag)| catalog.in_tag(id, tag))
-            .fold(0, |tags, (flag, _)| tags | flag);
-        Some(Self { name, tags })
+        }
+    }
+    /// The damage type `name` without its tags: where no catalog is at hand
+    /// (a mob tick reading its weapon's `damage_type` component), the game
+    /// re-resolves the tags from its catalog when the hit lands.
+    pub fn bare(name: &str) -> Self {
+        Self {
+            name: Self::intern(name),
+            tags: 0,
+        }
     }
     pub const fn has(self, tag: u32) -> bool {
         self.tags & tag != 0
@@ -1303,6 +1316,8 @@ pub struct Extra {
     /// The `arm_pose` the items in the main and off hand declare, if any: the pose
     /// a humanoid model's arm takes holding it, in place of vanilla's.
     pub held_arm_pose: [Option<horizon_core::arm_pose::ArmPose>; 2],
+    /// `PiglinRenderer.extractRenderState`: the off hand holds a loved item.
+    pub piglin_loved_offhand: bool,
     pub fall_flying: bool,
     pub fall_fly_ticks: i32,
     /// `Entity.deltaMovementOnPreviousTick`: the velocity before this tick's
@@ -1336,6 +1351,8 @@ pub struct Extra {
     pub swing_stab: bool,
     pub flag: bool,
     pub flag2: bool,
+    /// `Bat.DATA_ID_FLAGS`: only bit zero is resting; save and sync the entire byte.
+    pub bat_flags: i8,
     /// `AbstractHorse`'s `Bred` save flag: nothing sets it at runtime (no
     /// vanilla code calls `setBred` outside `readAdditionalSaveData`), so only
     /// a save or `/summon` gives it, and `followMommy` reads it.
@@ -1748,6 +1765,10 @@ pub struct Mob {
     /// `Entity.mainSupportingBlockPos`: the block it stood on after its last
     /// move.
     pub supporting: Option<[i32; 3]>,
+    /// `Entity.onGroundNoBlocks`: the last supporting-block search found
+    /// none, so a later miss stores the empty result instead of keeping
+    /// `supporting` (`checkSupportingBlock`).
+    pub on_ground_no_blocks: bool,
     /// The block under the mob's feet by name (`minecraft:grass_block`), kept for the
     /// packs' random-model rules (`rule_index`); `None` without rules or off the ground.
     pub standing_on: Option<String>,
@@ -2315,6 +2336,19 @@ pub enum MobEvent {
     /// target off its mount.
     StabDismount {
         target: Who,
+    },
+    /// `EnchantmentHelper.doPostAttackEffects` of a mob's spear stab
+    /// (`LivingEntity.stabAttack`): the attacker weapon's effects on the mob
+    /// victim (Fire Aspect's ignite, Bane of Arthropods' slowness), run by
+    /// the game only when the stab before it dealt damage
+    /// (`combat.hit_landed`).
+    StabPostAttack {
+        attacker: u32,
+        target: u32,
+        /// The stab's resolved damage type (`ItemStack.getDamageSource`),
+        /// for the post-attack effects' `damage_source_properties`
+        /// requirements.
+        damage_type: &'static str,
     },
     /// `LivingEntity.knockback(power, x, z, source)`; a ram's blocked again first (`RamTarget.tick`).
     Knockback {
@@ -3286,6 +3320,12 @@ impl PendingPushes {
         }
     }
     const LIST_MAX: usize = 64;
+    /// Drop every queued push, keeping the list's and map's allocations for
+    /// the next tick's pushes (a `Default` here would free them per tick).
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.by_mob.clear();
+    }
     /// Whether every queued push has been consumed or retired with its target.
     pub fn is_empty(&self) -> bool {
         self.list.is_empty() && self.by_mob.is_empty()
@@ -3364,17 +3404,84 @@ pub fn blocks_changed(m: &mut Mob, changed: &[[i32; 3]]) {
     }
 }
 /// The writes of `writes` that changed the block's collision shape, in order:
-/// `sendBlockUpdated` compares the two shapes once per write, not per mob.
+/// `sendBlockUpdated` compares the two shapes once per write, not per mob, with
+/// `Shapes.joinIsNotEmpty(old, new, BooleanOp.NOT_SAME)` — the shapes' symmetric
+/// difference, so a shape change whose bounds stay the same (a stair turning
+/// round) still asks for a recompute. A shape that cannot be resolved (or a
+/// join that overflows) falls back to the bounds compare.
 pub fn collision_changes(w: &MobWorld, writes: &[((i32, i32, i32), u32, u32)]) -> Vec<[i32; 3]> {
     writes
         .iter()
         .filter_map(|&((x, y, z), old, new)| {
             let at = [x, y, z];
-            let shape =
-                |state| w.collision_bounds_of(horizon_world::registry::BlockStateId(state), at);
-            (shape(old) != shape(new)).then_some(at)
+            let old_state = horizon_world::registry::BlockStateId(old);
+            let new_state = horizon_world::registry::BlockStateId(new);
+            let changed = match (
+                w.collision_shape_of(old_state, at),
+                w.collision_shape_of(new_state, at),
+            ) {
+                (Some(old_shape), Some(new_shape)) => old_shape
+                    .join_is_not_empty(&new_shape, ShapeOp::XOR)
+                    .unwrap_or_else(|_| old_shape.bounds() != new_shape.bounds()),
+                _ => w.collision_bounds_of(old_state, at) != w.collision_bounds_of(new_state, at),
+            };
+            changed.then_some(at)
         })
         .collect()
+}
+#[cfg(test)]
+mod collision_shape_tests {
+    use super::collision_changes;
+
+    /// `ServerLevel.sendBlockUpdated` asks for a recompute when
+    /// `Shapes.joinIsNotEmpty(old, new, BooleanOp.NOT_SAME)`: the shapes'
+    /// symmetric difference, not their bounds. Opposite-facing stairs keep
+    /// the full-cube bounds but swap which half is missing, so only the
+    /// shape compare sees the change; the same shape in another block (oak
+    /// stairs for stone stairs, facing alike) asks for nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_shape_change_with_the_same_bounds_is_a_collision_change() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        assert!(crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            true,
+            |_, _| {},
+            |world, _| {
+                let registry = world.registry;
+                let facing = |name: &str, facing: &str| {
+                    registry
+                        .tolerant_state_id(name, &[("facing", facing)])
+                        .unwrap()
+                        .0
+                };
+                let north = facing("minecraft:oak_stairs", "north");
+                let south = facing("minecraft:oak_stairs", "south");
+                let stone_north = facing("minecraft:stone_stairs", "north");
+                let stone = registry.default_state("minecraft:stone").unwrap().0;
+                let air = registry.default_state("minecraft:air").unwrap().0;
+                // The premise: opposite stairs have the same bounds, so a
+                // bounds compare cannot tell them apart.
+                let at = [0, 0, 0];
+                let north_id = horizon_world::registry::BlockStateId(north);
+                let south_id = horizon_world::registry::BlockStateId(south);
+                assert_eq!(
+                    world.collision_bounds_of(north_id, at),
+                    world.collision_bounds_of(south_id, at),
+                    "opposite stairs share bounds",
+                );
+                let writes = [
+                    ((0, 0, 0), north, south),
+                    ((1, 0, 0), north, north),
+                    ((2, 0, 0), north, stone_north),
+                    ((3, 0, 0), stone, air),
+                ];
+                assert_eq!(collision_changes(world, &writes), [[0, 0, 0], [3, 0, 0]]);
+            },
+        ));
+    }
 }
 /// Applies the brain memories a mob's tick set on other mobs (from event
 /// index `from` on), at once: vanilla sets them on the other entity during
@@ -4088,6 +4195,7 @@ impl Mob {
             no_gravity: false,
             no_physics: false,
             supporting: None,
+            on_ground_no_blocks: false,
             standing_on: None,
             no_ai: false,
             behaviour: Default::default(),

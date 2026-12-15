@@ -413,6 +413,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
     }
+    fn unlit(&mut self, on: bool) {
+        self.game.native_draw_unlit(&mut *self.surface, on)
+    }
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
     }
@@ -491,6 +494,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         self.game
             .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+    }
+    fn kept_model(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+    ) -> bool {
+        self.game
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
     }
     fn fluid_box(
         &mut self,

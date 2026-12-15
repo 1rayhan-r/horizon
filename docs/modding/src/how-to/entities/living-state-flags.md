@@ -26,6 +26,12 @@ beside the bed with the normal wake animation, teleport and pose sync; the usual
 occupying a bed or playing a wake animation. The next entity sync publishes the changed pose and bed to clients.
 Villagers use `start_sleeping`/`stop_sleeping`, not the raw player position setters.
 
+`EntityRef::set_sprinting(host, sprinting)` (`Entity.setSprinting`, server only) pairs with `EntityRef::is_sprinting`:
+for a player (integrated owner or guest, parked or acting), it updates the sprinting flag, the `minecraft:sprinting`
+movement speed modifier, and the guest's stored sprinting state so it survives turn boundaries; for a mob, it sets the
+shared sprinting flag (which mob movement speed reads as the same modifier) and marks it for sync. It returns `false` on
+a client, for stale handles, for kinds with no sprinting flag, and for a guest with no body yet.
+
 ## Portals and leashes
 
 `EntityRef::portal_cooldown` takes `&dyn Host` and reads the remaining portal cooldown in ticks from the
@@ -163,3 +169,12 @@ place of its type's: a client within it is sent the mob, still capped by the cli
 nearest player within which it runs its full AI every tick under dynamic activation of brain (`[entities] dab`); with
 that setting off every mob runs its AI at any distance and the range changes nothing. `None` restores the default for
 both. A range that is not finite or is negative is refused.
+
+## Entity-type default attributes
+
+`host.entity_type_default_attribute(entity_type, attribute)` (`ItemsHost`, side both, `Metadata` access) reads an
+entity type's default value of `attribute` without spawning one (`DefaultAttributes.getSupplier(type).getValue(attribute)`).
+It returns the supplier base clamped to the attribute's range — what a fresh entity reads before any saved values or
+modifiers — including mod-declared entity rows and attribute additions. Names follow `Identifier::parse` (`zombie` and
+`:zombie` resolve in `minecraft`). It returns `None` for an unknown entity type, a type without a supplier (such as
+`minecraft:item`), an attribute the type lacks, an unknown attribute, or an invalid identifier.
