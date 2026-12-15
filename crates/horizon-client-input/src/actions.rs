@@ -97,6 +97,7 @@ actions! {
     DebugImprovedTransparency, "key.debug.improvedTransparency", None;
     Emote, "key.emote", Some(KeyCode::KeyB);
     Fullbright, "key.fullbright", None;
+    RepeatRecipeTrade, "key.repeatRecipeTrade", Some(KeyCode::KeyR);
     HotbarPrevious, "pad.hotbarPrevious", None;
     HotbarNext, "pad.hotbarNext", None;
     Radial, "pad.radial", None;
