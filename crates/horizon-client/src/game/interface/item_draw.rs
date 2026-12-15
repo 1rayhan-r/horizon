@@ -243,9 +243,10 @@ impl ItemEnv for Env<'_, '_> {
             .iter()
             .filter_map(horizon_client::item_data::stack_from_hover)
             .collect();
+        // Overweight (vanilla-invalid) contents are refused by the checked
+        // weight arithmetic; the display saturates them to a full bundle.
         horizon_client::bundle::Contents::from_items(self.game.items(), inside)
-            .weight_fraction()
-            .min(1.0)
+            .map_or(1.0, |contents| contents.weight_fraction().min(1.0))
     }
     fn has_shift_down(&self) -> bool {
         self.game.has_shift_down()
@@ -421,7 +422,7 @@ impl Game<'_> {
     }
     pub(super) fn item_host(&self) -> Host<'_> {
         Host {
-            banners: &self.stations().banners,
+            banners: self.active_banners(),
             sprites: &self.gui.atlas.sprites,
             skins: &self.skin_downloads,
             profiles: &self.skin_profiles,

@@ -8,6 +8,9 @@ pub mod camera;
 pub(crate) mod client_reload;
 pub(crate) mod client_session;
 pub(crate) mod closing_save;
+// hidden: module of an API-owned HUD value; mods use the re-export
+#[doc(hidden)]
+pub mod contextual_bar;
 pub(crate) mod debug_entries;
 pub(crate) mod dynamic_texture;
 pub(crate) mod entity_layers;
@@ -63,11 +66,14 @@ pub mod particles;
 #[doc(hidden)]
 pub mod player_chat;
 pub(crate) mod posed_parts;
+pub(crate) mod recipe_view;
 pub(crate) mod recording;
 pub(crate) mod recordings;
 pub(crate) mod render_pipeline;
 pub(crate) mod replay;
 pub(crate) mod scene;
+pub(crate) mod screen;
+pub(crate) mod screen_slot_refusal;
 pub(crate) mod screenshot;
 pub(crate) mod skull_models;
 pub(crate) mod special_model_renderers;
@@ -83,3 +89,4 @@ pub(crate) mod world_request;
 pub(crate) mod spectator_shader;
 
 pub(crate) mod arm_pose;
+pub(crate) mod audio_stream;

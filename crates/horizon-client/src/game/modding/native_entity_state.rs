@@ -117,16 +117,6 @@ impl Game<'_> {
         };
         self.mobs.iter().find(|m| m.id == id && !m.removed)?.sitting()
     }
-    /// Whether the entity sprints (`Entity.isSprinting`): a player, or a
-    /// cat or ocelot dashing after its target (their shared sprinting flag);
-    /// false for the other kinds.
-    pub(super) fn entity_is_sprinting(&self, entity: EntityRef) -> Option<bool> {
-        Some(match self.native_own_state_body(entity)? {
-            Body::Player(p) => p.sprinting,
-            Body::Mob(m) => m.extra.sprinting,
-            _ => false,
-        })
-    }
     /// Whether the entity touched water at its last fluid update
     /// (`Entity.isInWater`): players and mobs.
     pub(super) fn entity_is_in_water(&self, entity: EntityRef) -> Option<bool> {
@@ -543,6 +533,57 @@ impl Game<'_> {
             true
         })
     }
+    /// Sets a declared general entity's bounding box dimensions (`width` and `height`, in blocks).
+    pub(super) fn entity_set_dimensions(
+        &mut self,
+        entity: EntityRef,
+        width: f64,
+        height: f64,
+    ) -> bool {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return false;
+        }
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.dimensions_override = Some((width, height));
+                true
+            })
+    }
+
+    /// Sets or clears a declared general entity's render culling box (relative to its position).
+    pub(super) fn entity_set_render_bounding_box(
+        &mut self,
+        entity: EntityRef,
+        bounds: Option<[[f64; 3]; 2]>,
+    ) -> bool {
+        if let Some([min, max]) = bounds {
+            for axis in 0..3 {
+                if min[axis].is_nan() || max[axis].is_nan() || min[axis] > max[axis] {
+                    return false;
+                }
+            }
+        }
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.render_bounds_override = bounds;
+                true
+            })
+    }
+
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     pub(super) fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool {
         let Some(target) = self.native_entity_target(entity) else {
@@ -1147,6 +1188,7 @@ mod tests {
                 air: 300,
                 no_gravity: true,
                 following: None,
+                size_answer: None,
             });
             let orb = game.entity(43).unwrap();
             assert_eq!(orb.tick_count(game), Some(21));
@@ -1244,6 +1286,7 @@ mod tests {
                 health: 5,
                 air: 300,
                 following: None,
+                size_answer: None,
             });
             game.boats
                 .push(Boat::new(42, "oak".into(), Vec3::ZERO, 0.0));
@@ -1318,6 +1361,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
                 saved: None,
+                size_answer: None,
             });
             let falling = game.entity(falling).unwrap();
             assert_eq!(falling.portal_cooldown(game), Some(25));
@@ -1497,6 +1541,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
                 saved: None,
+                size_answer: None,
             });
             let falling = game.entity(id).unwrap();
             assert!(!falling.set_portal_cooldown(game, 40));
@@ -1926,6 +1971,7 @@ mod detonate_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.tnts.push(super::super::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -1944,6 +1990,7 @@ mod detonate_tests {
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             });
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
@@ -1976,6 +2023,7 @@ mod fuse_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.tnts.push(super::super::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -1994,6 +2042,7 @@ mod fuse_tests {
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             });
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
