@@ -16,11 +16,13 @@ use horizon_client::{
     text::Text,
 };
 use horizon_client_core::who::EventSource;
-use horizon_world::level::sculk::{CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS};
 use horizon_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
     random::RandomSource,
+};
+use horizon_world::level::sculk::{
+    CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS,
 };
 use horizon_world::registry::BlockStateId;
 use mod_api::client::particles::PositionSource;
@@ -135,13 +137,16 @@ pub(super) struct SculkState {
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
     /// How many health-taking hits were already posted for each mob.
     damaged: FxHashMap<u32, u64>,
+    /// Mobs teleported since this scan's snapshot: their sample is stale.
+    teleported: FxHashSet<u32>,
     /// Set while the mobs' events are posted (`tick_mob_sculk_events`).
     mob_slots: Option<MobSlots>,
     last_health: Option<f32>,
     /// The darkness effect's blend factor, previous and current tick.
     pub darkness: (f32, f32),
-    /// Who causes the block changes being processed (the player's actions).
-    pub actor: Option<Who>,
+    /// Who causes the block changes being processed (the player's actions, or a
+    /// breaking entity a mod named, living or not).
+    pub actor: Option<EventSource>,
     ticks: u32,
     pub tracker_loaded: bool,
     /// Who sets off the shrieker `try_shriek` is trying, whose tracker
@@ -374,7 +379,15 @@ fn dist_sqr(a: [i32; 3], b: (i32, i32, i32)) -> i64 {
 impl Game<'_> {
     /// Run `f` with the player as the cause of the block changes it makes.
     pub(super) fn with_player_actor<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let prior = self.sculk.actor.replace(Who::Player);
+        self.with_sculk_actor(Some(Who::Player.into()), f)
+    }
+    /// Run `f` with `actor` as the cause of the block changes it makes.
+    pub(super) fn with_sculk_actor<T>(
+        &mut self,
+        actor: Option<EventSource>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prior = std::mem::replace(&mut self.sculk.actor, actor);
         let out = f(self);
         self.sculk.actor = prior;
         out
@@ -494,9 +507,10 @@ impl Game<'_> {
             map.insert("warden_spawn_tracker".into(), tag);
         }
     }
-    /// Who is causing the block changes being processed.
+    /// Who is causing the block changes being processed, when it is a living
+    /// actor (a non-living cause has no `Who`).
     pub(super) fn sculk_actor(&self) -> Option<Who> {
-        self.sculk.actor
+        self.sculk.actor.and_then(EventSource::actor)
     }
 
     // ---- setup and the block entity index ----
@@ -783,6 +797,16 @@ impl Game<'_> {
                 ..Context::default()
             },
         }
+    }
+
+    /// `Entity.teleport` moves a mob without `Entity.move`: no distance is
+    /// walked, so its next step counts from where it landed (#15158,
+    /// mob_command_damage_vibration: a `/tp` posted a STEP).
+    pub(in crate::game) fn sculk_mob_teleported(&mut self, id: u32, at: Vec3) {
+        if let Some(steps) = self.sculk.steps.get_mut(&Who::Mob(id)) {
+            steps.last = [at.x, at.y, at.z];
+        }
+        self.sculk.teleported.insert(id);
     }
 
     /// `GameEvent.Context.of(entity, state)` for a non-living entity.
@@ -1089,8 +1113,21 @@ impl Game<'_> {
         state: Option<BlockStateId>,
         sourceless: bool,
     ) {
-        let who = if sourceless { None } else { self.sculk.actor };
-        self.post_block_game_event(event, [pos.x, pos.y, pos.z], who, state);
+        let source = if sourceless { None } else { self.sculk.actor };
+        match source {
+            // A non-living cause (an item or projectile a mod named as breaker)
+            // keeps its full entity source, as `post_contextual_game_event` posts it.
+            Some(EventSource::Entity(id)) => {
+                let ctx = self.entity_event_context(id, state);
+                self.post_game_event(event, center((pos.x, pos.y, pos.z)), ctx);
+            }
+            living => self.post_block_game_event(
+                event,
+                [pos.x, pos.y, pos.z],
+                living.and_then(EventSource::actor),
+                state,
+            ),
+        }
     }
 
     fn occluded(&self, origin: [f64; 3], dest: [f64; 3]) -> bool {
@@ -1716,7 +1753,9 @@ impl Game<'_> {
         };
         let mut active_ticks = None;
         self.native_sculk_pulse_length("sensor_active", default, &mut active_ticks);
-        self.with_level(|b, level, ticks| b.sculk_sensor_activate(level, ticks, pos, power, active_ticks));
+        self.with_level(|b, level, ticks| {
+            b.sculk_sensor_activate(level, ticks, pos, power, active_ticks)
+        });
         self.process_level_events()?;
         // tryResonateVibration.
         if (1..=15).contains(&frequency) {
@@ -2955,7 +2994,7 @@ impl Game<'_> {
         }))
     }
 
-    pub(super) fn tick_mob_sculk_events(&mut self) {
+    pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
         let snapshot: Vec<(
             u32,
             [f64; 3],
@@ -3000,6 +3039,7 @@ impl Game<'_> {
             listeners,
             next_entity: self.next_entity,
         });
+        self.sculk.teleported.clear();
         // Steps, landings, splashes, flaps and stepping on redstone ore come
         // from the mob's own tick (Entity.move, LivingEntity.aiStep's
         // applyEffectsFromBlocks), which ServerLevel.tick runs only in
@@ -3008,7 +3048,20 @@ impl Game<'_> {
         // mobs tick). Damage and mounting are raised by `hurt` and
         // `startRiding`, ticking or not.
         let ticking = self.entity_ticking_area();
-        for (id, at, on_ground, in_water, species, damaged, vehicle, age, resting) in snapshot {
+        for (id, mut at, mut on_ground, mut in_water, species, mut damaged, mut vehicle, age, resting) in
+            snapshot
+        {
+            // A mob a hook moved after the snapshot ticks from where it is
+            // now: `last` was reset there, so no step is walked. Its mount
+            // (a `/tp` dismounts) and damage count are likewise the live ones.
+            if self.sculk.teleported.contains(&id)
+                && let Some(m) = self.mobs.iter().find(|m| m.id == id)
+            {
+                at = [m.position.x, m.position.y, m.position.z];
+                (on_ground, in_water) = (m.on_ground, m.fluids.in_water);
+                vehicle = m.extra.mount;
+                damaged = m.combat.damage_count();
+            }
             let ticked = self.creatures.ticked.contains(&id)
                 || ticking(at[0].floor() as i32, at[2].floor() as i32);
             if on_ground && ticked {

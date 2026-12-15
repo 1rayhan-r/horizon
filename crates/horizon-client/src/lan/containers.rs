@@ -14,11 +14,12 @@ use horizon_core::{
     provenance::{Actor, Cause, Held, Location, Transaction},
 };
 use horizon_protocol::{
-    item::Hashed,
+    item::{Hashed, WirePatch},
     packets::{
         configuration::CustomPayload,
         play::{self, Clientbound as C},
     },
+    registry::SyncedNames,
 };
 use std::collections::HashMap;
 
@@ -259,6 +260,7 @@ impl Hub {
             sound.position,
             range,
             emitter,
+            except,
             || packet.encode(),
         );
     }
@@ -279,7 +281,9 @@ impl Hub {
         let packet = self.sound_packet(name, at, volume, pitch, source, seed);
         let range = f64::from(volume.max(1.0)) * 16.0;
         self.broadcast_near(at, range, &packet, except);
-        self.send_viewed_sound(&self.config.dimension, at, range, None, || packet.encode());
+        self.send_viewed_sound(&self.config.dimension, at, range, None, except, || {
+            packet.encode()
+        });
     }
 
     /// ClientboundLevelEventPacket (block break particles and sounds ...); wrapped, to the
@@ -462,6 +466,15 @@ impl Hub {
         );
     }
 
+    /// Record the backing block-entity generation of `conn`'s open menu.
+    pub fn set_menu_block_entity_generation(&mut self, conn: u32, generation: Option<u64>) {
+        let _ = self.update_guest(conn, |g| {
+            if let Some(m) = g.menu.as_mut() {
+                m.block_entity_generation = generation;
+            }
+        });
+    }
+
     /// Open menu type `menu_kind` for a guest, of a block at `pos` or of none:
     /// its window id, None for an unknown type or guest. `mod_type` is the
     /// caller's explicit choice (see [`Hub::open_container`]): the menu's
@@ -534,6 +547,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: super::menu::asks_still_valid(mod_type, menu_kind),
+                block_entity_generation: None,
             });
             window
         });
@@ -596,6 +610,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: false,
+                block_entity_generation: None,
             });
             window
         });
@@ -773,6 +788,38 @@ impl Hub {
             (Some(h), Some(s)) => h.item == self.item_id(&s.item) && h.count == s.count as i32,
             _ => false,
         }
+    }
+
+    /// `RemoteSlot.matches`: the client's hash of a stack, components included, is the hash of
+    /// the server's. A component that has no hash here can't be compared, so a stack holding one
+    /// never matches.
+    pub fn claim_matches(&mut self, claimed: &Option<Hashed>, mine: &Option<ItemStack>) -> bool {
+        let (claimed, mine) = match (claimed, self.stack(mine)) {
+            (None, None) => return true,
+            (Some(claimed), Some(mine)) => (claimed, mine),
+            _ => return false,
+        };
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let mut hashed = Hashed::create(&mine, &names);
+        let components = mine
+            .wire
+            .0
+            .as_deref()
+            .and_then(|patch| WirePatch::decode(patch).ok())
+            .map_or(mine.added.len(), |(added, _)| added.len());
+        if hashed.added.len() != components {
+            return false;
+        }
+        // HashedPatchMap holds a map and a set: their order says nothing.
+        let mut claimed = claimed.clone();
+        for stack in [&mut claimed, &mut hashed] {
+            stack.added.sort_unstable();
+            stack.removed.sort_unstable();
+        }
+        claimed == hashed
     }
 
     /// The slot's stack as the menu holds it: borrowed where its storage can
@@ -955,9 +1002,12 @@ impl Hub {
         world: &World,
         vehicle_uuid: impl Fn(u32) -> Option<u128>,
     ) -> ((Vec<ItemStack>, Vec<usize>), Option<ObservedClick>) {
-        let Some(observer) = self.provenance.as_ref() else {
+        let Some(shared) = self.provenance.clone() else {
             return (self.run_click(prepared, p, rules), None);
         };
+        let observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
             return (self.run_click(prepared, p, rules), None);
         }
@@ -1017,17 +1067,19 @@ impl Hub {
 
         let mut outcome = self.run_click(prepared, p, rules);
         if outcome.0.is_empty() && outcome.1.is_empty() {
-            let mut unchanged = self.provenance.as_ref().unwrap().snapshot(&max);
+            let mut unchanged = observer.snapshot(&max);
             self.guests
                 .update(prepared.i, |g| visit(&mut unchanged, g, prepared));
             if provenance::same_view(&before, &unchanged.finish()) {
                 return (outcome, None);
             }
         }
-        let observer = self
-            .provenance
-            .as_mut()
-            .expect("click observer cannot change during run_click");
+        drop(observer);
+        // The same shared host as `observer` above (the server's, also a region's): hygiene mints
+        // and rekeys here, under its lock, and the view borrows it until `finish` below.
+        let mut observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut after = observer.hygiene_and_collect(&max);
         self.guests
             .update(prepared.i, |g| visit(&mut after, g, prepared));

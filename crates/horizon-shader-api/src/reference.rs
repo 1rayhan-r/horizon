@@ -465,15 +465,16 @@ texture and the layer's opacity, or under `\"pack\"` on the returned alpha), the
 then fog (the pack's own under `[frame] fog = \"pack\"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities, block entities and items** (`kind` 0, 1 and 2):
-dropped items and those in item frames and item displays, translucent ones (stained glass, ice, a slime block)
-blended as Horizon blends them (Improved Transparency doesn't run under a Horizon
-pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface. Until a later release brings them in, Horizon
-lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
-items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, particles
-(`kind` 4), the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text, and the
-first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
+**What the game draws through the stage so far: entities, block entities, items and particles** (`kind` 0, 1,
+2 and 4): dropped items and those in item frames and item displays, particles, and translucent ones (stained glass,
+ice, a slime block; spell and cloud particles) blended as Horizon blends them (Improved Transparency doesn't run
+under a Horizon pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface.
+Until a later release brings them in, Horizon lights the rest itself, exactly as without the stage: what a block
+shows of an item (a campfire's food, a shelf's items), what flies as its item (a snowball, a potion, a fireball, an
+eye of ender), firework rockets, the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text,
+and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
+End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows (a
+resource pack's glowing particles, the dragon's death rays).
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
@@ -658,6 +659,11 @@ pub fn markdown() -> String {
                     only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's \
                     (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store \
                     their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.\n";
+            out += "- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`, \
+                    under `[entity] entity_maps = true` only: the resource packs' LabPBR maps (`_n`, `_s`) beside the \
+                    texture at `input.uv`, one texel, nearest, laid out as `block_normal_map` and `block_specular_map` \
+                    read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where the texture has none. A pack with the key \
+                    binds the maps at bindings 82 and 83, two more sampled textures in every stage.\n";
         }
         if kind != StageKind::Sky {
             out += "- `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is\n  \

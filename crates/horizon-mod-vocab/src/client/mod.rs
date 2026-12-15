@@ -37,6 +37,7 @@ pub mod hud_layout;
 #[doc(hidden)]
 pub mod hud_mode;
 pub(crate) mod input_glyph;
+pub(crate) mod kept_models;
 pub(crate) mod key_mapping;
 pub(crate) mod keyframe_animation;
 pub(crate) mod loading_overlay;
@@ -67,6 +68,7 @@ pub(crate) mod recordings;
 pub(crate) mod render_pipeline;
 pub(crate) mod replay;
 pub(crate) mod scene;
+pub(crate) mod screen;
 pub(crate) mod screenshot;
 pub(crate) mod skull_models;
 pub(crate) mod special_model_renderers;

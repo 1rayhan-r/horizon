@@ -1073,9 +1073,8 @@ impl Prepared {
             + buffer
             + self.tags.len()
             + lights.len() * 2 * (2048 + 3);
-        let mut w = Writer {
-            data: Vec::with_capacity(size),
-        };
+        let mut w = Writer::new();
+        w.data.reserve(size);
         w.varint(horizon_protocol::ids::play::clientbound::LEVEL_CHUNK_WITH_LIGHT);
         w.i32(self.x);
         w.i32(self.z);
@@ -1106,7 +1105,13 @@ impl Bodies {
             let Some(column) = self.columns.get(i) else {
                 return;
             };
-            self.done[i].get_or_init(|| std::sync::Mutex::new(column.write()));
+            self.done[i].get_or_init(|| {
+                let body = column.write();
+                // Compression is the other big cost of a column: do it here, on every core,
+                // not on each connection's writer thread.
+                super::conn::precompress(&body);
+                std::sync::Mutex::new(body)
+            });
         }
     }
 }

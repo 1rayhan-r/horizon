@@ -6,6 +6,152 @@ mod predicted_block_notice_tests {
 
 #[test]
 #[ignore = "daily"]
+fn vehicle_tick_groups_boat_pushes_and_preserves_the_drivers_codec() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "VehicleTick").unwrap();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.spawn_entity(9, 9, "minecraft:oak_boat", [1.5, 64.0, 0.5], [0.0; 3]);
+        game.boats
+            .push(Boat::new(9, "oak".into(), Vec3::new(1.5, 64.0, 0.5), 0.0));
+        let one_push = Vec3::new(-f64::from(0.05_f32), 0.0, 0.0);
+        assert_eq!(game.remote_pushes(true), Vec3::ZERO);
+        assert_eq!(game.remote_pushes(false), one_push);
+        let remote = game.remote.as_mut().unwrap();
+        remote.ticked_before_player.insert(9);
+        remote.first_passenger = true;
+        assert_eq!(game.remote_pushes(true), one_push);
+        assert_eq!(game.remote_pushes(false), Vec3::ZERO);
+        game.riding = Some(9);
+        assert_eq!(game.remote_pushes(true), Vec3::ZERO);
+        let step = || {
+            C::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
+                id: 9,
+                delta: Some(play::VecDelta::Linear([4096, 0, 0])),
+                rotation: None,
+                on_ground: true,
+            }))
+        };
+        game.handle_packet(step()).unwrap();
+        game.remote.as_mut().unwrap().first_passenger = false;
+        game.tick_remote_entities(true);
+        assert_eq!(
+            game.boats[0].position.x, 1.5,
+            "a driver update never replays"
+        );
+        game.handle_packet(step()).unwrap();
+        for _ in 0..3 {
+            game.tick_remote_entities(true);
+        }
+        assert_eq!(
+            game.boats[0].position.x, 3.5,
+            "both deltas advanced the codec"
+        );
+        assert!(game.remote_vehicle_packets().is_empty());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn vehicle_tick_missing_seat_still_collides_with_a_boat() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "MissingSeat").unwrap();
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.screen = Screen::Playing;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.boats
+            .push(Boat::new(9, "oak".into(), Vec3::new(0.5, 64.0, 1.625), 0.0));
+        let me = game.remote.as_ref().unwrap().entity_id;
+        game.remote_set_passengers(42, &[me]);
+        game.tick_local_player(Vec::new(), Vec3::new(0.0, 0.0, 0.6), 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert_eq!(game.riding, None);
+        assert!(player.collision.horizontal);
+        assert!((player.position.z - 0.6375).abs() < 1.0e-6);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn vehicle_tick_travels_before_seating_and_crouches_after_dismount() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.screen = Screen::Playing;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let start = Vec3::new(1.5, 64.0, 1.5);
+        game.player = Some(PlayerMotion::new(game.motion, start).unwrap());
+        game.player.as_mut().unwrap().ground.on_ground = true;
+        game.boats.push(Boat::new(9, "oak".into(), start, 0.0));
+        game.riding = Some(9);
+        game.keys.insert(KeyCode::ShiftLeft);
+        game.keys.insert(KeyCode::KeyW);
+        game.tick_local_player(Vec::new(), Vec3::ZERO, 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert_eq!(player.position, game.player_boat_seat(0));
+        assert!(!player.ground.on_ground);
+        assert!(
+            player.velocity.z > 0.0 && player.velocity.y < 0.0,
+            "{:?}",
+            player.velocity
+        );
+        let seat = player.position;
+        // The look packet sent while seated must already say airborne.
+        let mut next_move = || loop {
+            let (id, body) = reader.recv().unwrap();
+            let packet = S::decode(id, &body).unwrap();
+            if matches!(
+                packet,
+                S::MovePlayerRot(_)
+                    | S::MovePlayerPos(_)
+                    | S::MovePlayerPosRot(_)
+                    | S::MovePlayerStatus(_)
+            ) {
+                break packet;
+            }
+        };
+        let S::MovePlayerRot(look) = next_move() else {
+            panic!("expected rider look");
+        };
+        assert_eq!(look.flags & 1, 0);
+        game.remote_set_passengers(9, &[]);
+        game.boats.clear();
+        game.keys.remove(&KeyCode::KeyW);
+        game.tick_local_player(Vec::new(), Vec3::ZERO, 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert!(player.local_crouching);
+        assert!(
+            player.position.z > seat.z,
+            "the passenger's motion survives dismount"
+        );
+        let (y, z, flags) = match next_move() {
+            S::MovePlayerPos(p) => (p.y, p.z, p.flags),
+            S::MovePlayerPosRot(p) => (p.y, p.z, p.flags),
+            _ => panic!("expected the dismount move, not a status or rotation packet"),
+        };
+        assert!(y < seat.y && z > seat.z);
+        assert_eq!(flags & 1, 0);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn menu_title_snapshot_tracks_open_replacement_and_close() {
     super::super::native_entity_refs::tests::with_client_game(|game| {
         let (client, _server) = horizon_protocol::connection::Pipe::pair();
@@ -1010,6 +1156,142 @@ fn a_mod_chat_line_shows_locally_and_sends_nothing() {
             reader.recv().unwrap_err().is_timed_out(),
             "a local chat line sends nothing to the server"
         );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mods_tagged_chat_line_replaces_and_removes_on_the_windows_own_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::{
+        chat::{ChatAbilities, ChatVisibility},
+        crash::{ModCall, enter_native_mod},
+    };
+    use mod_api::prelude::NetworkClientHost;
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        game.ui.chat.clear();
+        // Hidden chat visibility still lets a client mod's own lines through.
+        game.ui.chat.set_abilities(
+            &game.gui.atlas.font,
+            ChatAbilities::new(ChatVisibility::Hidden),
+        );
+        let received_before = game.ui.chat.received;
+
+        // Outside a mod call: chat_line_tagged adds an untagged line; chat_remove_tagged returns 0.
+        NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("outside"))
+            .unwrap();
+        assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 0);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line(game, mod_api::Text::literal("untagged")).unwrap();
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("a 1"))
+                .unwrap();
+        }
+        {
+            let _b = enter_native_mod(ModCall {
+                id: "mod_b",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("b 1"))
+                .unwrap();
+        }
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("a 2"))
+                .unwrap();
+        }
+
+        assert_eq!(
+            game.ui.chat.recent_lines(10),
+            ["b 1", "a 2", "untagged", "outside"]
+        );
+        assert_eq!(game.ui.chat.received - received_before, 5);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 1);
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 0);
+        }
+
+        assert_eq!(game.ui.chat.recent_lines(10), ["b 1", "untagged", "outside"]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mods_tagged_chat_line_replaces_and_removes_on_a_connections_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::crash::{ModCall, enter_native_mod};
+    use horizon_protocol::connection::Pipe;
+    use mod_api::prelude::NetworkClientHost;
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "TaggedChatTest").unwrap();
+        let received_before = game.ui.chat.received;
+        let remote_before = game.remote.as_ref().unwrap().chat_received;
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("LP 10"))
+                .unwrap();
+        }
+        {
+            let _b = enter_native_mod(ModCall {
+                id: "mod_b",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("B 1"))
+                .unwrap();
+        }
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("LP 20"))
+                .unwrap();
+        }
+
+        assert_eq!(game.ui.chat.recent_lines(10), ["B 1", "LP 20"]);
+        assert_eq!(game.ui.chat.received - received_before, 3);
+        let remote = game.remote.as_ref().unwrap();
+        assert_eq!(remote.chat_received - remote_before, 3);
+        let recorded: Vec<_> = remote.chat.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(recorded, ["LP 10", "B 1", "LP 20"]);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "altar"), 1);
+        }
+        assert_eq!(game.ui.chat.recent_lines(10), ["B 1"]);
     });
 }
 
@@ -2474,6 +2756,14 @@ fn client_handles_reach_a_custom_level() {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         use horizon_world::dimension_type::DimensionFacts;
+        let _facts_lock = crate::game::world_loading::dimension_facts_test_lock();
+        struct ResetLevelFacts;
+        impl Drop for ResetLevelFacts {
+            fn drop(&mut self) {
+                DimensionFacts::set_levels(Vec::new());
+            }
+        }
+        let _reset_facts = ResetLevelFacts;
         let stale_key = horizon_core::LevelKey::parse("test:stale_guest_facts").unwrap();
         let mut stale = DimensionFacts::overworld().clone();
         stale.coordinate_scale = 19.0;
@@ -2625,7 +2915,6 @@ fn client_handles_reach_a_custom_level() {
         game.connect_local(client, "SecondFactsSession").unwrap();
         let key = horizon_core::LevelKey::parse("test:pocket").unwrap();
         assert_eq!(game.dimension_facts_for(key).coordinate_scale, 1.0);
-        DimensionFacts::set_levels(Vec::new());
     });
 }
 
@@ -2642,6 +2931,7 @@ fn client_handle_reads_answer_from_the_clients_copy() {
     use horizon_core::geometry::Vec3;
     use horizon_protocol::{
         connection::Pipe,
+        entity_data::{Value, serializer},
         packets::play::{self, Clientbound as C, SpawnInfo},
     };
     use mod_api::{EntityRef, EquipmentSlot, GlobalPos};
@@ -2692,6 +2982,15 @@ fn client_handle_reads_answer_from_the_clients_copy() {
         let pos = died.pos();
         assert_eq!([pos.x, pos.y, pos.z], [4, 70, -9]);
         let _: GlobalPos = died;
+
+        // The server syncs air through Entity.DATA_AIR_SUPPLY_ID.
+        game.handle_packet(C::SetEntityData(play::SetEntityData {
+            id: 7,
+            values: vec![(1, serializer::INT, Value::Int(173))],
+        }))
+        .unwrap();
+        assert_eq!(me.air_supply(game), Some(173));
+        assert_eq!(me.max_air_supply(game), Some(300));
 
         // Health, maximum health, effects and equipment come from the packets.
         game.handle_packet(C::SetHealth(play::SetHealth {
@@ -2824,6 +3123,8 @@ fn client_handle_reads_answer_from_the_clients_copy() {
         assert_eq!(other.position(game), Some([10.0, 64.0, 12.0]));
         assert!(other.velocity(game).is_some());
         assert!(other.rotation(game).is_some());
+        assert_eq!(other.air_supply(game), None);
+        assert_eq!(other.max_air_supply(game), None);
         assert!(game.living(other).is_none(), "only the local player");
         assert!(game.entity(99).is_none());
         let untracked = EntityRef::new(me.epoch(), 99);
@@ -2835,6 +3136,8 @@ fn client_handle_reads_answer_from_the_clients_copy() {
         other_level.dimension = "test:other_overworld".into();
         game.enter_remote_dimension(&other_level, true, Reason::Other);
         assert_eq!(me.position(game), None);
+        assert_eq!(me.air_supply(game), None);
+        assert_eq!(me.max_air_supply(game), None);
         assert_eq!(living.health(game), None);
         assert_eq!(level.block(game, at), None);
         assert!(!level.is_loaded(game, at));
@@ -3141,6 +3444,15 @@ fn client_camera_entity_returns_to_player_after_removal() {
         .unwrap();
         game.remote_set_camera(31);
         assert!(!game.controls_camera());
+        assert!(!game.camera_is_local_player());
+        // The spectated entity expiring locally (no removal packet yet):
+        // `Minecraft.cameraEntity` keeps the object, so the retained view is
+        // still the selected camera and the fog follows it, not the local player.
+        let creeper_mob = game.mobs.iter().find(|m| m.id == 31).unwrap().clone();
+        game.mobs.retain(|m| m.id != 31);
+        assert!(!game.camera_is_local_player());
+        assert!(!game.controls_camera(), "the stored camera id is still set");
+        game.mobs.push(creeper_mob);
         game.view.detached = true;
         assert!(
             !game.hides_as_camera(31),
@@ -6269,6 +6581,60 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
             )],
         );
         assert_eq!(mannequin(game).extra.description, D::Default);
+    });
+}
+
+/// `Entity.DATA_NO_GRAVITY_ID` on a dropped item reaches the client's copy
+/// (`ItemEntity.noGravity`), so it stays suspended instead of falling: on
+/// the spawn packet (flag before the stack), in a flag-only packet, and
+/// cleared again by the next flag packet.
+#[test]
+#[ignore = "daily"]
+fn dropped_item_no_gravity_metadata_reaches_the_client() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::{
+        entity_data::{Value, serializer},
+        item::Stack,
+        packets::play::{self, Clientbound as C},
+    };
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "item-no-gravity-client").unwrap();
+        game.remote
+            .as_mut()
+            .unwrap()
+            .pending_items
+            .insert(67, ([0.5, 10.0, 0.5], Vec3::ZERO));
+        let stone = Stack::new(game.item_id("minecraft:stone"), 1);
+        let data = |game: &mut Game<'_>, values: Vec<(u8, i32, Value)>| {
+            game.handle_packet(C::SetEntityData(play::SetEntityData { id: 67, values }))
+                .unwrap();
+        };
+        let item = |game: &Game<'_>| game.dropped.iter().find(|d| d.id == 67).unwrap().clone();
+
+        // Spawn: the no-gravity flag arrives before the stack in one packet.
+        data(
+            game,
+            vec![
+                (5, serializer::BOOLEAN, Value::Bool(true)),
+                (8, serializer::ITEM_STACK, Value::Item(Some(stone))),
+            ],
+        );
+        assert!(item(game).no_gravity, "the spawn flag is kept");
+        assert_eq!(&*item(game).stack.item, "minecraft:stone");
+
+        // A flag-only packet clears it; the stack is untouched.
+        data(
+            game,
+            vec![(5, serializer::BOOLEAN, Value::Bool(false))],
+        );
+        assert!(!item(game).no_gravity, "the clear reaches the client");
+
+        // And a later flag-only packet sets it again.
+        data(game, vec![(5, serializer::BOOLEAN, Value::Bool(true))]);
+        assert!(item(game).no_gravity, "the set reaches the client");
     });
 }
 #[test]

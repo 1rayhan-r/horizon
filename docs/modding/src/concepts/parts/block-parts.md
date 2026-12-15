@@ -1,8 +1,10 @@
 # Block parts
 
 `BlockPart::clone_item_stack` answers on the server when a player picks the block. It receives the
-level, position, block state and `include_data`, true when a creative player picks with Ctrl. Return
-`None` to keep the game's item.
+level, position, block state and `include_data`, true when a creative player picks with Ctrl. The
+requesting player runs as the acting player, so `host.acting_player()` names them through
+the read-only host; when no requesting player can be resolved the part is not asked and the game's
+item is kept. Return `None` to keep the game's item.
 
 To ask for that same stack from a server mod without giving it to the player or checking reach, call
 `PlayerRef::clone_item_stack(host, level, pos, include_data)`. It returns the block's own clone item
@@ -170,6 +172,18 @@ farmland the scan is vanilla's.
 Bookshelf slot-occupancy flags and the last-interacted slot are transactional storage bookkeeping,
 not notification effects. Aborting restores them with the items. Changed observers, comparator
 ticks and data-send requests already issued still survive that abort.
+
+## Mining and break debris
+
+On the client, `BlockPart::add_hit_effects` controls the crumb on `event.face` and
+`BlockPart::add_destroy_effects` controls the whole burst, including a predicted break.
+Both receive `event.state` and `event.pos`. Like `ParticleOptions::block`, `*event.material`
+starts with the model's sprite and terrain tint. Set it to `Some(("block/stone".into(), 0xff8800))`
+to change the sprite and RGB tint, or `None` for no debris. Later parts see the edited material.
+A sprite missing from the atlas keeps the original material.
+
+The block's shape, particle motion and `play_hit_sound` and `play_break_sound` rules stay the same.
+Hiding block particles skips both methods.
 
 ## Fluid faces beside a block
 

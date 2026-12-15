@@ -247,12 +247,18 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
+        self.land_residents();
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.pending_save.is_some() {
             if self.pending_mod_export() {
                 self.poll_export();
             }
+            // A finished readback or PNG write completes without a drawn
+            // frame; take it here too, or a quit held for it in
+            // `poll_closing_save` would wait out its bound for work that
+            // is already done (the event loop may already have ended).
+            self.complete_screenshot_result();
             self.poll_closing_save()?;
             if self.pending_save.is_some() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -287,12 +293,13 @@ impl Game<'_> {
         }
         self.lan_close(false);
         self.free_player_beds()?;
-        self.save_game()?;
+        self.save_game_if_storage_healthy(true)?;
         self.saved_for_exit = true;
         Ok(())
     }
 
     pub(super) fn close_world(&mut self) -> Result<()> {
+        self.land_residents();
         self.interrupt_export_for_world_exit("export interrupted because the world closed");
         self.destroying.clear();
         // Pause-menu and death-screen exits use the normal world-close action.

@@ -65,6 +65,7 @@ impl SaveDir {
         records: Vec<((i32, i32), Record)>,
         wait: bool,
     ) -> Result<()> {
+        self.check_storage()?;
         if !records.is_empty() {
             self.submit(self.register(folder, records)?)?;
         }
@@ -81,7 +82,43 @@ impl SaveDir {
         let mut batch = Vec::with_capacity(records.len());
         {
             let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+            // Registering the snapshot and updating its status must be atomic.
+            // A neighbouring streamer can still hold a proto from before this
+            // column finished, even after the writer removed the pending entry.
+            let mut finished = (folder == Folder::Region)
+                .then(|| self.finished_columns.lock())
+                .transpose()
+                .map_err(|_| "finished columns poisoned")?;
             for (key, record) in records {
+                if let Some(columns) = finished.as_mut() {
+                    let (x, z) = key;
+                    let region = (x >> 5, z >> 5);
+                    let index = ((z & 31) * 32 + (x & 31)) as usize;
+                    let mask = 1_u64 << (index % 64);
+                    let word = index / 64;
+                    match &record {
+                        Record::Proto(..) => {
+                            if columns
+                                .get(&region)
+                                .is_some_and(|bits| bits[word] & mask != 0)
+                            {
+                                continue;
+                            }
+                        }
+                        Record::Delete => {
+                            if let Some(bits) = columns.get_mut(&region) {
+                                bits[word] &= !mask;
+                            }
+                        }
+                        Record::Tag(root)
+                            if text(root.tag.get("Status"))
+                                .is_some_and(|s| s != "minecraft:full" && s != "full") => {}
+                        Record::Chunk(..) | Record::Tag(_) => {
+                            columns.entry(region).or_default()[word] |= mask;
+                        }
+                        Record::Poi(..) => unreachable!(),
+                    }
+                }
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
                 pending.insert((folder, key.0, key.1), (seq, record.clone()));
                 batch.push((key, record, seq));
@@ -245,12 +282,18 @@ impl SaveDir {
                     .collect();
                 if let Err(e) = &result {
                     let message = format!("failed to write {folder} files: {e}");
-                    log::warn!("Horizon: {message}");
-                    *outstanding.error.lock().unwrap() = Some(message);
-                    // `reportChunkSaveFailure` for each chunk that was not written.
-                    for (k, _, _) in batch.iter().filter(|(k, _, _)| failed.contains(k)) {
-                        crate::chunk_io::report_save_failure(&root, k.0, k.1, e);
+                    if backend
+                        .as_deref()
+                        .and_then(Backend::storage_failure)
+                        .is_none()
+                    {
+                        log::warn!("Horizon: {message}");
+                        // `reportChunkSaveFailure` for each chunk that was not written.
+                        for (k, _, _) in batch.iter().filter(|(k, _, _)| failed.contains(k)) {
+                            crate::chunk_io::report_save_failure(&root, k.0, k.1, e);
+                        }
                     }
+                    *outstanding.error.lock().unwrap() = Some(message);
                 }
                 // Keep failed snapshots readable; never report them as durable.
                 if let Ok(mut pending) = pending.lock() {
@@ -353,6 +396,7 @@ impl SaveDir {
         Ok(*count == 0)
     }
     fn write_result(&self) -> Result<()> {
+        self.check_storage()?;
         match &*self
             .outstanding
             .error

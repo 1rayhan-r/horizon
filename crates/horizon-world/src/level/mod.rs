@@ -166,6 +166,8 @@ mod update;
 mod weather;
 
 #[cfg(test)]
+mod client_write_tests;
+#[cfg(test)]
 #[path = "tests/connections.rs"]
 mod connection_tests;
 #[cfg(test)]
@@ -285,6 +287,15 @@ pub fn register_sea_level(level: LevelKey, sea_level: i32) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(level, sea_level);
+}
+
+/// Removes one level's registered sea level, as a runtime level is unpublished: a later
+/// open of the same id must not inherit the previous generator's sea level.
+pub fn remove_sea_level(level: LevelKey) {
+    SEA_LEVELS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&level);
 }
 
 /// The sea level a mod's level was registered with, if it has one.
@@ -423,8 +434,8 @@ pub enum LevelEvent {
     /// hatched into tadpoles; the block is already destroyed), `"portal_spawn"`
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
-    /// `"golem"` (a carved pumpkin was placed; the caller builds the golem
-    /// its blocks complete).
+    /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
+    /// the caller builds the golem its blocks complete).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -1045,6 +1056,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn infiniburn(&self) -> Option<&data::BlockSet> {
         None
     }
+    /// `#horizon:golem_heads` resolved once for this level; `None` leaves vanilla carved pumpkins as the only heads.
+    fn golem_heads(&self) -> Option<&data::BlockSet> {
+        None
+    }
     /// The level's dimension type.
     fn dimension_type(&self) -> &DimensionFacts {
         DimensionFacts::of_level(self.level_key())
@@ -1404,6 +1419,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn day_time(&self) -> i64 {
         6000
     }
+    /// `EnvironmentAttributes.EYEBLOSSOM_OPEN` at `pos`
+    /// (`EyeblossomBlock.tryChangingState`, `FlowerPotBlock.randomTick`):
+    /// `Some(true)` opens, `Some(false)` closes, `None` (`TriState.DEFAULT`,
+    /// outside the day timeline) leaves the flower as it is. The default is
+    /// the built-in `minecraft:day` timeline's window (12600..23401); a level
+    /// sampling its own environment attributes — a data pack's timeline,
+    /// biome or dimension layer included — overrides it.
+    fn eyeblossom_open(&self, _pos: BlockPos) -> Option<bool> {
+        eyeblossom_open_window(self.dimension_type(), self.day_time())
+    }
+}
+
+/// The built-in `minecraft:day` timeline's `EYEBLOSSOM_OPEN` window (open
+/// from 12600 to 23400), `None` where the timeline is absent: the answer
+/// [`LevelAccess::eyeblossom_open`]'s default gives.
+pub(crate) fn eyeblossom_open_window(facts: &DimensionFacts, day_time: i64) -> Option<bool> {
+    facts
+        .has_timeline("minecraft:day")
+        .then(|| (12600..23401).contains(&day_time.rem_euclid(24000)))
 }
 
 /// Raw brightness as `Level.getRawBrightness(pos, skyDarken)`.
@@ -1412,9 +1446,19 @@ pub fn raw_brightness<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos, sky_dar
 }
 
 /// Access only the gameplay fields needed by level behaviour tables.
-/// Both the JSON fallback and the client's typed decoder implement this.
+/// Accepted sources include the shared gameplay decoder and the client's compact projection.
 pub trait GameplayStateSource {
     fn flag(&self, name: &str) -> bool;
+    /// Deferred loaders can keep the final bit layout through to the world load.
+    fn gameplay_flags(&self) -> u32 {
+        let mut flags = 0;
+        for (name, bit) in data::state_flags::GAMEPLAY {
+            if self.flag(name) {
+                flags |= bit;
+            }
+        }
+        flags
+    }
     fn unsigned(&self, name: &str) -> u64;
     fn number(&self, name: &str) -> f64;
     fn text(&self, name: &str) -> &str;
@@ -1657,6 +1701,19 @@ impl Behaviours {
     ) -> bool {
         self.sim(level, ticks)
             .destroy_block(pos, drop, flags::UPDATE_LIMIT)
+    }
+    /// `Level.destroyBlock(pos, dropResources, entity)`: [`Self::destroy_block`]
+    /// with an optional breaking entity attributed on the `minecraft:block_destroy` game event.
+    pub fn destroy_block_with_entity<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        drop: bool,
+        has_entity: bool,
+    ) -> bool {
+        self.sim(level, ticks)
+            .destroy_block_with_entity(pos, drop, has_entity, flags::UPDATE_LIMIT)
     }
     /// `Block.dropResources(state, level, pos)`: the loot of `state` at `pos`, with what the
     /// block entity there copies into it, as `destroy_block` drops it (nothing under

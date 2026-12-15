@@ -508,6 +508,7 @@ pub struct PlayerSender {
     wire: Option<Arc<Counters>>,
     /// Registry negotiation belongs to this live connection, never a process-wide UUID cache.
     pub datapack_offer: Option<Arc<[u8]>>,
+    pub(crate) data_map_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The plugin channels the client announced, in configuration and play.
     pub announced: Arc<super::announced_channels::AnnouncedChannels>,
     /// Its `horizon:levels` answer: its revision and the levels besides its own it can view.
@@ -614,6 +615,7 @@ impl PlayerSender {
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -660,6 +662,7 @@ impl PlayerSender {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -685,6 +688,7 @@ impl PlayerSender {
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -900,6 +904,13 @@ impl PlayerSender {
             // A body of a watched id starts staging, as the one-body send does.
             if held[start..].iter().any(body_watched) {
                 self.set_staging(true);
+            }
+            // A watched id starts staging, as [`Self::send_body`] does: it and the rest of the
+            // batch wait for the ruling.
+            if super::outgoing_watch::any() {
+                for body in &held[start..] {
+                    self.stage_if_watched(body);
+                }
             }
             return;
         }
@@ -2130,6 +2141,7 @@ struct Parts {
     info: ClientInformation,
     brand: String,
     datapack_offer: Option<Vec<u8>>,
+    data_map_generation: u64,
     channels: super::config_payloads::EngineChannels,
 }
 
@@ -2180,6 +2192,7 @@ fn configure(
         c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
             .map_err(e)?;
         c.set_compression(threshold);
+        REMOTE_THRESHOLD.store(threshold, Ordering::Relaxed);
     }
     c.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
@@ -2514,6 +2527,29 @@ fn configure(
             return Ok(None);
         }
     }
+    let mut data_map_generation = 0;
+    match crate::data_maps_net::server_step(brand == "horizon") {
+        crate::data_maps_net::Step::Nothing => {}
+        crate::data_maps_net::Step::Send(data) => {
+            data_map_generation = data.generation;
+            for data in crate::data_maps_net::chunks(&data.bytes)? {
+                send(
+                    c,
+                    cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::data_maps_net::CHANNEL.into(),
+                        data,
+                    }),
+                )?;
+            }
+        }
+        crate::data_maps_net::Step::Refuse(text) => {
+            let reason =
+                horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text.as_str()));
+            let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
+            lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
+            return Ok(None);
+        }
+    }
     for packet in sync.registry_packets(known_pack, &shared.config.levels) {
         send(c, cfg::Clientbound::RegistryData(packet))?;
     }
@@ -2616,6 +2652,7 @@ fn configure(
         info,
         brand,
         datapack_offer,
+        data_map_generation,
     }))
 }
 
@@ -3054,6 +3091,7 @@ fn play(
         payload_transport: parts.payload_transport.clone(),
         hidden_cauldron_kind: parts.hidden_cauldron_kind,
         datapack_offer: parts.datapack_offer.map(Into::into),
+        data_map_generation: Arc::new(parts.data_map_generation.into()),
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
@@ -3732,6 +3770,22 @@ impl SharedFrames {
             self.evict(&mut cache);
         }
         Ok(contents)
+    }
+}
+
+/// The compression threshold of the last remote (compressed) connection, or -1 when none
+/// has logged in: what [`precompress`] compresses for.
+static REMOTE_THRESHOLD: AtomicI32 = AtomicI32::new(-1);
+
+/// Compress `body` into the shared frames now, on the calling (worker) thread, when a remote
+/// connection has logged in, so the connections' writer threads find it done instead of each
+/// compressing its chunk columns one after another.
+pub(super) fn precompress(body: &[u8]) {
+    let Ok(t) = usize::try_from(REMOTE_THRESHOLD.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if body.len() >= t.max(SHARED_FRAME_MIN) {
+        let _ = SharedFrames::get().contents(body, t, true);
     }
 }
 
@@ -5492,6 +5546,50 @@ mod tests {
         assert!(!Body::shared(vec![7]).marked(false).is_from_mod());
     }
 
+    /// A watched id inside a `send_many` batch starts staging like a lone send: the whole batch
+    /// waits for the ruling in order. A batch without watched ids goes out untouched.
+    #[test]
+    fn send_many_stages_watched_packets_in_order() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let _watch = crate::lan::outgoing_watch::test_lock();
+        crate::lan::outgoing_watch::watch(&[125], true);
+        let next = || unpack(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        {
+            let _holding = Holding::start();
+            // No watched id: nothing is staged.
+            sender.send_many([vec![7u8], vec![8]]);
+            sender.send_many(Vec::<Vec<u8>>::new());
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![7], vec![8]]);
+        assert!(!sender.staging());
+        {
+            let _holding = Holding::start();
+            // The watched id sits in the middle; the packets before and after it wait too.
+            sender.send_many([vec![1u8], vec![125, 9], vec![2], vec![126, 3]]);
+        }
+        flush_all([&sender]);
+        assert!(sender.staging());
+        assert!(rx.try_recv().is_err());
+        let staged = sender.take_staged();
+        assert_eq!(
+            staged.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+            [vec![1u8], vec![125, 9], vec![2], vec![126, 3]]
+        );
+        sender.release_ruled(staged.into_iter().map(|b| (b, Ruling::Keep)));
+        assert_eq!(next(), [vec![1], vec![125, 9], vec![2], vec![126, 3]]);
+        assert!(!sender.staging());
+        // The connection sends batches as before once nothing is watched.
+        crate::lan::outgoing_watch::watch(&[125], false);
+        {
+            let _holding = Holding::start();
+            sender.send_many([vec![4u8], vec![125, 5]]);
+        }
+        flush_all([&sender]);
+        assert_eq!(next(), [vec![4], vec![125, 5]]);
+    }
+
     #[test]
     fn a_disconnect_hands_over_staged_packets_first() {
         let (tx, rx) = channel();
@@ -6081,6 +6179,7 @@ mod outgoing_budget_tests {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,

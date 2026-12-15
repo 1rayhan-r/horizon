@@ -26,6 +26,8 @@ mod hurt_by_refs;
 mod lookup_order_tests;
 #[path = "persist/passenger_graph.rs"]
 mod passenger_graph;
+#[path = "persist/save_index.rs"]
+mod save_index;
 
 use super::{FallingBlock, Game};
 use horizon_client::{
@@ -34,7 +36,7 @@ use horizon_client::{
     entity_nbt,
     mobs::{Mob, Who},
     random_source,
-    save::{ChunkExtras, random_uuid, text, uuid_from_text, uuid_text},
+    save::{ChunkExtras, random_uuid, text, uuid_text},
     scoreboard::Scoreboard,
 };
 use horizon_core::{
@@ -198,6 +200,8 @@ pub struct EntityMemory {
     /// (`passenger_graph.rs`; mob riders also keep `extra.mount`, which stays authoritative
     /// for the mob objects above.)
     pub(super) passenger_slots: HashMap<u32, Vec<PassengerSlot>>,
+    /// The level's entities indexed for the save that runs now (`save_index.rs`).
+    pub(super) save_index: Option<Box<save_index::SaveIndex>>,
     /// Removed boat/cart objects are never part of level residency.
     pub(super) removed_vehicles: HashMap<u32, RemovedVehicle>,
     /// Destruction callbacks already consumed for geometry retained after removal.
@@ -741,8 +745,10 @@ impl Game<'_> {
                 if text(tag.get("id")).as_deref() == Some("minecraft:hopper")
                     && self.data_block_name([p.0, p.1, p.2]) == "minecraft:hopper"
                 {
-                    self.hoppers
-                        .insert(*p, super::machines::HopperState::load(tag));
+                    self.hoppers.insert(
+                        self.world.block_entities.stored(*p),
+                        super::machines::HopperState::load(tag),
+                    );
                 }
             }
         }
@@ -1234,8 +1240,8 @@ impl Game<'_> {
         };
         tags.retain(|tag| matches!(tag, Tag::String(_)));
         tags.truncate(1024);
-        let mut seen = HashSet::new();
-        tags.retain(|tag| seen.insert(tag.clone()));
+        // `entityTags` is a HashSet: deduplicated, and saved in its order.
+        tags = horizon_client::fastutil_order::hash_set_order(tags, Tag::string_hash);
         if !tags.is_empty() {
             raw.insert("Tags".into(), Tag::List(tags));
         }
@@ -1555,6 +1561,24 @@ impl Game<'_> {
     }
     /// The vehicle with this UUID, among the ones in the world.
     pub(super) fn vehicle_by_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
+        if let Some(index) = self.save_index()
+            && let Some(id) = index.only_with_uuid(self, uuid)
+        {
+            let vehicle = index.has_unremoved_mob(id)
+                || (index.has_boat(id)
+                    && self.resident_source_target_visible(
+                        self.dim.key(),
+                        super::commands::Target::Boat(id),
+                    ))
+                || (index.has_cart(id)
+                    && self.resident_source_target_visible(
+                        self.dim.key(),
+                        super::commands::Target::Cart(id),
+                    ))
+                || (!(index.mob_first(id).is_some() || index.has_boat(id) || index.has_cart(id))
+                    && self.passenger_present(id));
+            return vehicle.then_some(id);
+        }
         self.persist.uuids.iter().find_map(|(&id, &found)| {
             (found == uuid
                 && (self.mobs.iter().any(|mob| mob.id == id && !mob.removed)
@@ -1714,12 +1738,14 @@ impl Game<'_> {
         self.persist.raw.remove(&id);
         self.persist.no_physics.remove(&id);
         self.persist.unsaved.remove(&id);
+        self.last_hurt_by_player.remove(&id);
     }
     /// Detach a travelling entity without discarding its in-memory attachments.
     pub(super) fn detach_entity(&mut self, id: u32) {
         self.persist.score_destroyed.remove(&id);
-        self.persist.uuids.remove(&id);
+        self.preserve_hurt_by_uuid_on_departure(id);
         self.persist.raw.remove(&id);
+        self.last_hurt_by_player.remove(&id);
     }
     /// The compound a crystal or the dragon was loaded with, found again by type
     /// and position.
@@ -1991,7 +2017,7 @@ impl Game<'_> {
         }
         let max =
             |stack: &horizon_client::items::ItemStack| stack.max_stack_size(world_items!(self));
-        let host = self.lan.as_mut()?.hub.provenance_host_mut()?;
+        let mut host = self.lan.as_mut()?.hub.provenance_host_mut()?;
         Some(
             keys.iter()
                 .map(|&(cx, cz)| {
@@ -2032,6 +2058,16 @@ impl Game<'_> {
         keys: &HashSet<(i32, i32)>,
         remove: bool,
     ) -> Vec<((i32, i32), Vec<Tag>)> {
+        // A chunk lent to a resident region has its entities there: written from here it would be saved
+        // without them (and an empty list replaces the file's).
+        let kept: HashSet<(i32, i32)>;
+        let keys = match self.streaming.lent.as_deref() {
+            Some(lent) if keys.iter().any(|k| lent.contains(k)) => {
+                kept = keys.iter().filter(|k| !lent.contains(k)).copied().collect();
+                &kept
+            }
+            _ => keys,
+        };
         // The save's own switch too: a panic in the network tick saves with the hub out.
         let active = self.save.provenance_on()
             || self
@@ -2063,6 +2099,9 @@ impl Game<'_> {
         remove: bool,
     ) -> HashMap<ChunkKey, Vec<Tag>> {
         use horizon_client::join_seq::{JoinSeq, Joined};
+        // Nothing leaves the level until the trees of the vehicles leaving are found: what rides what, and who has
+        // which UUID, is read from one index meanwhile.
+        let indexed = self.begin_save_index();
         // Each root with its id and join number, ordered once all are in.
         let mut roots: HashMap<(i32, i32), Vec<(u32, JoinSeq, Tag)>> = HashMap::new();
         // Every kind in `entity_lists!` saves itself (`Entity::save_nbt`).
@@ -2310,6 +2349,7 @@ impl Game<'_> {
                 }
             }
         }
+        self.end_save_index(indexed);
         out
     }
     /// Write the entities of every resident chunk (an autosave or quit).
@@ -2318,9 +2358,23 @@ impl Game<'_> {
     /// without `saveAll`'s flush.
     pub(super) fn save_entities(&mut self, wait: bool) -> Result<()> {
         self.spawn_loaded_entities();
+        self.unique_entity_uuids();
         let keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
         let census = self.collect_entity_provenance(&keys);
         let chunks = self.entity_chunks(&keys, false);
+        if let Some(before) = self.regions.entities_before_save.take() {
+            let written: usize = chunks.iter().map(|(_, e)| e.len()).sum();
+            if before > 0 && written == 0 {
+                log::warn!(
+                    "regions: save lost entities in {}: {before} in memory, {written} written; worker={} chunks={} off-walk={} sample={:?}",
+                    self.dim.id(),
+                    self.regions.worker,
+                    keys.len(),
+                    self.entity_ids_off_walk().count(),
+                    self.empty_entity_save_details()
+                );
+            }
+        }
         self.prune_entity_memory();
         if wait || census.is_some() {
             self.save.save_entities(chunks)?;
@@ -2368,27 +2422,23 @@ impl Game<'_> {
                 self.score.board.entity_removed(&uuid_text(*uuid));
             }
         }
-        let board = &self.score.board;
-        let held: HashSet<[i32; 4]> = board
-            .scores
-            .keys()
-            .map(String::as_str)
-            .chain(board.team_members())
-            .filter(|holder| holder.len() == 36)
-            .filter_map(uuid_from_text)
-            .collect();
-        if held.is_empty() {
+        if self.persist.uuids.is_empty() {
             return;
         }
-        let candidates: Vec<(u32, [i32; 4])> = self
-            .persist
-            .uuids
-            .iter()
-            .filter(|(id, uuid)| {
-                !self.persist.score_destroyed.contains(*id) && held.contains(*uuid)
-            })
-            .map(|(&id, &uuid)| (id, uuid))
-            .collect();
+        let candidates: Vec<(u32, [i32; 4])> = {
+            let held = self.score.entity_holder_uuids();
+            if held.is_empty() {
+                return;
+            }
+            self.persist
+                .uuids
+                .iter()
+                .filter(|(id, uuid)| {
+                    !self.persist.score_destroyed.contains(*id) && held.contains(*uuid)
+                })
+                .map(|(&id, &uuid)| (id, uuid))
+                .collect()
+        };
         if candidates.is_empty() {
             return;
         }
@@ -2406,6 +2456,24 @@ impl Game<'_> {
         for (id, uuid) in candidates {
             if !alive.contains(&id) {
                 self.score.board.entity_removed(&uuid_text(uuid));
+            }
+        }
+    }
+    /// A saved world never holds two entities under one UUID (vanilla drops the second on load): when two
+    /// remembered ids carry the same UUID, the higher id, the later entity, gets a fresh one.
+    pub(super) fn unique_entity_uuids(&mut self) {
+        let mut ids: Vec<u32> = self.persist.uuids.keys().copied().collect();
+        ids.sort_unstable();
+        let mut seen: HashSet<[i32; 4]> = HashSet::with_capacity(ids.len());
+        for id in ids {
+            let uuid = self.persist.uuids[&id];
+            if !seen.insert(uuid) {
+                let mut fresh = random_uuid();
+                while !seen.insert(fresh) {
+                    fresh = random_uuid();
+                }
+                log::warn!("entity {id} shared a UUID with an earlier entity: it gets a new one");
+                self.persist.uuids.insert(id, fresh);
             }
         }
     }
@@ -2476,7 +2544,9 @@ impl Game<'_> {
         } else {
             self.save.save_entities_later(chunks)
         };
-        if let Err(e) = &saved {
+        if let Err(e) = &saved
+            && !e.is::<horizon_client::save::StorageFailed>()
+        {
             log::warn!("Horizon: failed to save entities: {e}");
         }
         if let Some(census) = census {
