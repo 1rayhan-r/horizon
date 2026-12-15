@@ -30,8 +30,6 @@ pub(in crate::game) struct SaveIndex {
     /// `mob_passenger_objects`' walk sorts them into; the driver-first move
     /// stays at the call site).
     riders_by_mount: FxHashMap<u32, Vec<(i64, u32, MobObject)>>,
-    /// The ids some mob not removed (resident or off-level) is mounted on.
-    mounted: FxHashSet<u32>,
     /// For each live rider in a passenger slot: the vehicles whose slots hold it, in `passenger_slots`' order.
     slot_vehicles: FxHashMap<u32, Vec<u32>>,
     /// The ids with each UUID.
@@ -50,7 +48,6 @@ impl SaveIndex {
             boat_first: FxHashMap::default(),
             cart_first: FxHashMap::default(),
             riders_by_mount: FxHashMap::default(),
-            mounted: FxHashSet::default(),
             slot_vehicles: FxHashMap::default(),
             by_uuid: FxHashMap::default(),
         };
@@ -68,7 +65,6 @@ impl SaveIndex {
                     index.mob_live.insert(mob.id);
                 }
                 if let Some(mount) = mob.extra.mount {
-                    index.mounted.insert(mount);
                     index.riders_by_mount.entry(mount).or_default().push((
                         mob.extra.vehicle_order,
                         mob.id,
@@ -86,7 +82,6 @@ impl SaveIndex {
                 continue;
             }
             if let Some(mount) = mob.extra.mount {
-                index.mounted.insert(mount);
                 index.riders_by_mount.entry(mount).or_default().push((
                     mob.extra.vehicle_order,
                     mob.id,
@@ -148,11 +143,6 @@ impl SaveIndex {
     /// The unremoved mobs riding `id`, sorted as the walk sorts them.
     pub(in crate::game) fn mob_riders(&self, id: u32) -> Option<&[(i64, u32, MobObject)]> {
         self.riders_by_mount.get(&id).map(Vec::as_slice)
-    }
-
-    /// Whether any mob rides `id`: when not, it has no mob passengers.
-    pub(in crate::game) fn is_mounted(&self, id: u32) -> bool {
-        self.mounted.contains(&id)
     }
 
     /// The vehicles whose passenger slots hold `rider`, in the order the slots' walk meets them.

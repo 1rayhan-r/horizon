@@ -330,7 +330,7 @@ enum PreparedVehiclePassenger {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MobObject {
+pub(in crate::game) enum MobObject {
     Resident(usize),
     OffLevel(u32),
 }
