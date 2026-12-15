@@ -730,7 +730,7 @@ def main(argv=None):
         # Detection is VERIFIED, not guessed from path-looking lines: the box
         # prints an explicit TOP=<git rev-parse --show-toplevel> marker, and a
         # candidate only counts if `git -C <cand> rev-parse --show-toplevel`
-        # on the box returns exactly <cand> and <cand>/testbox.yml exists.
+        # on the box returns exactly <cand> and <cand>/.github/workflows/testbox.yml exists.
         # Any disagreement fails loudly instead of building in the wrong tree.
         boot = testbox_run(box_id, "pwd; echo TOP=$(git rev-parse --show-toplevel)", timeout=1200)
         candidates = []
@@ -751,7 +751,8 @@ def main(argv=None):
             q = shlex.quote(cand)
             top_lines = payload(remote(f"git -C {q} rev-parse --show-toplevel").stdout)
             top = top_lines[-1] if top_lines else ""
-            has_yml = "yes" in payload(remote(f"test -f {q}/testbox.yml && echo yes").stdout)
+            has_yml = "yes" in payload(remote(
+                f"test -f {q}/.github/workflows/testbox.yml && echo yes").stdout)
             return top == cand, has_yml, top
 
         checkout = None
@@ -772,7 +773,7 @@ def main(argv=None):
             raise RuntimeError(f"box checkout verification FAILED for {checkout}: "
                                f"git -C rev-parse --show-toplevel gave {top!r}, testbox.yml={has_yml}; "
                                "refusing to build in an unverified tree")
-        log(f"box checkout (verified: git -C rev-parse --show-toplevel == {checkout}, testbox.yml present): {checkout}")
+        log(f"box checkout (verified: git -C rev-parse --show-toplevel == {checkout}, .github/workflows/testbox.yml present): {checkout}")
 
         job = f"{JOB_DIR}"
         if needs_resources and not args.skip_data_sync:
