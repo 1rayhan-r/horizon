@@ -4006,7 +4006,12 @@ impl Game<'_> {
                 MobEvent::Firework { at, color, flight } => {
                     self.villager_firework(at, color, flight)
                 }
-                MobEvent::ThrowGift { table, from, to } => self.throw_gift(&table, from, to),
+                MobEvent::ThrowGift {
+                    mob,
+                    table,
+                    from,
+                    to,
+                } => self.throw_gift(&table, from, to, mob),
                 MobEvent::PatrolTarget { mob, target } => {
                     if let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob) {
                         horizon_client::mobs::raider::set_patrol_target(m, target);
@@ -7589,16 +7594,17 @@ impl Game<'_> {
                 m.extra.sheared = true;
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 drops_table = format!("minecraft:shearing/sheep/{color}");
-                // The roll's place at the sheep, as the dispenser sheep
-                // shear's place: its level facts for the table's
-                // conditions, in whichever engine rolls it.
+                // The shearing roll at the sheep, as the dispenser shear:
+                // its place (level facts) and itself as THIS_ENTITY with
+                // the held shears as TOOL (`dropFromShearingLootTable`).
+                let sheared = self.mob_loot_entity(&self.mobs[index]);
                 let place = self.loot_place_at(feet, None);
                 let stacks = horizon_world::loot::with_native_loot_place(place, || {
-                    world_items!(self).loot_table(
+                    self.sequence_loot_shearing(
+                        "minecraft:shearing/sheep",
                         &drops_table,
-                        false,
-                        None,
-                        &mut self.world.random,
+                        held.as_ref(),
+                        &sheared,
                     )
                 });
                 drops.extend(stacks.into_iter().map(|s| (s.item.to_string(), s.count)));
@@ -8218,9 +8224,12 @@ impl Game<'_> {
             LevelSound::new(sound, [at.x, at.y, at.z], 1.0, 1.0).in_source(SoundSource::Players);
         self.play_bound_sound(shear, mob.0, None);
         self.mobs[index].extra.sheared = true;
+        // `dropFromShearingLootTable`: the golem/bogged as THIS_ENTITY,
+        // the held shears as TOOL, its position as ORIGIN (the place).
+        let sheared = self.mob_loot_entity(&self.mobs[index]);
         let place = self.loot_place_at([at.x, at.y, at.z], None);
         let mut stacks = horizon_world::loot::with_native_loot_place(place, || {
-            self.sequence_loot(table, table, tool.as_ref())
+            self.sequence_loot_shearing(table, table, tool.as_ref(), &sheared)
         });
         let origin = [at.x, at.y, at.z];
         let player = Some(self.native_acting_id());

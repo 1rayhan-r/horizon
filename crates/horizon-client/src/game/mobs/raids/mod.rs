@@ -1361,16 +1361,56 @@ impl Game<'_> {
         );
         self.rockets.push(rocket);
     }
-    /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
-    pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3]) {
-        // The roll's place at the gift's origin, as a death's place: its
-        // level facts (weather, clocks, scoreboard, storage, environment)
-        // for the table's conditions.
-        let place = self.loot_place_at(from, None);
-        let drops = horizon_world::loot::with_native_loot_place(place, || {
-            self.res
+    /// `GiveGiftToHero.throwGift` → `Villager.dropFromGiftLootTable`:
+    /// `BehaviorUtils.throwItem` of the gift table with the villager as
+    /// THIS_ENTITY and its position as ORIGIN; the item still spawns at
+    /// `from`, tossed toward `to`. A villager gone since the brain tick
+    /// leaves the plain roll at `from`.
+    pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3], mob: u32) {
+        let this = self
+            .mobs
+            .iter()
+            .find(|m| m.id == mob)
+            .map(|m| self.mob_loot_entity(m));
+        // The roll's place at the villager (vanilla ORIGIN), as a death's
+        // place: its level facts for the table's conditions.
+        let origin = this.as_ref().and_then(|t| t.position).unwrap_or(from);
+        let place = self.loot_place_at(origin, None);
+        let matcher = self.loot_entity_matcher();
+        let loot = self.server_loot.get();
+        let drops = horizon_world::loot::with_native_loot_place(place, || match (loot, this) {
+            (Some(loot), Some(this)) if loot.has_table(table) => {
+                let params = horizon_world::loot::EntityLootParams {
+                    origin: this.position,
+                    this,
+                    ..Default::default()
+                };
+                let seed = self.level.seed;
+                // LootContext.Builder.create: the level's random with no sequence.
+                let rolled = match loot.random_sequence(table) {
+                    Some(id) => {
+                        loot.roll_entity(table, self.rand_sequences.get(id, seed), &params)
+                    }
+                    None => loot.roll_entity(table, &mut self.world.random, &params),
+                };
+                rolled
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(super::creatures::from_loot)
+                    .collect()
+            }
+            (_, Some(this)) => self.res.items().loot_table_with_target(
+                table,
+                false,
+                None,
+                &this,
+                &matcher,
+                &mut self.world.random,
+            ),
+            _ => self
+                .res
                 .items()
-                .loot_table(table, false, None, &mut self.world.random)
+                .loot_table(table, false, None, &mut self.world.random),
         });
         let d = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]).normalize();
         for stack in drops {

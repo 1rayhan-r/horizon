@@ -2759,8 +2759,11 @@ pub enum MobEvent {
         color: usize,
         flight: u8,
     },
-    /// A villager throws a hero's gift (a loot table) toward the player.
+    /// A villager throws a hero's gift (a loot table) toward the player:
+    /// `mob` is the villager (`dropFromGiftLootTable` binds it as
+    /// THIS_ENTITY at its position), `from`/`to` the throw's spawn and aim.
     ThrowGift {
+        mob: u32,
         table: String,
         from: [f64; 3],
         to: [f64; 3],

@@ -1,0 +1,4 @@
+# Shearing and hero-gift rolls bind the source entity as THIS_ENTITY: a table gated on entity_scores{this} rolls for the scored sheep/mooshroom/villager only.
+horizon-client game::sculk::farm_animal_interaction_tests::a_sheared_sheep_binds_itself_as_this lib daily resources
+horizon-client game::sculk::farm_animal_interaction_tests::a_sheared_mooshroom_binds_itself_as_this lib daily resources
+horizon-client game::sculk::farm_animal_interaction_tests::a_hero_gift_binds_the_villager_as_this lib daily resources

@@ -2172,6 +2172,49 @@ impl Game<'_> {
             }
         }
     }
+    /// The `entity_properties` matcher the game's loot data answers for a
+    /// loot entity, or always-false where no loot data loaded: without data
+    /// no entity predicate can be tested, as the plain rolls left them.
+    pub(super) fn loot_entity_matcher(
+        &self,
+    ) -> impl Fn(&serde_json::Value, &horizon_world::loot::LootEntity) -> bool + use<> {
+        let data = horizon_client::structure_blocks::loot_data(
+            &self.options.resources,
+            &self.pack_files(),
+            self.res.item_defaults(),
+        );
+        move |predicate, entity| {
+            data.as_ref()
+                .is_some_and(|data| data.entity_matches(predicate, Some(entity)))
+        }
+    }
+    /// `LivingEntity.dropFromShearingLootTable`: the shearing table of
+    /// `parent` under `LootContextParamSets.SHEARING` — `this` as
+    /// THIS_ENTITY, `held` as TOOL, the caller's captured place (at the
+    /// sheared entity's position) as ORIGIN — from the table's random
+    /// sequence when it names one, else the level's. The holder binds for
+    /// `entity_scores`/`score` even where no loot data loaded to test
+    /// entity predicates against.
+    pub(super) fn sequence_loot_shearing(
+        &mut self,
+        parent: &str,
+        table: &str,
+        held: Option<&ItemStack>,
+        this: &horizon_world::loot::LootEntity,
+    ) -> Vec<ItemStack> {
+        let matcher = self.loot_entity_matcher();
+        let items = world_items!(self);
+        match items.loot_sequence(parent) {
+            Some(sequence) => {
+                let random = self.rand_sequences.get(&sequence, self.level.seed);
+                items.loot_table_with_target(table, false, held, this, &matcher, random)
+            }
+            None => {
+                let random = &mut self.world.random;
+                items.loot_table_with_target(table, false, held, this, &matcher, random)
+            }
+        }
+    }
     /// `Entity.spawnAtLocation(level, stack, offset)`: an item at the entity's
     /// feet plus the offset, moving as `new ItemEntity` makes it.
     pub(super) fn spawn_at_location(
@@ -2207,6 +2250,10 @@ impl Game<'_> {
         )
         .in_source(source);
         self.play_bound_sound(shear, old.id, None);
+        // `dropFromShearingLootTable` binds the mooshroom as THIS_ENTITY:
+        // capture its loot entity from the pre-conversion mob (the
+        // conversion keeps its position, identity and holder).
+        let sheared = self.mob_loot_entity(&old);
         self.convert_to(
             &old,
             "minecraft:cow",
@@ -2223,7 +2270,12 @@ impl Game<'_> {
                 // conditions, in whichever engine rolls it.
                 let place = game.loot_place_at([at.x, at.y, at.z], None);
                 let mut drops = horizon_world::loot::with_native_loot_place(place, || {
-                    game.sequence_loot("minecraft:shearing/mooshroom", table, Some(tool))
+                    game.sequence_loot_shearing(
+                        "minecraft:shearing/mooshroom",
+                        table,
+                        Some(tool),
+                        &sheared,
+                    )
                 });
                 game.native_use_drops(
                     table,
@@ -2314,12 +2366,14 @@ impl Game<'_> {
             Species::Sheep if !m.extra.sheared && !m.is_baby() => {
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
+                let sheared = self.mob_loot_entity(&self.mobs[i]);
                 let place = self.loot_place_at([at.x, at.y, at.z], None);
                 let drops = horizon_world::loot::with_native_loot_place(place, || {
-                    self.sequence_loot(
+                    self.sequence_loot_shearing(
                         "minecraft:shearing/sheep",
                         &format!("minecraft:shearing/sheep/{color}"),
                         Some(shears),
+                        &sheared,
                     )
                 });
                 for stack in drops {
@@ -2355,12 +2409,14 @@ impl Game<'_> {
                     entity_id,
                     None,
                 );
+                let sheared = self.mob_loot_entity(&self.mobs[i]);
                 let place = self.loot_place_at([at.x, at.y, at.z], None);
                 let drops = horizon_world::loot::with_native_loot_place(place, || {
-                    self.sequence_loot(
+                    self.sequence_loot_shearing(
                         "minecraft:shearing/bogged",
                         "minecraft:shearing/bogged",
                         Some(shears),
+                        &sheared,
                     )
                 });
                 for stack in drops {
@@ -2376,12 +2432,14 @@ impl Game<'_> {
                     None,
                 );
                 self.mobs[i].extra.sheared = true;
+                let sheared = self.mob_loot_entity(&self.mobs[i]);
                 let place = self.loot_place_at([at.x, at.y, at.z], None);
                 let drops = horizon_world::loot::with_native_loot_place(place, || {
-                    self.sequence_loot(
+                    self.sequence_loot_shearing(
                         "minecraft:shearing/snow_golem",
                         "minecraft:shearing/snow_golem",
                         Some(shears),
+                        &sheared,
                     )
                 });
                 for stack in drops {
