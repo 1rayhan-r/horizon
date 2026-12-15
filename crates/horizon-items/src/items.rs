@@ -3275,8 +3275,9 @@ impl<R: RandomSource> LootContext<'_, R> {
                 }
                 // SetAttributesFunction: each modifier's slot is picked
                 // from its groups, then its amount drawn, in order
-                // (`updateModifiers`); `replace` starts from no modifiers
-                // instead of the stack's own.
+                // (`updateModifiers`); `replace` (default true) starts
+                // from no modifiers, otherwise from the stack's effective
+                // ones (its own component, else its item type's defaults).
                 "minecraft:set_attributes" => {
                     let mut additions: Vec<horizon_world::loot::AttributeAddition> = Vec::new();
                     for m in f["modifiers"].as_array().into_iter().flatten() {
@@ -3300,17 +3301,26 @@ impl<R: RandomSource> LootContext<'_, R> {
                             loot_namespaced(m["id"].as_str().unwrap_or("")),
                             loot_namespaced(m["attribute"].as_str().unwrap_or("")),
                             m["operation"].as_str().unwrap_or("add_value").to_owned(),
-                            amount,
+                            f64::from(amount),
                             slot,
                         ));
                     }
-                    let existing = stack
-                        .data()
-                        .and_then(|d| d.other("minecraft:attribute_modifiers"))
-                        .cloned();
+                    let seed: Vec<horizon_world::loot::AttributeAddition> = stack
+                        .default_attribute_modifiers(self.items)
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.id.clone(),
+                                r.attribute.clone(),
+                                r.operation.clone(),
+                                r.amount,
+                                r.slot.clone(),
+                            )
+                        })
+                        .collect();
                     let tag = horizon_world::loot::attribute_modifiers_tag(
-                        existing.as_ref(),
-                        f["replace"].as_bool().unwrap_or(false),
+                        &seed,
+                        f["replace"].as_bool().unwrap_or(true),
                         &additions,
                     );
                     stack
@@ -3418,40 +3428,65 @@ impl<R: RandomSource> LootContext<'_, R> {
                     }
                 }
                 // ModifyContainerContents: the modifier runs over each
-                // stack the named container component already holds.
+                // stack the named container component already holds
+                // (`ContainerComponentManipulator.modifyItems`): no
+                // component, no work; empty contents skip the modifier,
+                // each result is limited to its max stack size, and a
+                // container's slots are rewritten compactly in slot order.
                 "minecraft:modify_contents" => {
                     let component = loot_namespaced(f["component"].as_str().unwrap_or(""));
-                    if stack.count > 0 && &*stack.item != "minecraft:air" {
-                        match component.as_str() {
+                    if stack.count > 0
+                        && &*stack.item != "minecraft:air"
+                        && matches!(
+                            component.as_str(),
+                            "minecraft:container"
+                                | "minecraft:bundle_contents"
+                                | "minecraft:charged_projectiles"
+                        )
+                        && stack.data().is_some_and(|d| d.sets_component(&component))
+                    {
+                        let held: Vec<ItemStack> = match component.as_str() {
                             "minecraft:container" => {
                                 let mut held = stack
                                     .data()
                                     .map(|d| d.container.clone())
                                     .unwrap_or_default();
-                                for (_, inner) in &mut held {
-                                    self.modifiers(&f["modifier"], inner, random);
-                                }
-                                stack.data_mut().container = held;
+                                held.sort_by_key(|(slot, _)| *slot);
+                                held.into_iter().map(|(_, s)| s).collect()
+                            }
+                            "minecraft:bundle_contents" => stack
+                                .data()
+                                .map(|d| d.bundle_contents.clone())
+                                .unwrap_or_default(),
+                            _ => stack.data().map(|d| d.charged.clone()).unwrap_or_default(),
+                        };
+                        let mut modified: Vec<ItemStack> = Vec::new();
+                        for mut inner in held {
+                            if inner.count == 0 || &*inner.item == "minecraft:air" {
+                                continue;
+                            }
+                            self.modifiers(&f["modifier"], &mut inner, random);
+                            if inner.count == 0 || &*inner.item == "minecraft:air" {
+                                continue;
+                            }
+                            let max = inner.max_stack_size(self.items);
+                            inner.count = inner.count.min(max);
+                            modified.push(inner);
+                        }
+                        match component.as_str() {
+                            "minecraft:container" => {
+                                stack.data_mut().container = modified
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter_map(|(i, s)| u8::try_from(i).ok().map(|slot| (slot, s)))
+                                    .collect();
                             }
                             "minecraft:bundle_contents" => {
-                                let mut held = stack
-                                    .data()
-                                    .map(|d| d.bundle_contents.clone())
-                                    .unwrap_or_default();
-                                for inner in &mut held {
-                                    self.modifiers(&f["modifier"], inner, random);
-                                }
-                                stack.data_mut().bundle_contents = held;
+                                let data = stack.data_mut();
+                                data.bundle_contents = modified;
+                                data.bundle_selected = Default::default();
                             }
-                            "minecraft:charged_projectiles" => {
-                                let mut held =
-                                    stack.data().map(|d| d.charged.clone()).unwrap_or_default();
-                                for inner in &mut held {
-                                    self.modifiers(&f["modifier"], inner, random);
-                                }
-                                stack.data_mut().charged = held;
-                            }
-                            _ => {}
+                            _ => stack.data_mut().charged = modified,
                         }
                     }
                 }
@@ -3498,7 +3533,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                         .and_then(|d| d.fireworks.clone())
                         .unwrap_or((0, Vec::new()));
                     if let Some(duration) = f["flight_duration"].as_i64() {
-                        flight = duration.clamp(0, 255) as u8;
+                        flight = (duration & 0xFF) as u8;
                     }
                     if !f["explosions"].is_null() {
                         let spec = match &f["explosions"] {
@@ -6352,16 +6387,19 @@ mod tests {
         use horizon_core::nbt::Tag;
         let items = Items::for_tests(HashMap::new());
         let props = horizon_world::chunk::BlockProperties::new();
-        let roll = |replace: bool| {
-            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
+        let roll = |replace: Option<bool>| {
+            let mut table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
             "modifier":[
                 {"type":"minecraft:set_components","components":{"minecraft:attribute_modifiers":[
                     {"type":"minecraft:generic.attack_damage","slot":"mainhand","id":"minecraft:generic.attack_damage","amount":7.0,"operation":"add_value"},
                     {"type":"minecraft:generic.movement_speed","slot":"mainhand","id":"minecraft:generic.movement_speed","amount":0.1,"operation":"add_value"}]}},
-                {"type":"minecraft:set_attributes","replace":replace,"modifiers":[
+                {"type":"minecraft:set_attributes","modifiers":[
                     {"id":"minecraft:generic.attack_damage","attribute":"minecraft:generic.attack_damage","operation":"add_value","amount":2.5,"slot":"mainhand"},
                     {"id":"minecraft:generic.attack_speed","attribute":"minecraft:generic.attack_speed","operation":"add_value","amount":-2.4,"slot":"mainhand"}]}
             ]}]}]});
+            if let Some(replace) = replace {
+                table["pools"][0]["entries"][0]["modifier"][1]["replace"] = json!(replace);
+            }
             ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
         };
         let rows = |stack: &ItemStack| {
@@ -6392,14 +6430,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // Amounts ride f32 providers, so 0.1 and -2.4 land as their f32 values.
+        // The seeded patch amount keeps its saved double; provider-drawn
+        // amounts ride f32, so -2.4 lands as its f32 value.
         assert_eq!(
-            rows(&roll(false)[0]),
+            rows(&roll(Some(false))[0]),
             [
-                (
-                    "minecraft:generic.movement_speed".to_string(),
-                    f64::from(0.1f32)
-                ),
+                ("minecraft:generic.movement_speed".to_string(), 0.1),
                 ("minecraft:generic.attack_damage".to_string(), 2.5),
                 (
                     "minecraft:generic.attack_speed".to_string(),
@@ -6408,12 +6444,88 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&roll(true)[0]),
+            rows(&roll(Some(true))[0]),
             [
                 ("minecraft:generic.attack_damage".to_string(), 2.5),
                 (
                     "minecraft:generic.attack_speed".to_string(),
                     f64::from(-2.4f32)
+                ),
+            ]
+        );
+        // Omitted `replace` defaults to true, as vanilla's codec does.
+        assert_eq!(rows(&roll(None)[0]), rows(&roll(Some(true))[0]));
+    }
+
+    /// `SetAttributesFunction` seeding: with `replace: false` the stack's
+    /// effective modifiers are its item type's defaults (no patch here),
+    /// and an addition matching a default's attribute+id replaces it.
+    #[test]
+    fn set_attributes_seeds_from_the_item_defaults() {
+        let mut items = Items::for_tests(HashMap::new());
+        Arc::make_mut(&mut items.items).insert(
+            Arc::from("minecraft:stick"),
+            ItemInfo {
+                id: Arc::from("minecraft:stick"),
+                max_stack: 64,
+                modifiers: vec![
+                    crate::item_data::ModifierRow::new(
+                        "minecraft:generic.step_height",
+                        "minecraft:default_step",
+                        1.0,
+                        "add_value",
+                        "feet",
+                    ),
+                    crate::item_data::ModifierRow::new(
+                        "minecraft:generic.attack_damage",
+                        "minecraft:default_damage",
+                        3.0,
+                        "add_value",
+                        "mainhand",
+                    ),
+                ],
+                ..ItemInfo::default()
+            },
+        );
+        let props = horizon_world::chunk::BlockProperties::new();
+        let roll = |replace: Option<bool>| {
+            let mut table = json!({"pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick", "modifier": {"type": "minecraft:set_attributes", "modifiers": [{"id": "minecraft:default_step", "attribute": "minecraft:generic.step_height", "operation": "add_multiplied_total", "amount": 2.5, "slot": "mainhand"}]}}]}]});
+            if let Some(replace) = replace {
+                table["pools"][0]["entries"][0]["modifier"]["replace"] = json!(replace);
+            }
+            ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1))
+        };
+        let rows = |stack: &ItemStack| {
+            let tag = stack
+                .data()
+                .and_then(|d| d.other("minecraft:attribute_modifiers"))
+                .cloned()
+                .expect("attribute_modifiers");
+            horizon_world::loot::attribute_rows_from_tag(&tag)
+                .iter()
+                .map(|(id, attribute, _, amount, _)| (id.clone(), attribute.clone(), *amount))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&roll(None)[0]),
+            [(
+                "minecraft:default_step".to_string(),
+                "minecraft:generic.step_height".to_string(),
+                2.5
+            )]
+        );
+        assert_eq!(
+            rows(&roll(Some(false))[0]),
+            [
+                (
+                    "minecraft:default_damage".to_string(),
+                    "minecraft:generic.attack_damage".to_string(),
+                    3.0
+                ),
+                (
+                    "minecraft:default_step".to_string(),
+                    "minecraft:generic.step_height".to_string(),
+                    2.5
                 ),
             ]
         );
@@ -6498,7 +6610,7 @@ mod tests {
 
     /// `SetContainerContentsFunction` fills the named container component
     /// of the output stack; `ModifyContainerContentsFunction` runs its
-    /// modifier over what the stack already holds, slots kept.
+    /// modifier over what the stack already holds.
     #[test]
     fn set_and_modify_contents_rewrite_the_container_components() {
         let items = Items::for_tests(HashMap::new());
@@ -6520,6 +6632,44 @@ mod tests {
         assert_eq!(container[0].1.count, 9);
         assert_eq!(container[1].0, 1);
         assert_eq!(&*container[1].1.item, "minecraft:apple");
+    }
+
+    /// `ModifyContainerContentsFunction` parity: no contents, no work;
+    /// container slots compact in slot order and each result is limited
+    /// to its max stack size.
+    #[test]
+    fn modify_contents_without_contents_compacts_and_limits() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+            "modifier":{"type":"minecraft:modify_contents","component":"minecraft:bundle_contents",
+             "modifier":{"type":"minecraft:set_count","count":5}}}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        assert!(
+            drops[0]
+                .data()
+                .is_none_or(|d| !d.sets_component("minecraft:bundle_contents")),
+            "{:?}",
+            drops[0].data()
+        );
+
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:shulker_box",
+        "modifier":[
+            {"type":"minecraft:set_components","components":{"minecraft:container":[
+                {"slot":5,"item":{"id":"minecraft:stick","count":2}},
+                {"slot":2,"item":{"id":"minecraft:apple","count":1}}]}},
+            {"type":"minecraft:modify_contents","component":"minecraft:container",
+             "modifier":{"type":"minecraft:set_count","count":200}}
+        ]}]}]});
+        let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+        let container = &drops[0].data().expect("components").container;
+        assert_eq!(container.len(), 2, "{container:?}");
+        assert_eq!(container[0].0, 0);
+        assert_eq!(&*container[0].1.item, "minecraft:apple");
+        assert_eq!(container[0].1.count, 64);
+        assert_eq!(container[1].0, 1);
+        assert_eq!(&*container[1].1.item, "minecraft:stick");
+        assert_eq!(container[1].1.count, 64);
     }
 
     /// `SetContainerLootTableFunction`, `SetFireworksFunction` and
