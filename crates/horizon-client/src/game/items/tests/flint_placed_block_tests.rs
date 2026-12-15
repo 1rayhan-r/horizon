@@ -110,7 +110,7 @@ fn flint_and_steel_fire_fires_placed_block_but_fire_charges_candles_and_refusals
             ),
             (
                 "horizon:test/blocked_fire",
-                "minecraft:fire",
+                "minecraft:stone",
                 [11.5, 5.5, 3.5],
             ),
         ],
@@ -173,6 +173,8 @@ fn flint_and_steel_fire_fires_placed_block_but_fire_charges_candles_and_refusals
     );
 
     // The cell above the clicked block is taken: the placement is refused.
+    // Its criterion keys on the stone that stays, so an erroneous trigger
+    // would grant it; keying on fire would pass vacuously either way.
     place(&mut game, [11, 4, 3], "minecraft:stone");
     place(&mut game, [11, 5, 3], "minecraft:stone");
     let _ended = click(
