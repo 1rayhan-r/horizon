@@ -84,7 +84,12 @@ impl Game<'_> {
         };
         // Tab closes the recipe book's alternatives overlay, as Escape does
         // (26.4); the focus starts again on the book's widgets next frame.
-        if matches!(nav, key_focus::Nav::Tab { .. }) && self.recipe_overlay_open() {
+        // A dialog takes Tab: the overlay behind it is closed when it is
+        // reached again, not by the key the dialog needs.
+        if matches!(nav, key_focus::Nav::Tab { .. })
+            && self.recipe_overlay_open()
+            && !self.dialog_open()
+        {
             self.close_recipe_overlay();
             return true;
         }
@@ -161,8 +166,11 @@ impl Game<'_> {
             }
             (Act::Press, Some(focus)) => {
                 // Ctrl+Enter on a focused recipe opens its alternatives
-                // overlay instead of placing it (26.4).
-                if !game.recipe_book_ctrl_enter(focus) {
+                // overlay instead of placing it (26.4); Ctrl+Space stays the
+                // normal placement.
+                let ctrl_enter = matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+                    && game.recipe_book_ctrl_enter(focus);
+                if !ctrl_enter {
                     let focus = game.pad_reveal(focus);
                     game.pad.menu.focus = Some(focus);
                     // AbstractButton.keyPressed: onPress, with its click sound.
