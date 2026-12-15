@@ -102,7 +102,7 @@ public final class VanillaActiveEffectsOracle {
   level.fake=(net.minecraft.server.MinecraftServer)server;
   var repo=net.minecraft.server.packs.repository.ServerPacksSource.createVanillaTrustedRepository();
   repo.reload();repo.setSelected(java.util.List.of("vanilla"));
-  var resources=new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.resources.PackType.SERVER_DATA,repo.openAllSelected());
+  var resources=new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA,repo.openAllSelected());
   var layers=net.minecraft.server.RegistryLayer.createRegistryAccess();
   var staticTags=net.minecraft.tags.TagLoader.loadTagsForExistingRegistries(resources,layers.getLayer(net.minecraft.server.RegistryLayer.STATIC));
   var context=net.minecraft.tags.TagLoader.buildUpdatedLookups(layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLD),staticTags);
