@@ -224,9 +224,68 @@ fn write(path: &Path, root: &NamedTag) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Splits a typed server address into the `host[:port]` part to parse or resolve and
+/// the query to replay in the intention host (without its leading `?`).
+/// `<id>@<host>` is 26.4's shorthand for `<host>?_id=<id>`; an explicit query is
+/// validated and replayed as typed, otherwise the address is unchanged.
+fn split_address_query(text: &str) -> Option<(String, String)> {
+    use crate::packets::handshake;
+    let (mut base, typed_query) = match text.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (text, None),
+    };
+    if let Some(query) = typed_query {
+        handshake::parse_host_query(query).ok()?;
+    }
+    let mut shorthand = None;
+    if let Some((id, host)) = base.rsplit_once('@') {
+        if id.is_empty() || host.is_empty() || id.chars().any(char::is_control) {
+            return None;
+        }
+        shorthand = Some(id.to_owned());
+        base = host;
+    }
+    let mut query = typed_query.unwrap_or_default().to_owned();
+    if let Some(id) = shorthand {
+        let has_id = handshake::parse_host_query(&query)
+            .ok()?
+            .iter()
+            .any(|(key, _)| key == handshake::CONNECTION_ID_KEY);
+        if !has_id {
+            let encoded = format!(
+                "{}={}",
+                handshake::CONNECTION_ID_KEY,
+                handshake::encode_query_component(&id)
+            );
+            query = if query.is_empty() {
+                encoded
+            } else {
+                format!("{encoded}&{query}")
+            };
+        }
+    }
+    handshake::parse_host_query(&query).ok()?;
+    Some((base.to_owned(), query))
+}
+
+/// [`parse_address`] plus the 26.4 host query to append to the handshake host
+/// (`?k=v...`; empty for an ordinary address).
+pub fn parse_address_with_query(text: &str) -> Option<(String, u16, String)> {
+    let (base, query) = split_address_query(text)?;
+    let (host, port) = parse_address_parts(&base)?;
+    let host = idn_to_ascii(&host).unwrap_or_default();
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    Some((host, port, query))
+}
+
 /// ServerAddress.parseString: `host`, `host:port` or `[v6]:port`; default 25565.
 pub fn parse_address(text: &str) -> Option<(String, u16)> {
-    let (host, port) = parse_address_parts(text)?;
+    let (base, _) = split_address_query(text)?;
+    let (host, port) = parse_address_parts(&base)?;
     // ServerAddress.getHost() returns the empty host when IDN conversion fails;
     // the caller then reports the invalid-address screen instead of connecting.
     Some((idn_to_ascii(&host).unwrap_or_default(), port))
@@ -266,7 +325,9 @@ fn parse_address_parts(text: &str) -> Option<(String, u16)> {
 /// and the Direct Connection screen's Join Server button ask: the text parses as
 /// a host (and port) and `java.net.IDN.toASCII` accepts the host.
 pub fn is_valid_address(text: &str) -> bool {
-    parse_address_parts(text).is_some_and(|(host, _)| idn_to_ascii(&host).is_some())
+    split_address_query(text)
+        .and_then(|(base, _)| parse_address_parts(&base))
+        .is_some_and(|(host, _)| idn_to_ascii(&host).is_some())
 }
 
 /// Unicode 3.2 Nameprep's unassigned code points. Java's default
@@ -886,6 +947,30 @@ mod tests {
         assert_eq!(parse_address("[::1]:1234"), Some(("::1".into(), 1234)));
         assert_eq!(parse_address("host:notaport"), None);
         assert_eq!(parse_address(""), None);
+    }
+
+    #[test]
+    fn a_connection_id_is_split_from_the_host_to_connect_to() {
+        assert_eq!(
+            parse_address("panel@localhost:25570"),
+            parse_address("localhost:25570")
+        );
+        assert_eq!(
+            parse_address_with_query("play.example:25570?_id=7&_o=a%3A1"),
+            Some(("play.example".into(), 25570, "?_id=7&_o=a%3A1".into()))
+        );
+        assert_eq!(
+            parse_address_with_query("a b@play.example"),
+            Some(("play.example".into(), 25565, "?_id=a%20b".into()))
+        );
+        assert_eq!(
+            parse_address_with_query("play.example"),
+            Some(("play.example".into(), 25565, String::new()))
+        );
+        assert!(is_valid_address("panel@play.example"));
+        assert!(is_valid_address("play.example?_id=panel"));
+        assert!(!is_valid_address("play.example?_id=%zz"));
+        assert!(!is_valid_address("@play.example"));
     }
 
     #[test]

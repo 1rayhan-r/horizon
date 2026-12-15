@@ -78,6 +78,9 @@ pub struct ServerProperties {
     pub region_file_compression: String,
     pub enable_jmx_monitoring: bool,
     pub enable_status: bool,
+    /// allowed-connection-ids: comma-separated ids a client must carry as the `_id` query of
+    /// its intention host (26.4; empty lets every connection through). Written only when set.
+    pub allowed_connection_ids: Vec<String>,
     pub hide_online_players: bool,
     pub entity_broadcast_range_percentage: i32,
     pub text_filtering_config: String,
@@ -351,6 +354,16 @@ impl ServerProperties {
         let region_file_compression = r.string("region-file-compression", "deflate");
         let enable_jmx_monitoring = r.boolean("enable-jmx-monitoring", false);
         let enable_status = r.boolean("enable-status", true);
+        let allowed_connection_ids = r
+            .raw("allowed-connection-ids")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let hide_online_players = r.boolean("hide-online-players", false);
         // Its deserializer is not wrapped: a non-number throws out of the constructor.
         let entity_broadcast_range_percentage = match r.raw("entity-broadcast-range-percentage") {
@@ -471,6 +484,7 @@ impl ServerProperties {
             region_file_compression,
             enable_jmx_monitoring,
             enable_status,
+            allowed_connection_ids,
             hide_online_players,
             entity_broadcast_range_percentage,
             text_filtering_config,
@@ -757,6 +771,23 @@ mod tests {
         assert_eq!(p.permission_handler, "garden.policy");
         let stored = p.stored(0).replace(line_separator(), "\n");
         assert!(stored.contains("\npermission-handler=garden.policy\n"));
+        assert_eq!(stored.lines().count(), 72);
+    }
+    /// `allowed-connection-ids` is a comma-separated allow list, kept only when set.
+    #[test]
+    fn allowed_connection_ids_are_parsed_and_kept() {
+        assert!(
+            ServerProperties::new(Properties::default(), &mut Fixed)
+                .unwrap()
+                .allowed_connection_ids
+                .is_empty()
+        );
+        let mut raw = Properties::default();
+        raw.put("allowed-connection-ids", "panel,play,lan".into());
+        let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+        assert_eq!(p.allowed_connection_ids, ["panel", "play", "lan"]);
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        assert!(stored.contains("\nallowed-connection-ids=panel,play,lan\n"));
         assert_eq!(stored.lines().count(), 72);
     }
     #[test]
