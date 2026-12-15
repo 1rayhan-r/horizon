@@ -450,6 +450,11 @@ fn force_upgrade_existing_world(
     upgrade: ForceUpgrade,
     _lock: horizon_client::save::SessionLock,
 ) -> Result<()> {
+    // A native world is refused before anything reads or writes it further: its
+    // `level.dat` is a guard, not level data to upgrade. The caller holds the
+    // session lock (and, for an Anvil world, has already recovered or refused
+    // unreadable level data) before this runs.
+    horizon_world::world_storage::require_anvil(world_dir, "force a world upgrade")?;
     if horizon_client::save::incompatible_version(world_dir).is_some() {
         return Ok(());
     }
@@ -948,6 +953,53 @@ fn load_combat() -> bool {
     }
 }
 
+/// The `[exploits]` section of a `server.toml` (docs/server.md).
+fn parse_exploits(
+    text: &str,
+) -> std::result::Result<horizon_server_files::exploits::Exploits, String> {
+    use horizon_server_files::exploits::Exploits;
+    let mut table = toml::from_str::<toml::Table>(text).map_err(|e| e.to_string())?;
+    match table.remove("exploits") {
+        Some(section) => section
+            .try_into::<Exploits>()
+            .map_err(|e| format!("[exploits]: {e}")),
+        None => Ok(Exploits::default()),
+    }
+}
+
+/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles for vanilla item-duplication
+/// exploits. All default to `true` (1:1 vanilla 26.3 parity) without the file or section, and
+/// (with an error logged) when the section is invalid.
+fn load_exploits() -> horizon_server_files::exploits::Exploits {
+    use horizon_server_files::exploits::Exploits;
+    let Ok(text) = std::fs::read_to_string("server.toml") else {
+        return Exploits::default();
+    };
+    match parse_exploits(&text) {
+        Ok(exploits) => {
+            if !exploits.is_default() {
+                log(
+                    "INFO",
+                    &format!(
+                        "Exploit toggles active (server.toml [exploits]): allow_rail_duplication={}, allow_carpet_duplication={}, allow_gravity_block_duplication={}",
+                        exploits.allow_rail_duplication,
+                        exploits.allow_carpet_duplication,
+                        exploits.allow_gravity_block_duplication,
+                    ),
+                );
+            }
+            exploits
+        }
+        Err(e) => {
+            log(
+                "ERROR",
+                &format!("server.toml: {e}; using vanilla [exploits] defaults"),
+            );
+            Exploits::default()
+        }
+    }
+}
+
 /// `server.toml`'s `[mod_http]` (docs/modding/src/how-to/world/http-requests.md): the hosts each mod may reach with
 /// `http_get`. None without the file or the section, and (with an error logged) when it is wrong: then no mod
 /// reaches anything.
@@ -1247,6 +1299,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
     let started = Instant::now();
     let settings = PathBuf::from("server.properties");
     let props = ServerProperties::from_file(&settings, &mut SystemEntropy::default())?;
+    horizon_world::region::set_sync_chunk_writes(props.sync_chunk_writes);
     for w in &props.warnings {
         log("WARN", w);
     }
@@ -2000,13 +2053,27 @@ impl Game<'_> {
                 horizon_client::save::SessionLock::acquire(&world_dir).map(|lock| (upgrade, lock))
             })
             .transpose()?;
-        let new_world = backup_recovery::prepare_dedicated_level_data(
-            self,
-            &world_dir,
-            &level_name,
-            |g| g.write_world_gen(&world_dir, &props, bonus_chest),
-            |g| g.check_missing_mods(&world_dir, allow_missing_mods),
-        )?;
+        // A native world has no `level.dat_old` recovery to run: its guard and
+        // stores are validated read-only first, and only a genuinely new world
+        // gets fresh generator settings written.
+        let new_world = if horizon_client::save::is_native_world(&world_dir) {
+            let new_world = horizon_client::save::dedicated_world_needs_creation(&world_dir)?;
+            if new_world {
+                self.write_world_gen(&world_dir, &props, bonus_chest)?;
+            } else {
+                // Before anything writes the world: a refusal leaves it as it was saved.
+                self.check_missing_mods(&world_dir, allow_missing_mods)?;
+            }
+            new_world
+        } else {
+            backup_recovery::prepare_dedicated_level_data(
+                self,
+                &world_dir,
+                &level_name,
+                |g| g.write_world_gen(&world_dir, &props, bonus_chest),
+                |g| g.check_missing_mods(&world_dir, allow_missing_mods),
+            )?
+        };
         if let Some((upgrade, lock)) = upgrade.filter(|_| !new_world) {
             force_upgrade_existing_world(&world_dir, upgrade, lock)?;
         }
@@ -2398,6 +2465,7 @@ impl Game<'_> {
         let anticheat_on = anticheat.enabled;
         let chat_filter = load_chat_filter();
         self.set_pvp_legacy_rules(load_combat());
+        self.exploits = load_exploits();
         self.read_runtime_level_cap(|key| props.raw.get(key));
         self.set_mod_http(load_mod_http());
         // Horizon's far ring (docs/hosting.md): server.toml's `max_view_distance`.
@@ -2461,8 +2529,9 @@ impl Game<'_> {
             ),
         );
         // DedicatedServer.initServer ends with saveEverything(false, true, true).
-        self.save_game()?;
-        self.log_saved_levels();
+        if self.save_game_if_storage_healthy(true)? {
+            self.log_saved_levels();
+        }
         if let Some(host) = self.lan.as_mut() {
             host.hub.entity_range_percent = props.entity_broadcast_range_percentage;
         }
@@ -2598,7 +2667,7 @@ impl Game<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                self.save_game()?;
+                self.save_game_if_storage_healthy(true)?;
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's
@@ -3477,6 +3546,9 @@ impl Game<'_> {
                 "WARN",
                 &format!("Can't ban {name} ({reason}): no ban list; kicked"),
             );
+            let check = reason
+                .strip_prefix("Horizon anticheat: ")
+                .and_then(horizon_anticheat::Check::from_name);
             let conns: Vec<u32> = hub
                 .guests
                 .iter()
@@ -3484,7 +3556,7 @@ impl Game<'_> {
                 .map(|g| g.conn)
                 .collect();
             for conn in conns {
-                hub.anticheat_kick(conn);
+                hub.anticheat_kick(conn, check);
             }
             return;
         };
@@ -3652,6 +3724,7 @@ impl Game<'_> {
         self.lan_recorder_stop();
         std::thread::sleep(Duration::from_millis(100));
         log("INFO", "Saving worlds");
+        let save = self.save.clone();
         // Held past the hub, which the save drops before the regions' last writes: the ledger is
         // marked clean only after those, when the stop isn't a crash's. Every other end (a panic,
         // a failed save) leaves it as after a crash, so the next start checks the world again.
@@ -3660,7 +3733,7 @@ impl Game<'_> {
             .as_ref()
             .and_then(|host| host.hub.provenance_sink());
         let result = self.finish_server_save(crashed);
-        if result.is_ok() {
+        if result.is_ok() && save.storage_failure().is_none() {
             self.log_saved_levels();
             if !crashed && let Some(sink) = provenance {
                 // A player whose latest file didn't land (in an autosave, at logout or now) has
@@ -4443,6 +4516,37 @@ mod tests {
             "[entities]\ndespawn_range_hard = 0\n",
         ] {
             assert!(parse_entities(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn exploits_section_defaults_to_vanilla_and_refuses_unknown_keys() {
+        use super::parse_exploits;
+        use horizon_server_files::exploits::Exploits;
+        assert_eq!(parse_exploits(""), Ok(Exploits::default()));
+        assert_eq!(
+            parse_exploits("[exploits]\nallow_rail_duplication = false\n"),
+            Ok(Exploits {
+                allow_rail_duplication: false,
+                allow_carpet_duplication: true,
+                allow_gravity_block_duplication: true,
+            })
+        );
+        assert_eq!(
+            parse_exploits(
+                "[exploits]\nallow_rail_duplication = false\nallow_carpet_duplication = false\nallow_gravity_block_duplication = false\n"
+            ),
+            Ok(Exploits {
+                allow_rail_duplication: false,
+                allow_carpet_duplication: false,
+                allow_gravity_block_duplication: false,
+            })
+        );
+        for bad in [
+            "[exploits]\nallow_rail_duplication = \"no\"\n",
+            "[exploits]\nallow_unknown_duplication = false\n",
+        ] {
+            assert!(parse_exploits(bad).is_err(), "expected error for:\n{bad}");
         }
     }
 
@@ -5387,6 +5491,27 @@ mod force_upgrade_tests {
         assert_eq!(
             lines.first().map(String::as_str),
             Some("Forcing world upgrade!")
+        );
+    }
+
+    #[test]
+    fn force_upgrade_refuses_native_world() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-force-upgrade-native-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        horizon_client::save::Level::default()
+            .write_new_native(&dir)
+            .unwrap();
+        let upgrade = ForceUpgrade::requested(true, false, false).unwrap();
+        let lock = horizon_client::save::SessionLock::acquire(&dir).unwrap();
+        let error = force_upgrade_existing_world(&dir, upgrade, lock)
+            .expect_err("native world should refuse --forceUpgrade");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            error.to_string().contains("native Horizon chunk storage"),
+            "{error}"
         );
     }
 }
