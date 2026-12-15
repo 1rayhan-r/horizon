@@ -2217,8 +2217,14 @@ impl Game<'_> {
             false,
             |game, _| {
                 game.mooshroom_shear_puff([at.x, at.y, at.z], height);
-                let mut drops =
-                    game.sequence_loot("minecraft:shearing/mooshroom", table, Some(tool));
+                // The roll's place at the mooshroom, as the dispenser
+                // sheep shear's place: its level facts (weather, clocks,
+                // scoreboard, storage, environment) for the table's
+                // conditions, in whichever engine rolls it.
+                let place = game.loot_place_at([at.x, at.y, at.z], None);
+                let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+                    game.sequence_loot("minecraft:shearing/mooshroom", table, Some(tool))
+                });
                 game.native_use_drops(
                     table,
                     [at.x, at.y, at.z],

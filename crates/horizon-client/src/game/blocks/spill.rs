@@ -674,7 +674,7 @@ impl GameLevel<'_> {
             let biome = self
                 .world
                 .chunks
-                .get(&(at.0 >> 4, at.1 >> 4))
+                .get(&(at.0 >> 4, at.2 >> 4))
                 .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)).name.clone());
             let place = self.unpack_place(
                 [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5],

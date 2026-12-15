@@ -7550,12 +7550,18 @@ impl Game<'_> {
                 m.extra.sheared = true;
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 drops_table = format!("minecraft:shearing/sheep/{color}");
-                let stacks = world_items!(self).loot_table(
-                    &drops_table,
-                    false,
-                    None,
-                    &mut self.world.random,
-                );
+                // The roll's place at the sheep, as the dispenser sheep
+                // shear's place: its level facts for the table's
+                // conditions, in whichever engine rolls it.
+                let place = self.loot_place_at(feet, None);
+                let stacks = horizon_world::loot::with_native_loot_place(place, || {
+                    world_items!(self).loot_table(
+                        &drops_table,
+                        false,
+                        None,
+                        &mut self.world.random,
+                    )
+                });
                 drops.extend(stacks.into_iter().map(|s| (s.item.to_string(), s.count)));
                 wool = true;
                 let ctx = self.who_context(Some(horizon_client::mobs::Who::Player), None);

@@ -84,6 +84,25 @@ fn provider_id(id: &str) -> String {
     }
 }
 
+/// `Math.max(float, float)`: propagates NaN, where `f32::max` swallows it
+/// for the other operand (vanilla's `Maximum` folds with `Math.max`).
+fn java_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// `Math.min(float, float)`: propagates NaN, as [`java_max`].
+fn java_min(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.min(b)
+    }
+}
+
 /// `ContextIntProvider.getInt` of `v` in this roll: the safe read the
 /// `int_value_check` range test uses. A provider that throws an
 /// `ArithmeticException` reads 0; one that fails otherwise (unknown type,
@@ -382,8 +401,8 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                     xs.iter().fold(0.0f32, |a, &x| a + x) / xs.len() as f32
                 }
                 "length" => inputs(host)?.iter().fold(0.0f32, |a, &x| a + x * x).sqrt(),
-                "max" => inputs(host)?.into_iter().fold(-f32::MAX, f32::max),
-                "min" => inputs(host)?.into_iter().fold(f32::MAX, f32::min),
+                "max" => inputs(host)?.into_iter().fold(-f32::MAX, java_max),
+                "min" => inputs(host)?.into_iter().fold(f32::MAX, java_min),
                 "sub" => {
                     let a = field(host, "left")?;
                     let b = field(host, "right")?;
