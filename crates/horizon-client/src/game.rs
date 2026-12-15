@@ -1294,6 +1294,10 @@ struct Game<'a> {
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
+    /// The frame rate limit this frame's draw was answered with (`framerate_limit_and_cap`),
+    /// kept so splitscreen pacing and the debug overlay read the same answer instead of asking
+    /// again.
+    framerate_limit_answer: Option<options::FrameLimit>,
     /// The glint clock and options, read once per frame (game/interface/item_draw.rs).
     glint_frame: horizon_client::item_render::GlintFrame,
     /// Mod block entities' kept geometry (game/modding/native_block_entity_draw.rs).
@@ -1642,6 +1646,8 @@ struct Game<'a> {
     tick_chunks: horizon_client::tick_chunk_membership::TickChunkMembership,
     tickets: horizon_client::ticket_levels::ChunkTickets,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
+    /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
+    postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
     /// Falling models by state and selected-model slot list; cleared on pack/atlas replacement.
     falling_vertices: RefCell<FallingVertexCache>,
@@ -1681,6 +1687,9 @@ struct Game<'a> {
     /// The camera the last frame drew from (position, yaw, pitch, fov), for the locator bar.
     locator_camera: Option<([f64; 3], f32, f32, f32)>,
     native_camera_frame: Option<mod_api::Camera>,
+    /// This frame's `resolve_player_skin` override on `player_model`, while it is active
+    /// between its resolution and the restore after hand extraction.
+    local_player_skin_override: Option<native_hooks::ActiveLocalPlayerSkin>,
     /// The yaw and pitch a native mod's camera drew the last frame from (`native_camera_pose`),
     /// none when it drew from vanilla's.
     posed_rotation: Option<(f32, f32)>,
@@ -8992,6 +9001,12 @@ impl Game<'_> {
         );
         let _projection_frame = world_camera_active.then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
+        // Resolved once here; the HUD's skin resolution re-applies it (see
+        // `reapply_local_player_skin_override`) so previews and world/hand extraction
+        // below all draw the override, and it is restored after the hand.
+        if !title {
+            self.apply_local_player_skin_override();
+        }
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
         let mut hud = self.prepare_frame_hud(size);
         pr.lap("pr_hud");
@@ -9155,6 +9170,7 @@ impl Game<'_> {
             self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
         }
         pr.lap("pr_hand");
+        self.restore_local_player_skin();
         let hud_fov = self.hud_fov_degrees(camera_alpha as f32, camera.to_array());
         let screen = if title {
             Vec::new()
@@ -11039,9 +11055,17 @@ impl Game<'_> {
                     }
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
+                    let framerate_limit = if exporting {
+                        options::FrameLimit::UNLIMITED
+                    } else {
+                        self.framerate_limit_and_cap()
+                    };
+                    self.framerate_limit_answer = Some(framerate_limit);
                     let rendered = if exporting {
                         self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
+                    } else if self.skips_render(framerate_limit.value) {
+                        false
                     } else {
                         self.render_and_flip(elapsed)?
                     };
@@ -11122,7 +11146,7 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
-                        self.limit_frame();
+                        self.limit_frame(framerate_limit.value);
                     }
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -11507,6 +11531,7 @@ impl<'a> Game<'a> {
             pad: Default::default(),
             input_source: play_input::input_source(role),
             frames: 0,
+            framerate_limit_answer: None,
             glint_frame: Default::default(),
             kept_block_entities: Default::default(),
             live_scenes: Default::default(),
@@ -11691,6 +11716,7 @@ impl<'a> Game<'a> {
             tick_chunks: Default::default(),
             tickets: Default::default(),
             random_tick_sections: Default::default(),
+            postprocess_ready: Default::default(),
             level_events: Vec::new(),
             falling_vertices: Default::default(),
             falling_slots: Default::default(),
@@ -11716,6 +11742,7 @@ impl<'a> Game<'a> {
             waypoints: Default::default(),
             locator_camera: None,
             native_camera_frame: None,
+            local_player_skin_override: None,
             posed_rotation: None,
             posed_roll: 0.0,
             sequence_frame_roll: None,
@@ -12216,13 +12243,13 @@ pub(crate) fn run_with(
     {
         log::warn!("Mod dimensions already installed; keeping the first table");
     }
-    // Their chunk generators and biome sources, which those levels' and the packs' stems name,
-    // and density function types, which the packs' density JSON names, and feature types, which
-    // the packs' features name.
+    // Their chunk generators, biome sources, density functions, feature types,
+    // and custom holder-set kinds, which data packs name.
     native_chunk_generator::install();
     native_biome_source::install();
     native_density_function::install();
     native_feature_types::install();
+    native_holder_set_kinds::install();
     mods::register_components(&vanilla_root)?;
     mods::register_standalone_models(options.execution_role);
     mods::register_layer_definitions(options.execution_role, &vanilla_root);
