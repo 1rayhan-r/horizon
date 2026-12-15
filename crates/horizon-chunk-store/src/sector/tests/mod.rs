@@ -125,6 +125,7 @@ fn empty_replacement_past_eof_survives_clean_reopen() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn conforms() {
     for shift in [8, 9, 10] {
         testkit::conformance(&factory(with_unit(shift)), &KINDS).unwrap();
@@ -569,6 +570,7 @@ fn interrupted_repair_root_and_commit_keep_the_sync_floor() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn live_fault_reopens_are_only_in_the_stress_campaign() {
     use crate::faultkit::{FaultCampaign, fault_check, fault_stress_check};
 
@@ -589,6 +591,7 @@ fn live_fault_reopens_are_only_in_the_stress_campaign() {
 
 /// The crash test the brief asks for, at the default options.
 #[test]
+#[ignore = "daily"]
 fn survives_harsh_crashes() {
     let seeds: u64 = std::env::var("SECTOR_CRASH_SEEDS")
         .ok()
@@ -608,6 +611,7 @@ fn survives_harsh_crashes() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn survives_harsh_crashes_at_other_units_and_with_commit_each_flush() {
     for options in [
         with_unit(9),
@@ -628,6 +632,7 @@ fn survives_harsh_crashes_at_other_units_and_with_commit_each_flush() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn detects_every_flipped_bit() {
     let report = testkit::corruption_check(&factory(SectorOptions::default()), KIND_CHUNK, 0..2000);
     eprintln!("corruption_check: {report:?}");
@@ -644,6 +649,7 @@ fn detects_every_flipped_bit() {
 /// several flushes and a clean close, when an older root could be (wrongly) used instead
 /// of a damaged newer one.
 #[test]
+#[ignore = "daily"]
 fn detects_flipped_bits_after_several_flushes() {
     for options in [SectorOptions::default(), with_commit_each_flush()] {
         assert_eq!(flips_after_several_flushes(options, true, 600), 0);
@@ -654,6 +660,7 @@ fn detects_flipped_bits_after_several_flushes() {
 /// per flush is the last flush protected. Without it the flip cannot be told from a
 /// write the stop cut short, and the older version comes back. Measured, not asserted.
 #[test]
+#[ignore = "daily"]
 fn after_an_unclean_stop_only_a_commit_per_flush_protects_the_last_flush() {
     assert_eq!(
         flips_after_several_flushes(with_commit_each_flush(), false, 600),
@@ -1587,6 +1594,84 @@ fn overlapping_index_entries_never_cost_another_record() {
     );
 }
 
+/// Loading an index whose empty slot carries a stray checksum word must not
+/// resurrect it: entries with `w0 == 0` were never stored, so the next index
+/// rewrite writes `(0, 0)` for the slot. The crafted index is dense (820+
+/// populated slots), the only mode that writes empty slots' words at all.
+#[test]
+fn a_stray_checksum_word_on_an_empty_slot_does_not_survive_a_rewrite() {
+    let vfs = Arc::new(SimVfs::new());
+    let root = Path::new("/w");
+    let key = Key::new(KIND_CHUNK, 0, 0);
+    let store = SectorStore::open(vfs.clone(), root, SectorOptions::default()).unwrap();
+    store
+        .write(&[(key, Some(&testkit::record(key, 1, 3000)))])
+        .unwrap();
+    store.sync().unwrap();
+    drop(store);
+
+    let file = vfs.open(&root.join("r.0.0.sr"), false).unwrap();
+    let mut bytes = vec![0u8; file.len().unwrap() as usize];
+    file.read_at(&mut bytes, 0).unwrap();
+    let (copy, mut r) = (0..4)
+        .filter_map(|c| {
+            format::Root::decode(&bytes[c * format::COPY_BYTES..], 0, 0).map(|r| (c, r))
+        })
+        .max_by_key(|(_, r)| r.seq)
+        .unwrap();
+    let start = (r.index_unit as usize) << r.unit_shift;
+    let mut tables = format::decode_index(&bytes[start..start + r.index_len as usize]).unwrap();
+    let entries = &mut tables
+        .iter_mut()
+        .find(|(kind, _)| *kind == KIND_CHUNK)
+        .unwrap()
+        .1;
+    // Pad to a dense index with placeholder extents, and give the empty slot
+    // 900 a stray checksum word.
+    for entry in entries.iter_mut().skip(1).take(819) {
+        *entry = (format::pack(100, 16), 7);
+    }
+    entries[900] = (0, 0xDEAD_BEEF);
+    let index = format::encode_index(&tables);
+    let place = bytes.len().div_ceil(256) * 256;
+    file.write_at(&index, place as u64).unwrap();
+    r.index_unit = (place >> r.unit_shift) as u32;
+    r.index_len = index.len() as u32;
+    r.index_hash = format::index_hash(&index, 0, 0);
+    file.write_at(&r.slot_image(0, 0), format::slot_offset(copy / 2))
+        .unwrap();
+    file.sync().unwrap();
+
+    let store = SectorStore::open(vfs.clone(), root, SectorOptions::default()).unwrap();
+    assert_eq!(
+        store.read(key).unwrap(),
+        Some(testkit::record(key, 1, 3000))
+    );
+    // Any write restages the index from the loaded tables.
+    let other = Key::new(KIND_CHUNK, 1, 0);
+    store
+        .write(&[(other, Some(&testkit::record(other, 1, 3000)))])
+        .unwrap();
+    store.sync().unwrap();
+    drop(store);
+
+    let file = vfs.open(&root.join("r.0.0.sr"), false).unwrap();
+    let mut bytes = vec![0u8; file.len().unwrap() as usize];
+    file.read_at(&mut bytes, 0).unwrap();
+    let r = (0..4)
+        .filter_map(|c| format::Root::decode(&bytes[c * format::COPY_BYTES..], 0, 0))
+        .max_by_key(|r| r.seq)
+        .unwrap();
+    let start = (r.index_unit as usize) << r.unit_shift;
+    let tables = format::decode_index(&bytes[start..start + r.index_len as usize]).unwrap();
+    let entries = &tables
+        .iter()
+        .find(|(kind, _)| *kind == KIND_CHUNK)
+        .unwrap()
+        .1;
+    assert_eq!(entries[900], (0, 0));
+}
+
 // A limit on open region files (`SectorOptions::max_open_regions`).
 
 mod open_limit {
@@ -2062,6 +2147,7 @@ mod open_limit {
     /// The harness's keys fall in three regions, so a limit of 1 or 2 closes and
     /// reloads regions between nearly every operation.
     #[test]
+    #[ignore = "daily"]
     fn survives_harsh_crashes_with_few_open_regions() {
         let n = seeds("SECTOR_CAP_CRASH_SEEDS", 1000);
         for cap in [1, 2] {
@@ -2086,6 +2172,7 @@ mod open_limit {
 
     /// Cover both lost and retryable failed syncs at each cache limit.
     #[test]
+    #[ignore = "daily"]
     fn survives_the_fault_campaigns_with_few_open_regions() {
         let n = seeds("SECTOR_CAP_FAULT_SEEDS", 300);
         let campaigns = [

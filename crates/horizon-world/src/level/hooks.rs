@@ -148,6 +148,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let block = b.block(state);
         let same = b.block(old) == block;
+        if !same
+            && !b.data(state).is(Class::CarvedPumpkin)
+            && self
+                .level
+                .golem_heads()
+                .is_some_and(|heads| b.in_set(state, heads))
+        {
+            self.emit(LevelEvent::BlockEvent {
+                pos,
+                state,
+                kind: "golem",
+            });
+        }
         let chain = &b.data(state).chain;
         for &class in chain.iter() {
             match class {
@@ -322,12 +335,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     /// `BlockState.affectNeighborsAfterRemoval`: the block's own class first, as an override's
     /// `super` call, then the updates a mod's part asked for, in the order it asked.
+    /// Vanilla takes a `ServerLevel`, so client-side levels skip it.
     pub fn affect_neighbors_after_removal(
         &mut self,
         state: BlockStateId,
         pos: BlockPos,
         moved: bool,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         self.class_affect_neighbors_after_removal(state, pos, moved);
         let mut updates = Vec::new();
         self.level
@@ -433,9 +450,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.torch_notify_neighbors(pos, state);
                     }
                 }
-                // RedStoneWireBlock.affectNeighborsAfterRemoval takes a ServerLevel (#16864).
                 Class::RedstoneWire => {
-                    if !moved && !self.level.is_client_side() {
+                    if !moved {
                         for direction in Direction::ALL {
                             self.update_neighbors_at(rel(pos, direction), block);
                         }

@@ -689,6 +689,7 @@ pub fn container_loot_line(
 /// entity type id; one it does not know is allowed.
 pub fn spawn_egg_peaceful_line(
     stack: &ItemStack,
+    info: Option<&ItemInfo>,
     peaceful: bool,
     display: &TooltipDisplay,
     allowed_in_peaceful: &dyn Fn(&str) -> bool,
@@ -697,10 +698,8 @@ pub fn spawn_egg_peaceful_line(
     if !peaceful || !display.shows("minecraft:entity_data") {
         return None;
     }
-    // `TypedEntityData.addToTooltip` hangs on the `entity_data` component, whatever the item;
-    // a spawn egg without its own has its mob as the default, and one that
-    // removed it (`[!entity_data]`) shows nothing.
-    let id = crate::block_entity_item::entity_data_type(stack)?;
+    // `TypedEntityData.addToTooltip`: effective `entity_data`, or none when removed.
+    let id = crate::block_entity_item::entity_data_type_with(stack, info)?;
     (!allowed_in_peaceful(&id)).then(|| {
         translate("item.spawn_egg.peaceful").unwrap_or_else(|| "item.spawn_egg.peaceful".into())
     })
@@ -1128,24 +1127,42 @@ fn effect_modifier_lines<'a>(
 ) -> Vec<(String, u32)> {
     let applied: Vec<(String, u32)> = effects
         .into_iter()
-        .filter_map(|(effect, amplifier)| {
-            let (attribute, amount, operation) =
-                effect_modifier(effect.trim_start_matches("minecraft:"))?;
-            let amount = amount * (amplifier + 1) as f64;
-            let line = modifier_line(
-                translate,
-                attribute,
-                amount,
-                operation,
-                false,
-                Display::Ranged,
-            )?;
-            let color = if amount > 0.0 {
-                rgba(85, 85, 255, 255)
+        .flat_map(|(effect, amplifier)| {
+            let vanilla = effect_modifier(effect.trim_start_matches("minecraft:"));
+            let declared = if vanilla.is_none() {
+                crate::brewing::mod_effect_modifiers(effect)
             } else {
-                rgba(255, 85, 85, 255)
+                &[]
             };
-            Some((line, color))
+            let scale = (amplifier + 1) as f64;
+            vanilla
+                .into_iter()
+                .chain(declared.iter().filter_map(|m| {
+                    let op = match m.operation {
+                        "add_value" => 0,
+                        "add_multiplied_base" => 1,
+                        "add_multiplied_total" => 2,
+                        _ => return None,
+                    };
+                    Some((m.attribute.trim_start_matches("minecraft:"), m.amount, op))
+                }))
+                .filter_map(move |(attribute, amount, operation)| {
+                    let amount = amount * scale;
+                    let line = modifier_line(
+                        translate,
+                        attribute,
+                        amount,
+                        operation,
+                        false,
+                        Display::Ranged,
+                    )?;
+                    let color = if amount > 0.0 {
+                        rgba(85, 85, 255, 255)
+                    } else {
+                        rgba(255, 85, 85, 255)
+                    };
+                    Some((line, color))
+                })
         })
         .collect();
     if applied.is_empty() {
@@ -3141,7 +3158,7 @@ mod tests {
             |k: &str| (k == "item.spawn_egg.peaceful").then(|| "Disabled in Peaceful".to_owned());
         let monsters = |id: &str| !matches!(id, "minecraft:zombie" | "minecraft:creeper");
         let line = |s: &ItemStack, peaceful| {
-            spawn_egg_peaceful_line(s, peaceful, &tooltip_display(s), &monsters, &lang)
+            spawn_egg_peaceful_line(s, None, peaceful, &tooltip_display(s), &monsters, &lang)
         };
         let zombie = ItemStack::new("minecraft:zombie_spawn_egg", 1);
         assert_eq!(line(&zombie, true).as_deref(), Some("Disabled in Peaceful"));

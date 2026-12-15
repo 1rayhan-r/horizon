@@ -70,6 +70,9 @@ pub(super) fn apply(
                     m.invisible = invisible;
                 }
             }
+            // Entity.DATA_NO_GRAVITY_ID: Entity.isNoGravity, which stops the
+            // body from falling (Mob.getGravity).
+            (5, Value::Bool(no_gravity)) => m.no_gravity = *no_gravity,
             // Entity.DATA_SILENT: Entity.isSilent, which keeps the sounds
             // a client plays itself quiet (LivingEntity.breakItem's).
             (4, Value::Bool(silent)) => m.silent = *silent,
@@ -143,7 +146,7 @@ pub(super) fn apply(
             // PolarBear.DATA_STANDING_ID: the client animates the rearing.
             (Species::PolarBear, 18, Value::Bool(standing)) => m.extra.flag = *standing,
             // Bat.DATA_ID_FLAGS: resting in bit 0.
-            (Species::Bat, 16, Value::Byte(flags)) => bat::set_resting(m, flags & 1 != 0),
+            (Species::Bat, 16, Value::Byte(flags)) => m.extra.bat_flags = *flags,
             // Fox.DATA_TYPE_ID and DATA_FLAGS_ID.
             (Species::Fox, 18, Value::Int(variant)) => {
                 m.extra.variant = (*variant).clamp(0, 1) as u8
@@ -176,13 +179,31 @@ pub(super) fn apply(
             // Piglin.DATA_IS_DANCING: the dance pose.
             (Species::Piglin, 19, Value::Bool(dancing)) => m.extra.scratch[0] = i32::from(*dancing),
             // TamableAnimal.DATA_FLAGS_ID: in the sitting pose 1, tame 4.
-            (Species::Wolf | Species::Cat | Species::Parrot, 18, Value::Byte(flags)) => {
+            // AbstractNautilus extends TamableAnimal, so the nautili take the
+            // same entries at 18 and 19.
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                18,
+                Value::Byte(flags),
+            ) => {
                 m.extra.sitting_pose = flags & 1 != 0;
                 m.extra.tame = flags & 4 != 0;
             }
             // TamableAnimal.DATA_OWNERUUID_ID: the owner follows its flags.
             // An empty value clears the cached owner on the client.
-            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                19,
+                Value::OptUuid(owner),
+            ) => {
                 m.extra.owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
             }
             // Cat.IS_LYING and RELAX_STATE_ONE.
@@ -583,10 +604,14 @@ mod tests {
             "minecraft:witch" => Species::Witch,
             "minecraft:ravager" => Species::Ravager,
             "minecraft:zombie" => Species::Zombie,
+            "minecraft:villager" => Species::Villager,
+            "minecraft:zombie_villager" => Species::ZombieVillager,
             "minecraft:enderman" => Species::Enderman,
             "minecraft:wolf" => Species::Wolf,
             "minecraft:cat" => Species::Cat,
             "minecraft:parrot" => Species::Parrot,
+            "minecraft:nautilus" => Species::Nautilus,
+            "minecraft:zombie_nautilus" => Species::ZombieNautilus,
             "minecraft:mannequin" => Species::Mannequin,
             _ => panic!("unknown fixture species"),
         };
@@ -643,6 +668,135 @@ mod tests {
             passenger_attachments: Vec::new(),
         });
         Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
+    }
+
+    #[test]
+    fn named_villager_outfits_are_tracked_only_for_horizon_clients() {
+        use crate::game::villager_client::{receive, server_meta_sync};
+        use horizon_client::{
+            lan::{
+                data::SyncData,
+                entity::{Entities, EntityState, Riding, Tracker, Viewer},
+            },
+            mobs::{
+                villager::ResolvedProfessions,
+                villager_types::{set_type, type_id},
+            },
+        };
+        use horizon_protocol::{
+            buf::Reader, entity_data::HORIZON_VILLAGER_TYPE, packets::play::Clientbound,
+            registry::Ids,
+        };
+
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:villager_type".into(),
+            Ids::from_names(vec!["minecraft:desert".into(), "minecraft:plains".into()]),
+        );
+        sync.builtin.registries.insert(
+            "minecraft:villager_profession".into(),
+            Ids::from_names(vec!["minecraft:none".into()]),
+        );
+        let professions = ResolvedProfessions::vanilla();
+        let chunks = [(0, 0)].into_iter().collect();
+        for (kind, index) in [
+            ("minecraft:villager", 19),
+            ("minecraft:zombie_villager", 20),
+        ] {
+            let (mut server, mut client) = (fixture_mob(kind), fixture_mob(kind));
+            // Zombie villagers roll a random profession at construction; the
+            // fixture's wire registry only assigns an id to none.
+            server.extra.profession = Default::default();
+            let mut entities = Entities::default();
+            let mut trackers = [Tracker::default(), Tracker::default()];
+            let mut state = EntityState::default();
+            // Pairing, a level change that keeps the outfit, a rename with the
+            // same vanilla projection, removal of the override, and vanilla.
+            for (name, level, wire_type, extension) in [
+                ("test:marsh", 1, Some(1), Some("test:marsh")),
+                ("test:marsh", 2, Some(1), None),
+                ("test:ridge", 2, None, Some("test:ridge")),
+                ("minecraft:plains", 2, None, Some("")),
+                ("minecraft:desert", 2, Some(0), None),
+            ] {
+                set_type(&mut server, name);
+                server.extra.villager_level = level;
+                state.reset(1, 1, kind);
+                server_meta_sync(
+                    &server,
+                    &sync,
+                    Vec::new(),
+                    (None, 0),
+                    &mut state.meta,
+                    &mut state.defaults,
+                    &professions,
+                );
+                let mut out = [Vec::new(), Vec::new()];
+                let mut viewers: Vec<_> = trackers
+                    .iter_mut()
+                    .zip(&mut out)
+                    .enumerate()
+                    .map(|(i, (tracker, out))| Viewer {
+                        entity_id: 10 + i as i32,
+                        spectator: false,
+                        permission: 0,
+                        horizon: i == 0,
+                        moved: false,
+                        position: [0.0; 3],
+                        view_distance: 10,
+                        chunks: &chunks,
+                        sources: None,
+                        tracker,
+                        out,
+                        gone: None,
+                    })
+                    .collect();
+                entities.tick(&[&state], &Riding::default(), &mut viewers, |_| Some(100));
+                drop(viewers);
+                for (peer, bodies) in out.into_iter().enumerate() {
+                    let mut metadata = Vec::new();
+                    for body in bodies.iter().flat_map(horizon_client::lan::Body::packets) {
+                        let mut reader = Reader::new(body);
+                        let id = reader.varint().unwrap();
+                        let packet = Clientbound::decode(id, reader.rest()).unwrap();
+                        if let Clientbound::SetEntityData(packet) = packet {
+                            if peer == 0 {
+                                receive(
+                                    &mut client,
+                                    &packet.values,
+                                    &sync.builtin,
+                                    10,
+                                    &professions,
+                                );
+                            }
+                            metadata.extend(packet.values);
+                        }
+                    }
+                    assert_eq!(
+                        metadata
+                            .iter()
+                            .find(|(_, kind, _)| *kind == s::VILLAGER_DATA),
+                        wire_type
+                            .map(|id| (index, s::VILLAGER_DATA, Value::Ids(vec![id, 0, level])))
+                            .as_ref()
+                    );
+                    assert_eq!(
+                        metadata
+                            .iter()
+                            .find(|(field, _, _)| *field == HORIZON_VILLAGER_TYPE),
+                        extension
+                            .filter(|_| peer == 0)
+                            .map(|name| {
+                                let name = (!name.is_empty()).then(|| name.into());
+                                (HORIZON_VILLAGER_TYPE, s::STRING, Value::VillagerType(name))
+                            })
+                            .as_ref()
+                    );
+                }
+                assert_eq!(type_id(&client), name);
+                assert_eq!(client.extra.villager_level, level);
+            }
+        }
     }
 
     #[test]
@@ -722,6 +876,22 @@ mod tests {
                 );
                 assert_eq!((mob.air, mob.ticks_frozen), (air, frozen), "{kind}");
             }
+        }
+    }
+
+    #[test]
+    fn no_gravity_metadata_reach_the_client() {
+        let mut mob = fixture_mob("minecraft:cow");
+        super::client_defaults(&mut mob);
+        assert!(!mob.no_gravity, "a spawn starts under gravity");
+        for no_gravity in [true, false] {
+            let _ = super::apply(
+                &mut mob,
+                &[(5, s::BOOLEAN, Value::Bool(no_gravity))],
+                &Builtin::default(),
+                99,
+            );
+            assert_eq!(mob.no_gravity, no_gravity);
         }
     }
 
@@ -1328,6 +1498,17 @@ mod tests {
         bat::setup_animation_states(&mut m);
         m.age = 4;
         apply(&mut m, &[(16, s::BYTE, Value::Byte(2))]);
+        let mut meta = Vec::new();
+        super::super::lan::mob_meta_sync(
+            &m,
+            &horizon_client::lan::data::SyncData::empty(),
+            Vec::new(),
+            None,
+            0,
+            &mut meta,
+            &mut Vec::new(),
+        );
+        assert!(meta.contains(&(16, s::BYTE, Value::Byte(2))));
         bat::setup_animation_states(&mut m);
         assert_eq!(m.anim.states[0].started, Some(1.0));
 
@@ -1377,8 +1558,21 @@ mod tests {
     fn tame_owner_metadata_sets_and_clears_the_client_owner() {
         let uuid = 0x0000_0001_0000_0002_0000_0003_0000_0004;
         let expected = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
-        for kind in ["minecraft:wolf", "minecraft:cat", "minecraft:parrot"] {
+        for kind in [
+            "minecraft:wolf",
+            "minecraft:cat",
+            "minecraft:parrot",
+            "minecraft:nautilus",
+            "minecraft:zombie_nautilus",
+        ] {
             let mut mob = fixture_mob(kind);
+            // TamableAnimal.DATA_FLAGS_ID at 18 comes with the owner:
+            // in the sitting pose 1, tame 4.
+            apply(&mut mob, &[(18, s::BYTE, Value::Byte(4 | 1))]);
+            assert!(
+                mob.extra.tame && mob.extra.sitting_pose,
+                "{kind} receives its tame flags"
+            );
             apply(
                 &mut mob,
                 &[(

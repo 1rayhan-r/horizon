@@ -97,7 +97,7 @@ pub(super) enum Outcome {
 }
 
 /// One edit screen's widgets and rules.
-pub(super) trait Editor {
+pub(super) trait Editor: Send {
     /// The text boxes, in tab order.
     fn edits(&mut self) -> &mut [EditBox];
     /// The widgets for the block entity as it is now, in a `w`×`h` screen.
@@ -378,7 +378,8 @@ impl Game<'_> {
                 Item::Edit { index, x, y, w: ew } => {
                     if let Some(edit) = screen.editor.edits().get_mut(*index) {
                         (edit.x, edit.y, edit.width, edit.height) = (*x, *y, *ew, 20.0);
-                        edit.draw(batch, atlas, None);
+                        let hovered = edit.hovered_at(cursor);
+                        edit.draw_hovered(batch, atlas, None, hovered);
                     }
                 }
                 Item::Button { .. } => {}
@@ -891,5 +892,49 @@ mod tests {
             game.world.modified.contains(&(0, 0)),
             "the edit left the chunk unmarked"
         );
+    }
+
+    /// `TestInstanceBlock.useWithoutItem` on the client side opens the edit
+    /// screen (`Player.openTestInstanceBlock`). In single-player the use
+    /// runs on the integrated server and its `OpenMenu` effect reaches
+    /// `open_block_effect_menu`, which must open the editor for the local
+    /// player. A player who may not use game-master blocks opens nothing,
+    /// and neither does a LAN guest turn, whose own client opens its
+    /// screen by prediction.
+    #[test]
+    #[ignore = "daily"]
+    fn an_integrated_test_instance_use_opens_its_editor() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let pos = (8, 64, 8);
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:test_instance_block")
+            .unwrap();
+        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+        game.world
+            .block_entities
+            .insert(pos, BlockEntity::TestInstanceBlock(Box::default()));
+        game.creative = true;
+        game.ui.registries.permission = 2;
+
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::BlockEditor, "the editor did not open");
+        assert_eq!(game.block_editor.as_ref().map(|s| s.pos), Some(pos));
+
+        // `Player.canUseGameMasterBlocks` gates the screen.
+        game.close_block_editor();
+        game.ui.registries.permission = 0;
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::Playing, "a refused editor opened");
+        assert!(game.block_editor.is_none());
+
+        game.ui.registries.permission = 2;
+        game.lan_acting = Some(12);
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::Playing, "a guest turn opened a screen");
+        assert!(game.block_editor.is_none());
     }
 }

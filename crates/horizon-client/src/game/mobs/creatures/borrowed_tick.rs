@@ -139,7 +139,14 @@ impl Game<'_> {
         };
         let mut section_moves = section_table
             .as_ref()
-            .map(|sections| std::mem::take(&mut sections.borrow_mut().ticked))
+            .map(|sections| {
+                std::mem::take(
+                    &mut sections
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ticked,
+                )
+            })
             .unwrap_or_default();
         crate::mobs::living::section_writes::begin(section_table.is_some());
         let mut dispatch_panic = None;
@@ -200,6 +207,7 @@ impl Game<'_> {
             let mut section_yield = false;
             {
                 let ticking = self.entity_ticking_area();
+                let listed = self.entity_tick_list_area();
                 let players = self.level_players();
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
@@ -223,10 +231,17 @@ impl Game<'_> {
                     Some(world_items!(self)),
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
-                );
+                )
+                .with_attributes(&self.motion.attributes)
+                .with_epoch(self.native_lifecycle.epoch())
+                .with_entity_attachments(&self.entity_attachments);
                 let path_changes = horizon_client::mobs::collision_changes(&base, &path_writes);
                 laps.lap("creature_prepare");
                 let mut cached_difficulty: Option<((i32, i32), spawning::LocalDifficulty)> = None;
+                // The moon brightness of each biome sampled this tick: the
+                // environment sample depends only on the biome, the clocks and
+                // the weather, not on where in a chunk the mob is.
+                let mut cached_moon: Vec<(u16, Option<f32>)> = Vec::new();
                 while cursor < original_len {
                     let slot = cursor;
                     let i = match &positions {
@@ -234,6 +249,9 @@ impl Game<'_> {
                         Some(positions) => {
                             let Some(&i) = positions.get(&snapshot[slot].id) else {
                                 keep[slot] = false;
+                                // The body left the world at a boundary, so its
+                                // kill credit leaves with it instead of leaking.
+                                player_credit.remove(&snapshot[slot].id);
                                 village.mark(slot, &snapshot[slot], &snapshot[slot]);
                                 snapshot[slot].alive = false;
                                 // The row's mob left the list at a boundary: the
@@ -282,6 +300,10 @@ impl Game<'_> {
                     }
                     if m.removed && !resuming {
                         keep[slot] = false;
+                        // Removed before its tick (frog `RemoveKilled`, bucket
+                        // capture, conversion): any kill already consumed its
+                        // credit in `mob_died`, and no later path would clear it.
+                        player_credit.remove(&m.id);
                         village.mark(slot, &snapshot[slot], &snapshot[slot]);
                         snapshot[slot].alive = false;
                         // `removed` is the view's authoritative gone: a dead body
@@ -406,10 +428,11 @@ impl Game<'_> {
                     let nearest_player = nearest
                         .nearest(m.position.x, m.position.y, m.position.z)
                         .map(|p| p.position);
-                    // ServerLevel's EntityTickList contains only entity-ticking mobs
+                    // ServerLevel's EntityTickList contains only the mobs of chunks whose
+                    // loading status is entity ticking
                     // (PersistentEntitySectionManager.startTicking/stopTicking).
                     // Keep this guard before both checkDespawn and its native event (#16749).
-                    if !resuming && !ticking(bx, bz) {
+                    if !resuming && !listed(bx, bz) {
                         keep[slot] = true;
                         cursor += 1;
                         continue;
@@ -510,12 +533,54 @@ impl Game<'_> {
                     let difficulty = match cached_difficulty {
                         Some((key, difficulty)) if key == chunk_key => difficulty,
                         _ => {
-                            let difficulty =
-                                self.local_difficulty([m.position.x, m.position.y, m.position.z]);
+                            let at = [m.position.x, m.position.y, m.position.z];
+                            let by = m.position.y.floor() as i32;
+                            let biome = self
+                                .world
+                                .chunks
+                                .get(&chunk_key)
+                                .map(|chunk| chunk.biome(bx, by, bz));
+                            let moon = match biome {
+                                Some(biome) => {
+                                    match cached_moon.iter().find(|(id, _)| *id == biome) {
+                                        Some((_, moon)) => *moon,
+                                        None => {
+                                            let moon =
+                                                self.moon_brightness_at(&self.world, self.dim, at);
+                                            cached_moon.push((biome, moon));
+                                            moon
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+                            let difficulty = self.local_difficulty_with_moon(at, moon);
                             cached_difficulty = Some((chunk_key, difficulty));
                             difficulty
                         }
                     };
+                    // In the tick list but past the simulation distance: `ServerLevel.tick`
+                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+                    if !resuming && !ticking(bx, bz) {
+                        let w = MobWorld {
+                            others: snapshot.as_slice(),
+                            difficulty,
+                            nearest_player,
+                            ..base.clone()
+                        };
+                        if horizon_client::mobs::ai::despawn_check(m, &w) {
+                            keep[slot] = true;
+                        } else {
+                            keep[slot] = false;
+                            died.remove(&m.id);
+                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
+                            snapshot[slot].alive = false;
+                            snapshot[slot].removed = true;
+                        }
+                        m.despawn = mod_api::Despawn::default();
+                        cursor += 1;
+                        continue;
+                    }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
                     horizon_client::mobs::blocks_changed(m, &path_changes);
                     if !resuming {
@@ -641,13 +706,18 @@ impl Game<'_> {
                     };
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
+                    let pos = mobs[i].position;
                     let sampled = if resuming {
+                        horizon_threads::work::set_chunk(
+                            horizon_core::jmath::floor_i32(pos.x) >> 4,
+                            horizon_core::jmath::floor_i32(pos.z) >> 4,
+                        );
                         horizon_threads::work::set_entity(horizon_threads::work::entity_id(
                             &mobs[i].kind.id,
                         ));
                         resume_sampled.take()
                     } else {
-                        super::super::tick_profile::start_mob(&mobs[i].kind)
+                        super::super::tick_profile::start_mob(&mobs[i].kind, pos)
                     };
                     let run_tick = || {
                         if resuming {
@@ -697,6 +767,7 @@ impl Game<'_> {
                                     mobs[i].id,
                                 );
                                 dispatch_panic = Some(payload);
+                                horizon_threads::work::clear_work();
                                 break;
                             }
                         };
@@ -808,11 +879,15 @@ impl Game<'_> {
                         m.id,
                     );
                     // Killed during its own tick (drowning, burning, falling...).
-                    if !m.alive() && !m.removed && died.insert(m.id) {
+                    let died_now = !m.alive() && !m.removed && died.insert(m.id);
+                    if died_now {
                         dead.push(m.clone());
                     }
                     if !kept {
                         died.remove(&m.id);
+                        if !died_now {
+                            player_credit.remove(&m.id);
+                        }
                     }
                     keep[slot] = kept;
                     // `Entity.tick` overridden: the template's tick ran, the mod's
@@ -891,7 +966,9 @@ impl Game<'_> {
             let callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if section_yield && let Some(sections) = section_table.as_ref() {
                     self.entity_sections_ticked_live(
-                        &mut sections.borrow_mut(),
+                        &mut sections
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
                         &mut section_moves,
                     );
                 }
@@ -1037,7 +1114,9 @@ impl Game<'_> {
         // consumed every record that belonged to this family tick.
         section_moves.clear();
         if let Some(table) = section_table {
-            let mut sections = table.borrow_mut();
+            let mut sections = table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sections.ticked = section_moves;
             std::mem::swap(&mut self.native_lifecycle.entity_sections, &mut sections);
         } else {

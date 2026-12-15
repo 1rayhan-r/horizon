@@ -36,6 +36,8 @@ mod sound_tests;
 mod terrain_send_bench;
 mod terrain_view_tests;
 mod timer_stall_tests;
+mod unanswered_teleport_tests;
+mod vanish_leaks_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
 use crate::lan::{Body, Holding, Joined, PlayerSender, flush_all};
@@ -513,7 +515,7 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
 
 /// A hub with one placed guest, the speed effect registered, and what the
 /// guest is sent.
-fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
+pub(in crate::lan) fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:mob_effect".to_string(),
@@ -1473,6 +1475,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
             slots: 27,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: None,
         }));
@@ -1520,6 +1523,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: true,
+                block_entity_generation: None,
             });
         });
     };
@@ -1649,6 +1653,22 @@ fn held_network_guests_keep_level_updates_without_including_fake_actors() {
         "held guests watch but are not placed online players"
     );
     assert_eq!(fake_rx.try_iter().count(), 0);
+}
+
+#[test]
+fn a_player_a_region_holds_counts_as_online_until_they_leave() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.placed = true);
+    hub.publish_guest(&hub.guests[0]);
+    let conn = hub.guests[0].conn;
+    // A resident region takes the player: the server's hub holds no guest for them, and waits for their packets.
+    hub.guests.remove(0);
+    hub.away.insert(conn);
+    assert_eq!(hub.online_count(), 0);
+    assert_eq!(hub.online_or_away_count(), 1);
+    // They leave in the region: the roster drops them, and the server is empty.
+    hub.lan.shared.roster_remove(conn);
+    assert_eq!(hub.online_or_away_count(), 0);
 }
 
 #[test]
@@ -4039,6 +4059,64 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert_eq!(turned(&hub), (10.0, 20.0));
     assert!(hub.guests[0].awaiting_teleport.is_some());
     assert!(hub.guests[0].left_reason.is_empty());
+}
+/// A profile name is what other clients' player list gives the player, and the real name again
+/// once it is taken away.
+#[test]
+fn a_profile_name_replaces_the_name_in_the_player_list() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let listed = |hub: &Hub| hub.player_info(1, "Bob", 0, 0).name;
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+    hub.guests
+        .update(0, |g| g.profile_name = Some("Zed".into()));
+    assert_eq!(listed(&hub).as_deref(), Some("Zed"));
+    hub.guests.update(0, |g| g.profile_name = None);
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+}
+
+/// A disguise is set once, changing it marks the entity for the tracker once, and clearing it
+/// does too; only the disguised entity's state is rewritten.
+#[test]
+fn a_disguise_is_marked_when_it_changes() {
+    use crate::lan::entity::EntityState;
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert!(hub.set_disguise(7, Some("minecraft:pig")));
+    assert!(!hub.set_disguise(7, Some("minecraft:pig")), "already so");
+    assert_eq!(hub.disguise_of(7), Some("minecraft:pig"));
+    assert!(hub.set_disguise(7, Some("minecraft:cow")));
+    assert_eq!(hub.disguise_dirty, [7], "marked once");
+    let mut e = EntityState::default();
+    e.reset(1, 7, "minecraft:zombie");
+    let mut other = EntityState::default();
+    other.reset(2, 8, "minecraft:zombie");
+    let shown = hub.disguised_states([&e, &other].into_iter());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].kind, "minecraft:cow");
+    assert!(hub.set_disguise(7, None));
+    assert!(!hub.set_disguise(7, None));
+    assert_eq!(hub.disguise_of(7), None);
+    assert!(hub.disguised_states([&e].into_iter()).is_empty());
+}
+
+/// A tracking pass takes only the disguise repairs of the entities it carries (its dimension's);
+/// another dimension's stay pending for its own pass instead of being drained here.
+#[test]
+fn a_disguise_repair_waits_for_the_dimension_that_carries_the_entity() {
+    use crate::lan::entity::EntityState;
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert!(hub.set_disguise(7, Some("minecraft:pig")));
+    assert!(hub.set_disguise(9, Some("minecraft:cow")));
+    let mut e = EntityState::default();
+    e.reset(1, 7, "minecraft:zombie");
+    let due = hub.take_disguise_dirty_for(&[&e]);
+    assert_eq!(due, [7]);
+    assert_eq!(
+        hub.disguise_dirty,
+        [9],
+        "the other dimension's repair stays pending"
+    );
+    assert!(hub.disguise_repair_pending(9));
+    assert!(!hub.disguise_repair_pending(7));
 }
 
 /// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in

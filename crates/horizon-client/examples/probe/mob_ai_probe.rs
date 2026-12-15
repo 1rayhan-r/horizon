@@ -421,7 +421,7 @@ fn villager_events(
                     continue;
                 };
                 villager::ext_mut(&mut mobs[b]).eat_and_digest(items);
-                let Some((bed, variant)) = child else {
+                let Some((bed, inherited_from)) = child else {
                     continue;
                 };
                 mobs[b].extra.age = 6000;
@@ -431,7 +431,12 @@ fn villager_events(
                 let mut child = Mob::new(100_000 + index as u32, Arc::new(kind.clone()), p, 0.0);
                 child.persistent = true;
                 // The flat world is all plains (type 0).
-                child.extra.variant = variant.unwrap_or(0);
+                if let Some(id) = inherited_from {
+                    horizon_client::mobs::villager_types::VillagerType::of(
+                        &mobs[if id == partner { b } else { a }],
+                    )
+                    .apply(&mut child);
+                }
                 child.extra.profession = Default::default();
                 child.extra.age = -24000;
                 child.extra.bed = Some(bed);
@@ -439,6 +444,23 @@ fn villager_events(
                 child.random.set_seed(seed);
                 horizon_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
                 born.push(child);
+            }
+            MobEvent::VillagerYieldJobSite {
+                from,
+                pos,
+                speed,
+                ref candidates,
+            } => {
+                let candidates = candidates.clone();
+                events.remove(i);
+                horizon_client::mobs::villager_brain::apply_yield_job_site(
+                    mobs,
+                    w,
+                    from,
+                    pos,
+                    speed,
+                    &candidates,
+                );
             }
             _ => i += 1,
         }
@@ -672,6 +694,12 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     }
 }
 
+/// The armadillo scenarios run NoAI, so its brain never ticks: the default
+/// activity stays and no memory is ever set, which is what the oracle prints.
+fn armadillo_brain(m: &Mob) -> Option<(String, String)> {
+    (m.species() == Species::Armadillo && m.no_ai).then(|| ("core|idle".to_string(), String::new()))
+}
+
 /// `player_down`: the scenario's player is no valid target (creative, or
 /// killed this tick).
 fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i64) {
@@ -779,7 +807,8 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let brain = horizon_client::mobs::villager_brain::describe(m)
         .or_else(|| horizon_client::mobs::warden_brain::describe(m))
         .or_else(|| horizon_client::mobs::monster_brain::describe(m))
-        .or_else(|| horizon_client::mobs::animal_brain::describe(m));
+        .or_else(|| horizon_client::mobs::animal_brain::describe(m))
+        .or_else(|| armadillo_brain(m));
     if let Some((acts, mem)) = brain {
         let _ = write!(out, "\tact {acts}\tmem {mem}");
     }
@@ -950,7 +979,12 @@ pub fn main() -> horizon_client::Result<()> {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
-        const R: i32 = 4;
+        // The oracle forces the origin±4 square (FORCED tickets at level 31);
+        // ticket propagation keeps the next two rings FULL (32, 33), which is
+        // the set `hasChunkAt` accepts a random teleport into. Loading only
+        // ±4 rejected teleports the oracle accepts; loading around the mob
+        // accepted ones into chunks the oracle never loads.
+        const R: i32 = 6;
         for cz in ocz - R..=ocz + R {
             for cx in ocx - R..=ocx + R {
                 let mut chunk = Chunk::empty(cx, cz);
@@ -1127,6 +1161,11 @@ pub fn main() -> horizon_client::Result<()> {
                 // The oracle draws the constructor's cooldowns again once seeded.
                 horizon_client::mobs::bee::draw_cooldowns(&mut m);
             }
+            if m.species() == Species::Armadillo {
+                // The oracle delays the brain's sensors again with the seeded
+                // random, in BRAIN_PROVIDER order.
+                horizon_client::mobs::armadillo::delay_sensors(&mut m);
+            }
             if horizon_client::mobs::monster_brain::has_brain(m.species()) {
                 // The oracle delays the sensors again with the seeded random
                 // and seeds RunOne's shuffles with the mob's seed.
@@ -1186,6 +1225,7 @@ pub fn main() -> horizon_client::Result<()> {
                 armor_cover: 0.0,
                 invisible: false,
                 spectator: false,
+                hidden: false,
                 on_climbable: false,
                 gold_armor: false,
                 hurt_by: None,
@@ -1363,7 +1403,9 @@ pub fn main() -> horizon_client::Result<()> {
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
                 mobs[i].damage(&mut test_level.level(), 1.0, Damage::player(at));
                 // Creaking.hurtServer: the heart's reaction, then the sway.
-                if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
+                if let Some((home, by_player)) =
+                    creaking::take_hurt(&mut mobs[i], w.world, &mut events)
+                {
                     if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
                     {
                         let mut host = Host {
@@ -1777,6 +1819,9 @@ pub fn main() -> horizon_client::Result<()> {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
             }
             for e in &events {
+                if s.name == "heart_hurt" && matches!(e, MobEvent::EntityEvent { event: 66, .. }) {
+                    let _ = writeln!(out, "{t} entity 66");
+                }
                 // Each sound with the `SoundSource` its packet carries: the
                 // name table's for a plain sound, else the one it names.
                 let sound = match e {

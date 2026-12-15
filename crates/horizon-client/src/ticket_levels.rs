@@ -34,7 +34,7 @@
 //!
 //! Whoever the players are (the local player, LAN guests, a dedicated
 //! server's players), they count the same.
-use crate::fast_hash::FxHashMap;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 mod field;
@@ -123,7 +123,20 @@ impl ViewedTicket {
 /// `(min_x, min_z, max_x, max_z)` that holds every chunk that can random tick,
 /// so a scan of the residents need not ask each one of them.
 #[derive(Clone, Default)]
-pub struct Levels(Option<Arc<Map>>, Option<(i32, i32, i32, i32)>);
+pub struct Levels(
+    Option<Arc<Map>>,
+    Option<(i32, i32, i32, i32)>,
+    Option<Arc<Paused>>,
+);
+
+/// Chunks that do not tick whatever their level, by section (`1 << shift` chunks a side): a region of a level
+/// ticked by regions keeps its sections next to another region's still until the two merge, so a block update
+/// never reaches a chunk only the other holds (docs/hosting.md). They stay loaded at their level.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Paused {
+    pub shift: i32,
+    pub sections: FxHashSet<(i32, i32)>,
+}
 
 /// The levels by chunk: a grid over the tickets' bounding box while it is
 /// small (players near each other, the usual case), sparse 16×16 tiles otherwise.
@@ -466,7 +479,17 @@ impl Tiled {
 impl Levels {
     /// Chunk coordinates.
     fn get(&self, x: i32, z: i32) -> Option<(u8, u8)> {
-        Some(self.0.as_ref()?.get(x, z))
+        let (loading, simulation) = self.0.as_ref()?.get(x, z);
+        if self.paused(x, z) {
+            return Some((loading, UNLOADED));
+        }
+        Some((loading, simulation))
+    }
+    /// Whether chunk `(x, z)` is kept still ([`Paused`]).
+    fn paused(&self, x: i32, z: i32) -> bool {
+        self.2
+            .as_ref()
+            .is_some_and(|p| p.sections.contains(&(x >> p.shift, z >> p.shift)))
     }
     /// `DistanceManager.inEntityTickingRange`, in an entity-ticking chunk:
     /// where entities tick.
@@ -495,9 +518,23 @@ impl Levels {
     /// and says so. False (`out` untouched) with no tickets, where it holds everywhere, or for a
     /// map this cannot enumerate: the caller scans its own chunks then.
     pub fn random_ticking_sorted(&self, out: &mut Vec<(i32, i32)>) -> bool {
-        self.0
+        let start = out.len();
+        let listed = self
+            .0
             .as_ref()
-            .is_some_and(|map| map.push_random_ticking(out, self.1))
+            .is_some_and(|map| map.push_random_ticking(out, self.1));
+        if listed && self.2.is_some() {
+            let mut k = start;
+            for i in start..out.len() {
+                let (x, z) = out[i];
+                if !self.paused(x, z) {
+                    out[k] = (x, z);
+                    k += 1;
+                }
+            }
+            out.truncate(k);
+        }
+        listed
     }
     /// The box that holds every chunk `random_ticking` can answer for, or
     /// `None` with no tickets at all, where it ticks everywhere. A box whose
@@ -540,7 +577,7 @@ pub struct PortalTicket {
 /// another chunk, a forced chunk or a portal ticket coming or going): only the
 /// chunks whose levels change are touched. A distance changing, the tickets
 /// starting or stopping (`None`), or a listener coming or going rebuilds them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ChunkTickets {
     sources: Option<Sources>,
     levels: Levels,
@@ -555,6 +592,8 @@ pub struct ChunkTickets {
     /// The level changes since the game last took them, in the order the
     /// updates made them.
     changes: Vec<LevelChange>,
+    /// Sections kept still ([`Paused`]).
+    paused: Option<Arc<Paused>>,
 }
 
 impl ChunkTickets {
@@ -633,11 +672,11 @@ impl ChunkTickets {
                     .fields
                     .fit(None, source_box(s, self.recording))
                     .expect("a map for new tickets");
-                Levels(Some(Arc::new(map)), Some(new_bounds(s)))
+                Levels(Some(Arc::new(map)), Some(new_bounds(s)), None)
             }
             None => {
                 self.fields = field::Propagated::default();
-                Levels(None, None)
+                Levels(None, None, None)
             }
         };
         if emit {
@@ -684,6 +723,13 @@ impl ChunkTickets {
         std::mem::take(&mut self.changes)
     }
     pub fn levels(&self) -> Levels {
+        let mut levels = self.levels.clone();
+        levels.2.clone_from(&self.paused);
+        levels
+    }
+    /// The levels as the tickets alone give them, with no section kept still ([`Paused`]): where chunks would
+    /// tick, for the code that decides which sections a region needs.
+    pub fn levels_unpaused(&self) -> Levels {
         self.levels.clone()
     }
     /// The last propagated loading level, with the FULL ring even when no listener is
@@ -743,6 +789,13 @@ impl ChunkTickets {
             .filter(|area| distance(area.center) <= area.radius as u32)
         {
             visit("viewed", area.level(0).0);
+        }
+    }
+    /// Keeps the chunks of these sections still ([`Paused`]); `None` or an empty set ticks them all again.
+    pub fn set_paused(&mut self, paused: Option<Paused>) {
+        let paused = paused.filter(|p| !p.sections.is_empty());
+        if self.paused.as_deref() != paused.as_ref() {
+            self.paused = paused.map(Arc::new);
         }
     }
     /// A level's tickets as `TicketStorage.activateAllDeactivatedTickets`
@@ -1163,8 +1216,8 @@ mod tests {
                         view_distance: view,
                         simulation_distance: sim,
                     };
-                    let a = Levels(Some(Arc::new(compute(&s, false))), random_bounds(&s));
-                    let b = Levels(Some(Arc::new(compute(&s, true))), random_bounds(&s));
+                    let a = Levels(Some(Arc::new(compute(&s, false))), random_bounds(&s), None);
+                    let b = Levels(Some(Arc::new(compute(&s, true))), random_bounds(&s), None);
                     assert_eq!(a.random_tick_bounds(), b.random_tick_bounds());
                     for z in -36..=60 {
                         for x in -36..=60 {
@@ -1201,6 +1254,40 @@ mod tests {
             simulation_distance: sim,
         }));
         t.levels()
+    }
+
+    /// A forced chunk (strength 3) and a `PORTAL` ticket (strength 4) on the same chunk pack
+    /// two unequal strengths in the other field, in that order. Removing the forced source
+    /// must leave the portal's strength intact (not OR into it), and removing the portal
+    /// afterwards must still find and remove it.
+    #[test]
+    fn removing_one_of_two_unequal_sources_on_a_chunk_keeps_the_other() {
+        let mut tickets = ChunkTickets::default();
+        tickets.add_portal((0, 0));
+        let sources = |forced: Vec<(i32, i32)>| {
+            Some(Sources {
+                forced,
+                view_distance: 10,
+                simulation_distance: 10,
+                ..Sources::default()
+            })
+        };
+        tickets.update(sources(vec![(0, 0)]));
+        assert_eq!(tickets.loading_level(0, 0), PORTAL_LEVEL as u8);
+        tickets.update(sources(Vec::new()));
+        assert_eq!(
+            tickets.loading_level(0, 0),
+            PORTAL_LEVEL as u8,
+            "the portal source alone still gives its level"
+        );
+        for _ in 0..=PORTAL_TIMEOUT {
+            tickets.tick_portal(|_| true);
+        }
+        tickets.update(sources(Vec::new()));
+        assert!(
+            !tickets.levels().loaded_ticking(0, 0),
+            "with both sources gone the chunk is unloaded"
+        );
     }
 
     /// A viewed `Ticking` area entity-ticks its square and block-ticks the ring past it; a

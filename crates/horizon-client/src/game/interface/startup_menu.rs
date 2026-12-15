@@ -701,7 +701,7 @@ impl Loading {
                         &self.settings.horizon.shader_pack,
                     );
                     if key != self.settings.horizon.shader_pack {
-                        self.settings.horizon.shader_pack = key;
+                        self.settings.set_shader_pick(key);
                         self.save_menu_settings();
                     }
                     self.settings.shader_packs =
@@ -1953,9 +1953,20 @@ mod tests {
         super::super::native_entity_refs::tests::with_client_game(|game| {
             game.title = Some(game.new_title(PathBuf::from("saves")));
             game.open_options_at(true, Page::Packs);
+            // `MouseHandler.onDrop` logs the input with the framerate tracker,
+            // so the drop stamps last_input like any other input.
+            let stale = [3600, 600, 60, 1]
+                .iter()
+                .find_map(|secs| Instant::now().checked_sub(Duration::from_secs(*secs)))
+                .expect("a checkable past instant");
+            game.last_input = stale;
             game.handle_window_event_inner(
                 &Loop,
                 WindowEvent::DroppedFile(source.join("Game pack")),
+            );
+            assert!(
+                game.last_input > stale,
+                "a file drop stamps the input time the inactivity FPS limit reads"
             );
             assert!(game.ui.options.pack_screen.as_ref().unwrap().confirming());
             assert!(!packs::packs_dir().join("Game pack").exists());

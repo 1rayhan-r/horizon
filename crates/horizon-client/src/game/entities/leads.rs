@@ -387,18 +387,13 @@ fn write_mob_leash_tag(
 ) {
     let Tag::Compound(map) = tag else { return };
     map.remove(&"leash".into());
-    let uuid = match (holder, pending) {
-        (Some(Holder::Player), _) => leash_player.or(level_player_uuid).or(Some([0, 0, 0, 1])),
-        (Some(Holder::Mob(id) | Holder::Boat(id)), _) => Some(mob_uuid(id)),
-        (_, Some(Pending::Uuid(u))) => Some(u),
-        _ => None,
-    };
-    let value = match (holder, pending) {
-        (Some(h), _) => leash::to_nbt(h, uuid),
-        (None, Some(Pending::Knot(p))) => leash::to_nbt(Holder::Knot(p), None),
-        (None, Some(Pending::Uuid(u))) => leash::to_nbt(Holder::Player, Some(u)),
-        _ => None,
-    };
+    let value = horizon_gameplay::leads::saved_leash(
+        holder,
+        pending,
+        leash_player,
+        level_player_uuid,
+        mob_uuid,
+    );
     if let Some(v) = value {
         map.insert("leash".into(), v);
     }
@@ -855,6 +850,8 @@ impl Game<'_> {
             if let Some((Holder::Knot(_), _)) = holder {
                 self.forget_untied_knots();
             }
+            // A holder in another region: its region is asked where it stands (region_entities.rs).
+            let far = self.far_leash_waits(self.mobs[i].id);
             let m = &mut self.mobs[i];
             if let Some((h, player)) = holder {
                 if h == Holder::Player {
@@ -865,7 +862,7 @@ impl Game<'_> {
                 if let Holder::Knot(fence) = h {
                     self.tie_knot(fence);
                 }
-            } else if m.age > 100 {
+            } else if m.age > 100 && !far {
                 m.extra.leash_pending = None;
                 let at = [m.position.x, m.position.y, m.position.z];
                 self.drop_lead_item(at);
@@ -1289,29 +1286,7 @@ impl Game<'_> {
                 self.rope_rot_old.1 + t * (self.pitch - self.rope_rot_old.1),
                 self.rope_rot_old.0 + t * (self.yaw - self.rope_rot_old.0),
             );
-            let movement = p.velocity;
-            let speed_len = movement.x * movement.x + movement.z * movement.z;
-            let look_len = look.x * look.x + look.z * look.z;
-            let z_rot = if speed_len > 0.0 && look_len > 0.0 {
-                let dot =
-                    (movement.x * look.x + movement.z * look.z) / (speed_len * look_len).sqrt();
-                let sign = movement.x * look.z - movement.z * look.x;
-                // Math.signum: 0 for 0.
-                let signum = if sign > 0.0 {
-                    1.0
-                } else if sign < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                };
-                f64::from((signum * horizon_core::jmath::acos(dot)) as f32)
-            } else {
-                0.0
-            };
-            // Vec3(xOff, -0.11, 0.85).zRot(-zRot).xRot(-xRot).yRot(-yRot).
-            let v = glam::DVec3::new(0.22 * hand_dir, -0.11, 0.85);
-            let (s, c) = ((-z_rot).sin(), (-z_rot).cos());
-            let v = glam::DVec3::new(v.x * c + v.y * s, v.y * c - v.x * s, v.z);
+            let v = horizon_client_gameplay::leads::flight_offset(hand_dir, p.velocity, look);
             return pos + rot_y(x_rotated(v), -y_rot);
         }
         // LivingEntity.isVisuallySwimming.
