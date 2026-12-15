@@ -742,9 +742,16 @@ def main(argv=None):
                        and ln.strip() not in candidates]
 
         def verify_checkout(cand):
+            # ssh prints a "Warning: Permanently added ... to known hosts"
+            # line (stderr merged into stdout by run()) -- parse only the
+            # real payload lines, never string-compare the raw blob.
+            def payload(out):
+                return [ln.strip() for ln in (out or "").splitlines()
+                        if ln.strip() and not ln.strip().startswith("Warning:")]
             q = shlex.quote(cand)
-            top = remote(f"git -C {q} rev-parse --show-toplevel").stdout.strip()
-            has_yml = remote(f"test -f {q}/testbox.yml && echo yes").stdout.strip() == "yes"
+            top_lines = payload(remote(f"git -C {q} rev-parse --show-toplevel").stdout)
+            top = top_lines[-1] if top_lines else ""
+            has_yml = "yes" in payload(remote(f"test -f {q}/testbox.yml && echo yes").stdout)
             return top == cand, has_yml, top
 
         checkout = None
