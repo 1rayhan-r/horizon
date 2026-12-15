@@ -35,7 +35,10 @@ use super::structure::start::{NoiseBlock, NoiseColumnTarget, StartContext};
 use crate::heightmap::HeightmapType;
 pub use horizon_core::position::ChunkPos;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{
+    Arc, Mutex, OnceLock, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// A block of a provider's terrain, as structure placement tells them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,22 +176,26 @@ impl<'a> Request<'a> {
     /// Which dimension this looks like. Every dimension's chunks are asked
     /// about, so a provider for one checks it.
     pub fn dimension(&self) -> Dimension {
-        let any = |names: &[&str]| names.iter().any(|name| self.can_generate(name));
-        if any(&[
-            "minecraft:fortress",
-            "minecraft:bastion_remnant",
-            "minecraft:nether_fossil",
-        ]) {
+        let (mut nether, mut end, mut overworld) = (false, false, false);
+        for name in &self.structures {
+            match *name {
+                "minecraft:fortress" | "minecraft:bastion_remnant" | "minecraft:nether_fossil" => {
+                    nether = true
+                }
+                "minecraft:end_city" => end = true,
+                "minecraft:mineshaft"
+                | "minecraft:village_plains"
+                | "minecraft:stronghold"
+                | "minecraft:monument"
+                | "minecraft:trial_chambers" => overworld = true,
+                _ => {}
+            }
+        }
+        if nether {
             Dimension::Nether
-        } else if any(&["minecraft:end_city"]) {
+        } else if end {
             Dimension::End
-        } else if any(&[
-            "minecraft:mineshaft",
-            "minecraft:village_plains",
-            "minecraft:stronghold",
-            "minecraft:monument",
-            "minecraft:trial_chambers",
-        ]) {
+        } else if overworld {
             Dimension::Overworld
         } else {
             Dimension::Other
@@ -224,6 +231,11 @@ fn providers() -> &'static RwLock<Providers> {
     PROVIDERS.get_or_init(|| RwLock::new(Arc::new(Vec::new())))
 }
 
+/// Whether the provider list is non-empty, for [`any_registered`]'s fast
+/// path: set under the write lock by `register`/`unregister` before it is
+/// released, so the common no-provider case needs no lock at all.
+static PROVIDERS_PRESENT: AtomicBool = AtomicBool::new(false);
+
 /// Adds `provider` under `id`, or replaces the one registered under it in its
 /// place. Providers are asked in the order they were first registered.
 pub fn register(id: &str, provider: Arc<dyn Provider>) {
@@ -233,6 +245,7 @@ pub fn register(id: &str, provider: Arc<dyn Provider>) {
         Some(entry) => entry.1 = provider,
         None => list.push((id.to_owned(), provider)),
     }
+    PROVIDERS_PRESENT.store(!list.is_empty(), Ordering::Release);
     *lock = Arc::new(list);
 }
 
@@ -243,16 +256,14 @@ pub fn unregister(id: &str) -> bool {
     let before = list.len();
     list.retain(|(each, _)| each != id);
     let removed = list.len() != before;
+    PROVIDERS_PRESENT.store(!list.is_empty(), Ordering::Release);
     *lock = Arc::new(list);
     removed
 }
 
 /// Whether any provider is registered: with none, every answer is [`Answer::Vanilla`].
 pub fn any_registered() -> bool {
-    !providers()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
+    PROVIDERS_PRESENT.load(Ordering::Acquire)
 }
 
 /// The registered ids, in the order they are asked.
@@ -266,6 +277,9 @@ pub fn registered() -> Vec<String> {
 
 /// The first answer that isn't [`Answer::Vanilla`].
 pub fn answer(request: &Request<'_>) -> Answer {
+    if !any_registered() {
+        return Answer::Vanilla;
+    }
     // A copy of the list, so a provider may register while it answers.
     let list = providers()
         .read()
@@ -362,10 +376,6 @@ impl<'a> LandContext<'a> {
         self.columns.insert((x, z), column);
         column
     }
-    fn block(&mut self, x: i32, y: i32, z: i32) -> Block {
-        let column = self.column(x, z);
-        self.terrain.block(x, y, z, &column)
-    }
     fn quart_biome(&mut self, [qx, qy, qz]: [i32; 3]) -> BiomeId {
         let (x, y, z) = (qx * 4 + 2, qy * 4 + 2, qz * 4 + 2);
         let column = self.column(x, z);
@@ -399,9 +409,10 @@ impl JigsawContext for LandContext<'_> {
         if self.heights.len() >= CACHE {
             self.heights.clear();
         }
+        let column = self.column(x, z);
         let mut height = self.min_y;
         for y in (self.min_y..=self.max_y).rev() {
-            if Self::counts(kind, self.block(x, y, z)) {
+            if Self::counts(kind, self.terrain.block(x, y, z, &column)) {
                 height = y + 1;
                 break;
             }
@@ -414,10 +425,14 @@ impl JigsawContext for LandContext<'_> {
         if qmin > qmax {
             return false;
         }
-        let Some(valid) = self.valid.clone() else {
+        // Take the set out instead of cloning it per call: `quart_biome`
+        // needs `&mut self`, and does not read `valid`.
+        let Some(valid) = self.valid.take() else {
             return true;
         };
-        (qmin..=qmax).any(|qy| valid.contains(&self.quart_biome([x >> 2, qy, z >> 2])))
+        let found = (qmin..=qmax).any(|qy| valid.contains(&self.quart_biome([x >> 2, qy, z >> 2])));
+        self.valid = Some(valid);
+        found
     }
 }
 
@@ -438,8 +453,9 @@ impl StartContext for LandContext<'_> {
         self.inner.generator_min_y()
     }
     fn base_column(&mut self, x: i32, z: i32, kind: HeightmapType) -> Vec<bool> {
+        let column = self.column(x, z);
         (self.min_y..=self.max_y)
-            .map(|y| Self::counts(kind, self.block(x, y, z)))
+            .map(|y| Self::counts(kind, self.terrain.block(x, y, z, &column)))
             .collect()
     }
     fn base_columns_by(
@@ -449,8 +465,9 @@ impl StartContext for LandContext<'_> {
         count: usize,
         kind: &dyn Fn(usize) -> HeightmapType,
     ) -> Vec<Vec<bool>> {
+        let column = self.column(x, z);
         let blocks: Vec<Block> = (self.min_y..=self.max_y)
-            .map(|y| self.block(x, y, z))
+            .map(|y| self.terrain.block(x, y, z, &column))
             .collect();
         (0..count)
             .map(|index| {
@@ -462,9 +479,10 @@ impl StartContext for LandContext<'_> {
             .collect()
     }
     fn noise_column_into(&mut self, x: i32, z: i32, column: &mut dyn NoiseColumnTarget) {
+        let terrain_column = self.column(x, z);
         column.resize(self.min_y, (self.max_y - self.min_y + 1) as usize);
         for (index, y) in (self.min_y..=self.max_y).enumerate() {
-            let block = match self.block(x, y, z) {
+            let block = match self.terrain.block(x, y, z, &terrain_column) {
                 Block::Air => NoiseBlock::Air,
                 Block::Water => NoiseBlock::Water,
                 Block::Lava => NoiseBlock::Lava,
