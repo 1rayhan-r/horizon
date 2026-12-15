@@ -745,8 +745,10 @@ impl Game<'_> {
                 if text(tag.get("id")).as_deref() == Some("minecraft:hopper")
                     && self.data_block_name([p.0, p.1, p.2]) == "minecraft:hopper"
                 {
-                    self.hoppers
-                        .insert(*p, super::machines::HopperState::load(tag));
+                    self.hoppers.insert(
+                        self.world.block_entities.stored(*p),
+                        super::machines::HopperState::load(tag),
+                    );
                 }
             }
         }
@@ -2662,6 +2664,14 @@ impl Game<'_> {
         let mut tag = with_raw(tag, self.persist.raw.get(&p.id));
         if let (Some(shot), Tag::Compound(map)) = (shot, &mut tag) {
             map.insert("HasBeenShot".into(), shot);
+        }
+        // `can_break` is modeled too: a predicate the live projectile no
+        // longer carries (rejected on load) must not come back from the raw
+        // overlay, as vanilla writes it only when non-null.
+        if p.can_break.is_none()
+            && let Tag::Compound(map) = &mut tag
+        {
+            map.remove(&"can_break".into());
         }
         self.save_projectile_portal_cooldown(p, &mut tag);
         Some((chunk_of(p.position), tag))

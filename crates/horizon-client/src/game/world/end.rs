@@ -436,23 +436,27 @@ impl Game<'_> {
     /// The environment attributes the frame draws: the packs' Polytone layers over the
     /// current dimension's, when a pack has some. Gameplay keeps `dim_environment`.
     pub(super) fn view_environment(&self) -> &Environment {
-        match (&self.pack.environments, self.dim) {
-            (Some(e), Dim::Overworld) => &e[0],
-            (Some(e), Dim::Nether) => &e[1],
-            (Some(e), Dim::End) => &e[2],
-            (None, _) | (_, Dim::Extra(_)) => self.dim_environment(),
-        }
-    }
-
-    /// The environment attributes of the current dimension.
-    pub(super) fn dim_environment(&self) -> &Environment {
-        // A client of a server draws a level of a mod or a pack with the type the server sent.
         if let Some(own) = self
             .remote
             .as_ref()
             .and_then(|r| r.level_environment.as_ref())
         {
-            return own;
+            return own.view();
+        }
+        self.pack
+            .environment_of(self.dim.id())
+            .unwrap_or_else(|| self.dim_environment())
+    }
+
+    /// The environment attributes of the current dimension.
+    pub(super) fn dim_environment(&self) -> &Environment {
+        // A client of a server draws the level with the type the server sent.
+        if let Some(own) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.level_environment.as_ref())
+        {
+            return &own.base;
         }
         self.res.environment_of(&self.dimension_type().id)
     }
@@ -1659,6 +1663,20 @@ impl Game<'_> {
     /// enters none (and costs nothing here, however many lie there).
     pub(super) fn find_end_gateway_portals(&mut self) {
         if self.remote.is_some() {
+            return;
+        }
+        // No gateway block entity in this level: every placement path makes the gateway's
+        // block entity beside its block (the gateway feature, block edits, chunk saves), so
+        // no box the entities sweep through holds a gateway. Travellers already inside a
+        // gateway (removed under them) still advance.
+        if self
+            .world
+            .block_entities
+            .listed(horizon_client::block_entities::Listed::EndGateway)
+            .next()
+            .is_none()
+        {
+            self.handle_end_gateway_portals_phase(true);
             return;
         }
         let is_gateway = |game: &Self, p: BlockPos| {

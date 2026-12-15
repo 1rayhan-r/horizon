@@ -144,6 +144,7 @@ pub(super) struct Parked {
     tick_chunks: TickChunkMembership,
     tickets: ChunkTickets,
     random_tick_sections: RandomTickSections,
+    postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
     /// Entity portal processes and cooldowns belong to this level's entities.
     pub(super) portal_states: HashMap<u32, horizon_client::nether_portal::PortalState>,
@@ -922,20 +923,27 @@ impl Game<'_> {
         let mut world = Game::world_for_mods(self.res.facts().air, seed);
         world.attachments = save.load_attachments();
         world.shape = self.level_shapes.get(dim.id());
+        world.set_alias(horizon_core::chunk_alias::LevelAlias::new(
+            super::chunk_alias::level_chunk_alias_for(dim.id(), seed),
+        ));
         world.generator_type = Some(generator_type);
         world.fast_lava = self.dimension_type_of(dim).fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(self.dimension_type_of(dim)));
         world.golem_heads = Some(self.resolve_golem_heads());
         let tickets = ChunkTickets::with_saved_portal(save.load_portal_tickets());
+        // The level's alias reaches its ticks at once, before a level-load handler schedules any.
+        let mut block_ticks = self.levels.new_ticks(seed as i32);
+        block_ticks.set_alias(world.chunks.alias().clone());
         Ok(Parked {
             world,
             streaming,
             locator,
             save,
-            block_ticks: self.levels.new_ticks(seed as i32),
+            block_ticks,
             tick_chunks: Default::default(),
             tickets,
             random_tick_sections: Default::default(),
+            postprocess_ready: Default::default(),
             level_events: Vec::new(),
             portal_states: HashMap::new(),
             end_gateways: HashMap::new(),
@@ -1196,6 +1204,7 @@ impl Game<'_> {
         swap(&mut self.tick_chunks, &mut p.tick_chunks);
         swap(&mut self.tickets, &mut p.tickets);
         swap(&mut self.random_tick_sections, &mut p.random_tick_sections);
+        swap(&mut self.postprocess_ready, &mut p.postprocess_ready);
         swap(&mut self.level_events, &mut p.level_events);
         swap(&mut self.portals.entities, &mut p.portal_states);
         swap(&mut self.end.gateways, &mut p.end_gateways);

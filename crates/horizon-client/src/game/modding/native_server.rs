@@ -136,11 +136,10 @@ fn usage_nodes(
                 let Some(argument) = custom.get(kind) else {
                     return Err(format!("`{usage}`: unknown kind `{kind}`"));
                 };
-                let (properties, greedy) = match std::panic::catch_unwind(
-                    std::panic::AssertUnwindSafe(|| argument.kind()),
-                )
-                .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?
-                {
+                let argument_kind =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| argument.kind()))
+                        .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?;
+                let (properties, greedy) = match argument_kind {
                     // The wire says `word`: a client that does not know the type parses one
                     // word, and the node's `token` marker (below) makes the server read a token.
                     mod_api::CommandArgumentKind::Word => {
@@ -159,13 +158,26 @@ fn usage_nodes(
                         ));
                     }
                     mod_api::CommandArgumentKind::Quotable => (json!({"type": "phrase"}), false),
+                    mod_api::CommandArgumentKind::Id if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes an identifier"
+                        ));
+                    }
+                    mod_api::CommandArgumentKind::Id => (Value::Null, false),
                     _ => {
                         return Err(format!(
                             "`{usage}`: argument type `{kind}` uses a kind this build cannot read"
                         ));
                     }
                 };
-                ("brigadier:string", properties, greedy, Some(kind))
+                // An `Id` type goes out as vanilla's identifier parser; every other kind
+                // degrades to a Brigadier string an unmodded client can read.
+                let parser = if matches!(argument_kind, mod_api::CommandArgumentKind::Id) {
+                    "minecraft:resource_location"
+                } else {
+                    "brigadier:string"
+                };
+                (parser, properties, greedy, Some(kind))
             }
         };
         optional_seen |= optional;
@@ -1395,6 +1407,55 @@ impl Game<'_> {
             overlay: true,
         });
         self.native_send(uuid, packet)
+    }
+    /// The big title in the middle of that player's screen, as `/title <player> title` sends
+    /// it; false when they aren't on.
+    pub(super) fn player_title(&mut self, player: PlayerRef, title: Text) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetTitleText(play::Text {
+            text: component_nbt(&title.component()),
+        });
+        self.native_send(uuid, packet)
+    }
+    /// The line shown under that player's next title, as `/title <player> subtitle` sends it;
+    /// false when they aren't on.
+    pub(super) fn player_subtitle(&mut self, player: PlayerRef, subtitle: Text) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetSubtitleText(play::Text {
+            text: component_nbt(&subtitle.component()),
+        });
+        self.native_send(uuid, packet)
+    }
+    /// That player's title fade-in, stay and fade-out ticks, as `/title <player> times` sends
+    /// them (a negative one keeps that timing on the client); false when they aren't on.
+    pub(super) fn player_title_times(
+        &mut self,
+        player: PlayerRef,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    ) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        let packet = C::SetTitlesAnimation(play::TitlesAnimation {
+            fade_in,
+            stay,
+            fade_out,
+        });
+        self.native_send(uuid, packet)
+    }
+    /// Clears that player's title and subtitle, as `/title <player> clear` does, and with
+    /// `reset` also their timings, as `/title <player> reset`; false when they aren't on.
+    pub(super) fn player_clear_title(&mut self, player: PlayerRef, reset: bool) -> bool {
+        let Some(uuid) = self.message_player_uuid(player) else {
+            return false;
+        };
+        self.native_send(uuid, C::ClearTitles(play::Bool1 { value: reset }))
     }
     /// Sends `packet` to that player, also when they are the acting player
     /// (their packets then go after the hook); false when they aren't on.
@@ -2895,13 +2956,18 @@ impl ScopedPlayerState {
 #[derive(Default)]
 pub(super) struct FakeAction {
     acting: AtomicBool,
+    suppress_swing: AtomicBool,
     /// The first effect stopped since the action started.
     blocked: Mutex<Option<FakeEffect>>,
 }
 impl FakeAction {
-    /// Whether a fake player's action is running.
+    /// Whether a fake player's action or mod-initiated attack is running.
     pub(super) fn acting(&self) -> bool {
         self.acting.load(Ordering::Relaxed)
+    }
+    /// Whether arm swings are suppressed for the current mod-initiated attack.
+    pub(super) fn suppress_swing(&self) -> bool {
+        self.suppress_swing.load(Ordering::Relaxed)
     }
     fn block(&self, effect: FakeEffect) {
         // The first effect stopped is the one the action answers.
@@ -2911,14 +2977,25 @@ impl FakeAction {
             .get_or_insert(effect);
     }
 }
-/// Marks a fake player's action as running until it drops.
-struct Acting(Arc<FakeAction>);
+/// Marks a fake player's action or mod-initiated attack as running until it drops.
+pub(super) struct Acting(Arc<FakeAction>);
 impl Acting {
-    fn start(action: &Arc<FakeAction>) -> Self {
+    pub(super) fn start(action: &Arc<FakeAction>) -> Self {
         *action
             .blocked
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        action.suppress_swing.store(false, Ordering::Relaxed);
+        action.acting.store(true, Ordering::Relaxed);
+        Self(Arc::clone(action))
+    }
+    /// Marks a mod-initiated attack as running while suppressing `swing_arm` until dropped.
+    pub(super) fn start_unswung(action: &Arc<FakeAction>) -> Self {
+        *action
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        action.suppress_swing.store(true, Ordering::Relaxed);
         action.acting.store(true, Ordering::Relaxed);
         Self(Arc::clone(action))
     }
@@ -2933,6 +3010,7 @@ impl Acting {
 }
 impl Drop for Acting {
     fn drop(&mut self) {
+        self.0.suppress_swing.store(false, Ordering::Relaxed);
         self.0.acting.store(false, Ordering::Relaxed);
     }
 }
@@ -4281,6 +4359,89 @@ mod tests {
                 kind: "test:account".into(),
                 value: "**".into(),
             })
+        );
+    }
+
+    /// A test mod's identifier-shaped argument: accepts vanilla identifiers mid-command.
+    struct ModifierIdArgument;
+
+    impl mod_api::CommandArgumentType for ModifierIdArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Id
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            prefix: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(mod_api::CommandSuggestion::new)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_id_custom_argument_sends_resource_location_parser_and_completes_mid_command() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:modifier".into(),
+            Arc::new(ModifierIdArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "modifier apply <mod:test:modifier> <level:integer>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let node = &tree["children"]["modifier"]["children"]["apply"]["children"]["mod"];
+        assert_eq!(node["parser"], "minecraft:resource_location");
+        assert!(node["properties"].is_null());
+        assert_eq!(node["custom_argument"], "test:modifier");
+        assert_eq!(node["suggestions"], "minecraft:ask_server");
+
+        // `token:` only applies to Word types.
+        let (_, _, token_problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "modifier apply <mod:token:test:modifier>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert_eq!(token_problems.len(), 1);
+        assert!(token_problems[0].contains("needs a Word type"));
+
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+        let parsed = dispatcher.parse("modifier apply tconstruct:haste 2", &registries);
+        let (context, _) = parsed.executable().unwrap();
+        assert_eq!(
+            context.get("mod"),
+            Some(&Arg::Custom {
+                kind: "test:modifier".into(),
+                value: "tconstruct:haste".into(),
+            })
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)));
+
+        let typed = "modifier apply tconstruct:h";
+        let parse = dispatcher.parse(typed, &registries);
+        let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+        assert_eq!(range, ("modifier apply ".len(), typed.len()));
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            ["tconstruct:haste"]
         );
     }
 

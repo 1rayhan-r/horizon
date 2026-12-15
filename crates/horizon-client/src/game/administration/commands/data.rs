@@ -1010,6 +1010,9 @@ impl Game<'_> {
                             p.owner_uuid = fresh.owner_uuid;
                         }
                         p.needs_sync = true;
+                        // `Projectile.readAdditionalSaveData`'s `can_break`
+                        // (on the projectile itself, not the arrow state).
+                        p.can_break = fresh.can_break.clone();
                         if let (Some(a), Some(fa)) = (p.arrow.as_mut(), fresh.arrow.as_deref()) {
                             // `AbstractArrow.readAdditionalSaveData` (+ the
                             // spectral `Duration`): every saved arrow field.
@@ -1034,9 +1037,6 @@ impl Game<'_> {
                             a.fire_ticks = fa.fire_ticks;
                             a.fall_distance = fa.fall_distance;
                             a.has_been_shot = fa.has_been_shot;
-                            // `Projectile.readAdditionalSaveData`'s can_break
-                            // (the predicate lives on the projectile).
-                            p.can_break.clone_from(&fresh.can_break);
                         }
                     });
                 } else {
@@ -1159,8 +1159,13 @@ impl Game<'_> {
         let name_changed = self.load_block_name(key, &new, &tag);
         let cooldown_changed = if name == "minecraft:hopper" {
             let state = super::super::machines::HopperState::load(&tag);
-            let changed = self.hoppers.get(&key).map_or(-1, |s| s.cooldown) != state.cooldown;
-            self.hoppers.insert(key, state);
+            let changed = self
+                .hoppers
+                .get(&self.world.block_entities.stored(key))
+                .map_or(-1, |s| s.cooldown)
+                != state.cooldown;
+            self.hoppers
+                .insert(self.world.block_entities.stored(key), state);
             changed
         } else {
             false
@@ -1482,7 +1487,7 @@ impl Game<'_> {
                 Tag::Int(self.hopper_cooldown(key)),
             );
         }
-        if let (Some(custom), Tag::Compound(map)) = (self.world.block_names.get(&key), &mut tag) {
+        if let (Some(custom), Tag::Compound(map)) = (self.world.block_name(key), &mut tag) {
             map.entry("CustomName".into())
                 .or_insert_with(|| custom.clone());
         }
@@ -1532,8 +1537,10 @@ impl Game<'_> {
                 if let Some((_, mut new)) = self.decode_block_entity_at(key, &tag) {
                     let was_auto = self.command_block_auto(key);
                     if self.data_block_name(*p) == "minecraft:hopper" {
-                        self.hoppers
-                            .insert(key, super::super::machines::HopperState::load(&tag));
+                        self.hoppers.insert(
+                            self.world.block_entities.stored(key),
+                            super::super::machines::HopperState::load(&tag),
+                        );
                     }
                     self.take_loot_table(key, &tag, &mut new);
                     self.load_block_name(key, &new, &tag);

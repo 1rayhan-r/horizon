@@ -695,6 +695,9 @@ impl Component {
                 if rest.is_empty() {
                     w.varint(0);
                     w.bool(false);
+                } else if matches!(ids::active(), Some((_, ids::Way::Down))) {
+                    // Written for an older client, custom effects it lacks drop out.
+                    w.bytes(&potion_rest_down(rest).unwrap_or_else(|| rest.clone()));
                 } else {
                     w.bytes(rest);
                 }
@@ -1069,6 +1072,31 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
             let mut w = Writer::new();
             w.varint(0);
             w.string(&tag);
+            Older::Rewritten(w.data)
+        }
+        // DamageResistant in the pinned HolderSet layout (26.1 and 26.2; older sends a bare tag, above):
+        // its entries are damage types — a synchronised registry, not blocks — and take their pinned
+        // synced ids here.
+        DAMAGE_RESISTANT if ids::reading_older() => {
+            let mut w = Writer::new();
+            match r.varint()? {
+                0 => {
+                    w.varint(0);
+                    w.string(&r.string(32767)?);
+                }
+                first => {
+                    let n = usize::try_from(first)
+                        .map_err(|_| crate::Error::new("negative holder set size"))?
+                        - 1;
+                    if n > r.remaining() {
+                        return Err(crate::Error::new("holder set past the end"));
+                    }
+                    w.varint(first);
+                    for _ in 0..n {
+                        w.varint(ids::synced_up("minecraft:damage_type", r.varint()?));
+                    }
+                }
+            }
             Older::Rewritten(w.data)
         }
         // Repairable: a HolderSet<Item> kept as its bytes and sent on as
@@ -1505,6 +1533,55 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
 pub(crate) fn has_tooltip_flag(kind: i32) -> bool {
     matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_5)
         && v1_21_4::TOOLTIP_FLAGS.contains(&kind)
+}
+
+/// A `PotionContents` tail (custom effects, then the custom name) rewritten for an older
+/// client: effects with no counterpart there drop out (their hidden-effect details carry
+/// no ids); the name passes through. `None` when the tail does not parse as written.
+fn potion_rest_down(rest: &[u8]) -> Option<Vec<u8>> {
+    fn details(r: &mut Reader) -> Option<()> {
+        let _nested = Nested::enter().ok()?;
+        r.varint().ok()?;
+        r.varint().ok()?;
+        r.bool().ok()?;
+        r.bool().ok()?;
+        r.bool().ok()?;
+        if r.bool().ok()? {
+            details(r)?;
+        }
+        Some(())
+    }
+    let (down, _) = ids::active()?;
+    let mut r = Reader::new(rest);
+    let n = r.count(rest.len()).ok()?;
+    let mut entries: Vec<Vec<u8>> = r.vec_for(n).ok()?;
+    for _ in 0..n {
+        Reader::grow_charged(&mut entries, n);
+        let effect = r.varint().ok()?;
+        let start = r.position();
+        details(&mut r)?;
+        if let Some(mapped) = down.mob_effect.down(effect) {
+            let mut entry = Writer::new();
+            entry.varint(mapped);
+            entry.bytes(r.since(start));
+            r.charge(entry.data.len()).ok()?;
+            entries.push(entry.data);
+        }
+    }
+    let start = r.position();
+    if r.bool().ok()? {
+        r.string(32767).ok()?;
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    let mut w = Writer::new();
+    w.varint(entries.len() as i32);
+    for entry in entries {
+        w.bytes(&entry);
+    }
+    w.bytes(r.since(start));
+    Some(w.data)
 }
 
 pub(crate) fn write_value(kind: i32, c: &Component, w: &mut Writer) {
@@ -2319,6 +2396,172 @@ mod tests {
     }
 
     #[test]
+    fn an_older_servers_damage_resistant_types_take_pinned_ids_and_back() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        use std::sync::Arc;
+        // Damage types are a synchronised registry: this fake maps pinned 5 to the
+        // client's 7, and pinned 999 to its generic stand-in (0) downward, as the
+        // real synced maps do.
+        struct DamageTypes;
+        impl ids::SyncedIds for DamageTypes {
+            fn down(&self, registry: &str, id: i32) -> Option<i32> {
+                match (registry, id) {
+                    ("minecraft:damage_type", 5) => Some(7),
+                    ("minecraft:damage_type", 999) => Some(0),
+                    _ => Some(id),
+                }
+            }
+            fn up(&self, registry: &str, id: i32) -> i32 {
+                match (registry, id) {
+                    ("minecraft:damage_type", 7) => 5,
+                    _ => id,
+                }
+            }
+        }
+        let synced: Arc<dyn ids::SyncedIds> = Arc::new(DamageTypes);
+        let old = ServerVersion::V26_2.ids().unwrap();
+        // A HolderSet<DamageType> in 26.2 synced ids: type 7 there is pinned 5.
+        let mut stored = Writer::new();
+        stored.varint(2);
+        stored.varint(7);
+        let mut stack = Stack::new(1, 1);
+        stack
+            .added
+            .push((component::DAMAGE_RESISTANT, Component::Raw(stored.data)));
+        let mut wire = Writer::new();
+        Template::write(&stack, &mut wire);
+        let pinned = {
+            let _up = ids::renumbering(old, Way::Up);
+            let _reading = ids::synced_reading(synced.clone());
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want = Writer::new();
+        want.varint(2);
+        want.varint(5);
+        assert_eq!(
+            pinned.added,
+            vec![(component::DAMAGE_RESISTANT, Component::Raw(want.data))]
+        );
+        // Back down for the older client, and up again. A pinned type it lacks (999)
+        // becomes its generic stand-in (0) on the way down, as the real synced maps
+        // do, instead of dropping out of the set.
+        let mut with_missing = pinned.clone();
+        with_missing.added[0].1 = {
+            let mut set = Writer::new();
+            set.varint(3);
+            set.varint(5);
+            set.varint(999);
+            Component::Raw(set.data)
+        };
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            let _writing = ids::synced(synced.clone());
+            Template::write(&with_missing, &mut wire);
+        }
+        let back = {
+            let _up = ids::renumbering(old, Way::Up);
+            let _reading = ids::synced_reading(synced.clone());
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want_back = Writer::new();
+        want_back.varint(3);
+        want_back.varint(5);
+        want_back.varint(0);
+        assert_eq!(
+            back.added,
+            vec![(component::DAMAGE_RESISTANT, Component::Raw(want_back.data))]
+        );
+        // The tag form passes through both ways unchanged.
+        let mut tagged = Stack::new(1, 1);
+        let mut tagset = Writer::new();
+        tagset.varint(0);
+        tagset.string("minecraft:bypasses_armor");
+        tagged
+            .added
+            .push((component::DAMAGE_RESISTANT, Component::Raw(tagset.data)));
+        let mut wire = Writer::new();
+        Template::write(&tagged, &mut wire);
+        let up = {
+            let _up = ids::renumbering(old, Way::Up);
+            let _reading = ids::synced_reading(synced.clone());
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        assert_eq!(up.added, tagged.added);
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            let _writing = ids::synced(synced.clone());
+            Template::write(&up, &mut wire);
+        }
+        let _up = ids::renumbering(old, Way::Up);
+        let _reading = ids::synced_reading(synced);
+        let back = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        assert_eq!(back.added, tagged.added);
+    }
+
+    #[test]
+    fn potion_custom_effects_written_down_drop_the_pinned_only_effect() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_8.ids().unwrap();
+        fn details(w: &mut Writer) {
+            w.varint(0);
+            w.varint(100);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+        }
+        let mut rest = Writer::new();
+        rest.varint(2);
+        rest.varint(5);
+        details(&mut rest);
+        rest.varint(39);
+        details(&mut rest);
+        rest.bool(false); // no custom name
+        let mut stack = Stack::new(1, 1);
+        stack.added.push((
+            component::POTION_CONTENTS,
+            Component::Potion {
+                potion: None,
+                color: None,
+                rest: rest.data,
+            },
+        ));
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let back = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want_rest = Writer::new();
+        want_rest.varint(1);
+        want_rest.varint(5);
+        details(&mut want_rest);
+        want_rest.bool(false);
+        assert_eq!(
+            back.added,
+            vec![(
+                component::POTION_CONTENTS,
+                Component::Potion {
+                    potion: None,
+                    color: None,
+                    rest: want_rest.data,
+                }
+            )]
+        );
+    }
+
+    #[test]
     fn an_older_servers_typed_entity_data_takes_pinned_ids_and_back() {
         use crate::adapter::{
             ServerVersion,
@@ -2580,6 +2823,83 @@ mod tests {
                 component::SUSPICIOUS_STEW_EFFECTS,
                 Component::StewEffects(vec![(5, 100)])
             )]
+        );
+    }
+
+    #[test]
+    fn consumable_effects_written_down_drop_the_pinned_only_effect() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_8.ids().unwrap();
+        fn details(w: &mut Writer) {
+            w.varint(0);
+            w.varint(100);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+            w.bool(false);
+        }
+        fn apply_effects(w: &mut Writer, effects: &[(i32, i32)]) {
+            w.varint(0);
+            w.varint(effects.len() as i32);
+            for &(effect, _) in effects {
+                w.varint(effect);
+                details(w);
+            }
+            w.f32(0.5);
+        }
+        // Consumable: 1s, eat animation (0), sound holder 1 (id 0), particles on,
+        // apply [(5), (39)] at 0.5 and remove {39, 5}.
+        let mut consumable = Writer::new();
+        consumable.f32(1.0);
+        consumable.varint(0);
+        consumable.varint(1);
+        consumable.bool(true);
+        consumable.varint(2);
+        apply_effects(&mut consumable, &[(5, 0), (39, 0)]);
+        consumable.varint(1);
+        consumable.varint(3);
+        consumable.varint(39);
+        consumable.varint(5);
+        // Death protection: apply [(39)] at 0.5.
+        let mut death = Writer::new();
+        death.varint(1);
+        apply_effects(&mut death, &[(39, 0)]);
+        let mut stack = Stack::new(1, 1);
+        stack.added = vec![
+            (component::CONSUMABLE, Component::Raw(consumable.data)),
+            (component::DEATH_PROTECTION, Component::Raw(death.data)),
+        ];
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let back = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want_consumable = Writer::new();
+        want_consumable.f32(1.0);
+        want_consumable.varint(0);
+        want_consumable.varint(1);
+        want_consumable.bool(true);
+        want_consumable.varint(2);
+        apply_effects(&mut want_consumable, &[(5, 0)]);
+        want_consumable.varint(1);
+        want_consumable.varint(2);
+        want_consumable.varint(5);
+        let mut want_death = Writer::new();
+        want_death.varint(1);
+        apply_effects(&mut want_death, &[]);
+        assert_eq!(
+            back.added,
+            vec![
+                (component::CONSUMABLE, Component::Raw(want_consumable.data)),
+                (component::DEATH_PROTECTION, Component::Raw(want_death.data)),
+            ]
         );
     }
 

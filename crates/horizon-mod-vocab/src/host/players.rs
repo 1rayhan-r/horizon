@@ -580,6 +580,11 @@ pub trait PlayersBackend {
     /// Non-finite partial ticks return `None`; finite partials are not restricted.
     fn player_attack_strength_scale(&self, player: PlayerRef, partial: f32) -> Option<f32>;
     /// Side: server.
+    /// `LivingEntity.attackStrengthTicker`: ticks since the player's last attack or item swap,
+    /// read as an integer (not synced to clients). None for a stale or unavailable player.
+    #[access(WorldOnly)]
+    fn player_attack_strength_ticker(&self, player: PlayerRef) -> Option<i32>;
+    /// Side: server.
     /// `Player.takeXpDelay`: the ticks before the player can take the next
     /// experience orb.
     #[access(WorldOnly)]
@@ -1027,6 +1032,41 @@ pub trait PlayersBackendMut {
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn player_action_bar(&mut self, player: PlayerRef, line: Text) -> Result<bool, TextFormError>;
     /// Side: server.
+    /// The big title in the middle of that player's screen, as `/title <player> title` shows it
+    /// (`ClientboundSetTitleTextPacket`), also inside a player's hook for the acting player;
+    /// false when they aren't on. It shows with the subtitle sent before it and fades by the
+    /// timings `player_title_times` set last.
+    #[access(WorldOnly)]
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn player_title(&mut self, player: PlayerRef, title: Text) -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// The line under that player's title (`ClientboundSetSubtitleTextPacket`): the client keeps
+    /// it and shows it with the next title, as `/title <player> subtitle` does. False when they
+    /// aren't on.
+    #[access(WorldOnly)]
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn player_subtitle(&mut self, player: PlayerRef, subtitle: Text)
+    -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// How that player's titles fade in, stay and fade out, in ticks, as `/title <player> times`
+    /// sets them (`ClientboundSetTitlesAnimationPacket`); a negative value keeps that timing
+    /// (`Gui.setTimes`). It applies to the title on screen now and the next ones. False when
+    /// they aren't on.
+    #[access(WorldOnly)]
+    fn player_title_times(
+        &mut self,
+        player: PlayerRef,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    ) -> bool;
+    /// Side: server.
+    /// Takes the title and subtitle off that player's screen (`ClientboundClearTitlesPacket`), as
+    /// `/title <player> clear` does; with `reset`, as `/title <player> reset`, also puts the
+    /// timings back to 10, 70 and 20 ticks. False when they aren't on.
+    #[access(WorldOnly)]
+    fn player_clear_title(&mut self, player: PlayerRef, reset: bool) -> bool;
+    /// Side: server.
     /// The lines over and under that player's list of players (Tab):
     /// `ClientboundTabListPacket`, an empty text for none. False when they
     /// aren't on.
@@ -1291,6 +1331,14 @@ pub trait PlayersBackendMut {
         entity: BlockEntityRef,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
+    /// Opens this player's own ender inventory in a stock three-row chest screen, without
+    /// a block. Returns false for an unavailable, dead or displaced player, a busy open, or
+    /// a `container_opened` veto. In `use_item` the open completes as the turn ends, so the
+    /// first packet includes the result of the use. Replaces the old menu normally. There
+    /// is no block position, lid or block `ender_chest_opened` event.
+    #[access(WorldOnly)]
+    fn player_open_ender_chest(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// Opens content mod menu type `menu` for a connected player from anywhere, with no
     /// block (`ServerPlayer.openMenu(provider, extraDataWriter)`): an item's use, an entity,
     /// a command. The menu replaces the one they had open. Its container slots show empty
@@ -1451,6 +1499,23 @@ pub trait PlayersBackendMut {
     /// change is not reported to `player_exp_cooldown_change`.
     #[access(WorldOnly)]
     fn player_set_exp_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
+    /// Side: server.
+    /// Sets `LivingEntity.attackStrengthTicker` to `ticks` (not synced to clients).
+    /// False for a stale or unavailable player, or on a client.
+    #[access(WorldOnly)]
+    fn player_set_attack_strength_ticker(&mut self, player: PlayerRef, ticks: i32) -> bool;
+    /// Side: server.
+    /// `Player.attack(target)` for a connected or fake player, from its start, on `target`:
+    /// runs the engine's melee path without the packet's spectator, reach, border or kick checks
+    /// and without swinging the arm. Returns `Ok(true)` once past `cannotAttack`, `Ok(false)` when
+    /// canceled by `attack_entity` or stopped by `cannotAttack`, or `Err(AttackRefused)` when
+    /// refused before running.
+    #[access(WorldOnly)]
+    fn player_attack(
+        &mut self,
+        player: PlayerRef,
+        target: EntityRef,
+    ) -> Result<bool, AttackRefused>;
     /// Side: server.
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
     /// they set off, or set off near them, don't warn for `ticks` ticks. Each

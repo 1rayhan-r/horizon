@@ -566,6 +566,14 @@ impl crate::prelude::ItemsBackend for FakeHost {
         let items = self.level.standing(at.level, at.pos)?.items.as_ref()?;
         items.slots.get(slot)?.clone()
     }
+    fn container_slot_backing(&self, at: BlockSide, slot: usize) -> Option<crate::StorageSlot> {
+        let items = self.level.standing(at.level, at.pos)?.items.as_ref()?;
+        (slot < items.slots.len()).then_some(crate::StorageSlot {
+            level: at.level,
+            pos: at.pos,
+            slot,
+        })
+    }
     fn container_capacity(&self, at: BlockSide, slot: usize, stack: &ItemStack) -> u32 {
         let items = self
             .level
@@ -585,11 +593,18 @@ impl crate::prelude::ItemsBackend for FakeHost {
         None
     }
     fn item_bundle_slots(&self, _: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
-        // The fake registry models declared containers, not game bundle components.
         None
     }
     fn item_has_enchantment_effect(&self, stack: &ItemStack, effect: &str) -> bool {
         self.registries.has_enchantment_effect(stack, effect)
+    }
+    fn item_bundle_slots_configured(
+        &self,
+        _: &ItemStack,
+        _: &crate::BundleConfig,
+    ) -> Result<Option<Vec<Option<ItemStack>>>, crate::BundleReadError> {
+        // The fake registry models declared containers, not game bundle components.
+        Ok(None)
     }
     fn item_container_slots(&self, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
         self.registries.container_slots(stack)
