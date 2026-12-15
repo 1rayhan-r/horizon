@@ -352,9 +352,7 @@ impl Game<'_> {
                                 );
                                 let next_y = next.as_ref().map(|(y, _)| *y);
                                 last = Some((revision, from, next_y));
-                                return next.map(|(y, mask)| {
-                                    (y, RandomTickMaskUpdate::Replace(Some(mask)))
-                                });
+                                return next;
                             }
                             let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
                                 cursor.next_masked(
@@ -366,7 +364,7 @@ impl Game<'_> {
                             });
                             let next_y = next.as_ref().map(|(y, _)| *y);
                             last = Some((revision, from, next_y));
-                            next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+                            next
                         });
                         level.random_tick_sections.put_back((x, z), cursor);
                     }

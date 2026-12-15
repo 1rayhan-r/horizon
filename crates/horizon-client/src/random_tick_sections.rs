@@ -6,7 +6,10 @@ use crate::{
     fast_hash::FxHashMap,
     section_mask::SectionMask,
 };
-use horizon_world::{level::RandomTickMask, registry::BlockStateId};
+use horizon_world::{
+    level::{RandomTickMask, RandomTickMaskUpdate},
+    registry::BlockStateId,
+};
 use std::sync::{Arc, Weak};
 
 /// A value snapshot, in ascending section order, with no per-chunk allocation.
@@ -68,6 +71,20 @@ struct Cached {
     /// in a row, which the loop's draws would touch anyway), so nothing in the
     /// loop counts references.
     masks: Vec<Option<Box<RandomTickMask>>>,
+    /// Bumped whenever a mask is dropped or built: a memoised
+    /// [`RandomTickMaskUpdate::Keep`] answer is only handed out while the
+    /// epoch it was memoised in stands, so it never refers to a mask the
+    /// caller no longer holds (or to one built since).
+    epoch: u64,
+    /// The last mask handed out: its section index, the epoch it was
+    /// handed out in, and the `from_y` it was asked from. A re-ask for the
+    /// same section in the same epoch is answered `Keep` (the caller still
+    /// holds that mask, and no mask has been dropped or built since), so
+    /// the loop's re-asks after each ticking draw copy nothing. An ask
+    /// from a lower `from_y` than the last one starts a new ask sequence
+    /// (the next chunk tick asks from the bottom again, holding no mask),
+    /// so the memo is dropped first.
+    last: Option<(usize, u64, i32)>,
 }
 impl Cached {
     /// Re-read `chunk`'s sections whose section (or the chunk carrying them)
@@ -81,6 +98,8 @@ impl Cached {
                     mask: SectionMask::EMPTY,
                     base: chunk.min_y(),
                 };
+                self.epoch = self.epoch.wrapping_add(1);
+                self.last = None;
             }
             for (i, (section, read)) in chunk.sections.iter().zip(&mut self.read).enumerate() {
                 if read.as_ptr() == Arc::as_ptr(section) {
@@ -89,6 +108,7 @@ impl Cached {
                 // `isRandomlyTicking`: the blocks themselves, not the palette,
                 // which keeps the states no block uses any more.
                 self.masks[i] = None;
+                self.epoch = self.epoch.wrapping_add(1);
                 if section.blocks.has(&mut *random) {
                     self.sections.mask.insert(i);
                 } else {
@@ -101,21 +121,56 @@ impl Cached {
     }
     /// The lowest ticking section from `from_y` up in a chunk read by
     /// [`Self::refresh`] just now, and its mask (built at this first ask).
+    /// Drop the memoised [`RandomTickMaskUpdate::Keep`] answer when this ask
+    /// starts below the last one: a new ask sequence (the next chunk tick)
+    /// holds no mask yet, so handing out `Keep` would leave its section
+    /// unfiltered.
+    fn reset_memo_from(&mut self, from_y: i32) {
+        if self.last.is_some_and(|(_, _, last_from)| last_from > from_y) {
+            self.last = None;
+        }
+    }
+    /// The memoised answer for a re-ask of `index` in the current epoch:
+    /// the caller still holds the mask handed out for it, and no mask has
+    /// been dropped or built since (an epoch bump), so nothing is copied.
+    fn memoised(&mut self, index: usize, from_y: i32) -> bool {
+        let Some((memo_index, epoch, _)) = self.last else {
+            return false;
+        };
+        if memo_index == index
+            && epoch == self.epoch
+            && self.masks.get(index).is_some_and(Option::is_some)
+        {
+            self.last = Some((index, epoch, from_y));
+            true
+        } else {
+            false
+        }
+    }
     fn masked_from(
         &mut self,
         chunk: &Arc<Chunk>,
         mut candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
+        self.reset_memo_from(from_y);
         let y = self.sections.next_from(from_y)?;
         let index = ((y - self.sections.base) >> 4) as usize;
+        if self.memoised(index, from_y) {
+            return Some((y, RandomTickMaskUpdate::Keep));
+        }
+        let built = self.masks[index].is_none();
         let mask = self.masks[index].get_or_insert_with(|| {
             Box::new(RandomTickSections::candidate_mask(
                 &chunk.sections[index],
                 &mut candidate,
             ))
         });
-        Some((y, (**mask).clone()))
+        if built {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.last = Some((index, self.epoch, from_y));
+        Some((y, RandomTickMaskUpdate::Replace(Some((**mask).clone()))))
     }
     /// [`Self::masked_from`] after a [`Self::refresh`] of `chunk`.
     fn next_masked(
@@ -124,7 +179,7 @@ impl Cached {
         facts: &BlockFacts,
         candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
         self.refresh(chunk, &mut |id| facts.get(BlockStateId(id)).random_ticks);
         self.masked_from(chunk, candidate, from_y)
     }
@@ -136,18 +191,25 @@ impl Cached {
         &mut self,
         mut candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
+        self.reset_memo_from(from_y);
         let y = self.sections.next_from(from_y)?;
         let index = ((y - self.sections.base) >> 4) as usize;
-        if self.masks.get(index).is_some_and(Option::is_none) {
+        if self.memoised(index, from_y) {
+            return Some((y, RandomTickMaskUpdate::Keep));
+        }
+        let built = self.masks.get(index).is_some_and(Option::is_none);
+        if built {
             let chunk = self.chunk.upgrade()?;
             self.masks[index] = Some(Box::new(RandomTickSections::candidate_mask(
                 &chunk.sections[index],
                 &mut candidate,
             )));
+            self.epoch = self.epoch.wrapping_add(1);
         }
         let mask = self.masks.get(index)?.as_ref()?;
-        Some((y, (**mask).clone()))
+        self.last = Some((index, self.epoch, from_y));
+        Some((y, RandomTickMaskUpdate::Replace(Some((**mask).clone()))))
     }
 }
 /// Set the bits of `bits` in `[i, j)`, `j <= 4096`, a whole word at a time.
@@ -248,6 +310,8 @@ impl RandomTickSections {
             read: Vec::new(),
             sections: Sections::default(),
             masks: Vec::new(),
+            epoch: 0,
+            last: None,
         })
     }
     /// Take `key`'s cached sections out of the map for one chunk's random
@@ -266,7 +330,11 @@ impl RandomTickSections {
     /// `from_y` up: its minimum Y and its mask of the blocks a random tick can
     /// do anything for (`candidate`: `Behaviours::random_tick_candidate`),
     /// built at the section's first tick and kept until it changes. Only the
-    /// section asked for is built and shared.
+    /// section asked for is built and shared. The mask comes back as a
+    /// [`RandomTickMaskUpdate`]: `Keep` when the previous ask handed out
+    /// this section's mask and it still stands (the loop re-asks after
+    /// each ticking draw, and copying 512 bytes for each re-ask was the
+    /// cost), `Replace` with a copy otherwise.
     pub fn next_masked(
         &mut self,
         key: (i32, i32),
@@ -274,7 +342,7 @@ impl RandomTickSections {
         facts: &BlockFacts,
         candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
         Self::cached_entry(&mut self.chunks, key).next_masked(chunk, facts, candidate, from_y)
     }
     /// Builds, on the tick's helper threads (`crate::parallel`), the masks [`Self::next_masked`]
@@ -310,6 +378,9 @@ impl RandomTickSections {
         for ((key, i, _), mask) in todo.into_iter().zip(masks) {
             if let Some(cached) = self.chunks.get_mut(&key) {
                 cached.masks[i] = Some(Box::new(mask));
+                // A mask built since the last hand-out: the next ask for
+                // this section must hand the new mask out, not `Keep`.
+                cached.epoch = cached.epoch.wrapping_add(1);
             }
         }
     }
@@ -372,7 +443,7 @@ impl ChunkCursor {
         facts: &BlockFacts,
         candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
         self.cached.next_masked(chunk, facts, candidate, from_y)
     }
     /// [`Self::next_masked`] for a chunk whose blocks have not changed since
@@ -382,7 +453,7 @@ impl ChunkCursor {
         &mut self,
         candidate: impl FnMut(u32) -> bool,
         from_y: i32,
-    ) -> Option<(i32, RandomTickMask)> {
+    ) -> Option<(i32, RandomTickMaskUpdate)> {
         self.cached.next_masked_unchanged(candidate, from_y)
     }
 }
@@ -519,10 +590,26 @@ mod tests {
         cursor.cached.refresh(&chunk, &mut |id| id != 0);
         let mut via_cursor = Vec::new();
         let mut from = MIN_Y;
-        while let Some((y, mask)) = cursor.cached.next_masked_unchanged(|id| id != 0, from) {
+        let mut held: Option<RandomTickMask> = None;
+        while let Some((y, update)) = cursor.cached.next_masked_unchanged(|id| id != 0, from) {
             via_cursor.push(y);
+            match &update {
+                RandomTickMaskUpdate::Replace(Some(mask)) => held = Some(mask.clone()),
+                RandomTickMaskUpdate::Replace(None) | RandomTickMaskUpdate::Keep => {
+                    panic!("advancing to a new section hands out its mask")
+                }
+            }
+            let mask = held.as_ref().expect("a mask was handed out");
             // The block placed in this section ticks.
             assert!(mask.may_tick(horizon_core::position::BlockPos::new(0, y, 0)));
+            // Re-asking the same section (as the tick loop does after a
+            // ticking draw) keeps the mask it already holds: no new copy.
+            let (again_y, again) = cursor
+                .cached
+                .next_masked_unchanged(|id| id != 0, y)
+                .expect("the same section again");
+            assert_eq!(again_y, y);
+            assert!(matches!(again, RandomTickMaskUpdate::Keep));
             from = y + 16;
         }
         assert_eq!(via_cursor, expected);
@@ -670,7 +757,7 @@ mod tick_parity {
         position::{BlockPos, ChunkPos},
         random::{LegacyRandom, RandomSource},
     };
-    use horizon_world::level::{LevelAccess, LevelEvent, RandomTickMaskUpdate, Ticks, data};
+    use horizon_world::level::{LevelAccess, LevelEvent, Ticks, data};
     use std::{cell::RefCell, path::PathBuf};
 
     #[derive(Clone)]
@@ -883,15 +970,13 @@ mod tick_parity {
                     // Read at every ask, so an edit of the chunk reads its
                     // section again.
                     let now = level.chunks[&(x, z)].clone();
-                    mask_cache
-                        .next_masked(
-                            (x, z),
-                            &now,
-                            &facts,
-                            |id| behaviours.random_tick_candidate(BlockStateId(id)),
-                            from,
-                        )
-                        .map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+                    mask_cache.next_masked(
+                        (x, z),
+                        &now,
+                        &facts,
+                        |id| behaviours.random_tick_candidate(BlockStateId(id)),
+                        from,
+                    )
                 };
                 behaviours.tick_chunk_random_masked(&mut masked, &mut c, ChunkPos::new(x, z), next);
             }
@@ -915,9 +1000,7 @@ mod tick_parity {
             for (x, z) in keys {
                 let next = |level: &mut Level, from| {
                     let now = level.chunks[&(x, z)].clone();
-                    prep_cache
-                        .next_masked((x, z), &now, &facts, candidate, from)
-                        .map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+                    prep_cache.next_masked((x, z), &now, &facts, candidate, from)
                 };
                 behaviours.tick_chunk_random_masked(
                     &mut prepared,

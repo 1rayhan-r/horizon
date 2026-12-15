@@ -45,8 +45,8 @@ use horizon_core::{
 };
 use horizon_world::{
     level::{
-        Behaviours, GameRules, LevelAccess, LevelEvent, Precipitation, PrecipitationKind,
-        RandomTickMaskUpdate, Ticks, data,
+        Behaviours, GameRules, LevelAccess, LevelEvent, Precipitation, PrecipitationKind, Ticks,
+        data,
     },
     registry::{BlockRegistry, BlockStateId},
 };
@@ -342,15 +342,13 @@ fn run_once(
                 ChunkPos::new(x, z),
                 |lvl, from| {
                     let now = lvl.chunks[&(x, z)].clone();
-                    cache
-                        .next_masked(
-                            (x, z),
-                            &now,
-                            facts,
-                            |id| behaviours.random_tick_candidate(BlockStateId(id)),
-                            from,
-                        )
-                        .map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+                    cache.next_masked(
+                        (x, z),
+                        &now,
+                        facts,
+                        |id| behaviours.random_tick_candidate(BlockStateId(id)),
+                        from,
+                    )
                 },
             );
         }
