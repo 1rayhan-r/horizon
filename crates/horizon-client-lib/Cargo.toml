@@ -233,12 +233,20 @@ name = "resource_memory"
 path = "../horizon-client/examples/resource_memory.rs"
 
 [[example]]
+name = "autosave_bench"
+path = "../horizon-client/examples/autosave_bench.rs"
+
+[[example]]
 name = "save_batch_bench"
 path = "../horizon-client/examples/save_batch_bench.rs"
 
 [[example]]
 name = "save_codec_bench"
 path = "../horizon-client/examples/save_codec_bench.rs"
+
+[[example]]
+name = "section_pack_bench"
+path = "../horizon-client/examples/section_pack_bench.rs"
 
 [[example]]
 name = "shared_json_startup_profile"
@@ -263,6 +271,10 @@ path = "../horizon-client/examples/probe/main.rs"
 [[test]]
 name = "load_defaults"
 path = "../horizon-client/tests/load_defaults.rs"
+
+[[test]]
+name = "custom_bundle_wire"
+path = "../horizon-client/tests/custom_bundle_wire.rs"
 
 [[test]]
 name = "custom_component_api"
@@ -319,3 +331,7 @@ path = "../horizon-client/examples/chunk_send_bench.rs"
 [[example]]
 name = "path_ai_bench"
 path = "../horizon-client/examples/path_ai_bench.rs"
+
+[[example]]
+name = "ticket_levels_bench"
+path = "../horizon-client/examples/ticket_levels_bench.rs"

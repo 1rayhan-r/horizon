@@ -855,7 +855,7 @@ impl Game<'_> {
         let players = self.stab_players_for(conn);
         let sound = self
             .guest_hit_by(conn, |g| {
-                if g.cannot_attack_with_item(g.attack_ticks as i32, 5) {
+                if g.cannot_attack_with_item(g.attack_ticks, 5) {
                     None
                 } else {
                     let outer = std::mem::replace(&mut g.stab_players, players);
@@ -887,13 +887,14 @@ impl Game<'_> {
     /// an id the level doesn't have (the handlers then find nothing either).
     pub(in crate::game) fn guest_target_box(&self, gi: usize, id: i32) -> Option<Aabb> {
         let host = self.lan.as_ref()?;
-        let conn = host.hub.guests[gi].conn;
-        if let Some(g) = host
-            .hub
-            .guests
-            .simulation_iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
-        {
+        let viewer = &host.hub.guests[gi];
+        let conn = viewer.conn;
+        if let Some(g) = host.hub.guests.simulation_iter().find(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && host.hub.viewer_sees_guest(viewer, g)
+        }) {
             return Some(g.bounds());
         }
         // A mob discarded earlier this tick waits in the list for the creature pass, but
@@ -1118,7 +1119,9 @@ impl Game<'_> {
         } else {
             g.inventory.get(g.selected).and_then(Option::as_ref)
         };
-        if held.is_some_and(|s| s.item.ends_with("_spawn_egg")) {
+        if held.is_some_and(|s| {
+            horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+        }) {
             let hit = self
                 .as_guest_at(gi, conn, |g| g.with_hand(hand, |g| g.spawn_egg_fluid_hit()))
                 .ok()
@@ -1260,7 +1263,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };
-        if host.hub.guests[gi].spectator() {
+        let attacker = &host.hub.guests[gi];
+        if attacker.spectator() {
+            return Ok(false);
+        }
+        // Reject attacks on players hidden from this attacker (`player_hide` / `player_hide_node` /
+        // per-viewer entity hiding) before range, hook, or combat processing.
+        if host.hub.guests.iter().any(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && !host.hub.viewer_sees_guest(attacker, g)
+        }) {
             return Ok(false);
         }
         // handleAttack: a target inside the world border, then
@@ -1285,19 +1299,44 @@ impl Game<'_> {
         if self.guest_attack_stops(gi, id) {
             return Ok(false);
         }
+        self.guest_player_attack(conn, gi, id, true)
+            .map_err(|refused| match refused {
+                mod_api::AttackRefused::Stale | mod_api::AttackRefused::OtherLevel => {
+                    ActionRefused::Stale
+                }
+                mod_api::AttackRefused::Busy => ActionRefused::Busy,
+                _ => ActionRefused::InvalidTarget,
+            })
+    }
+
+    /// `Player.attack(target)` for guest `conn` (at `gi`) hitting entity `id`.
+    /// Both the packet path (`guest_attack`, with `packet_reach = true`) and `PlayerRef::attack`
+    /// (`packet_reach = false`, under an unswung `Acting` guard) run through here.
+    pub(in crate::game) fn guest_player_attack(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        id: i32,
+        packet_reach: bool,
+    ) -> Result<bool, mod_api::AttackRefused> {
+        use mod_api::AttackRefused;
         // Native mods, where Player.attack starts: the global `attack_entity`,
         // then the held item's `on_left_click_entity` Part. A canceled blow
         // does nothing (game/native_hooks.rs).
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
-        let aimed = if let Some(g) = host
+        let attacker = &host.hub.guests[gi];
+        let target_entity = if let Some(g) = host
             .hub
             .guests
             .iter()
             .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
         {
-            Some(("minecraft:player".to_owned(), g.position, None))
+            if !host.hub.viewer_sees_guest(attacker, g) {
+                return Ok(false);
+            }
+            Some((None, "minecraft:player".to_owned(), g.position, None))
         } else {
             // The mod hooks hear no natural fence knot (#13036).
             self.level_entity(id)
@@ -1308,13 +1347,14 @@ impl Game<'_> {
                         _ => None,
                     };
                     (
+                        Some(t),
                         self.target_type(t),
                         self.target_position(t).unwrap_or_default(),
                         primed_tnt,
                     )
                 })
         };
-        if let Some((kind, at, primed_tnt)) = aimed {
+        if let Some((target_opt, kind, at, primed_tnt)) = target_entity {
             if self.as_guest_at(gi, conn, |g| {
                 let mut canceled = false;
                 let dimension = g.dim.id();
@@ -1324,11 +1364,17 @@ impl Game<'_> {
             {
                 return Ok(false);
             }
+            // `Player.cannotAttack`: `!target.isAttackable()` stops the attack cleanly.
+            if let Some(target) = target_opt
+                && !self.entity_is_attackable(target)
+            {
+                return Ok(false);
+            }
             if let Some(tnt) = primed_tnt {
                 // The packet names the TNT. Its refused hit must never be
                 // redirected to a mob intersecting the server's recomputed ray.
                 let _ = self.as_guest_at(gi, conn, |g| g.attack_primed_tnt(tnt));
-                return Ok(false);
+                return Ok(!packet_reach);
             }
         }
         // `Interaction.skipAttackInteraction` keeps the blow on itself, and
@@ -1355,7 +1401,7 @@ impl Game<'_> {
                 self.send_guest_motion(conn, sent);
                 return Ok(true);
             }
-            return Ok(false);
+            return Ok(!packet_reach);
         }
         // A ghast's fireball or a wind charge: turned along the guest's own
         // view (ServerGamePacketListenerImpl.handleInteract, then
@@ -1367,7 +1413,7 @@ impl Game<'_> {
             .position(|p| p.id != 0 && p.id as i32 == id && self.attackable_projectile(p))
         {
             return Ok(self.as_guest_at(gi, conn, |g| {
-                if !g.within_interaction_range(i) {
+                if packet_reach && !g.within_interaction_range(i) {
                     return false;
                 }
                 if matches!(
@@ -1388,7 +1434,7 @@ impl Game<'_> {
             .filter(|_| self.dragon.as_ref().is_none_or(|d| d.id as i32 != id))
         {
             let Some(host) = self.lan.as_ref() else {
-                return Err(ActionRefused::Stale);
+                return Err(AttackRefused::Stale);
             };
             if host.hub.guests[gi].vehicle == Some(self.mobs[index].id) {
                 return Ok(false);
@@ -1420,14 +1466,19 @@ impl Game<'_> {
             return Ok(true);
         }
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         let (old_yaw, old_pitch) = (host.hub.guests[gi].yaw, host.hub.guests[gi].pitch);
         let boat = self.boats.iter().position(|boat| boat.id as i32 == id);
+        if !packet_reach && boat.is_none() {
+            return self
+                .as_guest_at(gi, conn, |g| g.strike_named_special(id as u32))
+                .map_err(|_| AttackRefused::Stale)?;
+        }
         // A packet names its target already. Keep the attacker's actual yaw
         // for the boat's knockback instead of aiming a ray at its center.
         if boat.is_none() && self.look_at_entity(gi, id, None).is_none() {
-            return Err(ActionRefused::InvalidTarget);
+            return Err(AttackRefused::Unsupported);
         }
         // A mace's smash sets the attacker's velocity and sends it at once, before the
         // Wind Burst's push (MaceItem.hurtEnemy, then the post-attack effects).
@@ -1452,7 +1503,7 @@ impl Game<'_> {
         self.send_guest_motion(conn, sent);
         // The mob now answers to this guest (game/network/lan_mobs.rs).
         let Some(host) = self.lan.as_mut() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         if host.hub.guests[gi].participates_in_player_simulation()
             && let Ok(id) = u32::try_from(id)

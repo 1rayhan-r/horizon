@@ -288,6 +288,9 @@ pub struct Guest {
     /// The properties a native mod set (`player_set_profile_property`): overrides by name over the login
     /// ones in what is published (the player list, the profile lookups), never in `properties` itself.
     pub profile_overrides: Vec<horizon_protocol::packets::login::Property>,
+    /// The name other clients' player list gives the player (`player_set_profile_name`), in place
+    /// of `name`; nothing else reads it.
+    pub profile_name: Option<String>,
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
@@ -935,6 +938,7 @@ impl Guest {
             name: j.name,
             properties: j.properties,
             profile_overrides: Vec::new(),
+            profile_name: None,
             entity_id,
             sender: j.sender,
             latency: j.latency,
@@ -1292,6 +1296,16 @@ impl Guest {
     /// The body remains paired while alive, or until its twentieth death tick.
     pub fn body_present(&self) -> bool {
         self.health > 0.0 || self.death_time < 20
+    }
+    /// Whether this player's body blocks placing blocks (`EntityGetter.isUnobstructed`):
+    /// placed, loaded, participating in simulation, not a spectator, and not yet removed
+    /// (a dead player stays in the level until `LivingEntity.tickDeath` removes it at tick 20).
+    pub fn blocks_building(&self) -> bool {
+        self.participates_in_player_simulation()
+            && self.placed
+            && self.loaded
+            && self.body_present()
+            && !self.spectator()
     }
     /// `LivingEntity.tickDeath` for a dead player: true once its body is
     /// removed, 20 ticks after it died (`remove(KILLED)`, whose

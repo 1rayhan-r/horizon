@@ -89,7 +89,7 @@ pub(super) struct RecipeUi {
     /// Single player: the station tables of the server this window runs,
     /// which its world's packs are part of (`Integrated::stations`).
     pub(super) integrated_stations: Option<std::sync::Arc<horizon_client::stations::StationData>>,
-    book: Option<Book>,
+    pub(in crate::game) book: Option<Book>,
     tab: Option<Tab>,
     pub(super) search: Option<EditBox>,
     page: usize,
@@ -453,7 +453,7 @@ impl Game<'_> {
                 items: self.items(),
                 recipes: self.recipes(),
                 brewing: &self.stations().brewing,
-                banners: &self.stations().banners,
+                banners: self.active_banners(),
                 station_recipes: &self.stations().recipes,
                 stonecutting: None,
                 enchantments: &self.stations().enchantments,
@@ -837,7 +837,7 @@ impl Game<'_> {
     fn swap_index(&self) -> usize {
         (self.recipe_ui.time / SWAP_TICKS).floor() as usize
     }
-    fn batch_for_size(&self) -> Option<HudBatch> {
+    pub(super) fn batch_for_size(&self) -> Option<HudBatch> {
         #[cfg(test)]
         if let Some(size) = self.recipe_ui.test_viewport {
             return Some(HudBatch::new(size, self.settings.gui_scale_inputs()));
@@ -1756,6 +1756,11 @@ impl Game<'_> {
             return;
         };
         if self.remote.is_some() {
+            // No server number for this entry yet: a vanilla client sends
+            // no placement it cannot name (#21435).
+            if entry.display_id < 0 {
+                return;
+            }
             // The server places it and answers with the slots, or a ghost.
             let container = self.remote_menu_id();
             self.send(horizon_protocol::packets::play::Serverbound::PlaceRecipe(
@@ -1839,6 +1844,10 @@ impl Game<'_> {
             self.server_entries_over(&mut book, p.entries.iter());
             self.recipe_ui.book = Some(book);
         }
+        // A replacing packet cleared the book above: rebuild it now, so
+        // remote crafting prediction reads the confirmed set instead of
+        // the empty fallback until the book panel next opens (#21435).
+        self.ensure_book();
         self.recipe_toast(&toast);
     }
     /// ClientboundRecipeBookRemovePacket.
@@ -2055,6 +2064,7 @@ impl Game<'_> {
             .recipe_ui
             .ghost
             .iter()
+            .filter(|g| !self.screen_slot_hidden(g.slot))
             .map(|g| {
                 let (sx, sy) = self.slot_position(g.slot);
                 GhostView {
