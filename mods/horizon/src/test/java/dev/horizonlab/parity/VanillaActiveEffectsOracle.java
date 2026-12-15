@@ -54,7 +54,7 @@ public final class VanillaActiveEffectsOracle {
   int next=1;@Override public int getNextEntityId(){return next++;}
   @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures(){return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags();}
  }
- static String idOf(Holder<MobEffect> h){return h.unwrapKey().map(k->k.location().toString()).orElse("?");}
+ static String idOf(Holder<MobEffect> h){return h.unwrapKey().map(k->k.identifier().toString()).orElse("?");}
  static String chain(MobEffectInstance e)throws Exception{
   String s=e.getDuration()+","+e.getAmplifier()+","+(e.isAmbient()?1:0)+","+(e.isVisible()?1:0)+","+(e.showIcon()?1:0);
   var h=(MobEffectInstance)hidden.get(e);return h==null?s:s+">"+chain(h);
@@ -66,12 +66,12 @@ public final class VanillaActiveEffectsOracle {
  static String savedChain(net.minecraft.nbt.CompoundTag c){
   boolean part=c.getBooleanOr("show_particles",true);
   String s=c.getIntOr("duration",0)+","+(c.getByteOr("amplifier",(byte)0)&0xff)+","+(c.getBooleanOr("ambient",false)?1:0)+","+(part?1:0)+","+(c.getBooleanOr("show_icon",part)?1:0);
-  return c.contains("hidden_effect")?s+">"+savedChain(c.getCompoundOrEmpty("hidden_effect")):s;
+  return c.keySet().contains("hidden_effect")?s+">"+savedChain(c.getCompoundOrEmpty("hidden_effect")):s;
  }
  static List<String> savedLines(net.minecraft.nbt.CompoundTag saved){
   var rows=new ArrayList<String>();
   for(var t:saved.getListOrEmpty("active_effects")){var c=(net.minecraft.nbt.CompoundTag)t;boolean part=c.getBooleanOr("show_particles",true);
-   rows.add(c.getStringOr("id","?")+" "+c.getIntOr("duration",0)+" "+(c.getByteOr("amplifier",(byte)0)&0xff)+" "+(c.getBooleanOr("ambient",false)?1:0)+" "+(part?1:0)+" "+(c.getBooleanOr("show_icon",part)?1:0)+" "+(c.contains("hidden_effect")?savedChain(c.getCompoundOrEmpty("hidden_effect")):"-"));}
+   rows.add(c.getStringOr("id","?")+" "+c.getIntOr("duration",0)+" "+(c.getByteOr("amplifier",(byte)0)&0xff)+" "+(c.getBooleanOr("ambient",false)?1:0)+" "+(part?1:0)+" "+(c.getBooleanOr("show_icon",part)?1:0)+" "+(c.keySet().contains("hidden_effect")?savedChain(c.getCompoundOrEmpty("hidden_effect")):"-"));}
   Collections.sort(rows);return rows;
  }
  static void snap(PrintWriter out,net.minecraft.world.entity.decoration.ArmorStand s,StandLevel level,String label)throws Exception{
