@@ -755,14 +755,40 @@ fn wait_for_ready(shared: Arc<Shared>, pid: u32) {
     }
 }
 
+/// The game's output, line by line until it ends, each without its `\n` or `\r\n` like
+/// [`BufRead::lines`]. Bytes that aren't UTF-8 (a Windows code page, a native library) become
+/// `U+FFFD` instead of ending the reading: that would close the pipe while the game still writes,
+/// and it then panics with "Broken pipe" on its next `println!`.
+fn output_lines(from: impl Read) -> impl Iterator<Item = String> {
+    let mut from = BufReader::new(from);
+    let mut bytes = Vec::new();
+    std::iter::from_fn(move || {
+        bytes.clear();
+        loop {
+            match from.read_until(b'\n', &mut bytes) {
+                Ok(0) => return None,
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
 fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_stderr: bool) {
     let shared = shared.clone();
     let _ = thread::Builder::new()
         .name("engine-log".into())
         .spawn(move || {
             let mut readiness_started = false;
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
+            for line in output_lines(from) {
                 if to_stderr {
                     eprintln!("{line}");
                 } else {
@@ -915,6 +941,41 @@ fn backup_due(last: Instant, every: Duration, retry: bool, now: Instant) -> bool
     retry || now.duration_since(last) >= every
 }
 
+/// How a finished game run is classified (the `supervise` loop's exit match):
+/// not-up first, then a requested restart — unless a shutdown was asked for
+/// since, which wins over both restart paths — then a clean stop, else crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    NotUp,
+    Restart,
+    /// `/restart` in game: the restart exit code, with its log/phase side effects.
+    RestartByCode,
+    Stopped,
+    Crashed,
+}
+
+fn classify_exit(
+    code: Option<i32>,
+    not_up: bool,
+    restart: bool,
+    shutdown: bool,
+    stopping: bool,
+) -> ExitKind {
+    if not_up {
+        return ExitKind::NotUp;
+    }
+    if restart && !shutdown {
+        return ExitKind::Restart;
+    }
+    if code == Some(engine::RESTART_EXIT_CODE) && !shutdown {
+        return ExitKind::RestartByCode;
+    }
+    if stopping || code == Some(0) {
+        return ExitKind::Stopped;
+    }
+    ExitKind::Crashed
+}
+
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
 fn supervise(
     shared: &Arc<Shared>,
@@ -986,6 +1047,9 @@ fn supervise(
             // another way (in game, RCON, `horizon-server cmd`) leaves the supervisor and its API up.
             if command == "stop" {
                 shared.shutdown.store(true, Ordering::SeqCst);
+                // A shutdown asked for since a restart request wins over it, as
+                // on the force-stop and signal/API-stop paths below.
+                restart = false;
                 shared.proxy(crate::proxy::Proxy::closing);
             }
             if command == "stop" && stopping.is_none() {
@@ -1040,23 +1104,26 @@ fn supervise(
             let _ = child.kill();
             stopping = Some(Instant::now());
         }
-        match child_status {
-            Some(_) if not_up => return Exit::NotUp,
-            Some(_) if restart => return Exit::Restart,
-            // `/restart` in game, on the console or through RCON: the game saved, stopped and says so by its exit
-            // code. A shutdown asked for since wins: it is not started again.
-            Some(status)
-                if status.code() == Some(engine::RESTART_EXIT_CODE)
-                    && !shared.shutdown.load(Ordering::SeqCst) =>
-            {
-                note(shared, "INFO", "Restarting the server");
-                shared.set_phase(Phase::Restarting);
-                return Exit::Restart;
-            }
-            Some(status) if stopping.is_some() || status.success() => return Exit::Stopped,
-            Some(status) => return Exit::Crashed(status),
-            None => thread::sleep(Duration::from_millis(50)),
+        if let Some(status) = child_status {
+            return match classify_exit(
+                status.code(),
+                not_up,
+                restart,
+                shared.shutdown.load(Ordering::SeqCst),
+                stopping.is_some(),
+            ) {
+                ExitKind::NotUp => Exit::NotUp,
+                ExitKind::Restart => Exit::Restart,
+                ExitKind::RestartByCode => {
+                    note(shared, "INFO", "Restarting the server");
+                    shared.set_phase(Phase::Restarting);
+                    Exit::Restart
+                }
+                ExitKind::Stopped => Exit::Stopped,
+                ExitKind::Crashed => Exit::Crashed(status),
+            };
         }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1273,6 +1340,36 @@ mod tests {
         assert!(error.contains("world was not opened"), "{error}");
         assert!(pending.join("journal.json").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Exit classification: a shutdown asked for since a restart request wins
+    /// over both restart paths; the exit-code restart needs no shutdown pending.
+    #[test]
+    fn exit_classification_lets_a_later_shutdown_win_over_a_restart() {
+        let restart_code = Some(crate::engine::RESTART_EXIT_CODE);
+        // (code, not_up, restart, shutdown, stopping) -> kind
+        let cases = [
+            ((Some(1), true, false, false, true), ExitKind::NotUp),
+            ((Some(1), false, true, false, true), ExitKind::Restart),
+            // The typed-stop-during-restart case: shutdown set, restart asked.
+            ((Some(0), false, true, true, true), ExitKind::Stopped),
+            (
+                (restart_code, false, false, false, true),
+                ExitKind::RestartByCode,
+            ),
+            ((restart_code, false, false, true, true), ExitKind::Stopped),
+            ((restart_code, false, true, true, true), ExitKind::Stopped),
+            ((Some(0), false, false, false, false), ExitKind::Stopped),
+            ((Some(1), false, false, false, false), ExitKind::Crashed),
+            ((None, false, false, false, false), ExitKind::Crashed),
+        ];
+        for ((code, not_up, restart, shutdown, stopping), want) in cases {
+            assert_eq!(
+                classify_exit(code, not_up, restart, shutdown, stopping),
+                want,
+                "code={code:?} not_up={not_up} restart={restart} shutdown={shutdown} stopping={stopping}"
+            );
+        }
     }
 
     #[test]
@@ -1633,6 +1730,33 @@ mod tests {
             "Done without a control endpoint is ready"
         );
         assert_eq!(state.phase, Phase::Running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_keeps_reading_after_a_line_that_is_not_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-pump-non-utf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        pump(
+            &shared,
+            std::process::id(),
+            std::io::Cursor::new(b"a\n\xff\xfe\nb\r\nc".to_vec()),
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            let (_, lines) = shared.log.lock().unwrap().since(0);
+            if lines.len() >= 4 || Instant::now() > deadline {
+                break lines;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(lines, ["a", "\u{FFFD}\u{FFFD}", "b", "c"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
