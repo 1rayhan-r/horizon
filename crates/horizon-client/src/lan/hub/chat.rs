@@ -17,6 +17,8 @@ use horizon_protocol::{
 pub struct RegionChat {
     pub message: ChatMessage,
     pub bound: play::ChatTypeBound,
+    /// The receivers a mod kept it from (`chat_recipient`), wherever they are.
+    pub hidden: Vec<u128>,
 }
 
 /// Now, in epoch milliseconds (Instant.now()).
@@ -257,13 +259,6 @@ impl Hub {
         let line = format!("<{name}> {}", message.content);
         // No mods here (`has_mods` above), so no `chat_recipient` listener hides anyone.
         self.broadcast_chat(&message, &bound, line, &[], events);
-        // With players away in resident regions (or as a region's hub) the line has players elsewhere to reach.
-        if self.region_shell || !self.away.is_empty() {
-            self.region_chat_out.push(RegionChat {
-                message: message.clone(),
-                bound: bound.clone(),
-            });
-        }
         events.push(HostEvent::PlayerChat {
             sender: uuid,
             text: message.content,
@@ -372,12 +367,21 @@ impl Hub {
                 self.send_chat(k, message, bound);
             }
         }
+        // With players away in resident regions (or as a region's hub) the line has players elsewhere to reach,
+        // whichever way it was said: plain chat, after the mods, or a `/say` or `/me`.
+        if self.region_shell || !self.away.is_empty() {
+            self.region_chat_out.push(RegionChat {
+                message: message.clone(),
+                bound: bound.clone(),
+                hidden: hidden.to_vec(),
+            });
+        }
     }
 
     /// A line said elsewhere (in another region, or on the server's thread) to the players of this hub.
     pub fn deliver_chat(&mut self, line: &RegionChat) {
         for k in 0..self.guests.len() {
-            if self.guests[k].placed {
+            if self.guests[k].placed && !line.hidden.contains(&self.guests[k].uuid) {
                 self.send_chat(k, &line.message, &line.bound);
             }
         }
@@ -545,16 +549,17 @@ impl Hub {
     /// `PlayerList.broadcastChatMessage` for a non-player command source:
     /// an unsigned message with the source's display name, visible as player chat.
     /// `except` is a connection that gets the line another way (with its
-    /// command's captured output).
+    /// command's captured output); players in `hidden` are not sent the line.
     pub fn broadcast_source_chat(
         &self,
         chat_type: &str,
         name: Tag,
         message: Tag,
         except: Option<u32>,
+        hidden: &[u128],
     ) {
         for (k, guest) in self.guests.iter().enumerate() {
-            if guest.placed && Some(guest.conn) != except {
+            if guest.placed && Some(guest.conn) != except && !hidden.contains(&guest.uuid) {
                 self.send_source_chat(k, chat_type, name.clone(), None, message.clone());
             }
         }
