@@ -173,21 +173,77 @@ let options = FluidBoxOptions::new(false, 4.0 / 1024.0);
 draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options)?;
 ```
 
-- The stack is `minecraft:water` or `minecraft:lava` with no components. Any other fluid,
-  an unresolved one or a component patch is `FluidBoxError::UnsupportedFluid`.
-- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines.
-  Each tile keeps its place in the sprite. The box is not inset. `uv_shrink_ratio` is the
-  sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and `render_bottom` adds the bottom face.
-- The colour is the stack's tint (plain water `0xFF3F76E4`, lava white), never the biome's
-  water colour. `with_argb` replaces it, alpha included. Faces have no directional shading.
-  Sky light is the draw's own, and block light rises to the fluid's (lava 15).
+- The stack can be `minecraft:water`, `minecraft:lava`, or any fluid with a declared look
+  (`data/<mod>/horizon/fluid/<name>.json`). Data components on the stack are ignored.
+  `minecraft:empty` and unresolved fluids return `FluidBoxError::UnsupportedFluid`.
+- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines; a
+  look with no sprite draws its tint flat. Each tile keeps its place in the sprite. The box is not
+  inset. `uv_shrink_ratio` is the sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and
+  `render_bottom` adds the bottom face.
+- The colour is the fluid's own tint (plain water `0xFF3F76E4`, lava white, or the look's tint
+  defaulting to grey `0xFF9A9A9A`), never the biome's water colour. `with_argb` replaces it, alpha
+  included. Faces have no directional shading. Sky light is the draw's own, and block light rises
+  to the fluid type's `light_level` (lava 15).
 - The faces use a material of their own: sorted far to near, alpha blended, culled from behind,
   and depth-writing. They draw with the block entities, before the level's translucent terrain,
   under shader packs too.
 - A stack of 0 draws nothing and returns `Ok` without checking `bounds`. Non-finite or reversed
   bounds, bounds beyond 1,048,576 blocks, a box of more than 65,536 tiled quads and a ratio out of range are
-  `FluidBoxError::InvalidBox`. Missing fluid sprites return
-  `FluidBoxError::MissingSprite`. A refusal draws nothing.
+  `FluidBoxError::InvalidBox`. Fluids with no declared look or whose sprite is missing from the
+  loaded resources return `FluidBoxError::MissingSprite`. A refusal draws nothing.
+
+To reuse the engine's resolved still sprite, tint, and block light level in custom blocks-atlas
+fluid geometry (or to scale the fluid's tint alpha for `FluidBoxOptions::with_argb`), query
+`host.fluid_look(&stack) -> Option<FluidLook>` on `ClientRenderClientHost`:
+
+```rust,ignore
+if let Some(look) = host.fluid_look(&tank.stack) {
+    let argb = (look.tint & 0x00FF_FFFF) | (alpha << 24);
+    let options = FluidBoxOptions::new(false, 4.0 / 1024.0).with_argb(argb);
+    draw.fluid_box(&tank.stack, bounds, options)?;
+}
+```
+
+`look.sprite` is the stitched blocks-atlas key (`minecraft:` stripped, e.g. `block/water_still`,
+`block/lava_still`, `missingno`; mod namespaces kept), ready to pass directly to
+`host.texture_sprites(&[&look.sprite])`. Flowing fluid IDs resolve to their source fluid's still
+appearance, and stack components do not affect the answer. Cache the result per frame and
+invalidate when `host.block_sprites_version()` changes.
+
+For a mod fluid the answer is its declared look alone (`data/<mod>/horizon/fluid/<name>.json`
+sprite and tint, light 0): a registered fluid model does not override the sprite here as it does
+in the world and item fluid rendering, and a look naming no sprite — or one the atlas lacks —
+answers `missingno` at the look's tint. A fluid with no declared look answers `None`.
+
+## A block entity away from its block
+
+A block entity, mob or player submit hook (or `render_hand`) draws a mod's block entity that is not
+in the world with `draw.block_entity(state, &entity)`: a block that a player carries, a block in a
+mob's hands, a block that moves. `entity` is a `SceneBlockEntity`, its type and saved fields, as a
+scene takes it; `state` is the block's state.
+
+```rust,ignore
+let state = host.block_state_id("mymod:crate[facing=north]")?;
+// the type the mod declared for the block, as placing it makes it
+let kind = host.block_states().block_entity_type(state)?;
+let mut fields = ModBlockEntityFields::default();
+fields.nbt = saved; // the block entity's saved data, as the block was taken up with it
+let entity = SceneBlockEntity::new(Identifier::parse(&kind)?, fields);
+draw.translate([-0.5; 3]); // the block's corner at the origin: the block is centred
+if draw.block_entity(state, &entity) {
+    draw.block(state.block(), &[("facing", "north")]); // the block's own model, if it has one
+}
+```
+
+- The block's part draws a copy of the entity with `block_entity_submit`, as it draws it in the
+  world, from the block's lower north-west corner under the current pose. The copy gets this
+  frame's partial tick, clocks and light, and this frame's block position. It has no world
+  around it, as a scene's block has none.
+- `keep` does nothing in the copy, and its `spin` parts are turned to this frame.
+- Only the block entity is drawn. Draw the block's model with `draw.block`.
+- It answers false, with nothing drawn, for an unknown state, for a block entity that no part
+  drew (a vanilla block entity among them), and for a call from inside such a draw: a block
+  entity that draws itself stops there.
 
 ## Before and after a living entity draws
 
@@ -436,3 +492,21 @@ The game keeps the pixels compressed once the GPU has them, and each call uncomp
 the whole store once: ask for every sprite you need in one call, and again only when
 `block_sprites_version` changes. One call returns at most 256 MiB, the default texture
 budget, and returns `Err` without reading anything past that; ask in parts then.
+
+## Item sprites
+
+Ask `item_sprites(&items)` for the sprites each item's default GUI model draws (resource
+packs included), resolved for a default stack with no components at seed 0. It is a
+published asset read, available in Setup, Reloading and World alongside `block_sprites`.
+
+Each `ItemSprites` entry lists:
+
+- `layers`: every distinct sprite (its `texture` and `tint_index`) drawn by the resolved
+  layers' baked quads, in draw order. Generated items report `layer0`, `layer1`, and so on
+  with their layer number as `tint_index`; block items report their faces' textures and
+  `tintindex` (`-1` for untinted). Layers drawn by a special model renderer (such as a
+  shield) have no quads and add nothing.
+- `particle`: the first layer's particle sprite, if it has one.
+
+Unknown item keys return `None`. Ask again after a resource pack reload: the answer is
+resolved against the packs loaded at call time.

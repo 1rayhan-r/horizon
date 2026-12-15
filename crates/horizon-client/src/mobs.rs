@@ -80,6 +80,8 @@ pub mod panda;
 pub mod parrot;
 pub mod part_goals;
 pub mod path;
+#[cfg(test)]
+mod path_bench_tests;
 pub mod phantom;
 pub mod piglin;
 pub mod player_selection;
@@ -121,6 +123,7 @@ pub mod village_index;
 pub mod villager;
 pub mod villager_brain;
 pub mod villager_hats;
+pub mod villager_types;
 pub mod visibility;
 pub use visibility::mob_visibility;
 pub mod warden;
@@ -133,6 +136,8 @@ pub mod wolf;
 mod effect_tick_tests;
 #[cfg(test)]
 mod invisible_follow_tests;
+#[cfg(test)]
+mod vanish_target_tests;
 mod world;
 pub use world::{TargetInfo, VisualShape, single_player_pos, visual_clip, visual_shape};
 pub mod dragon_contacts;
@@ -476,9 +481,7 @@ impl MobTypes {
             Arc::new(HashMap::new())
         };
         let mut out = HashMap::new();
-        // A content mod's living type (its row names a vanilla `template`) is
-        // its template's mob under its own id: the template's model, sounds
-        // and behaviour, with the attributes its row has.
+        // A content mod's living type copies its template's mob under its own id.
         let mod_types = types
             .as_object()
             .into_iter()
@@ -532,6 +535,7 @@ impl MobTypes {
             flags.cannot_be_dismounted_by_item_usage = entity_type_tags
                 .get("minecraft:cannot_be_dismounted_by_item_usage")
                 .is_some_and(|members| members.contains(&id));
+            flags.apply_peaceful(t);
             let passenger_attachments =
                 riders::parse_passenger_attachments(&t["passenger_attachments"]);
             let sound_overrides = entity_sounds::Sounds::load(&id, t)?;
@@ -1224,6 +1228,8 @@ pub struct Extra {
     pub love_player: bool,
     /// Texture/model variant index (cat type, horse colour, rabbit type...).
     pub variant: u8,
+    /// Canonical non-vanilla villager outfit; `variant` is the plains fallback when present.
+    pub villager_type: Option<Arc<str>>,
     /// Secondary variant (horse markings, tropical fish pattern colours, panda hidden gene).
     pub variant2: u8,
     /// Villager or zombie-villager profession; no numeric mirror is stored.
@@ -2407,12 +2413,14 @@ pub enum MobEvent {
         target: Who,
         player: Option<u32>,
     },
-    /// `StartHuntingHoglin` for a nearby adult piglin: it takes the hoglin as
-    /// its anger target (when it has none) and starts its `HUNTED_RECENTLY` wait.
+    /// `StartHuntingHoglin`: nearby adult hunters first receive the anger
+    /// target. The separate wait goes to visible adults after the broadcast.
     HuntHoglin {
         mob: u32,
         target: u32,
-        ticks: i32,
+    },
+    PiglinHuntWait {
+        mob: u32,
     },
     /// `HoglinAi.broadcastRetreat` and `PiglinAi.broadcastRetreat` for one
     /// adult that sees the broadcaster: it retreats from `from`, standing at
@@ -2764,12 +2772,24 @@ pub enum MobEvent {
     },
     /// Two villagers make a baby (`VillagerMakeLove.tryToGiveBirth`): the
     /// parent has eaten and, with a bed for the child, rests; the partner
-    /// eats, and rests too if `child` holds the child's bed and type
-    /// (`None`: the biome's).
+    /// eats, and rests too if `child` holds the child's bed and the id of the
+    /// parent whose type it inherits (`None`: the biome's).
     VillagerBirth {
         parent: u32,
         partner: u32,
-        child: Option<([i32; 3], Option<u8>)>,
+        child: Option<([i32; 3], Option<u32>)>,
+    },
+    /// `YieldJobSite`: an unemployed villager holding `POTENTIAL_JOB_SITE` at
+    /// `pos` offers it to the first eligible nearby same-profession villager in
+    /// `candidates` (`NEAREST_LIVING_ENTITIES` order). The host verifies
+    /// reachability (`canReachPos`) for jobless candidates, clears `from`'s
+    /// walk/look/potential memories on a match, and hands `POTENTIAL_JOB_SITE`
+    /// plus walk/look targets to a jobless winner.
+    VillagerYieldJobSite {
+        from: u32,
+        pos: [i32; 3],
+        speed: f32,
+        candidates: Vec<u32>,
     },
     /// `WorkAtComposter.useWorkstation`: a farmer at its composter makes
     /// bread and composts seeds (the game applies it to the villager's
@@ -3243,7 +3263,7 @@ impl Mob {
                 .iter()
                 .map(|e| e.id.trim_start_matches("minecraft:"))
                 .collect(),
-            hunted_recently: m.species() == Species::Piglin && m.extra.ints[0] > 0,
+            hunted_recently: m.species() == Species::Piglin && m.extra.piglin.hunted_recently(),
             hurt_recently: m.species() == Species::Piglin && m.extra.piglin.hurt,
             huntable: m.species() == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted,
             cannot_hunt: m.extra.piglin.cannot_hunt,
@@ -3645,6 +3665,8 @@ pub struct PlayerView {
     /// The Invisibility effect (`isInvisible`).
     pub invisible: bool,
     pub spectator: bool,
+    /// Vanished via `player_hide` / `player_hide_node`: mobs do not target or aggro on this player.
+    pub hidden: bool,
     /// `Player.onClimbable`: a climbable block at its feet (`LivingEntity.isPushable` vetoes it).
     pub on_climbable: bool,
     /// `PiglinAi.isWearingSafeArmor`: some golden armour.
@@ -5229,25 +5251,43 @@ impl Mob {
                 )
             }
         };
-        let (slot, effects) = if let Some(effects) = main {
-            (horizon_items::equipment::MAINHAND, effects)
-        } else if let Some(effects) = off {
-            (horizon_items::equipment::OFFHAND, effects)
+        let effects = if let Some((slot, effects)) = main
+            .map(|e| (horizon_items::equipment::MAINHAND, e))
+            .or_else(|| off.map(|e| (horizon_items::equipment::OFFHAND, e)))
+        {
+            if level.totem_canceled(
+                crate::health::Hurting::Mob(self, source),
+                slot == horizon_items::equipment::OFFHAND,
+            ) {
+                return false;
+            }
+            let remaining = self.extra.slot_stack(slot).cloned().and_then(|mut s| {
+                s.count -= 1;
+                (s.count > 0).then_some(s)
+            });
+            self.extra.set_slot_stack(slot, remaining);
+            self.extra.hand_protection = None;
+            effects
+        } else if let Some(stack) =
+            level.death_protection_item(crate::health::Hurting::Mob(self, source))
+        {
+            // The hook that supplied a non-hand stack owns consuming its slot.
+            let info = level.items().and_then(|items| items.get(&stack.item));
+            match stack.death_protection(info) {
+                Some(effects) => effects.to_vec(),
+                None if info.is_none()
+                    && stack.item.as_ref() == TOTEM
+                    && stack
+                        .data()
+                        .is_none_or(|d| d.other("!minecraft:death_protection").is_none()) =>
+                {
+                    living::totem_death_effects()
+                }
+                None => Vec::new(),
+            }
         } else {
             return false;
         };
-        if level.totem_canceled(
-            crate::health::Hurting::Mob(self, source),
-            slot == horizon_items::equipment::OFFHAND,
-        ) {
-            return false;
-        }
-        let remaining = self.extra.slot_stack(slot).cloned().and_then(|mut s| {
-            s.count -= 1;
-            (s.count > 0).then_some(s)
-        });
-        self.extra.set_slot_stack(slot, remaining);
-        self.extra.hand_protection = None;
         self.health = 1.0;
         for effect in &effects {
             self.apply_consume_effect(level, effect);
@@ -7099,6 +7139,115 @@ mod totem_tests {
             Some("minecraft:totem_of_undying"),
             "the totem is still in the mouth"
         );
+    }
+
+    #[test]
+    fn non_hand_death_protection_fallback_saves_mob_when_supplied_and_respects_guards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn supply(
+            _: crate::health::DamageLevel<'_>,
+            _: crate::health::Hurting<'_>,
+        ) -> Option<crate::items::ItemStack> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            Some(crate::items::ItemStack::new(
+                "minecraft:totem_of_undying",
+                1,
+            ))
+        }
+        fn decline(
+            _: crate::health::DamageLevel<'_>,
+            _: crate::health::Hurting<'_>,
+        ) -> Option<crate::items::ItemStack> {
+            None
+        }
+        fn cancel_hand(
+            _: crate::health::DamageLevel<'_>,
+            _: crate::health::Hurting<'_>,
+            _: bool,
+        ) -> bool {
+            true
+        }
+
+        // Empty hands + supplied stack -> mob survives at 1 health with totem effects.
+        CALLS.store(0, Ordering::Relaxed);
+        let mut test_level = crate::health::TestLevel::with_hooks(
+            0,
+            crate::health::DamageHooks {
+                death_protection: Some(supply),
+                ..crate::health::DamageHooks::NONE
+            },
+        );
+        let mut m = fox();
+        assert!(m.damage(
+            &mut test_level.level(),
+            1000.0,
+            Damage::of(DamageKind::Generic)
+        ));
+        assert!(m.alive());
+        assert_eq!(m.health, 1.0);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            m.extra.effects,
+            vec![
+                crate::mobs::StoredEffect::new("minecraft:regeneration", 900, 1),
+                crate::mobs::StoredEffect::new("minecraft:absorption", 100, 1),
+                crate::mobs::StoredEffect::new("minecraft:fire_resistance", 800, 0),
+            ]
+        );
+        assert!(
+            m.outbox
+                .iter()
+                .any(|e| matches!(e, MobEvent::EntityEvent { event: 35, .. }))
+        );
+
+        // Empty hands + None answer -> mob dies.
+        let mut decline_level = crate::health::TestLevel::with_hooks(
+            0,
+            crate::health::DamageHooks {
+                death_protection: Some(decline),
+                ..crate::health::DamageHooks::NONE
+            },
+        );
+        let mut m2 = fox();
+        assert!(m2.damage(
+            &mut decline_level.level(),
+            1000.0,
+            Damage::of(DamageKind::Generic)
+        ));
+        assert!(!m2.alive());
+
+        // Bypasses invulnerability -> fallback is never called and mob dies.
+        CALLS.store(0, Ordering::Relaxed);
+        let mut m3 = fox();
+        assert!(m3.damage(
+            &mut test_level.level(),
+            1000.0,
+            Damage::of(DamageKind::GenericKill)
+        ));
+        assert!(!m3.alive());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+        // Hand totem canceled by living_use_totem -> fallback is NOT called.
+        CALLS.store(0, Ordering::Relaxed);
+        let mut cancel_level = crate::health::TestLevel::with_hooks(
+            0,
+            crate::health::DamageHooks {
+                totem: Some(cancel_hand),
+                death_protection: Some(supply),
+                ..crate::health::DamageHooks::NONE
+            },
+        );
+        let mut m4 = fox();
+        m4.extra
+            .set_main_hand(Some("minecraft:totem_of_undying".into()));
+        assert!(m4.damage(
+            &mut cancel_level.level(),
+            1000.0,
+            Damage::of(DamageKind::Generic)
+        ));
+        assert!(!m4.alive());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     }
 }
 #[cfg(test)]

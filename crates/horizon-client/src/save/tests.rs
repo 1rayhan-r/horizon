@@ -215,6 +215,59 @@ fn native_world_missing_guard_or_old_candidate_refuses_recovery() {
     assert!(!path.join("level.dat").exists());
 }
 
+#[test]
+fn conversion_journal_refuses_open_save_recovery_and_migration() {
+    use super::*;
+    let world = tempfile::tempdir().unwrap();
+    let path = world.path();
+    let mut level = Level::default();
+    level.write(path).unwrap();
+    level.write(path).unwrap();
+    assert!(path.join("level.dat_old").exists());
+
+    fs::write(path.join(CONVERT_JOURNAL), b"native\n").unwrap();
+    assert!(has_conversion_journal(path));
+    assert_eq!(
+        conversion_journal_target(path).unwrap().as_deref(),
+        Some("native")
+    );
+    assert!(
+        require_no_conversion_journal(path)
+            .unwrap_err()
+            .to_string()
+            .contains("re-run the conversion")
+    );
+    assert!(dedicated_world_needs_creation(path).is_err());
+    assert!(prepare_world_storage(path, &mut level, true, true).is_err());
+    assert!(SaveDir::for_world(path, "minecraft:overworld", LevelShape::OVERWORLD).is_err());
+    assert!(level.write(path).is_err());
+    assert!(write_level_dat(path, Tag::compound([("Data", Tag::Int(0))])).is_err());
+    assert!(matches!(
+        level_data_needs_recovery(path),
+        Some(DatIssue::Unreadable(msg)) if msg.contains("re-run the conversion")
+    ));
+    assert!(!fall_back_to_level_dat_old(path));
+    assert!(!restore_level_data_from_old(path));
+    assert!(migrate_legacy(path).is_err());
+    assert!(upgrade_older_world(path).is_err());
+    assert!(write_world_seed(path, 99).is_err());
+    assert!(write_world_gen_settings(path, 99, WorldGen::default()).is_err());
+    assert!(biome_regions::choose(path, true, true).is_err());
+    assert!(biome_regions::create(path).is_err());
+    assert!(biome_regions::open(path).is_err());
+    assert!(horizon_world::datafix::files::adopt_dimension_saved_data(path).is_err());
+    assert!(horizon_world::world_storage::require_anvil(path, "upgrade").is_err());
+
+    // Corrupt and non-file journals are also refused.
+    fs::write(path.join(CONVERT_JOURNAL), b"invalid\n").unwrap();
+    assert!(require_no_conversion_journal(path).is_err());
+    fs::remove_file(path.join(CONVERT_JOURNAL)).unwrap();
+    fs::create_dir(path.join(CONVERT_JOURNAL)).unwrap();
+    assert!(require_no_conversion_journal(path).is_err());
+    fs::remove_dir(path.join(CONVERT_JOURNAL)).unwrap();
+    assert!(require_no_conversion_journal(path).is_ok());
+}
+
 /// A bare file name lives in the working directory: syncing its folder syncs `.`, not the
 /// empty path, so a durable write there that renamed its file into place also succeeds.
 #[test]
@@ -307,6 +360,84 @@ fn a_dat_file_past_the_cap_is_refused_unread() {
         super::read_dat_bytes(&dir.path().join("missing.dat"), 8).unwrap_err(),
         DatIssue::Missing
     );
+}
+
+#[test]
+fn initial_spawn_search_centers_are_signed_and_scoped_to_each_world() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    write_world_gen_settings(&first, 8675309, WorldGen::default()).unwrap();
+    write_world_gen_settings(&second, 8675309, WorldGen::default()).unwrap();
+
+    set_initial_spawn_search_center(&first, Some([2298, -6656])).unwrap();
+    set_initial_spawn_search_center(&second, Some([-91, 347])).unwrap();
+    assert_eq!(initial_spawn_search_center(&first), Some([2298, -6656]));
+    assert_eq!(initial_spawn_search_center(&second), Some([-91, 347]));
+
+    // Old worlds and worlds without the optional key keep the default.
+    let old = root.path().join("old");
+    write_world_gen_settings(&old, -9223372036854775767, WorldGen::default()).unwrap();
+    assert_eq!(initial_spawn_search_center(&old), None);
+    set_initial_spawn_search_center(&first, None).unwrap();
+    assert_eq!(initial_spawn_search_center(&first), None);
+
+    // The widest center the ±5-chunk search can test is accepted, and one
+    // block past it is refused by the setter and ignored by the getter.
+    set_initial_spawn_search_center(&first, Some([2147483551, -2147483568])).unwrap();
+    assert_eq!(
+        initial_spawn_search_center(&first),
+        Some([2147483551, -2147483568])
+    );
+    assert!(set_initial_spawn_search_center(&first, Some([2147483552, 0])).is_err());
+    assert!(set_initial_spawn_search_center(&first, Some([-2147483569, 0])).is_err());
+    assert!(set_initial_spawn_search_center(&first, Some([i32::MAX, 0])).is_err());
+    assert_eq!(
+        initial_spawn_search_center(&first),
+        Some([2147483551, -2147483568])
+    );
+
+    // Hand-edited malformed or out-of-bounds values read as no center.
+    let mut settings = world_gen_settings(&first).unwrap();
+    for bad in [
+        Tag::IntArray(vec![i32::MAX, 0]),
+        Tag::IntArray(vec![1]),
+        Tag::IntArray(vec![1, 2, 3]),
+        Tag::Int(7),
+    ] {
+        let Tag::Compound(map) = &mut settings else {
+            panic!("settings are a compound");
+        };
+        map.insert("horizon:initial_spawn_search_center".into(), bad);
+        write_saved_data(&first, "world_gen_settings", settings.clone());
+        assert_eq!(initial_spawn_search_center(&first), None);
+    }
+}
+
+#[test]
+fn setting_a_spawn_center_in_a_pre_4772_world_is_an_error() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("legacy");
+    write_world_gen_settings(&world, 7, WorldGen::default()).unwrap();
+    let settings = world_gen_settings(&world).unwrap();
+    // 26.3 layout moved back to the old one: settings in level.dat, no saved data file.
+    fs::remove_file(saved_data_path(&world, "world_gen_settings")).unwrap();
+    write_dat(
+        &world.join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(4700)),
+                ("WorldGenSettings", settings),
+            ]),
+        )]),
+    )
+    .unwrap();
+    assert!(set_initial_spawn_search_center(&world, Some([16, 16])).is_err());
+    assert_eq!(initial_spawn_search_center(&world), None);
+    assert!(!saved_data_path(&world, "world_gen_settings").exists());
 }
 
 #[test]
@@ -3458,6 +3589,60 @@ fn native_saved_ids_must_match_the_declared_block_membership() {
     assert!(
         decode_block_entity_for_block(&tag("minecraft:banner"), "minecraft:white_banner").is_some()
     );
+}
+
+/// A shelf's saved tag (the chunk and `/setblock` shape: the shared type id
+/// `minecraft:shelf`, its `Items` and `align_items_to_bottom`) decodes under
+/// any wood shelf block, as vanilla's chunk load and `loadWithComponents`
+/// read it.
+#[test]
+fn a_saved_shelf_tag_decodes_its_items_and_alignment() {
+    use super::*;
+    let saved = horizon_core::nbt::parse_snbt(
+        r#"{id:"minecraft:shelf",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:3}],align_items_to_bottom:1b,components:{"minecraft:container":[{slot:0,item:{id:"minecraft:stone",count:3}}]}}"#,
+    )
+    .unwrap()
+    .0;
+    let (_, entity) =
+        decode_block_entity_for_block(&saved, "minecraft:oak_shelf").expect("a saved shelf");
+    let crate::containers::BlockEntity::Shelf(shelf) = &entity else {
+        panic!("not a shelf: {entity:?}");
+    };
+    let held = shelf.items[0].as_ref().expect("slot 0 held");
+    assert_eq!(&*held.item, "minecraft:stone");
+    assert_eq!(held.count, 3);
+    assert!(shelf.align_to_bottom);
+    // Reloading what a shelf encodes keeps the same stack and flag.
+    let encoded =
+        crate::save::block_entity_encode::encode((1, 64, 2), &entity, "minecraft:oak_shelf");
+    let (_, back) =
+        decode_block_entity_for_block(&encoded, "minecraft:oak_shelf").expect("encoded shelf");
+    let crate::containers::BlockEntity::Shelf(back) = &back else {
+        panic!("not a shelf: {back:?}");
+    };
+    let held = back.items[0].as_ref().expect("slot 0 still held");
+    assert_eq!(&*held.item, "minecraft:stone");
+    assert_eq!(held.count, 3);
+    assert!(back.align_to_bottom);
+    assert!(decode_block_entity_for_block(&saved, "minecraft:stone").is_none());
+}
+
+/// A chest's and a barrel's saved `Items` decode into their slots (a barrel
+/// saves under the chest type's representation but its own type id).
+#[test]
+fn chest_and_barrel_saved_tags_keep_their_items() {
+    use super::*;
+    for id in ["minecraft:chest", "minecraft:barrel"] {
+        let saved = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{id:"{id}",x:1,y:64,z:2,Items:[{{Slot:9b,id:"minecraft:apple",count:1}}]}}"#
+        ))
+        .unwrap()
+        .0;
+        let (_, entity) = decode_block_entity_for_block(&saved, id).expect("saved container");
+        let held = entity.slots()[9].as_ref().expect("slot 9 held");
+        assert_eq!(&*held.item, "minecraft:apple", "{id}");
+        assert_eq!(held.count, 1, "{id}");
+    }
 }
 
 #[test]

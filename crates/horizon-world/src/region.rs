@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use {
     crate::compression::{Compression, invalid},
@@ -19,12 +19,27 @@ use {
 };
 
 const SECTOR: usize = 4096;
+/// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
+const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
 const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
 
 thread_local! {
     /// Decompression storage retained by each region-reading worker.
     static NBT_DECODE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
+/// Set once at server startup from `ServerProperties.sync_chunk_writes`.
+/// When false, `sync_data()` is skipped: writes occur in order but without
+/// durability guarantees (crash may lose recent chunks without header
+/// corruption). When true or unset, keep current two-sync behaviour.
+static SYNC_CHUNK_WRITES: AtomicBool = AtomicBool::new(true);
+
+/// Set the `sync_chunk_writes` value from server properties.
+/// Must be called once before any `RegionFile::sync()` calls.
+pub fn set_sync_chunk_writes(writes: bool) {
+    SYNC_CHUNK_WRITES.store(writes, Ordering::SeqCst);
 }
 
 /// The most decode buffer a region-reading worker retains between chunks: a
@@ -134,7 +149,12 @@ impl Write for Disk {
                                 break;
                             }
                         }
-                        Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+                        // A torn write reports an error after its prefix
+                        // reached the drive, so its bytes cannot be counted
+                        // in `total`: returning Ok(total) would make the
+                        // caller retry the rest from the wrong position.
+                        // The error stays terminal, as `write_all` left it.
+                        Err(e) => return Err(e),
                     }
                 }
                 Ok(total)
@@ -348,12 +368,44 @@ fn read_header_with(
     }
     Ok((offsets, timestamps))
 }
+/// The `len` inline payload bytes at the file's position: `None` when the
+/// file ends first (a truncated chunk). A real `File`'s `read_to_end`
+/// fills the spare capacity in one read with no zero-fill; the generic
+/// `read_to_end` on a `read`-only reader zeroes and grows instead, so the
+/// test disk loops on its inherent `read` into a zero-filled buffer.
+fn read_payload(file: &mut Disk, len: usize) -> io::Result<Option<Vec<u8>>> {
+    match file {
+        Disk::File(f) => {
+            let mut data = Vec::with_capacity(len);
+            match Read::by_ref(f).take(len as u64).read_to_end(&mut data) {
+                Ok(n) if n == len => Ok(Some(data)),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(test)]
+        Disk::Sim(sim) => {
+            let mut data = vec![0; len];
+            let mut filled = 0;
+            while filled < len {
+                match sim.read(&mut data[filled..]) {
+                    Ok(0) => return Ok(None),
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(Some(data))
+        }
+    }
+}
 /// `RegionFile.getChunkDataInputStream` for the chunk the header puts at
 /// `offset`: a chunk the file cannot deliver is absent (`null`), not an
 /// error, so a reader skips it the way vanilla does instead of giving up on
 /// the whole region.
 fn read_record(
-    file: &mut (impl Read + Seek),
+    file: &mut Disk,
     directory: &Path,
     chunk: ChunkPos,
     offset: u32,
@@ -393,11 +445,9 @@ fn read_record(
         }
         data
     } else {
-        let mut data = vec![0; len - 1];
-        match file.read_exact(&mut data) {
-            Ok(()) => data,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        match read_payload(file, len - 1)? {
+            Some(data) => data,
+            None => return Ok(None),
         }
     };
     Ok(Some(ChunkRecord {
@@ -720,8 +770,7 @@ impl RegionFile {
         // the compressed bytes straight from the record, then zero padding
         // to the sector boundary — the same bytes a padded copy held, with
         // no per-chunk allocation or copy of the payload. The padding is
-        // under one sector, so one static zero buffer covers it.
-        static ZEROS: [u8; SECTOR] = [0; SECTOR];
+        // under one sector, so the shared zero buffer covers it.
         let mut header = [0u8; 5];
         let record_len = if external {
             1
@@ -740,12 +789,8 @@ impl RegionFile {
             // looping over any short write the way `write_all` would.
             let parts: [&[u8]; 3] = [
                 &header,
-                if external {
-                    &[]
-                } else {
-                    &record.compressed
-                },
-                &ZEROS[..padding],
+                if external { &[] } else { &record.compressed },
+                &ZERO_PAD[..padding],
             ];
             let (mut part, mut skipped) = (0, 0);
             while part < parts.len() {
@@ -881,14 +926,21 @@ impl RegionFile {
     /// chunks. Sectors that could not be synced drop the batch
     /// ([`discard_staged`](Self::discard_staged)) rather than being synced
     /// again.
+    ///
+    /// When `sync_chunk_writes` is false, `sync_data()` calls are skipped
+    /// so writes go through the page cache: order is kept but a crash can
+    /// lose recent chunks without corrupting the header's view.
     pub fn sync(&mut self) -> io::Result<()> {
+        let writes = SYNC_CHUNK_WRITES.load(Ordering::SeqCst);
         if !self.header_staged {
-            self.file.sync_data()?;
+            if writes {
+                self.file.sync_data()?;
+            }
             self.sync_folder()?;
             return self.remove_unused_externals();
         }
         if self.sectors_written {
-            if let Err(e) = self.file.sync_data() {
+            if writes && let Err(e) = self.file.sync_data() {
                 // A retried sync could report written pages the kernel
                 // dropped after this failure as on the disk, and the header
                 // would then name sectors that are not there.
@@ -902,7 +954,9 @@ impl RegionFile {
         self.sync_folder()?;
         self.commit_unfinished = Some(Commit::Sync);
         self.write_header()?;
-        self.file.sync_data()?;
+        if writes {
+            self.file.sync_data()?;
+        }
         self.header_written();
         self.remove_unused_externals()
     }
@@ -1220,7 +1274,7 @@ impl RegionHeader {
         }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         read_record(
-            &mut File::open(&self.path)?,
+            &mut Disk::File(File::open(&self.path)?),
             directory,
             chunk,
             self.offsets[i],

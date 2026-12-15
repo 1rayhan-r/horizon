@@ -114,6 +114,20 @@ impl Game<'_> {
     /// receiving turn so releasing credit or waiting for a decode cannot
     /// extend this batch with new arrivals.
     pub(super) fn poll_remote_events(&mut self, phase: Ingress) -> Result<()> {
+        // The chunk budget stops a poll mid-batch and the frame limiter
+        // waits between polls; that wait is not batch time (see
+        // ChunkBatchSizeCalculator), so the polls bracket the work here.
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_start();
+        }
+        let result = self.poll_remote_events_body(phase);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_end();
+        }
+        result
+    }
+
+    fn poll_remote_events_body(&mut self, phase: Ingress) -> Result<()> {
         let gate = self.export_ingress();
         let Some(r) = self.remote.as_mut() else {
             return Ok(());
@@ -281,6 +295,11 @@ impl Game<'_> {
                         remote.custom_books = true;
                     }
                 }
+                Event::DataMaps(bytes) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.initial_data_maps = Some(bytes);
+                    }
+                }
                 Event::FarTerrain(offer) => {
                     if let Some(remote) = &mut self.remote {
                         remote.far_terrain = Some(offer);
@@ -299,6 +318,9 @@ impl Game<'_> {
                     if let Some(remote) = &mut self.remote {
                         remote.viewed.clear();
                         remote.far_terrain = None;
+                        remote.initial_data_maps = None;
+                        remote.data_map_transfer = Default::default();
+                        remote.data_maps = None;
                         remote.quiet_commands = false;
                         remote.custom_books = false;
                     }
