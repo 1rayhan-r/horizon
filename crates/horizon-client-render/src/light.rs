@@ -636,7 +636,7 @@ fn states_of(
     if emits {
         section
             .blocks
-            .unpack_ids_mapped(&mut scratch.stage32[..], info);
+            .unpack_ids_mapped_u32(&mut scratch.stage32[..], info);
         for ly in 0..16 {
             let mut p = at.row(ly << 4);
             let y = at.y + ly;
@@ -653,6 +653,25 @@ fn states_of(
                             buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
                         }
                     }
+                }
+                p += W;
+            }
+        }
+        return;
+    }
+    if section.blocks.bits() == 4 {
+        // A 4-bit list palette unpacks through `info` with the SIMD kernel;
+        // non-emitting means every entry fits the packed low 16 bits, so the
+        // u32 stage narrows straight into the region rows.
+        section
+            .blocks
+            .unpack_ids_mapped_u32(&mut scratch.stage32[..], info);
+        for ly in 0..16 {
+            let mut p = at.row(ly << 4);
+            let i = ly << 8;
+            for row in scratch.stage32[i..i + 256].as_chunks::<16>().0 {
+                for (dst, &v) in states[p..p + 16].iter_mut().zip(row) {
+                    *dst = v as u16;
                 }
                 p += W;
             }
