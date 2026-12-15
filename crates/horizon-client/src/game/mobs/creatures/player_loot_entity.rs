@@ -17,10 +17,8 @@ impl Game<'_> {
         let own = |g: &Self, profile: Option<(String, Option<[i32; 4]>)>| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
             if let Some((name, uuid)) = profile {
-                let mut fields = vec![(
-                    "name",
-                    horizon_core::nbt::Tag::String(name.as_str().into()),
-                )];
+                let mut fields =
+                    vec![("name", horizon_core::nbt::Tag::String(name.as_str().into()))];
                 if let Some(uuid) = uuid {
                     fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
                 }
@@ -81,7 +79,10 @@ impl Game<'_> {
                 });
             return own(self, profile);
         }
-        own(self, Some((self.options.player_name(), self.player_uuid_of(None))))
+        own(
+            self,
+            Some((self.options.player_name(), self.player_uuid_of(None))),
+        )
     }
 
     /// The loot facts of a rider's vehicle (`Entity.getVehicle`): a mob, boat,

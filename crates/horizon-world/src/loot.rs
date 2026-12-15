@@ -1198,11 +1198,7 @@ fn nbt_path_get(root: &Tag, segs: &[PathSeg]) -> Vec<Tag> {
 /// `End` placeholder may become the compound or list the next segment
 /// needs); a segment that cannot be reached makes the walk fail without
 /// having committed the leaf, and the caller restores its snapshot.
-fn nbt_path_edit(
-    node: &mut Tag,
-    segs: &[PathSeg],
-    leaf: &mut dyn FnMut(&mut Tag) -> bool,
-) -> bool {
+fn nbt_path_edit(node: &mut Tag, segs: &[PathSeg], leaf: &mut dyn FnMut(&mut Tag) -> bool) -> bool {
     match segs.first() {
         None => leaf(node),
         Some(PathSeg::Key(key)) => {
@@ -1319,8 +1315,8 @@ pub fn apply_copy_ops(target: &mut horizon_core::nbt::Compound, source: &Tag, op
                 })
             }
             "append" => nbt_path_edit(&mut root, &segs, &mut |node| {
-                let created = matches!(node, Tag::End)
-                    && found.iter().any(|tag| matches!(tag, Tag::List(_)));
+                let created =
+                    matches!(node, Tag::End) && found.iter().any(|tag| matches!(tag, Tag::List(_)));
                 if created {
                     *node = Tag::List(Vec::new());
                 }
