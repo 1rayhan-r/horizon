@@ -108,6 +108,17 @@ impl EntityRenderStateModifierRegistry {
 /// One entity's frame, as `EntityRenderer.extractRenderState` fills an `EntityRenderState`:
 /// what a renderer reads to place and turn its model. Its base fields are plain numbers, while
 /// extension values use the same owned representation for native and wasm mods alike.
+///
+/// Interpolation policy: poses are stored per tick (previous and current) and
+/// the frame interpolates between them by `partial`, so a custom entity the
+/// server moves at its tick rate renders smoothly at the frame rate with no
+/// pose history of its own. `interpolated_position` and `yaw`/`pitch` are
+/// that smoothed transform, and `position_at`/`rotation_at` resample it at
+/// any partial tick. There is no client prediction or reconciliation for
+/// custom entities: the server's pose is authoritative, and a renderer that
+/// needs a different smoothing resamples instead of extrapolating past the
+/// current tick. Vanilla display entities keep their own per-entity
+/// interpolation duration on `DisplayRef`; other entities have none.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
 pub struct EntityRenderState {
@@ -121,10 +132,63 @@ pub struct EntityRenderState {
     pub yaw: f32,
     /// `Entity.getXRot` at the frame: its pitch, positive looking down.
     pub pitch: f32,
+    /// `Entity.position`: where the entity stands this tick, its feet (an
+    /// item frame's centre, as `Entity.position` has it). Not interpolated:
+    /// pair it with `previous_position` through [`Self::position_at`].
+    pub position: [f64; 3],
+    /// `Entity.xo`/`yo`/`zo`: where the entity stood at the previous tick.
+    /// Equal to `position` for a kind that does not move between ticks (an
+    /// item frame) and right after a teleport.
+    pub previous_position: [f64; 3],
+    /// The position the pose stack starts at: `previous_position` lerped to
+    /// `position` by `partial` (`Entity.getPosition(partial)`). A renderer
+    /// that must place passengers, mounted blocks or a camera relative to
+    /// the entity reads the transform smoothed to the frame here, instead
+    /// of keeping its own pose history.
+    pub interpolated_position: [f64; 3],
+    /// The current tick's `[yaw, pitch]` in degrees (`Entity.getYRot`,
+    /// `Entity.getXRot`), before interpolation. `yaw` and `pitch` above are
+    /// this pair interpolated to the frame.
+    pub rotation: [f32; 2],
+    /// The previous tick's `[yaw, pitch]`, interpolated toward `rotation`
+    /// by `partial` for `yaw`/`pitch` above. Equal to `rotation` for a kind
+    /// that stores no previous rotation (an experience orb, a primed TNT).
+    pub previous_rotation: [f32; 2],
     /// A living entity's own frame (`LivingEntityRenderState`); none for any other entity.
     pub living: Option<LivingRenderState>,
     /// Values supplied by render-state modifiers for this entity and view.
     pub values: EntityRenderStateValues,
+}
+
+impl EntityRenderState {
+    /// `Entity.getPosition(partial)`: `previous_position` lerped to
+    /// `position` by `partial`, per axis. `partial` is the frame's partial
+    /// tick (0 to 1); like vanilla's lerp it is not clamped, so a renderer
+    /// may sample a little past either tick. At `self.partial` this is
+    /// `interpolated_position`.
+    pub fn position_at(&self, partial: f32) -> [f64; 3] {
+        let t = f64::from(partial);
+        std::array::from_fn(|i| {
+            self.previous_position[i] + (self.position[i] - self.previous_position[i]) * t
+        })
+    }
+
+    /// `previous_rotation` interpolated toward `rotation` by `partial`:
+    /// yaw takes the short way round (350 to 10 passes 360, not backwards
+    /// through 180), pitch goes straight. At `self.partial` this is
+    /// `[yaw, pitch]`.
+    pub fn rotation_at(&self, partial: f32) -> [f32; 2] {
+        let mut delta = (self.rotation[0] - self.previous_rotation[0]) % 360.0;
+        if delta >= 180.0 {
+            delta -= 360.0;
+        } else if delta < -180.0 {
+            delta += 360.0;
+        }
+        [
+            self.previous_rotation[0] + delta * partial,
+            self.previous_rotation[1] + (self.rotation[1] - self.previous_rotation[1]) * partial,
+        ]
+    }
 }
 
 /// What a living entity's frame adds to [`EntityRenderState`], as
@@ -276,6 +340,11 @@ mod tests {
             age: 3.5,
             yaw: 0.0,
             pitch: 0.0,
+            position: [0.0, 0.0, 0.0],
+            previous_position: [0.0, 0.0, 0.0],
+            interpolated_position: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0],
+            previous_rotation: [0.0, 0.0],
             living: None,
             values: EntityRenderStateValues::default(),
         };
@@ -283,5 +352,32 @@ mod tests {
         renderers["mymod:bolt"].submit(&state, &mut bolt).unwrap();
         renderers["mymod:dart"].submit(&state, &mut dart).unwrap();
         assert_eq!((bolt.0, dart.0), (3, 2));
+    }
+
+    #[test]
+    fn transform_helpers_interpolate_the_previous_pose_at_a_partial_tick() {
+        let state = EntityRenderState {
+            id: 7,
+            partial: 0.25,
+            age: 3.25,
+            yaw: 0.0,
+            pitch: 0.0,
+            position: [10.0, 64.0, -4.0],
+            previous_position: [6.0, 62.0, 0.0],
+            interpolated_position: [7.0, 62.5, -1.0],
+            rotation: [10.0, 20.0],
+            previous_rotation: [350.0, -10.0],
+            living: None,
+            values: EntityRenderStateValues::default(),
+        };
+        // A quarter tick from the previous pose, per axis.
+        assert_eq!(state.position_at(0.0), [6.0, 62.0, 0.0]);
+        assert_eq!(state.position_at(0.25), state.interpolated_position);
+        assert_eq!(state.position_at(1.0), state.position);
+        // Yaw takes the short way round a wrap (350 to 10 passes 360);
+        // pitch goes straight.
+        assert_eq!(state.rotation_at(0.0), [350.0, -10.0]);
+        assert_eq!(state.rotation_at(0.5), [360.0, 5.0]);
+        assert_eq!(state.rotation_at(1.0), [370.0, 20.0]);
     }
 }

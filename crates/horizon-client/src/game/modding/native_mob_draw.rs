@@ -149,12 +149,18 @@ pub(super) fn entity_render_state(m: &Mob, id: u32, partial: f32) -> EntityRende
             .then(|| villager::bed_orientation(m))
             .flatten(),
     };
+    let interpolated = m.previous.lerp(m.position, f64::from(partial));
     mod_api::__private::built::EntityRenderState {
         id,
         partial,
         age: pose.age,
         yaw: m.previous_yaw + horizon_client::mobs::living::wrap(m.yaw - m.previous_yaw) * partial,
         pitch: pose.x_rot,
+        position: [m.position.x, m.position.y, m.position.z],
+        previous_position: [m.previous.x, m.previous.y, m.previous.z],
+        interpolated_position: [interpolated.x, interpolated.y, interpolated.z],
+        rotation: [m.yaw, m.head_pitch],
+        previous_rotation: [m.previous_yaw, m.previous_head_pitch],
         living: Some(living.into()),
         values: Default::default(),
     }

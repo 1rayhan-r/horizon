@@ -47,7 +47,13 @@ fn register_entity_renderers(
 The renderer draws with the helpers a block entity or mob submit hook draws with (`quad`, `cube`, `block`,
 `item`, `model_part`), under a pose stack that starts at the entity's interpolated position, in blocks,
 not turned; `EntityRenderState` has the frame's partial tick, the entity's age and its interpolated yaw
-and pitch, and `draw.light()` the entity's light. A living entity's state also has `living`, its
+and pitch, and `draw.light()` the entity's light. It also has the transform behind that smoothing --
+`position` and `previous_position` (and `rotation`/`previous_rotation`), with `interpolated_position`
+the frame's smoothed position and `position_at`/`rotation_at` resampling any partial tick -- so a
+renderer that places passengers, mounted blocks or a camera relative to a moving custom entity
+need not keep its own pose history. Poses are stored per server tick and interpolated between
+them by the partial tick; there is no client prediction or reconciliation for custom entities, and
+no per-entity interpolation duration outside vanilla display entities (`DisplayRef`). A living entity's state also has `living`, its
 `LivingRenderState`: body and head turns, walk cycle, death time, scale, pose, bed and flags, by the
 reference's names. What it draws replaces the type's own drawing (a thrown type's flying item; a living
 type's model and its vanilla layers, held items and worn blocks included); the glowing outline still

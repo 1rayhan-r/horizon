@@ -1020,6 +1020,12 @@ impl Game<'_> {
                         age: f.check_interval as f32 + partial,
                         yaw: visual_rotation_y_degrees(f),
                         pitch,
+                        // A frame never moves or turns between ticks: its pose is its centre at every partial tick.
+                        position: c,
+                        previous_position: c,
+                        interpolated_position: c,
+                        rotation: [visual_rotation_y_degrees(f), pitch],
+                        previous_rotation: [visual_rotation_y_degrees(f), pitch],
                         living: None,
                         values: Default::default(),
                     }

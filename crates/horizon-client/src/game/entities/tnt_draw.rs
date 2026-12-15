@@ -89,6 +89,16 @@ impl Game<'_> {
                         age: t.ticks as f32 + partial,
                         yaw: t.rotation[0],
                         pitch: t.rotation[1],
+                        position: [t.position.x, t.position.y, t.position.z],
+                        previous_position: [t.previous.x, t.previous.y, t.previous.z],
+                        interpolated_position: [
+                            t.previous.x + (t.position.x - t.previous.x) * alpha,
+                            t.previous.y + (t.position.y - t.previous.y) * alpha,
+                            t.previous.z + (t.position.z - t.previous.z) * alpha,
+                        ],
+                        rotation: t.rotation,
+                        // Primed TNT stores no previous rotation: its frame repeats the current one.
+                        previous_rotation: t.rotation,
                         living: None,
                         values: Default::default(),
                     }

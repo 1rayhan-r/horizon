@@ -97,6 +97,11 @@ fn wire_loopback_entity_renderers_register_and_draw_alike_for_native_and_guest_m
                     age: 12.25,
                     yaw: 90.0,
                     pitch: -10.0,
+                    position: [1.0, 2.0, 3.0],
+                    previous_position: [0.0, 2.0, 3.0],
+                    interpolated_position: [0.25, 2.0, 3.0],
+                    rotation: [90.0, -10.0],
+                    previous_rotation: [90.0, -10.0],
                     living: None,
                     values: Default::default(),
                 }
@@ -137,6 +142,11 @@ fn wire_loopback_entity_renderers_register_and_draw_alike_for_native_and_guest_m
                     age: 12.25,
                     yaw: 90.0,
                     pitch: -10.0,
+                    position: [1.0, 2.0, 3.0],
+                    previous_position: [0.0, 2.0, 3.0],
+                    interpolated_position: [0.25, 2.0, 3.0],
+                    rotation: [90.0, -10.0],
+                    previous_rotation: [90.0, -10.0],
                     living: Some(living.into()),
                     values: Default::default(),
                 }

@@ -55,6 +55,12 @@ impl Game<'_> {
                         age: o.ticks as f32 + partial,
                         yaw: o.rotation[0],
                         pitch: o.rotation[1],
+                        position: [o.position.x, o.position.y, o.position.z],
+                        previous_position: [o.previous.x, o.previous.y, o.previous.z],
+                        interpolated_position: at,
+                        rotation: o.rotation,
+                        // An orb stores no previous rotation: its frame repeats the current one.
+                        previous_rotation: o.rotation,
                         living: None,
                         values: Default::default(),
                     }

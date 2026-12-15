@@ -1,0 +1,3 @@
+ids = ["method:EntityRenderLayer::submit", "method:EntityRenderer::submit", "method:Hooks::render_first_person_body", "type:EntityRenderState"]
+why = "EntityRenderState carries the entity's transform: position, previous_position and interpolated_position, and rotation and previous_rotation, with position_at/rotation_at helpers resampling the previous-to-current pose at any partial tick (#18409). The new fields change its Wire layout, so wasm mods built against the previous layout are refused when they load."
+migrate = "Rebuild wasm mods against this SDK. A renderer that kept its own pose history for a moving custom entity can read interpolated_position (and previous_position/position with position_at) from the state instead."
