@@ -67,10 +67,15 @@ impl Game<'_> {
     /// A boat object, resident or retained by a passenger graph.
     /// Selectors, tracking and ticking keep iterating `boats` instead.
     pub(in crate::game) fn boat_object(&self, id: u32) -> Option<&crate::game::boats::Boat> {
-        let resident = self.save_index().is_none_or(|index| index.has_boat(id));
-        resident
-            .then(|| self.boats.iter().find(|boat| boat.id == id))
-            .flatten()
+        if let Some(index) = self.save_index() {
+            return index
+                .boat_first(id)
+                .map(|i| &self.boats[i])
+                .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_boat));
+        }
+        self.boats
+            .iter()
+            .find(|boat| boat.id == id)
             .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_boat))
     }
 
@@ -80,10 +85,15 @@ impl Game<'_> {
         &self,
         id: u32,
     ) -> Option<&crate::game::minecarts::Minecart> {
-        let resident = self.save_index().is_none_or(|index| index.has_cart(id));
-        resident
-            .then(|| self.carts.iter().find(|cart| cart.id == id))
-            .flatten()
+        if let Some(index) = self.save_index() {
+            return index
+                .cart_first(id)
+                .map(|i| &self.carts[i])
+                .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_cart));
+        }
+        self.carts
+            .iter()
+            .find(|cart| cart.id == id)
             .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_cart))
     }
 
@@ -660,8 +670,19 @@ impl Game<'_> {
     /// `Passengers`, after the passengers it kept from loading. Discarded
     /// passengers cannot save even before their list entry is swept.
     pub(super) fn mob_passenger_objects(&self, id: u32) -> Vec<MobObject> {
-        if self.save_index().is_some_and(|index| !index.is_mounted(id)) {
-            return Vec::new();
+        if let Some(index) = self.save_index() {
+            let Some(stored) = index.mob_riders(id) else {
+                return Vec::new();
+            };
+            let mut riders: Vec<(i64, u32, MobObject)> = stored.to_vec();
+            if let Some(driver) = self.mob_object(id).and_then(|mob| mob.extra.rider)
+                && let Some(position) = riders.iter().position(|&(_, rid, _)| rid == driver)
+                && position != 0
+            {
+                let driver = riders.remove(position);
+                riders.insert(0, driver);
+            }
+            return riders.into_iter().map(|(_, _, object)| object).collect();
         }
         let mut riders: Vec<(i64, u32, MobObject)> = self
             .mobs

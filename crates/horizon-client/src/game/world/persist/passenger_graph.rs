@@ -2,6 +2,7 @@
 //! Creation, boarding, joining the level and saving are separate decisions.
 use super::{Game, PassengerSlot, Tag, entity_nbt};
 use crate::game::{commands::Target, native_entities::target_id};
+use horizon_core::fast_hash::FxHashSet;
 
 impl Game<'_> {
     /// Object-backed vehicles load their entire ordered tree themselves.
@@ -85,7 +86,7 @@ impl Game<'_> {
     /// mount is authoritative; object-memory-only riders follow the saved slots.
     pub(in crate::game) fn ordered_passenger_slots(&self, vehicle: u32) -> Vec<PassengerSlot> {
         let mut slots = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         if let Some(loaded) = self.persist.passenger_slots.get(&vehicle) {
             for slot in loaded {
                 match slot {

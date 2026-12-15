@@ -6,7 +6,7 @@
 //! none of those lists changes (entities leave the level after their trees are found), so the answers are read
 //! from this index, built once in one pass. The answers are the walks' own: where the index cannot tell (a UUID
 //! given out during the save, two entities with one UUID, a list whose length changed), the walk runs as before.
-use super::{Game, PassengerSlot};
+use super::{Game, MobObject, PassengerSlot};
 use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 
 pub(in crate::game) struct SaveIndex {
@@ -21,6 +21,15 @@ pub(in crate::game) struct SaveIndex {
     /// Boat and cart ids.
     boats: FxHashSet<u32>,
     carts: FxHashSet<u32>,
+    /// The first index in `boats` of each boat id.
+    boat_first: FxHashMap<u32, usize>,
+    /// The first index in `carts` of each cart id.
+    cart_first: FxHashMap<u32, usize>,
+    /// For each mounted-on id: the unremoved mobs riding it, as
+    /// `(vehicle_order, id, object)` sorted by that pair (the order
+    /// `mob_passenger_objects`' walk sorts them into; the driver-first move
+    /// stays at the call site).
+    riders_by_mount: FxHashMap<u32, Vec<(i64, u32, MobObject)>>,
     /// The ids some mob not removed (resident or off-level) is mounted on.
     mounted: FxHashSet<u32>,
     /// For each live rider in a passenger slot: the vehicles whose slots hold it, in `passenger_slots`' order.
@@ -38,10 +47,19 @@ impl SaveIndex {
             mob_live: FxHashSet::default(),
             boats: game.boats.iter().map(|b| b.id).collect(),
             carts: game.carts.iter().map(|c| c.id).collect(),
+            boat_first: FxHashMap::default(),
+            cart_first: FxHashMap::default(),
+            riders_by_mount: FxHashMap::default(),
             mounted: FxHashSet::default(),
             slot_vehicles: FxHashMap::default(),
             by_uuid: FxHashMap::default(),
         };
+        for (i, boat) in game.boats.iter().enumerate() {
+            index.boat_first.entry(boat.id).or_insert(i);
+        }
+        for (i, cart) in game.carts.iter().enumerate() {
+            index.cart_first.entry(cart.id).or_insert(i);
+        }
         for (i, mob) in game.mobs.iter().enumerate() {
             index.mob_first.entry(mob.id).or_insert(i);
             if !mob.removed {
@@ -49,14 +67,35 @@ impl SaveIndex {
                 if mob.alive() {
                     index.mob_live.insert(mob.id);
                 }
+                if let Some(mount) = mob.extra.mount {
+                    index.mounted.insert(mount);
+                    index.riders_by_mount.entry(mount).or_default().push((
+                        mob.extra.vehicle_order,
+                        mob.id,
+                        MobObject::Resident(i),
+                    ));
+                }
             }
         }
-        for mob in game.mob_objects() {
-            if !mob.removed
-                && let Some(mount) = mob.extra.mount
-            {
-                index.mounted.insert(mount);
+        // The walk this replaces chains the residents then the off-level
+        // mobs in map order and stable-sorts by (vehicle_order, id); building
+        // in that same sequence keeps the sorted result identical.
+        for (&object_id, object) in game.persist.off_level.iter() {
+            let Some(mob) = object.as_mob() else { continue };
+            if mob.removed {
+                continue;
             }
+            if let Some(mount) = mob.extra.mount {
+                index.mounted.insert(mount);
+                index.riders_by_mount.entry(mount).or_default().push((
+                    mob.extra.vehicle_order,
+                    mob.id,
+                    MobObject::OffLevel(object_id),
+                ));
+            }
+        }
+        for riders in index.riders_by_mount.values_mut() {
+            riders.sort_by_key(|&(order, id, _)| (order, id));
         }
         for (&vehicle, slots) in &game.persist.passenger_slots {
             for slot in slots {
@@ -94,6 +133,21 @@ impl SaveIndex {
 
     pub(in crate::game) fn has_cart(&self, id: u32) -> bool {
         self.carts.contains(&id)
+    }
+
+    /// The index in `boats` of the first boat with this id.
+    pub(in crate::game) fn boat_first(&self, id: u32) -> Option<usize> {
+        self.boat_first.get(&id).copied()
+    }
+
+    /// The index in `carts` of the first cart with this id.
+    pub(in crate::game) fn cart_first(&self, id: u32) -> Option<usize> {
+        self.cart_first.get(&id).copied()
+    }
+
+    /// The unremoved mobs riding `id`, sorted as the walk sorts them.
+    pub(in crate::game) fn mob_riders(&self, id: u32) -> Option<&[(i64, u32, MobObject)]> {
+        self.riders_by_mount.get(&id).map(Vec::as_slice)
     }
 
     /// Whether any mob rides `id`: when not, it has no mob passengers.
