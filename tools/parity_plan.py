@@ -10,8 +10,9 @@ The selection is parity.py's own: the arguments after `--` go to `parity.py --li
 What parity.py leaves out of it (named only, skipped on this platform) is listed with its reason, as not run.
 Each harness joins the group of the probe it builds (game, client, world, other; from its record here or the shared
 dependency list in PARITY_SHARED), and a shard holds one group, so a runner pays only that group's cold build.
-Runners then run `parity.py <names>`. This file is never imported by parity.py or a harness: a change to it reruns
-no harness.
+Within a group, harnesses are balanced over its shards by their recorded seconds when parity.py has timed them
+(a harness with none weighs its group's mean), and dealt in turn when nothing is timed. Runners then run
+`parity.py <names>`. This file is never imported by parity.py or a harness: a change to it reruns no harness.
 """
 import argparse
 import json
@@ -92,32 +93,158 @@ def shards_needed(names, groups):
     return sum(math.ceil(sum(groups[name] == group for name in names) / SHARD_SIZES[group]) for group in GROUPS)
 
 
-def plan(names, groups, count):
+def _seconds(value):
+    """value as a harness's seconds when it is a usable timing (a positive finite number), else None."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and math.isfinite(value) and value > 0 else None
+
+
+def harness_weights(names, records):
+    """{name: seconds} to balance shards by: a harness record's own seconds (parity.py times every harness it
+    finishes), else its shared dependency list's when that carries one. A harness with neither is absent."""
+    weights = {}
+    for name in names:
+        seconds = _seconds((records.get(name) or {}).get("seconds"))
+        if seconds is None:
+            template = parity.SHARED / "dependencies" / f"{name}.json"
+            if template.exists():
+                try:
+                    listed = json.loads(template.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    listed = None
+                seconds = _seconds(listed.get("seconds")) if isinstance(listed, dict) else None
+        if seconds is not None:
+            weights[name] = seconds
+    return weights
+
+
+def _load_key(loads):
+    """How unbalanced shard loads are: the longest shard first, then the sum of their squares (a move that fits
+    under the longest shard can still lower the squares, leaving room for the next move)."""
+    return (max(loads, default=0.0), sum(load * load for load in loads))
+
+
+def _balanced(members, count, cap, weights):
+    """members over count shards of at most cap harnesses each (the cap rises to fit when count shards cannot hold
+    them under it), balancing their weights. Starts from the better of dealing members in turn — what plan() did
+    before timings — and longest-first onto the lightest shard, then moves or swaps single harnesses off the longest
+    shard while any lowers _load_key. Harnesses are atomic here: an entry such as world_spawn#1 is placed whole,
+    never split. Members keep their given order within a shard, and every tie goes to the earliest shard or member,
+    so the split is the same every time."""
+    if count < 2 or not members:
+        return [members[index::count] for index in range(count)]
+    weight = {index: weights[name] for index, name in enumerate(members)}
+    cap = max(cap, math.ceil(len(members) / count))
+    dealt = [list(range(index, len(members), count)) for index in range(count)]
+    greedy = [[] for _ in range(count)]
+    loads = [0.0] * count
+    for index in sorted(range(len(members)), key=lambda member: (-weight[member], member)):
+        open_shards = [shard for shard in range(count) if len(greedy[shard]) < cap] or list(range(count))
+        lightest = min(open_shards, key=lambda shard: (loads[shard], shard))
+        greedy[lightest].append(index)
+        loads[lightest] += weight[index]
+
+    def loads_of(shards):
+        return [sum(weight[index] for index in shard) for shard in shards]
+
+    shards = dealt if _load_key(loads_of(dealt)) <= _load_key(loads_of(greedy)) else greedy
+    shards = [list(shard) for shard in shards]
+    for _ in range(4 * len(members) + 4):
+        loads = loads_of(shards)
+        longest, best = max(loads), None
+        for source in range(count):
+            if loads[source] != longest:
+                continue
+            for out in sorted(shards[source], key=lambda member: (-weight[member], member)):
+                for target in range(count):
+                    if target == source:
+                        continue
+                    trials = []
+                    if len(shards[target]) < cap and loads[target] + weight[out] <= longest:
+                        after = list(loads)
+                        after[source] -= weight[out]
+                        after[target] += weight[out]
+                        trials.append((_load_key(after), (target, out, -1), ("move", source, target, out, None)))
+                    for other in sorted(shards[target], key=lambda member: (-weight[member], member)):
+                        if weight[other] >= weight[out] or loads[target] + weight[out] - weight[other] > longest:
+                            continue
+                        after = list(loads)
+                        after[source] += weight[other] - weight[out]
+                        after[target] += weight[out] - weight[other]
+                        trials.append((_load_key(after), (target, out, other), ("swap", source, target, out, other)))
+                    for trial_key, tie, action in trials:
+                        if trial_key < _load_key(loads) and (best is None or (trial_key, tie) < (best[0], best[1])):
+                            best = (trial_key, tie, action)
+        if best is None:
+            break
+        kind, source, target, out, other = best[2]
+        shards[source].remove(out)
+        shards[target].append(out)
+        if kind == "swap":
+            shards[target].remove(other)
+            shards[source].append(other)
+    return [[members[index] for index in sorted(shard)] for shard in shards]
+
+
+def plan(names, groups, count, weights=None):
     """count shards of names: [(group, [names])], each group's shards together, in GROUPS order.
 
     Every group with harnesses gets a shard of its own while there are enough; the rest go one at a time to the group
     whose shards are fullest for their size. A group's harnesses are dealt in turn, so the entries of a sharded
     harness (world_spawn#1...) spread over its shards. With fewer shards than groups, whole groups share shards,
-    the largest first into the emptiest."""
+    the largest first into the emptiest.
+
+    weights ({name: seconds}, as harness_weights returns) balances by time instead of count: a harness with no
+    timing weighs its group's mean timing (every timed harness's mean, else a nominal figure from SHARD_SIZES,
+    when its group has none), extra shards beyond what the sizes need go to the group whose shards carry the most
+    time each, whole groups are largest by time into the lightest shard, and a group's harnesses split by
+    _balanced. With no weights at all — no harness timed yet — the split is exactly the count-based one above."""
     if count < 1:
         raise ValueError("a plan needs at least one shard")
     members = {group: [name for name in names if groups[name] == group] for group in GROUPS}
     present = [group for group in GROUPS if members[group]]
     if not present:
         return [("", [])] * count
+    timed = {name: seconds for name in names
+             if (seconds := _seconds((weights or {}).get(name))) is not None}
+    group_mean = {group: sum(timed[name] for name in members[group] if name in timed) /
+                  sum(name in timed for name in members[group])
+                  for group in present if any(name in timed for name in members[group])}
+    overall = sum(timed.values()) / len(timed) if timed else None
+    effective = {name: timed.get(name) or group_mean.get(groups[name]) or overall
+                 or 1200.0 / SHARD_SIZES[groups[name]] for name in names}
+    totals = {group: sum(effective[name] for name in members[group]) for group in present}
     if count < len(present):
+        sized = totals if timed else {group: float(len(members[group])) for group in present}
         shards = [([], []) for _ in range(count)]
-        for group in sorted(present, key=lambda group: (-len(members[group]), GROUPS.index(group))):
-            labels, harnesses = min(shards, key=lambda shard: len(shard[1]))
+        carried = [0.0] * count
+        for group in sorted(present, key=lambda group: (-sized[group], GROUPS.index(group))):
+            emptiest = min(range(count), key=lambda shard: (carried[shard], shard))
+            labels, harnesses = shards[emptiest]
             labels.append(group)
             harnesses += members[group]
+            carried[emptiest] += sized[group]
         return [("+".join(labels), [name for name in names if name in set(harnesses)]) for labels, harnesses in shards]
-    counts = {group: 1 for group in present}
-    for _ in range(count - len(present)):
-        fullest = max(present, key=lambda group: (len(members[group]) / (counts[group] * SHARD_SIZES[group]),
-                                                  -GROUPS.index(group)))
-        counts[fullest] += 1
-    return [(group, members[group][index::counts[group]]) for group in present for index in range(counts[group])]
+    minimum = {group: math.ceil(len(members[group]) / SHARD_SIZES[group]) for group in present}
+    if timed and count >= sum(minimum.values()):
+        counts = dict(minimum)
+        for _ in range(count - sum(minimum.values())):
+            fullest = max(present, key=lambda group: (totals[group] / counts[group], -GROUPS.index(group)))
+            counts[fullest] += 1
+    else:
+        counts = {group: 1 for group in present}
+        for _ in range(count - len(present)):
+            fullest = max(present, key=lambda group: (len(members[group]) / (counts[group] * SHARD_SIZES[group]),
+                                                      -GROUPS.index(group)))
+            counts[fullest] += 1
+    shards = []
+    for group in present:
+        if timed:
+            shards += [(group, shard) for shard in
+                       _balanced(members[group], counts[group], SHARD_SIZES[group], effective)]
+        else:
+            shards += [(group, members[group][index::counts[group]]) for index in range(counts[group])]
+    return shards
 
 
 def hosted_left_out(names, config, known_failing=False):
@@ -208,9 +335,10 @@ def main(argv=None):
         print(f"not run here: {name}: {reason}", file=sys.stderr if args.shard else sys.stdout)
     names = [name for name in names if name not in left_out]
     groups = {name: probe_group(artifacts(name, records)) for name in names}
+    weights = harness_weights(names, records)
     if args.shard:
         index, count = args.shard
-        for name in plan(names, groups, count)[index - 1][1]:
+        for name in plan(names, groups, count, weights)[index - 1][1]:
             print(name)
         return 0
     count = shards_needed(names, groups)
@@ -218,7 +346,7 @@ def main(argv=None):
         print(f"{len(names)} harnesses need {count} shards, more than the {MATRIX_LIMIT} jobs GitHub starts from one "
               "matrix: name fewer harnesses", file=sys.stderr)
         return 1
-    shards = plan(names, groups, count) if names else []
+    shards = plan(names, groups, count, weights) if names else []
     Path(args.plan).write_text(json.dumps({"shards": [{"group": group, "harnesses": harnesses}
                                                       for group, harnesses in shards], "left_out": left_out},
                                           indent=1) + "\n", encoding="utf-8")

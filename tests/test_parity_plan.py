@@ -82,6 +82,59 @@ class PlanTests(unittest.TestCase):
             with self.subTest(spec=spec), self.assertRaises(argparse.ArgumentTypeError):
                 parity_plan.shard_spec(spec)
 
+    def test_without_timings_the_split_is_the_count_based_one(self):
+        names = ["a", "b", "c", "d", "e"]
+        self.assertEqual(parity_plan.plan(names, {name: "world" for name in names}, 2),
+                         [("world", ["a", "c", "e"]), ("world", ["b", "d"])])
+
+    def test_timings_balance_a_group_the_count_based_split_leaves_lopsided(self):
+        # Heavies at every other position: dealing in turn puts all three on one shard (300s against 60s).
+        names = ["h1", "l1", "h2", "l2", "h3", "l3", "l4", "l5", "l6", "l7", "l8", "l9"]
+        weights = {**{name: 90 for name in ("h1", "h2", "h3")},
+                   **{name: 10 for name in names if name[0] == "l"}}
+        groups = {name: "world" for name in names}
+        shards = parity_plan.plan(names, groups, 2, weights)
+        self.assertEqual(sorted(sum(weights[name] for name in harnesses) for _, harnesses in shards), [180, 180])
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(names))
+        self.assertEqual(shards, parity_plan.plan(names, groups, 2, weights))
+
+    def test_timings_keep_shard_sizes_and_give_extra_shards_to_the_slowest_group(self):
+        names = [f"w{i}" for i in range(100)] + [f"g{i}" for i in range(60)]
+        groups = {**{name: "world" for name in names[:100]}, **{name: "game" for name in names[100:]}}
+        weights = {**{name: 1 for name in names[:100]}, **{name: 100 for name in names[100:]}}
+        shards = parity_plan.plan(names, groups, 4, weights)
+        # The sizes need 1 world and 2 game shards; the extra shard goes to game, whose shards carry 3000s each
+        # against world's 100s, not to world, the larger group by count.
+        self.assertEqual([group for group, _ in shards], ["game", "game", "game", "world"])
+        for group, harnesses in shards:
+            self.assertLessEqual(len(harnesses), parity_plan.SHARD_SIZES[group])
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(names))
+
+    def test_timings_place_whole_groups_by_time_when_shards_are_fewer_than_groups(self):
+        names = [f"w{i}" for i in range(10)] + [f"c{i}" for i in range(5)] + [f"g{i}" for i in range(5)]
+        groups = {**{name: "world" for name in names[:10]}, **{name: "client" for name in names[10:15]},
+                  **{name: "game" for name in names[15:]}}
+        weights = {**{name: 1 for name in names[:10]}, **{name: 100 for name in names[10:15]},
+                   **{name: 1 for name in names[15:]}}
+        shards = parity_plan.plan(names, groups, 2, weights)
+        self.assertEqual([group for group, _ in shards], ["client", "world+game"])
+
+    def test_an_untimed_harness_weighs_its_groups_mean_when_balancing(self):
+        names = ["heavy", "a", "b", "c", "d", "e"]
+        weights = {"heavy": 100, "a": 10, "b": 10}  # c, d, e untimed: they weigh the group's mean, 40s each
+        shards = parity_plan.plan(names, {name: "world" for name in names}, 2, weights)
+        self.assertEqual({frozenset(harnesses) for _, harnesses in shards},
+                         {frozenset({"heavy", "a", "b"}), frozenset({"c", "d", "e"})})
+
+    def test_harness_weights_take_a_records_seconds_and_a_shared_lists(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "SHARED", Path(temp)):
+            (Path(temp) / "dependencies").mkdir()
+            (Path(temp) / "dependencies" / "light.json").write_text(json.dumps({"dependencies": [], "seconds": 42}))
+            (Path(temp) / "dependencies" / "bad.json").write_text("{not json")
+            records = {"food": {"seconds": 7}, "mace": {"seconds": -3}, "junk": {"seconds": "9"}}
+            self.assertEqual(parity_plan.harness_weights(["food", "light", "mace", "junk", "bad", "new"], records),
+                             {"food": 7.0, "light": 42.0})
+
     def test_the_selection_is_parity_pys_listed_names_and_what_it_left_out(self):
         output = "3 files changed: 2 harnesses depend on them, 2 without a pass for their current inputs.\n" \
                  "skipped on mini (darwin): save_roundtrip: needs vscreen\n" \
