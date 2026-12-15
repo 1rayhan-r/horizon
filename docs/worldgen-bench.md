@@ -91,7 +91,9 @@ medians. Callgrind mode writes `{binary, ir_total, ir_by_function_top20}`
 JSON per arm on the box (`--parse-callgrind` extracts it) and reports the
 Ir delta % plus a merged top-20 function table. `--self-test` proves the
 plumbing with base == branch: separate target dirs, `--allow-identical`,
-hashes and Ir totals must come out identical. `--analyze-only <results-dir>`
+hashes must come out identical and Ir totals identical within 0.1% (two runs
+of the same binary vary by ~0.004% in practice: allocator/ASLR).
+`--analyze-only <results-dir>`
 re-runs that oracle/report locally on a downloaded results dir (no testbox)
 and exits non-zero if an arm's hash is missing or differs — useful for
 tamper/negative tests. A missing/empty hash on either arm (including a

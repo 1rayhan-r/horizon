@@ -858,10 +858,20 @@ def main(argv=None):
             if set(callgrind) != {"base", "branch"}:
                 notes.append("callgrind JSON missing for an arm")
                 rc = 1
-            elif (differ is False or args.allow_identical) and \
-                    callgrind["base"]["ir_total"] != callgrind["branch"]["ir_total"]:
-                notes.append("IDENTICAL/allow-identical binaries but different Ir totals (nondeterministic profile?)")
-                rc = 1
+            elif differ is False or args.allow_identical:
+                # Same code on both arms: Ir totals must agree -- but not
+                # bit-exactly. Two runs of the identical binary vary by
+                # ~0.004% (allocator/ASLR) in practice, so allow 0.1%.
+                b_ir = callgrind["base"]["ir_total"]
+                t_ir = callgrind["branch"]["ir_total"]
+                rel = abs(t_ir - b_ir) / b_ir if b_ir else 0.0
+                if rel > 0.001:
+                    notes.append(f"identical-code arms but Ir totals differ by {rel*100:.3f}% "
+                                 "(>0.1% tolerance; nondeterministic profile?)")
+                    rc = 1
+                elif rel > 0:
+                    notes.append(f"identical-code arms: Ir totals differ by {rel*100:.3f}% "
+                                 "(within 0.1% same-binary variance)")
             # Callgrind runs carry their own output hashes; a missing/empty
             # hash on either arm fails here just like in wall mode.
             cg_metas = [json.loads(p.read_text())
