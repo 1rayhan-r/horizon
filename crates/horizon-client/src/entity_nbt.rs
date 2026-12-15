@@ -1783,18 +1783,21 @@ fn put_attributes(map: &mut Compound, m: &Mob) {
                 .iter()
                 .any(|modifier| modifier.attr == attr)
             {
-                saved_attributes::forget_stale_modifiers(&mut list, attr);
+                saved_attributes::forget_stale_modifiers(
+                    &mut list,
+                    attr,
+                    m.species() == crate::mobs::Species::SulfurCube,
+                );
             }
         }
     }
     for (id, entry) in attribute_entries(m) {
-        match list
-            .iter_mut()
-            .find(|t| text(t.get("id")).as_deref() == Some(id.as_str()))
-        {
-            Some(t) => *t = entry,
-            None => list.push(entry),
-        }
+        // Every saved entry for the attribute goes, not just the first: a
+        // duplicate left behind would overwrite this one on the next load
+        // (the load takes the last entry). One entry is written, from the
+        // store, as vanilla's pack writes one per attribute.
+        list.retain(|t| text(t.get("id")).as_deref() != Some(id.as_str()));
+        list.push(entry);
     }
     map.insert("attributes".into(), Tag::List(list));
 }
@@ -1847,13 +1850,10 @@ fn put_sulfur_attributes(map: &mut Compound, m: &Mob) {
             entry.push(("modifiers", Tag::List(modifiers)));
         }
         let entry = Tag::compound(entry);
-        match list
-            .iter_mut()
-            .find(|t| text(t.get("id")).as_deref() == Some(id))
-        {
-            Some(t) => *t = entry,
-            None => list.push(entry),
-        }
+        // As in `put_attributes`: duplicate saved entries for the id all
+        // go, so a stale later one cannot overwrite this pack on reload.
+        list.retain(|t| text(t.get("id")).as_deref() != Some(id));
+        list.push(entry);
         changed = true;
     }
     if changed {
@@ -1983,7 +1983,13 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:max_health" => m.attrs.max_health = v as f32,
+                "minecraft:max_health" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::MaxHealth,
+                    );
+                    m.attrs.max_health = v as f32
+                }
                 "minecraft:movement_speed"
                     if cube
                         || crate::mobs::finalize::default_value(
@@ -1997,7 +2003,13 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:movement_speed" => m.attrs.speed = v,
+                "minecraft:movement_speed" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::MovementSpeed,
+                    );
+                    m.attrs.speed = v
+                }
                 "minecraft:attack_damage"
                     if cube
                         || crate::mobs::finalize::default_value(
@@ -2011,10 +2023,132 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:attack_damage" => m.attrs.attack_damage = v as f32,
+                "minecraft:attack_damage" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::AttackDamage,
+                    );
+                    m.attrs.attack_damage = v as f32
+                }
                 "minecraft:attack_knockback" => m.attrs.attack_knockback = v,
-                "minecraft:armor" if cube => {
+                // Every modelled attribute's saved base the same way: a base
+                // other than the type's default is the store's base (which
+                // also refreshes the field gameplay reads); the default
+                // itself needs no entry, and clears one an earlier entry for
+                // the same attribute stored, so the last entry wins as
+                // `AttributeMap.apply` leaves it. Armor is the store's too,
+                // except a sulfur cube's, whose own map keeps it.
+                "minecraft:follow_range"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                        v,
+                    )
+                }
+                "minecraft:follow_range" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                    );
+                    m.attrs.follow_range = v
+                }
+                "minecraft:knockback_resistance"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                        v,
+                    )
+                }
+                "minecraft:knockback_resistance" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                    );
+                    m.attrs.knockback_resistance = v
+                }
+                "minecraft:spawn_reinforcements"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    )
+                    .is_some_and(|d| d != v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                        v,
+                    )
+                }
+                "minecraft:spawn_reinforcements"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    )
+                    .is_some() =>
+                {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    );
+                    m.attrs.spawn_reinforcements = v
+                }
+                "minecraft:jump_strength"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                        v,
+                    )
+                }
+                "minecraft:jump_strength" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                    );
+                    m.attrs.jump_strength = v
+                }
+                "minecraft:burning_time"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::BurningTime,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::BurningTime,
+                        v,
+                    )
+                }
+                "minecraft:burning_time" => crate::mobs::finalize::clear_base(
+                    &mut m,
+                    crate::mobs::finalize::Attr::BurningTime,
+                ),
+                "minecraft:armor"
+                    if cube
+                        || (m.species() != crate::mobs::Species::SulfurCube
+                            && crate::mobs::finalize::default_value(
+                                &m,
+                                crate::mobs::finalize::Attr::Armor,
+                            ) != Some(v)) =>
+                {
                     crate::mobs::finalize::set_base(&mut m, crate::mobs::finalize::Attr::Armor, v)
+                }
+                "minecraft:armor" if m.species() != crate::mobs::Species::SulfurCube => {
+                    crate::mobs::finalize::clear_base(&mut m, crate::mobs::finalize::Attr::Armor)
                 }
                 "minecraft:flying_speed"
                     if crate::mobs::finalize::default_value(
@@ -2028,6 +2162,10 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
+                "minecraft:flying_speed" => crate::mobs::finalize::clear_base(
+                    &mut m,
+                    crate::mobs::finalize::Attr::FlyingSpeed,
+                ),
                 _ => {}
             }
         }
@@ -2039,10 +2177,14 @@ fn mob_from_nbt_at(
         use crate::mobs::finalize::Attr;
         saved_attributes::read_attribute_modifiers(&mut m, tag);
         // An attribute the type lacks is skipped (`AttributeMap.apply`).
+        // The modelled store took every `Attr` above (armor included, except
+        // a sulfur cube's, whose own map keeps it in the live list).
+        let sulfur_cube = m.species() == crate::mobs::Species::SulfurCube;
         let kind = m.kind.clone();
         m.extra.live.load(tag.get("attributes"), |id| {
             kind.attributes.contains_key(id)
-                && !Attr::ALL.iter().any(|a| *a != Attr::Armor && a.id() == id)
+                && ((sulfur_cube && id == "minecraft:armor")
+                    || !Attr::ALL.iter().any(|a| a.id() == id))
         });
     }
     m.health = float(tag.get("Health")).map_or(m.attrs.max_health, |h| h as f32);
@@ -2306,7 +2448,7 @@ fn mob_from_nbt_at(
         m.extra.bred = flag(tag, "Bred");
         // `setEating(getBooleanOr("EatingHaystack", false))`, every equine.
         m.extra.flag = flag(tag, "EatingHaystack");
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         let v = number(tag.get("Variant")).unwrap_or(0) as i32;
         (m.extra.variant, m.extra.variant2) = crate::mobs::equine::horse_look(v);
         if crate::mobs::llama::is_llama(m.species()) {
@@ -2409,7 +2551,7 @@ fn mob_from_nbt_at(
         m.extra.trusting = flag(tag, "Trusting");
     }
     if m.species() == crate::mobs::Species::Cat {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         m.extra.tame = m.extra.owner.is_some();
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
@@ -2421,12 +2563,12 @@ fn mob_from_nbt_at(
         m.extra.variant2 = gene("HiddenGene");
     }
     if m.species() == crate::mobs::Species::Parrot {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         m.extra.tame = m.extra.owner.is_some();
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         // TamableAnimal.readAdditionalSaveData: with an owner `setTame(true,
         // false)`, the flag alone, so the max health stays as saved; without
         // one `setTame(false, true)`, whose side effect sets its base to 8.
@@ -3623,6 +3765,8 @@ pub struct RocketNbt {
     pub has_been_shot: bool,
     /// `Entity.isSilent`: no launch sound.
     pub silent: bool,
+    /// `Entity.load`'s `Fire` (remaining fire ticks).
+    pub fire_ticks: i32,
     /// `Entity.load`'s fall_distance.
     pub fall_distance: f64,
 }
@@ -3642,6 +3786,7 @@ pub fn firework_rocket_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<R
         rotation: rotation(tag),
         has_been_shot: flag(tag, "HasBeenShot"),
         silent: flag(tag, "Silent"),
+        fire_ticks: number(tag.get("Fire")).unwrap_or(0) as i16 as i32,
         fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
     })
 }
@@ -3661,6 +3806,8 @@ pub struct RocketSave<'a> {
     /// `Entity.onGround`, from the rocket's last `Entity.move`.
     pub on_ground: bool,
     pub has_been_shot: bool,
+    /// `Entity.remainingFireTicks`, the saved `Fire`.
+    pub fire_ticks: i32,
     /// `Entity.fallDistance`.
     pub fall_distance: f64,
 }
@@ -3681,6 +3828,7 @@ pub fn firework_rocket_to_nbt(r: &RocketSave, uuid: [i32; 4], raw: Option<&Tag>)
         ("FireworksItem", item_to_nbt(r.item)),
         ("ShotAtAngle", Tag::Byte(i8::from(r.angled))),
         ("HasBeenShot", Tag::Byte(i8::from(r.has_been_shot))),
+        ("Fire", Tag::Short(r.fire_ticks as i16)),
     ] {
         put(&mut tag, key, value);
     }
@@ -4813,7 +4961,7 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
 mod axolotl_nbt_tests;
 
 #[cfg(test)]
-mod sheep_nbt_tests;
+pub(crate) mod sheep_nbt_tests;
 
 #[cfg(test)]
 mod item_component_tests;

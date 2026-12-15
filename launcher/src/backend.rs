@@ -11,6 +11,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+mod prepare_store;
+use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
+
 /// Authority for game, launcher and native SDK release reads on this fork.
 pub const REPO: &str = "horizon-rust/horizon";
 
@@ -59,8 +62,10 @@ pub struct Release {
 pub mod api_fallback;
 mod look_settings;
 mod play_log;
+mod play_step_log;
 mod release_assets;
 mod release_notes;
+pub use play_step_log::{format_play_duration, play_step, PlayStepFailure, PlayStepTimer};
 pub use release_assets::PLATFORMS;
 pub use release_notes::{markdown_to_text, notes_summary};
 
@@ -1402,19 +1407,28 @@ pub(crate) fn remove(tag: &str) -> Result<(), String> {
 
 /// The bytes an installed version takes on disk.
 pub fn disk_use(tag: &str) -> u64 {
+    disk_use_in(&version_dir(tag))
+}
+
+/// The bytes under `dir`, never recursing through a link (`file_type` does not
+/// follow them, as in `worlds::size`): a cyclic link ends the walk instead of
+/// recursing forever, and a link to elsewhere counts its target's length once.
+fn disk_use_in(dir: &Path) -> u64 {
     fn size(dir: &Path) -> u64 {
         fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => size(&e.path()),
+                // `fs::metadata` follows the link (a file link counts its
+                // target); `file_type` above is what stops the recursion.
+                Ok(_) => fs::metadata(e.path()).map_or(0, |m| m.len()),
                 Err(_) => 0,
             })
             .sum()
     }
-    size(&version_dir(tag))
+    size(dir)
 }
 
 /// The Minecraft version a Horizon build targets, from its research-lock.json.
@@ -2047,7 +2061,9 @@ fn refill_own_store(tag: &str) {
         return;
     };
     let fetch = crate::downloads::install_metadata;
-    if let Err(e) = download_for_owner(&pins, &own, &fetch, &|line| eprintln!("{line}")) {
+    if let Err(e) =
+        download_for_owner(&pins, &own, &fetch, &|line| eprintln!("{line}")).into_result()
+    {
         eprintln!("{tag}: the missing assets were not downloaded: {e}");
     }
 }
@@ -2113,16 +2129,16 @@ fn complete_assets_in(
     }
 }
 
-/// The Minecraft folders whose asset store can hold what a prepared version lacks: the one
-/// chosen in the launcher, the official launcher's (or HORIZON_MINECRAFT_DIR), the folder
-/// other launchers' files are linked into and Horizon's own download, then every launcher's
-/// default folder.
+/// The Minecraft folders whose asset store can hold what a prepared version lacks: Horizon's own
+/// download first, then the one chosen in the launcher, the official launcher's (or
+/// HORIZON_MINECRAFT_DIR), the folder other launchers' files are linked into, then every
+/// launcher's default folder.
 fn minecraft_folders() -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = Settings::load().minecraft_dir.into_iter().collect();
+    let mut folders = vec![data_dir().join("minecraft")];
+    folders.extend(Settings::load().minecraft_dir);
     folders.extend([
         prepare::artifacts::minecraft_dir(None),
         data_dir().join(sources::LINKED),
-        data_dir().join("minecraft"),
     ]);
     folders.extend(
         sources::Folders::current()
@@ -2195,7 +2211,7 @@ fn download_for_owner(
     dir: &Path,
     fetch: sources::Fetch,
     log: &dyn Fn(String),
-) -> Result<(), String> {
+) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
     // Any account that owns the game may download it (`launch`), not only the one that plays.
     let pass = account::launch(
@@ -2207,7 +2223,12 @@ fn download_for_owner(
     if let Err(e) = accounts.save_renewed() {
         log(format!("Horizon: the accounts are not saved: {e}"));
     }
-    download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
+    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
+    match download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log) {
+        Ok(()) => OwnerDownload::Ok,
+        Err(e) if verified => OwnerDownload::Failed(e),
+        Err(e) => OwnerDownload::Unavailable(e),
+    }
 }
 
 /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
@@ -2222,6 +2243,7 @@ pub fn download_version_for_owner(
     let fetch = crate::downloads::install_metadata;
     let pins = sources::Pins::for_version(id, manifest_sha1);
     download_for_owner(&pins, &dir, &fetch, log)
+        .into_result()
         .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
     Ok(dir)
 }
@@ -2447,34 +2469,6 @@ fn with_java(cmd: &mut Command, home: &Path) {
     }
 }
 
-/// The Minecraft folder a preparation whose game files are imported already reads: the sounds,
-/// the title panorama, the fonts and the languages come from its asset store. It is the one
-/// `resolve` found, linked into the official layout for another launcher's files; without one, the
-/// chosen folder, and the preparation goes without them, saying so. Before, such a preparation
-/// read the chosen folder as it was, which a Prism Launcher or Modrinth App install does not
-/// keep its assets in: the game was silent and its title screen grey.
-fn assets_folder(
-    resolved: Result<sources::Resolved, String>,
-    chosen: &Path,
-    version: &str,
-    log: &dyn Fn(String),
-) -> PathBuf {
-    match resolved {
-        Ok(sources::Resolved::Folder(dir)) => dir,
-        Ok(sources::Resolved::NotFound(..)) => {
-            log(format!(
-                "Minecraft {version}'s assets were not found in any launcher folder: the game \
-                 will be silent and the title screen plain"
-            ));
-            chosen.to_path_buf()
-        }
-        Err(e) => {
-            log(format!("Minecraft {version}'s assets: {e}"));
-            chosen.to_path_buf()
-        }
-    }
-}
-
 /// Why no Minecraft folder could be prepared from, after the download from Mojang failed with
 /// `download` (a line starting with a bullet). Folders that have the game but lack `incomplete` (a
 /// library's file name) get one short sentence, and the window offers the download again
@@ -2499,8 +2493,8 @@ fn incomplete_or_not_found(
 /// Where the preparation takes Minecraft's files from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinecraftFrom {
-    /// The player's own install (any launcher's); Mojang only when none has the version and an
-    /// account that owns the game is signed in.
+    /// Horizon's own pinned store (downloaded/reused from Mojang) when a signed-in account
+    /// verifiably owns the game; otherwise the player's own install (any launcher's).
     Install,
     /// Mojang, for the signed-in account that owns the game ("Download and prepare").
     Mojang,
@@ -2585,39 +2579,25 @@ pub fn preparer(
         );
         let fetch = crate::downloads::install_metadata;
         let linked = data_dir().join(sources::LINKED);
-        if from == MinecraftFrom::Mojang {
-            // Straight from Mojang (what is already there and whole is kept), for an owner only.
-            download_for_owner(&pins, &own, &fetch, log)
-                .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
-            own
-        } else {
-            // Reused game files need only the assets: a folder missing libraries still has them.
-            // Otherwise a library this version already imported needn't be in the folder.
-            let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
-            let whole = imported.as_ref().ok().filter(|_| !reused);
-            let resolved = sources::resolve(
-                minecraft,
-                &pins,
-                &known,
-                &linked,
-                whole.map(PathBuf::as_path),
-                &fetch,
-                log,
-            );
-            if reused {
-                assets_folder(resolved, &chosen, &version, log)
-            } else {
-                match resolved? {
-                    sources::Resolved::Folder(dir) => dir,
-                    sources::Resolved::NotFound(checked, incomplete) => {
-                        download_for_owner(&pins, &own, &fetch, log).map_err(|e| {
-                            incomplete_or_not_found(&version, &checked, minecraft, incomplete, &e)
-                        })?;
-                        own
-                    }
-                }
-            }
-        }
+        // Reused game files need only the assets: a folder missing libraries still has them.
+        // Otherwise a library this version already imported needn't be in the folder.
+        let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
+        let whole = imported.as_ref().ok().filter(|_| !reused);
+        prepare_minecraft_dir(
+            &PrepareMinecraft {
+                chosen: minecraft,
+                own: &own,
+                known: &known,
+                linked: &linked,
+                pins: &pins,
+                whole: whole.map(PathBuf::as_path),
+                reused,
+                from,
+            },
+            &fetch,
+            &download_for_owner,
+            log,
+        )?
     };
     let manifest = minecraft
         .join("versions")
@@ -3691,12 +3671,6 @@ pub fn ready(tag: &str) -> Result<(), NotReady> {
 /// [`ready`], its refusal as the command line words it.
 pub fn need_prepared(tag: &str) -> Result<(), String> {
     ready(tag).map_err(String::from)
-}
-
-/// Says on stderr which step Play is at, one line each: a terminal run shows where it stops when
-/// it never gets to the game (#12179).
-pub fn play_step(step: &str) {
-    eprintln!("Horizon: Play: {step}…");
 }
 
 /// The client's command, once the owner gate lets it start and its resources are prepared. Past
@@ -4951,70 +4925,8 @@ pub struct Running {
     pub leases_refused: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Launcher-owned tree-lock primitives and optional Windows runtime state.
-pub struct RuntimeGuard {
-    _leases: Vec<crate::run_leases::Claim>,
-    /// Why the command starts without its leases, for the launch log.
-    pub warning: Option<String>,
-    #[cfg(windows)]
-    _windows: Option<crate::windows_runtime::Guard>,
-}
-
 pub use crate::run_leases::control::startup_cleanup;
-
-pub fn prepare_command(cmd: Command) -> Result<(Command, RuntimeGuard), String> {
-    crate::developer_offline::validate(&cmd)?;
-    let mut warning = None;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut leases = match crate::run_leases::shared(&cmd) {
-        Ok(leases) => leases,
-        // Leases keep cleanup away from what a running game uses, and only Horizon's own game
-        // runs from what the launcher cleans up: Java Edition starts without them (#18018).
-        // A busy tree is a cleanup that ends soon, and its message says to wait for it.
-        Err(error)
-            if !crate::run_leases::is_horizon(&cmd)
-                && !matches!(error, crate::native_cache::Error::Busy) =>
-        {
-            warning = Some(crate::i18n::trf(
-                "Starting without marking the game's folders as in use: {error}",
-                &[("error", &crate::native_mods::cache_error(error))],
-            ));
-            Vec::new()
-        }
-        Err(error @ crate::native_cache::Error::Io(_)) => {
-            return Err(crate::refusals::unwritable(
-                &crate::native_mods::cache_error(error),
-                cmd.get_current_dir(),
-                &data_dir(),
-            ));
-        }
-        Err(error) => return Err(crate::native_mods::cache_error(error)),
-    };
-    #[cfg(windows)]
-    let cmd = crate::windows_runtime::redirect(cmd);
-    #[cfg(windows)]
-    let guard = crate::windows_runtime::prepare(&cmd).map_err(|e| {
-        crate::i18n::trf(
-            "Could not run {program}: {error}",
-            &[
-                ("program", &cmd.get_program().to_string_lossy()),
-                ("error", &e.to_string()),
-            ],
-        )
-    })?;
-    // The staged copy is a new unit: the game can lease it only once it is registered.
-    #[cfg(windows)]
-    leases.extend(crate::windows_runtime::leases(&cmd).map_err(crate::native_mods::cache_error)?);
-    Ok((
-        cmd,
-        RuntimeGuard {
-            _leases: leases,
-            warning,
-            #[cfg(windows)]
-            _windows: guard,
-        },
-    ))
-}
+pub use play_log::{prepare_command, RuntimeGuard};
 
 /// Spawn a terminal-attached game through the same lifetime protocol as GUI launches.
 pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
@@ -5105,6 +5017,34 @@ mod java_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn disk_use_does_not_recurse_through_links() {
+        let dir = std::env::temp_dir().join(format!("horizon-disk-use-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("sub/b.txt"), vec![0u8; 50]).unwrap();
+        #[cfg(windows)]
+        let (dir_link, file_link) = (
+            std::os::windows::fs::symlink_dir,
+            std::os::windows::fs::symlink_file,
+        );
+        #[cfg(unix)]
+        let (dir_link, file_link) = (std::os::unix::fs::symlink, std::os::unix::fs::symlink);
+        let mut expected = 150u64;
+        if dir_link(dir.join("sub"), dir.join("dirlink")).is_ok() {
+            expected += fs::metadata(dir.join("sub")).unwrap().len();
+        }
+        if file_link(dir.join("a.txt"), dir.join("filelink")).is_ok() {
+            expected += 100;
+        }
+        if dir_link(dir.clone(), dir.join("cycle")).is_ok() {
+            expected += fs::metadata(&dir).unwrap().len();
+        }
+        assert_eq!(disk_use_in(&dir), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A releases list as a test writes it, in the shape GitHub's release JSON had: a tag per
     /// `tag_name`, its `name` as the title and each asset's name and size. Drafts were never public.
     pub(crate) fn listed(json: &serde_json::Value) -> horizon_release_sign::dist::Releases {
@@ -5173,11 +5113,15 @@ mod tests {
             url
         }
 
-        let remote = serving(&["HTTP/1.1 302 Found\r\nLocation: http://evil.example/x.jar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
+        let remote = serving(&[
+            "HTTP/1.1 302 Found\r\nLocation: http://evil.example/x.jar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
         let error = get_bytes(&remote).unwrap_err();
         assert!(error.contains("HTTPS"), "{error}");
 
-        let local = serving(&["HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
+        let local = serving(&[
+            "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
         assert_eq!(get_bytes(&local).unwrap(), b"body");
     }
 
@@ -5933,7 +5877,7 @@ pub fn {f}("
         let lines = std::cell::RefCell::new(Vec::new());
         let log = |line: String| lines.borrow_mut().push(line);
         let resolved = sources::resolve(&instance, &pins, &[], &linked, None, &fetch, &log);
-        let folder = assets_folder(resolved, &instance, "26.3", &log);
+        let folder = prepare_store::assets_folder(resolved, &instance, "26.3", &log);
         assert_eq!(folder, linked);
         assert!(folder.join("assets/indexes/34.json").is_file());
 
@@ -5941,7 +5885,10 @@ pub fn {f}("
         let empty = dir.join("empty");
         fs::create_dir_all(&empty).unwrap();
         let resolved = sources::resolve(&empty, &pins, &[], &linked, None, &fetch, &log);
-        assert_eq!(assets_folder(resolved, &empty, "26.3", &log), empty);
+        assert_eq!(
+            prepare_store::assets_folder(resolved, &empty, "26.3", &log),
+            empty
+        );
         assert!(lines.borrow().last().unwrap().contains("will be silent"));
         fs::remove_dir_all(&dir).unwrap();
     }

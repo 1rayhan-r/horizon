@@ -46,14 +46,20 @@ impl Game<'_> {
         &self,
         mount: Option<u32>,
     ) -> Option<horizon_world::loot::LootEntity> {
-        resolve_vehicle_loot_entity(
+        let mut e = resolve_vehicle_loot_entity(
             mount,
             &self.mobs,
             &self.boats,
             &self.carts,
             |id| self.cart_loaded_on_fire(id),
             |m| self.raid_at_mob(m),
-        )
+        )?;
+        // A mob vehicle carries its saved `data` compound, as any mob
+        // capture does (`mob_loot_entity`).
+        if let Some(mob) = mount.and_then(|id| self.mobs.iter().find(|o| o.id == id)) {
+            e.custom_data = Some(self.mob_custom_data(mob));
+        }
+        Some(e)
     }
 }
 

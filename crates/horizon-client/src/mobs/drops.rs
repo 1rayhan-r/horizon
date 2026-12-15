@@ -57,11 +57,9 @@ pub struct Death<'a> {
     /// dying raider's `hasRaid` reads at the roll, since `Raider.die` takes
     /// it out of its own raid before `super.die` drops the loot.
     pub raid_at: bool,
-    /// `Entity.get(CUSTOM_DATA)` for the dying mob, captured by the caller
-    /// from its saved entity (the empty compound when it has none), as
-    /// `mob_loot_entity` projects it for a live mob. `None` is an
-    /// unprojected capture (tests and fixtures), where the predicate
-    /// fails closed.
+    /// `Entity.get(CUSTOM_DATA)` of the dying mob: its saved `data`
+    /// compound (empty when it has none). `None` is an unprojected capture
+    /// (a `custom_data` predicate fails closed there).
     pub custom_data: Option<horizon_core::nbt::Tag>,
 }
 
@@ -476,8 +474,17 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
     // `Entity.get(CUSTOM_NAME)`: the styled component, as the advancement
-    // views project it.
-    e.custom_name = m.custom_name_text.as_ref().map(|t| t.component());
+    // views project it; a plain name with no component (a mod's) is still
+    // a literal text component.
+    e.custom_name = m
+        .custom_name_text
+        .as_ref()
+        .map(|t| t.component())
+        .or_else(|| {
+            m.custom_name
+                .as_ref()
+                .map(|n| crate::text::Text::literal(n.as_str()).component())
+        });
     // `Villager.getVillagerData().type()` (also ZombieVillager's), the
     // `minecraft:villager/variant` a predicate reads.
     if matches!(s, S::Villager | S::ZombieVillager) {
@@ -551,12 +558,10 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     let mut table_rolled = false;
     death_state(m);
     let mut this = loot_entity(m, d.vehicle.clone());
-    // `loot_entity` cannot read the saved compound; the caller captured
-    // `CUSTOM_DATA` on the death, as `mob_loot_entity` does for a live mob.
-    this.custom_data = d.custom_data.clone();
     if this.captain.is_some() {
         this.has_raid = d.raid_at;
     }
+    this.custom_data = d.custom_data.clone();
     let mut skulls = false;
     // Creeper.killedEntity: a charged creeper's victim drops its head.
     if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())

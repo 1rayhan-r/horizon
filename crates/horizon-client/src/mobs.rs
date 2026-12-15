@@ -129,13 +129,15 @@ pub mod wither;
 pub mod wolf;
 
 #[cfg(test)]
+mod effect_tick_tests;
+#[cfg(test)]
 mod invisible_follow_tests;
 mod world;
 pub use world::{TargetInfo, VisualShape, single_player_pos, visual_clip, visual_shape};
 pub mod dragon_contacts;
 pub mod zombie_villager;
 /// A mob's stored active effect with its registry index resolved once at creation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct StoredEffect {
     pub id: &'static str,
     pub duration: i32,
@@ -143,6 +145,17 @@ pub struct StoredEffect {
     pub registry_index: Option<usize>,
     /// `MobEffectInstance.showIcon`, kept apart from the particle flag: the saved `show_icon`.
     pub show_icon: bool,
+    /// Temporary slot stamp used during `tick_effects` to track this entry across callbacks.
+    pub(crate) pass_slot: Option<usize>,
+}
+impl PartialEq for StoredEffect {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.duration == other.duration
+            && self.amplifier == other.amplifier
+            && self.registry_index == other.registry_index
+            && self.show_icon == other.show_icon
+    }
 }
 impl StoredEffect {
     /// `new MobEffectInstance(effect, duration, amplifier)`: its icon shows.
@@ -153,6 +166,7 @@ impl StoredEffect {
             amplifier,
             registry_index: horizon_client_core::potions::effect(id).map(|def| def.index),
             show_icon: true,
+            pass_slot: None,
         }
     }
     /// Copy a registered instance after an update or hidden-effect promotion, without resolving again.
@@ -163,6 +177,7 @@ impl StoredEffect {
             amplifier: instance.amplifier,
             registry_index: instance.registry_index,
             show_icon: instance.show_icon,
+            pass_slot: None,
         }
     }
 }
@@ -518,6 +533,10 @@ impl MobTypes {
                 .is_some_and(|members| members.contains(&id));
             let passenger_attachments =
                 riders::parse_passenger_attachments(&t["passenger_attachments"]);
+            let sound_overrides = entity_sounds::Sounds::load(&id, t)?;
+            let ambient_interval = sound_overrides
+                .ambient_interval
+                .unwrap_or_else(|| def.ambient_interval());
             out.insert(
                 id.clone(),
                 MobType {
@@ -550,7 +569,7 @@ impl MobTypes {
                     head_rot_speed: def.head_rot_speed(),
                     max_head_x_rot: def.max_head_x_rot(),
                     max_head_y_rot: def.max_head_y_rot(),
-                    ambient_interval: def.ambient_interval(),
+                    ambient_interval,
                     flags,
                     model: model.map_or_else(
                         || empty_model.clone(),
@@ -569,7 +588,7 @@ impl MobTypes {
                     brain: def.brain(),
                     anim: def.anim,
                     sounds: def.sounds,
-                    sound_overrides: entity_sounds::Sounds::load(&id, t)?,
+                    sound_overrides,
                     food: def.food_tag().map_or_else(|| Arc::from(Vec::new()), tag),
                     tempt: def
                         .tempt_tag()
@@ -1707,6 +1726,10 @@ pub struct Mob {
     pub invisible: bool,
     /// Effects changed and need a shared flag update on the next tick.
     pub effects_dirty: bool,
+    /// Monotonic counter bumped on structural edits to `extra.effects` (add,
+    /// remove, retain, load, hidden-chain promotion), used by `tick_effects` to
+    /// stop the pass after a structural edit during a tick callback.
+    pub(crate) effects_revision: u64,
     pub random: EntityRandom,
     pub ai: Box<ai::Ai>,
     pub extra: Extra,
@@ -1765,7 +1788,10 @@ pub struct Mob {
     pub ticks_frozen: i32,
     /// `Entity.isInPowderSnow` as of the last mob tick, for the skeleton's
     /// freezing tracker read at save time.
+    /// Whether this mob is in powder snow this tick (`Entity.isInPowderSnow`).
     pub in_powder_snow: bool,
+    /// Whether this mob was in powder snow last tick (`Entity.wasInPowderSnow`).
+    pub was_in_powder_snow: bool,
     pub glowing: bool,
     pub air: i32,
     pub last_hurt: f32,
@@ -2688,6 +2714,13 @@ pub enum MobEvent {
     /// yet: the level rolls them (the brain has no trade data), so the
     /// behaviour that asked reads them from the next tick on.
     VillagerOffers {
+        mob: u32,
+    },
+    /// `WorkAtPoi.start`'s restock for a villager whose offers are not made
+    /// yet: vanilla's `shouldRestock` asks `getOffers` first, so the level
+    /// rolls them and runs the restock counters and catch-up demand there,
+    /// all within the tick.
+    VillagerRestock {
         mob: u32,
     },
     /// `Villager.restock` / `catchUpDemand`: refresh the trading player.
@@ -4069,6 +4102,7 @@ impl Mob {
             fire_ticks: 0,
             ticks_frozen: 0,
             in_powder_snow: false,
+            was_in_powder_snow: false,
             glowing: false,
             air: 300,
             last_hurt: 0.0,
@@ -4087,6 +4121,7 @@ impl Mob {
             name_visible: false,
             invisible: false,
             effects_dirty: true,
+            effects_revision: 0,
             anim: anim::AnimState::default(),
             rider: None,
             outbox: Vec::new(),
@@ -4650,7 +4685,7 @@ impl Mob {
                 entity_sounds::voices(self)[if dead { 2 } else { 1 }]
             };
             if !dead {
-                self.ambient_timer = -self.ambient_interval();
+                self.ambient_timer = self.ambient_interval().wrapping_neg();
             }
             if !sound.is_empty() {
                 let pitch = self.voice_pitch();
@@ -4807,6 +4842,7 @@ impl Mob {
             && !self.fluids.in_water
             && !self.fluids.in_lava
             && !self.in_powder_snow
+            && !self.was_in_powder_snow
             && self.air >= self.max_air_supply()
             && self.outbox.is_empty()
             && self.extra.effect_chains.is_empty()
@@ -4889,6 +4925,9 @@ impl Mob {
     pub fn is_invisible(&self) -> bool {
         self.invisible
     }
+    pub(crate) fn bump_effects_revision(&mut self) {
+        self.effects_revision = self.effects_revision.wrapping_add(1);
+    }
     /// Removes effects and schedules the effect-status update when needed.
     pub fn retain_effects(&mut self, mut keep: impl FnMut(&StoredEffect) -> bool) -> bool {
         let before = self.extra.effects.len();
@@ -4907,6 +4946,7 @@ impl Mob {
         }
         let changed = self.extra.effects.len() != before;
         if changed {
+            self.bump_effects_revision();
             let effects = &self.extra.effects;
             self.extra
                 .effect_chains
@@ -4928,6 +4968,7 @@ impl Mob {
     pub fn load_effect(&mut self, effect: StoredEffect) {
         self.extra.effects.retain(|e| e.id != effect.id);
         self.extra.effects.push(effect);
+        self.bump_effects_revision();
         self.effects_dirty = true;
     }
     /// `LivingEntity.addEffect` of a `MobEffectInstance` with its flags: the effect as
@@ -4986,11 +5027,14 @@ impl Mob {
             self.extra.effect_chains.push(*hidden);
         }
         if let Some(i) = index {
+            let pass_slot = self.extra.effects[i].pass_slot;
             self.extra.effects[i] = StoredEffect::from_instance(effect, &active);
+            self.extra.effects[i].pass_slot = pass_slot;
         } else {
             self.extra
                 .effects
                 .push(StoredEffect::from_instance(effect, &active));
+            self.bump_effects_revision();
         }
         self.extra.ambient_effects.retain(|h| *h != effect);
         if active.ambient {
@@ -5123,8 +5167,12 @@ impl Mob {
             ConsumeEffect::ClearAllEffects => {
                 let had_absorption = self.has_effect("minecraft:absorption");
                 let had_boost = self.has_effect("minecraft:health_boost");
+                let had_effects = !self.extra.effects.is_empty();
                 self.extra.effect_chains.clear();
                 self.extra.effects.clear();
+                if had_effects {
+                    self.bump_effects_revision();
+                }
                 if had_absorption {
                     self.absorption = self.absorption.min(armor::max_absorption(self));
                 }
@@ -5135,11 +5183,15 @@ impl Mob {
             ConsumeEffect::RemoveEffects(ids) => {
                 let had_absorption = self.has_effect("minecraft:absorption");
                 let had_boost = self.has_effect("minecraft:health_boost");
+                let before = self.extra.effects.len();
                 self.extra.effects.retain(|e| {
                     let held = e.id.trim_start_matches("minecraft:");
                     !ids.iter()
                         .any(|id| id.trim_start_matches("minecraft:") == held)
                 });
+                if self.extra.effects.len() != before {
+                    self.bump_effects_revision();
+                }
                 self.extra
                     .effect_chains
                     .retain(|h| self.extra.effects.iter().any(|e| e.id == h.id));
@@ -5323,16 +5375,18 @@ impl Mob {
     pub fn ambient_interval(&self) -> i32 {
         let ridden = self.rider.is_some() || self.extra.rider.is_some();
         if self.species() == Species::HappyGhast && ridden {
-            self.kind.ambient_interval * 6
+            self.kind.ambient_interval.wrapping_mul(6)
         } else {
             self.kind.ambient_interval
         }
     }
     /// LivingEntity.getVoicePitch.
     pub fn voice_pitch(&mut self) -> f32 {
-        // HappyGhast.getVoicePitch: always 1.0, babies and all.
+        let declared = self.kind.sound_overrides.voice_pitch;
+        let base = declared.unwrap_or(1.0);
+        // HappyGhast.getVoicePitch: always 1.0 (or declared base), babies and all.
         if self.species() == Species::HappyGhast {
-            return 1.0;
+            return base;
         }
         // Parrot.getVoicePitch is `getPitch(random)`, the plain 1.0 ± 0.2 an
         // adult gets below: a parrot is never a baby (`Parrot.canBeABaby`), so
@@ -5345,9 +5399,9 @@ impl Mob {
             1.5
         };
         let pitch = (self.random.next_float() - self.random.next_float()) * 0.2
-            + if self.is_baby() { baby } else { 1.0 };
+            + if self.is_baby() { baby * base } else { base };
         // Bat.getVoicePitch: a little lower.
-        if self.species() == Species::Bat {
+        if self.species() == Species::Bat && declared.is_none() {
             pitch * 0.95
         } else {
             pitch
