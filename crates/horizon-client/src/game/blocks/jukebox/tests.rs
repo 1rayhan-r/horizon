@@ -331,54 +331,93 @@ fn a_server_chunk_unload_stops_its_jukeboxes_for_the_players_around() {
     );
 }
 
-/// Vanilla 26.4's jukebox playlist: the container's music discs play in slot
-/// order, skipping gaps and other items, swapping each finished disc with
-/// the next and looping back to the start; with no disc left, the current
-/// record repeats.
+fn playlist_items() -> horizon_client::items::Items {
+    let mut items = horizon_client::items::Items::empty();
+    for song in ["minecraft:13", "minecraft:cat", "minecraft:pigstep"] {
+        items.songs.insert(
+            song.to_owned(),
+            horizon_client::items::Song {
+                sound: song.to_owned(),
+                length_ticks: 10,
+                comparator: 1,
+                description: Default::default(),
+            },
+        );
+    }
+    items
+}
+
+fn disc(song: &str) -> ItemStack {
+    let mut stack = ItemStack::new("minecraft:stick", 1);
+    stack.data_mut().set_other(
+        "minecraft:jukebox_playable",
+        Some(horizon_core::nbt::Tag::String(song.into())),
+    );
+    stack
+}
+
 #[test]
 fn a_playlist_plays_chest_discs_in_slot_order_and_loops() {
-    let disc = |id: &str| ItemStack::new(id, 1);
-    let is_disc = |stack: &ItemStack| stack.item.starts_with("minecraft:music_disc_");
-    let mut chest: Vec<Option<ItemStack>> = (0..27).map(|_| None).collect();
-    chest[0] = Some(disc("minecraft:music_disc_13"));
-    chest[1] = Some(disc("minecraft:music_disc_cat"));
-    chest[2] = Some(ItemStack::new("minecraft:gold_ingot", 1));
-    chest[3] = Some(disc("minecraft:music_disc_pigstep"));
-    let (first_slot, first) = super::take_next_disc(&mut chest, None, is_disc).unwrap();
-    assert_eq!(first_slot, 0);
-    let mut record = Some(first);
-    let mut cursor = Some(first_slot);
-    let mut heard = vec![record.as_ref().unwrap().item.to_string()];
-    for _ in 0..3 {
-        assert!(
-            super::swap_next_disc(&mut chest, &mut record, &mut cursor, is_disc),
-            "a queued disc takes the finished one's place"
-        );
-        heard.push(record.as_ref().unwrap().item.to_string());
+    let items = playlist_items();
+    let gold = ItemStack::new("minecraft:gold_ingot", 1);
+    let mut chest = [
+        Some(disc("13")),
+        Some(disc("cat")),
+        Some(gold.clone()),
+        Some(disc("pigstep")),
+        None,
+    ];
+    let mut record = None;
+    let mut cursor = None;
+    for (expected_slot, expected_song) in [
+        (0, "minecraft:13"),
+        (1, "minecraft:cat"),
+        (3, "minecraft:pigstep"),
+        (1, "minecraft:13"),
+    ] {
+        let (slot, song) =
+            super::next_playlist_disc(&chest, record.as_ref(), cursor, &items, |_| false).unwrap();
+        assert_eq!((slot, song.as_str()), (expected_slot, expected_song));
+        std::mem::swap(&mut chest[slot], &mut record);
+        cursor = Some(slot);
     }
-    assert_eq!(
-        heard.iter().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "minecraft:music_disc_13",
-            "minecraft:music_disc_cat",
-            "minecraft:music_disc_pigstep",
-            "minecraft:music_disc_13",
-        ]
+    assert_eq!(chest[2], Some(gold));
+    assert!(
+        super::next_playlist_disc(&chest[2..3], record.as_ref(), cursor, &items, |_| false)
+            .is_none()
     );
+}
+
+#[test]
+fn playlist_skips_missing_and_held_songs_and_never_moves_a_held_record() {
+    let items = playlist_items();
+    let held = disc("13");
+    let chest = [Some(disc("missing")), Some(held.clone()), Some(disc("cat"))];
+    let pick = |current: Option<&ItemStack>| {
+        super::next_playlist_disc(&chest, current, None, &items, |s| s == &held)
+    };
+    assert_eq!(pick(None), Some((2, "minecraft:cat".to_owned())));
     assert_eq!(
-        chest[2].as_ref().map(|s| &*s.item),
-        Some("minecraft:gold_ingot"),
-        "a non-disc item stays in its slot"
+        pick(Some(&disc("pigstep"))),
+        Some((2, "minecraft:cat".to_owned()))
     );
-    // A container with no music discs loops the current record.
-    let mut empty: Vec<Option<ItemStack>> = (0..27).map(|_| None).collect();
-    empty[5] = Some(ItemStack::new("minecraft:gold_ingot", 1));
-    let before = record.clone();
-    assert!(!super::swap_next_disc(
-        &mut empty,
-        &mut record,
-        &mut cursor,
-        is_disc
-    ));
-    assert_eq!(record, before);
+    assert_eq!(pick(Some(&held)), None);
+}
+
+#[test]
+fn playlist_start_requires_the_same_playing_disc_after_notifications() {
+    let cat = disc("cat");
+    let mut j = Jukebox {
+        items: [Some(cat.clone())],
+        playing: true,
+        playlist_slot: Some(2),
+        ..Jukebox::default()
+    };
+    assert!(super::playlist_still_playing(Some(&j), 2, &cat));
+    assert!(!super::playlist_still_playing(None, 2, &cat));
+    j.playing = false;
+    assert!(!super::playlist_still_playing(Some(&j), 2, &cat));
+    j.playing = true;
+    j.items[0] = Some(disc("13"));
+    assert!(!super::playlist_still_playing(Some(&j), 2, &cat));
 }
