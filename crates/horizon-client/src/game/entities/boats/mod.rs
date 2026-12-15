@@ -2169,6 +2169,7 @@ mod tests {
                 color: 0,
                 check_interval: 0,
                 custom_name: None,
+                size_answer: None,
             });
             assert!(game.eye_inside_pickable(), "inside the cushion");
             assert!(game.boat_to_place(&stack).is_none());
