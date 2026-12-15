@@ -3975,16 +3975,16 @@ impl<R: RandomSource> Context<'_, R> {
             }
             "minecraft:tag" => {
                 let items = data.holder_set("item", &entry["items"]);
-                if entry["expand"].as_bool().unwrap_or(false) {
-                    if items.is_empty() {
-                        return false;
-                    }
-                    let pick = self.random.next_int_bound(items.len() as i32).unwrap_or(0) as usize;
-                    emit(self, LootStack::new(&items[pick]), out);
-                } else {
-                    for item in &items {
-                        emit(self, LootStack::new(item), out);
-                    }
+                // Expanded, `expand` yields one singleton per item and the
+                // contents function runs each; unexpanded, the one singleton
+                // emits every item. Either way every item is emitted and no
+                // draw is taken (pinned by loot_empty_positions), except an
+                // expanded empty tag, which expands to nothing.
+                if entry["expand"].as_bool().unwrap_or(false) && items.is_empty() {
+                    return false;
+                }
+                for item in &items {
+                    emit(self, LootStack::new(item), out);
                 }
                 true
             }

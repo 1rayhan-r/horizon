@@ -2802,8 +2802,8 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// One `set_contents` entry expanded the way
     /// `LootPoolEntryContainer.expand` expands it for that function: each
     /// entry produces its stacks (weighted pools are not picked from),
-    /// `alternatives` stops at the first producing child, an expanded tag
-    /// picks one item at random at any depth, a failed sequence child
+    /// `alternatives` stops at the first producing child, a tag emits
+    /// every item it expands to, a failed sequence child
     /// fails the sequence, an empty entry expands successfully and emits
     /// nothing, and produced stacks split at their max size
     /// (`LootTable.createStackSplitter`). Returns whether the entry
@@ -2827,20 +2827,18 @@ impl<R: RandomSource> LootContext<'_, R> {
             }
             "minecraft:tag" => {
                 let items = self.tag_items(&e["items"]);
-                if e["expand"].as_bool() == Some(true) {
-                    if items.is_empty() {
-                        return false;
-                    }
-                    let pick = random.next_int_bound(items.len() as i32).unwrap_or(0) as usize;
-                    let mut stack = ItemStack::new(&items[pick], 1);
+                // Expanded, `expand` yields one singleton per item and the
+                // contents function runs each; unexpanded, the one singleton
+                // emits every item. Either way every item is emitted and no
+                // draw is taken (pinned by loot_empty_positions), except an
+                // expanded empty tag, which expands to nothing.
+                if e["expand"].as_bool() == Some(true) && items.is_empty() {
+                    return false;
+                }
+                for item in &items {
+                    let mut stack = ItemStack::new(item, 1);
                     self.modifiers(&e["modifier"], &mut stack, random);
                     split_stack(self.items, stack, out);
-                } else {
-                    for item in &items {
-                        let mut stack = ItemStack::new(item, 1);
-                        self.modifiers(&e["modifier"], &mut stack, random);
-                        split_stack(self.items, stack, out);
-                    }
                 }
                 true
             }
