@@ -656,24 +656,38 @@ fn canonical_ingredient(v: &Value) -> Value {
         other => other.clone(),
     }
 }
-/// `LevelBasedValue.calculate`.
+/// `LevelBasedValue.calculate`. A `clamped` value with reversed bounds
+/// reads 0 here (it rejected the pack in vanilla); [`level_value_checked`]
+/// refuses it for callers that fail closed instead.
 pub fn level_value(v: &Value, level: i32) -> f32 {
-    match v {
+    level_value_checked(v, level).unwrap_or(0.)
+}
+/// `LevelBasedValue.calculate`, fallible: `None` when a `clamped` level
+/// value, at any nesting, has `min > max` (`f32::clamp` would panic there).
+/// Ordered bounds calculate exactly as [`level_value`] does.
+pub fn level_value_checked(v: &Value, level: i32) -> Option<f32> {
+    Some(match v {
         Value::Number(n) => n.as_f64().unwrap_or(0.) as f32,
         Value::Object(_) => match v["type"].as_str().unwrap_or("") {
             "minecraft:linear" => {
-                level_value(&v["base"], level)
-                    + level_value(&v["per_level_above_first"], level) * (level - 1) as f32
+                let base = level_value_checked(&v["base"], level)?;
+                let per_level = level_value_checked(&v["per_level_above_first"], level)?;
+                base + per_level * (level - 1) as f32
             }
-            "minecraft:constant" => level_value(&v["value"], level),
+            "minecraft:constant" => level_value_checked(&v["value"], level)?,
             "minecraft:clamped" => {
-                let value = level_value(&v["value"], level);
+                let value = level_value_checked(&v["value"], level)?;
                 let min = v["min"].as_f64().unwrap_or(0.) as f32;
                 let max = v["max"].as_f64().unwrap_or(0.) as f32;
+                if min > max {
+                    return None;
+                }
                 value.clamp(min, max)
             }
             "minecraft:fraction" => {
-                level_value(&v["numerator"], level) / level_value(&v["denominator"], level)
+                let numerator = level_value_checked(&v["numerator"], level)?;
+                let denominator = level_value_checked(&v["denominator"], level)?;
+                numerator / denominator
             }
             "minecraft:levels_squared" => {
                 (level * level) as f32 + v["added"].as_f64().unwrap_or(0.) as f32
@@ -682,13 +696,13 @@ pub fn level_value(v: &Value, level: i32) -> f32 {
                 let values = v["values"].as_array().map_or(&[][..], Vec::as_slice);
                 match values.get((level - 1).max(0) as usize) {
                     Some(x) if level >= 1 => x.as_f64().unwrap_or(0.) as f32,
-                    _ => level_value(&v["fallback"], level),
+                    _ => level_value_checked(&v["fallback"], level)?,
                 }
             }
             _ => 0.,
         },
         _ => 0.,
-    }
+    })
 }
 /// `MinMaxBounds.Ints.matches` (a number or `{min, max}`).
 /// `CustomDataPredicate` (`NbtPredicate.matches`): `pattern` is a typed
@@ -1495,12 +1509,17 @@ fn compare_property(have: &str, bound: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Mth.nextInt.
+/// Mth.nextInt. The inclusive width is computed wide: `0..=i32::MAX` does
+/// not fit `next_int_bound`'s `i32` bound, and reads `min` undrawn instead
+/// of overflowing (the provider `uniform` refuses such a width earlier).
 fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
     if min >= max {
         min
     } else {
-        random.next_int_bound(max - min + 1).unwrap_or(0) + min
+        let Ok(bound) = i32::try_from(i64::from(max) - i64::from(min) + 1) else {
+            return min;
+        };
+        random.next_int_bound(bound).unwrap_or(0) + min
     }
 }
 /// LootTable.shuffleAndSplitItems.
@@ -2093,7 +2112,7 @@ impl<R: RandomSource> Context<'_, R> {
                 "minecraft:int_value_check" if !c["test"].is_null() => {
                     let place = current_native_loot_place();
                     eval_int_provider(self, place.as_deref(), &c["value"])
-                        .is_some_and(|x| int_bounds(&c["test"], x))
+                        .is_some_and(|x| int_range_matches(&c["test"], x))
                 }
                 // FloatValueCheck.test: the range (`test`) of the provider's float.
                 "minecraft:float_value_check" if !c["test"].is_null() => {

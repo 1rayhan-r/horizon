@@ -24,7 +24,7 @@
 //! checks fail, except that a `score`/`storage` provider then reads its
 //! `fallback` (constant 0 when the field is absent, as vanilla's
 //! `optionalFieldOf` defaults it), as it does for a missing score or value.
-use super::{LootPlace, int_bounds, level_value, next_int};
+use super::{LootPlace, int_bounds, level_value_checked, next_int};
 use crate::environment_attributes::Value as EnvValue;
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
@@ -33,6 +33,58 @@ use std::collections::HashMap;
 
 /// Recursion guard for nested providers, as the compute evaluator's.
 const MAX_DEPTH: u32 = 64;
+/// Work budget for one top-level provider read: provider nodes evaluated,
+/// plus binomial trials. Acyclic references can still expand exponentially
+/// (`add` of two references to the previous definition), so depth alone does
+/// not bound a roll; exceeding the budget fails the read closed, while reads
+/// within it draw exactly as before.
+const MAX_WORK: u32 = 8192;
+
+thread_local! {
+    /// Provider reads currently active on this thread, nested through a
+    /// host's `eval_condition` callback included: a provider whose condition
+    /// refers back to itself re-enters here, where the per-read depth has
+    /// reset to 0, so the guard must live across the callback.
+    static ACTIVE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Work charged to the outermost active read.
+    static READ_WORK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One active provider read; entering past [`MAX_DEPTH`] nested reads (a
+/// recursive provider/condition cycle) refuses the innermost read.
+struct ActiveRead;
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        ACTIVE_READS.with(|active| active.set(active.get().saturating_sub(1)));
+    }
+}
+fn enter_read() -> Option<ActiveRead> {
+    ACTIVE_READS.with(|active| {
+        let next = active.get() + 1;
+        if next > MAX_DEPTH {
+            return None;
+        }
+        if next == 1 {
+            READ_WORK.with(|work| work.set(0));
+        }
+        active.set(next);
+        Some(ActiveRead)
+    })
+}
+/// Charge `n` units of work to the outermost read; true past the budget.
+/// Outside any read (direct evaluator calls in tests) nothing is charged.
+fn over_work_budget(n: u32) -> bool {
+    ACTIVE_READS.with(|active| {
+        if active.get() == 0 {
+            return false;
+        }
+        READ_WORK.with(|work| {
+            let next = work.get().saturating_add(n);
+            work.set(next);
+            next > MAX_WORK
+        })
+    })
+}
 
 /// What evaluating a provider reads of the roll it runs in. Each loot engine
 /// answers it from its own context: the roll's random, the enchantment level
@@ -112,6 +164,7 @@ pub fn eval_int_provider<R: RandomSource, H: ProviderHost<R>>(
     place: Option<&LootPlace>,
     v: &Value,
 ) -> Option<i32> {
+    let _read = enter_read()?;
     match int_at(host, place, v, 0) {
         Ok(x) => Some(x),
         Err(Fail::Threw) => Some(0),
@@ -127,6 +180,7 @@ pub fn eval_float_provider<R: RandomSource, H: ProviderHost<R>>(
     place: Option<&LootPlace>,
     v: &Value,
 ) -> Option<f32> {
+    let _read = enter_read()?;
     match float_at(host, place, v, 0) {
         Ok(x) if x.is_finite() => Some(x),
         Ok(_) => Some(0.0),
@@ -141,7 +195,7 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
     v: &Value,
     depth: u32,
 ) -> Result<i32, Fail> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || over_work_budget(1) {
         return Err(Fail::Failed);
     }
     let d = depth + 1;
@@ -179,6 +233,13 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 "uniform" => {
                     let min = field(host, "min")?;
                     let max = field(host, "max")?;
+                    // The inclusive width need not fit `next_int_bound`'s
+                    // `i32` bound (e.g. `0..=i32::MAX`); an unrepresentable
+                    // width fails the provider instead of overflowing.
+                    let width = i64::from(max) - i64::from(min) + 1;
+                    if min < max && width > i64::from(i32::MAX) {
+                        return Err(Fail::Failed);
+                    }
                     next_int(host.rand(), min, max)
                 }
                 "binomial" => {
@@ -188,7 +249,19 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                     if !p.is_finite() {
                         return Err(Fail::Threw);
                     }
-                    (0..n).filter(|_| host.rand().next_float() < p).count() as i32
+                    // Each trial is work charged to the read's budget, so a
+                    // huge `n` fails closed instead of drawing unboundedly;
+                    // trials within the budget draw as before.
+                    let mut hits = 0i32;
+                    for _ in 0..n {
+                        if over_work_budget(1) {
+                            return Err(Fail::Failed);
+                        }
+                        if host.rand().next_float() < p {
+                            hits += 1;
+                        }
+                    }
+                    hits
                 }
                 "score" => {
                     let objective = v["score"].as_str().ok_or(Fail::Failed)?;
@@ -338,7 +411,7 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
     v: &Value,
     depth: u32,
 ) -> Result<f32, Fail> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || over_work_budget(1) {
         return Err(Fail::Failed);
     }
     let d = depth + 1;
@@ -376,7 +449,9 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                         host.rand().next_float() * (max - min) + min
                     }
                 }
-                "enchantment_level" => level_value(&v["amount"], host.enchant_level()),
+                "enchantment_level" => {
+                    level_value_checked(&v["amount"], host.enchant_level()).ok_or(Fail::Failed)?
+                }
                 "environment_attribute" => {
                     let id = v["attribute"].as_str().ok_or(Fail::Failed)?;
                     let sampled = environment_sample(place, id).ok_or(Fail::Failed)?;
@@ -484,14 +559,19 @@ fn weighted_pick<'v, R: RandomSource, H: ProviderHost<R>>(
     host: &mut H,
     v: &'v Value,
 ) -> Option<&'v Value> {
+    // Every weight is validated before summing or drawing: an omitted weight
+    // defaults to 1, but a negative, nonnumeric or out-of-`i32` one fails the
+    // provider (a positive total alone would mask `-1` beside `2`).
     let entries: Vec<(&Value, i32)> = v["distribution"]
         .as_array()?
         .iter()
         .map(|e| {
-            Some((
-                e.get("data")?,
-                i32::try_from(e["weight"].as_i64().unwrap_or(1)).unwrap_or(i32::MIN),
-            ))
+            let data = e.get("data")?;
+            let weight = match e.get("weight") {
+                None => 1,
+                Some(w) => i32::try_from(w.as_i64()?).ok()?,
+            };
+            (weight >= 0).then_some((data, weight))
         })
         .collect::<Option<Vec<_>>>()?;
     let total: i64 = entries.iter().map(|(_, w)| i64::from(*w)).sum();
@@ -659,10 +739,18 @@ pub fn weather_check_matches(c: &Value, place: Option<&LootPlace>) -> bool {
     let Some(level) = place.and_then(|p| p.level.as_ref()) else {
         return false;
     };
-    c["raining"].as_bool().is_none_or(|r| r == level.raining)
-        && c["thundering"]
-            .as_bool()
-            .is_none_or(|t| t == level.thundering)
+    // A missing flag is unconstrained; a present one must be a boolean equal
+    // to the level's (a non-boolean is not decoded by vanilla's codec).
+    for (key, want) in [("raining", level.raining), ("thundering", level.thundering)] {
+        match c.get(key) {
+            None => {}
+            Some(flag) => match flag.as_bool() {
+                Some(flag) if flag == want => {}
+                _ => return false,
+            },
+        }
+    }
+    true
 }
 
 /// `TimeCheck.test`: the named clock's total ticks (0 for a clock the captured
@@ -685,12 +773,16 @@ pub fn time_check_matches(c: &Value, place: Option<&LootPlace>) -> bool {
         .iter()
         .find(|(n, _)| n == &name)
         .map_or(0, |(_, t)| *t);
-    let value = match c["period"].as_i64() {
-        Some(0) => return false,
-        Some(period) => total % period,
+    // A present period must parse (and be nonzero, as vanilla's `%` throws
+    // there); only an absent one leaves the total unreduced.
+    let value = match c.get("period") {
         None => total,
+        Some(period) => match period.as_i64() {
+            Some(0) | None => return false,
+            Some(period) => total % period,
+        },
     };
-    int_bounds(&c["value"], value as i32)
+    int_range_matches(&c["value"], value as i32)
 }
 
 /// `EntityHasScoreCondition.test`: the target entity's holder must carry a
@@ -750,10 +842,30 @@ pub fn environment_attribute_matches(c: &Value, place: Option<&LootPlace>) -> bo
     }
 }
 
-/// `IntRangePredicate.test` of a provider's int, as the world engine's
-/// `int_bounds` reads it (an exact value, or inclusive `min`/`max`).
+/// `IntRangePredicate.test` of a provider's int (an exact value, or
+/// inclusive `min`/`max`). Strict, unlike the legacy `int_bounds` its
+/// neighbouring predicates read: a bound that is present must be an integer
+/// `min`/`max`, so `{"min":"8"}` fails instead of reading as no minimum.
+/// Genuinely omitted bounds stay optional.
 pub fn int_range_matches(range: &Value, value: i32) -> bool {
-    int_bounds(range, value)
+    match range {
+        Value::Number(n) => n.as_i64() == Some(i64::from(value)),
+        Value::Object(bounds) => {
+            let well_formed = bounds.iter().all(|(key, bound)| {
+                matches!(key.as_str(), "min" | "max") && bound.as_i64().is_some()
+            });
+            well_formed
+                && bounds
+                    .get("min")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|min| i64::from(value) >= min)
+                && bounds
+                    .get("max")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|max| i64::from(value) <= max)
+        }
+        _ => false,
+    }
 }
 
 /// `FloatRangePredicate.test` of a provider's float: an exact value compares
@@ -911,6 +1023,37 @@ mod tests {
         let empty = json!({"type": "minecraft:weighted_list", "distribution": []});
         assert!(matches!(stub.int_unsafe(&empty), Err(Fail::Failed)));
         assert_eq!(stub.int(&empty), None);
+        // A negative weight fails even beside a positive total, and a
+        // nonnumeric one fails instead of reading the default.
+        let negative = json!({"type": "minecraft:weighted_list",
+            "distribution": [
+                {"data": {"type": "minecraft:constant", "value": 6}, "weight": -1},
+                {"data": {"type": "minecraft:constant", "value": 7}, "weight": 2}]});
+        assert_eq!(stub.int(&negative), None);
+        let wordy = json!({"type": "minecraft:weighted_list",
+            "distribution": [
+                {"data": {"type": "minecraft:constant", "value": 6}, "weight": "1"}]});
+        assert_eq!(stub.int(&wordy), None);
+    }
+
+    /// Malformed range bounds fail instead of reading as absent, an
+    /// unrepresentable uniform width fails instead of overflowing, and a
+    /// binomial past the work budget fails closed.
+    #[test]
+    fn strict_ranges_and_bounded_provider_work() {
+        assert!(!int_range_matches(&json!({"min": "8"}), 7));
+        assert!(int_range_matches(&json!({"min": 8}), 9));
+        assert!(int_range_matches(&json!({"max": 8}), 7));
+        assert!(!int_range_matches(&json!(8), 7));
+        let mut stub = Stub::new();
+        let wide = json!({"type": "minecraft:uniform",
+            "min": {"type": "minecraft:constant", "value": 0},
+            "max": {"type": "minecraft:constant", "value": i32::MAX}});
+        assert_eq!(stub.int(&wide), None);
+        let binomial = json!({"type": "minecraft:binomial",
+            "n": {"type": "minecraft:constant", "value": 100_000},
+            "p": {"type": "minecraft:constant", "value": 1.0}});
+        assert_eq!(stub.int(&binomial), None);
     }
 
     /// A storage path reads compound keys and list indices; anything else is

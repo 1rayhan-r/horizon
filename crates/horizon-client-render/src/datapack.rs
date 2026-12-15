@@ -782,17 +782,35 @@ pub struct DataStore {
 /// `<kind-dir>/<ns>:<path>` for a pack file the content tables read:
 /// `recipe/`, `recipe_filter/`, `loot_table/`, `advancement/`, `trade_set/`,
 /// `villager_trade/`, `dialog/`, `damage_type/`, `dimension_type/`, `data_maps/`, enchantments, songs,
-/// instruments, predicates, item modifiers, trim materials and patterns, or
+/// instruments, predicates, item modifiers, trim materials and patterns,
+/// context int/float providers, or
 /// `tags/<sub>/`, where the id keeps the sub path so a nested tag kind stays addressable.
 fn content_id(file: &str) -> Option<String> {
     let rest = file.strip_prefix("data/")?;
     let (ns, rest) = rest.split_once('/')?;
     let (kind, rest) = rest.split_once('/')?;
     let kind = match kind {
-        "recipe" | "recipe_filter" | "loot_table" | "advancement" | "trade_set"
-        | "villager_trade" | "dialog" | "damage_type" | "dimension_type" | "data_maps"
-        | "enchantment" | "jukebox_song" | "instrument" | "predicate" | "item_modifier"
-        | "painting_variant" | "banner_pattern" | "trim_material" | "trim_pattern" => kind,
+        "recipe"
+        | "recipe_filter"
+        | "loot_table"
+        | "advancement"
+        | "trade_set"
+        | "villager_trade"
+        | "dialog"
+        | "damage_type"
+        | "dimension_type"
+        | "data_maps"
+        | "enchantment"
+        | "jukebox_song"
+        | "instrument"
+        | "predicate"
+        | "item_modifier"
+        | "context_int_provider"
+        | "context_float_provider"
+        | "painting_variant"
+        | "banner_pattern"
+        | "trim_material"
+        | "trim_pattern" => kind,
         // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
         // test:sub/mytag`), the whole path after the namespace, so nested
         // registries keep their directory (`TagLoader`'s id shape).
@@ -2115,6 +2133,41 @@ mod tests {
             Some("data_maps/mymod:item/fuel")
         );
         assert_eq!(content_id("data/mymod/data_maps/item/fuel.txt"), None);
+    }
+
+    /// A pack's `context_int_provider`/`context_float_provider` files reach
+    /// the store under their registry ids, as a loot table's registered
+    /// provider reference needs them.
+    #[test]
+    fn provider_files_from_a_pack_reach_the_store() {
+        let root = std::env::temp_dir().join(format!("hz-pack-providers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(
+            "pack/pack.mcmeta",
+            r#"{"pack":{"description":"providers"}}"#,
+        );
+        write(
+            "pack/data/demo/context_int_provider/bonus.json",
+            r#"{"type":"minecraft:constant","value":3}"#,
+        );
+        write(
+            "pack/data/demo/context_float_provider/bonus.json",
+            r#"{"type":"minecraft:constant","value":1.5}"#,
+        );
+        let packs = discover_folder(&root);
+        let store = DataStore::load(&packs.iter().collect::<Vec<_>>());
+        assert!(store.files.contains_key("context_int_provider/demo:bonus"));
+        assert!(
+            store
+                .files
+                .contains_key("context_float_provider/demo:bonus")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

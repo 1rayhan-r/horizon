@@ -918,6 +918,18 @@ impl Config {
             let Some(value) = self.properties.get(key).filter(|_| !in_world(field)) else {
                 continue;
             };
+            // Only a scalar can be a `server.properties` value: anything else
+            // (an array, or a table from an unquoted dotted key) is left for
+            // `check` to refuse instead of being read as `false`.
+            if !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            ) {
+                continue;
+            }
             if let Some(typed) = typed_value(&property_text(value), &world[field]) {
                 world.insert(field.into(), typed);
                 self.properties.remove(key);
@@ -1054,6 +1066,28 @@ impl Config {
             return Err(format!(
                 "[properties] sets {key}: set {section}.{field} instead"
             ));
+        }
+        // TOML reads an unquoted dotted key as a table. Passing it on would set
+        // its parent key to a mangled value in server.properties and lose the
+        // setting the owner meant.
+        if let Some((key, value)) = self.properties.iter().find(|(_, value)| {
+            !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            )
+        }) {
+            let how = match value {
+                toml::Value::Table(table) => format!(
+                    "quote it, like \"{}\": an unquoted dotted key makes a table there",
+                    dotted_leaf(key, table)
+                ),
+                toml::Value::Array(_) => "server.properties holds one value per key".to_owned(),
+                _ => "write one value".to_owned(),
+            };
+            return Err(format!("[properties] {key}: {how}"));
         }
         Ok(())
     }
@@ -1239,6 +1273,9 @@ pub fn render(config: &Config) -> String {
         ("transfer", "max_freeze_seconds"),
         ("transfer", "max_hold_seconds"),
         ("transfer", "stop_wait_seconds"),
+        ("discord", "enabled"),
+        ("discord", "webhook"),
+        ("discord", "events"),
     ] {
         set(&mut doc, section, field, &table[section][field]);
     }
@@ -1538,6 +1575,20 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
         toml::Value::Integer(n) => toml_edit::value(*n),
         toml::Value::Float(f) => toml_edit::value(*f),
         toml::Value::Boolean(b) => toml_edit::value(*b),
+        // A list stays a list: a quoted `["chat", ...]` would not read back.
+        toml::Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                array.push(match item {
+                    toml::Value::String(s) => toml_edit::Value::from(s.as_str()),
+                    toml::Value::Integer(n) => toml_edit::Value::from(*n),
+                    toml::Value::Float(f) => toml_edit::Value::from(*f),
+                    toml::Value::Boolean(b) => toml_edit::Value::from(*b),
+                    other => toml_edit::Value::from(other.to_string()),
+                });
+            }
+            toml_edit::Item::Value(toml_edit::Value::Array(array))
+        }
         other => toml_edit::value(other.to_string()),
     };
     if let (Some(old), Some(v)) = (
@@ -1547,6 +1598,19 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
         *v.decor_mut() = old.decor().clone();
     }
     table.insert(leaf_key, new);
+}
+
+/// The first leaf under a table an unquoted dotted key made: `a`, `a.b`, `a.b.c`
+/// for `a.b.c = 1`, so the hint names the whole key to quote.
+fn dotted_leaf(key: &str, table: &toml::Table) -> String {
+    let Some((name, value)) = table.iter().next() else {
+        return key.to_owned();
+    };
+    let path = format!("{key}.{name}");
+    match value {
+        toml::Value::Table(inner) => dotted_leaf(&path, inner),
+        _ => path,
+    }
 }
 
 /// How a TOML value reads in server.properties.
@@ -1823,6 +1887,28 @@ generate_structures = false
 
     /// A `server.toml` from before these keys were typed sets them under `[properties]`: it still starts, with
     /// the value as the typed key's. Set in both places, the `[properties]` one is refused as for any typed key.
+    /// An unquoted dotted key is a TOML table; passing it on would write the
+    /// parent key with a mangled value and lose the setting.
+    #[test]
+    fn a_table_under_properties_is_refused_with_the_quoted_key() {
+        let error = Config::parse("[properties]\nrcon.port = 30000\n").unwrap_err();
+        assert!(error.contains("rcon.port"), "{error}");
+        assert!(error.contains("quote"), "{error}");
+        // Quoted, it is the vanilla key and reaches server.properties.
+        let config = Config::parse("[properties]\n\"rcon.port\" = 30000\n").unwrap();
+        assert!(
+            config
+                .vanilla()
+                .contains(&("rcon.port".to_owned(), "30000".to_owned()))
+        );
+        assert!(Config::parse("[properties]\nset_name = [\"a\"]\n").is_err());
+        // A deeper unquoted key names the whole leaf to quote.
+        let deep = Config::parse("[properties]\na.b.c = 1\n").unwrap_err();
+        assert!(deep.contains("a.b.c"), "{deep}");
+        // An array on a legacy setting is refused, not adopted as `false`.
+        assert!(Config::parse("[properties]\ngenerate-structures = [true]\n").is_err());
+    }
+
     #[test]
     fn a_preset_set_under_properties_before_it_was_typed_is_taken() {
         let config = Config::parse(
@@ -1876,6 +1962,17 @@ level-type = "minecraft:amplified"
             ["spawn-protection"]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_keeps_the_discord_section() {
+        let mut config = Config::parse(TEMPLATE).unwrap();
+        config.discord.enabled = false;
+        config.discord.webhook = "https://discord.com/api/webhooks/1/x".into();
+        config.discord.events = vec!["chat".into(), "kick".into()];
+        let rendered = render(&config);
+        assert!(rendered.contains("\"kick\""), "{rendered}");
+        assert_eq!(Config::parse(&rendered).unwrap(), config);
     }
 
     #[test]
