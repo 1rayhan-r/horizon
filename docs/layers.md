@@ -317,7 +317,12 @@ build pays nothing.
 
 The hooks today: `started` (once, when someone plays: not a dedicated server, a benchmark or an automated run),
 `published` (the world opened to or closed from LAN or friends, on change), `shutdown` (the window closed, the
-world saved) and `tunnel` (the resolver of `friend:` addresses, Play with Friends') and `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
+world saved), `tunnel` (the resolver of `friend:` addresses, Play with Friends'), `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither) and a multiplayer connection's
+lifecycle: `connecting` (address, player name, LAN), `joined`, `left` (on purpose) and `ended` (reason, its
+translation key, whether the server sent it). `ended` may return a `Reconnect` (address, name, LAN, when, attempt of
+attempts): the engine shows its countdown on the Disconnected screen, with Cancel, and connects when it is due; every
+hook hears the end and the first plan wins. Auto-reconnect is built on them (`reconnect.rs`); the engine keeps the
+last server itself (`last_server.rs`). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
 `horizon_hooks::engine` that the engine calls where vanilla does the matching thing; give it plain data or a type
 the engine owns, never one from above. A hook that needs engine types the platform doesn't expose yet (a draw
 context for HUD and chat overlays, a settings page) comes with that type's platform API (M6). An extension point
@@ -657,8 +662,9 @@ fails when:
   hook and generated helper numbering. A new host call may add its own guest forwarder: a wasm guest links a call
   by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
   after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
-  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; an existing
-  handler's stay as they were. Every other forwarder stays as it was.
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms. A new
+  method on an existing held object must add both its named import and the matching dispatch arm with a fresh
+  id for that receiver and method. Every existing view, forwarder and dispatch arm stays as it was.
 
 A generated registration line for a new `crates/horizon-mod-api/src/parts/<name>.rs` module is accepted with that new source file.
 

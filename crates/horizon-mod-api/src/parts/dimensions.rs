@@ -17,6 +17,7 @@ impl PartRegistrar {
         for dimension in &self.dimensions {
             let generator = &dimension.settings.generator;
             if generator != mod_vocab::__private::NOISE_GENERATOR
+                && generator != mod_vocab::FLAT_GENERATOR
                 && !self.chunk_generators.iter().any(|g| *g.id == **generator)
             {
                 self.refused.push(format!(
@@ -120,13 +121,15 @@ impl DimensionsRegistrar for PartRegistrar {
                 return;
             }
         };
+        let noise = mod_vocab::__private::NOISE_GENERATOR;
+        let game_own = id == noise || id == mod_vocab::FLAT_GENERATOR;
         let refusal = if !valid_level_id(&id) {
             Some(format!(
                 "{} registered chunk generator {id:?}, whose name must be lowercase letters, \
                  digits and _ . - with / between segments, none empty, `.` or `..`",
                 self.mod_id
             ))
-        } else if id == mod_vocab::__private::NOISE_GENERATOR {
+        } else if game_own {
             Some(format!(
                 "{} registered chunk generator {id}, which is the game's own",
                 self.mod_id
@@ -333,6 +336,14 @@ impl FeaturesRegistrar for PartRegistrar {
         } else if let Err(error) = schema {
             Some(format!(
                 "{} registered feature type {id} with an invalid config schema: {error:?}",
+                self.mod_id
+            ))
+        } else if config.iter().any(|field| field.name == "type") {
+            // The feature JSON's `"type"` key names the feature type itself, and the game drops
+            // it before reading the config, so a field by that name could never be set.
+            Some(format!(
+                "{} registered feature type {id} with a config field named \"type\", which \
+                 feature JSON uses for the type's own id",
                 self.mod_id
             ))
         } else {

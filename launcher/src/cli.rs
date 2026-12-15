@@ -915,15 +915,18 @@ enum Cmd {
     },
     /// Delete a log shared with share-log: the "<id>:<token>" it printed
     UnshareLog { shared: String },
-    /// Print the end of the game's log (logs/latest.log in the game folder), or its newest crash
-    /// report
+    /// Print the end of the game's log (logs/latest.log in the game folder), its newest crash
+    /// report, or the launcher's local log
     Logs {
-        /// How many lines of latest.log
+        /// How many lines of the log
         #[arg(long, default_value_t = 100)]
         lines: usize,
         /// The newest crash report instead
         #[arg(long)]
         crash: bool,
+        /// The scrubbed launcher log instead
+        #[arg(long, conflicts_with = "crash")]
+        launcher: bool,
     },
     /// Look for a newer Horizon release and launcher, and install them
     Update {
@@ -1074,7 +1077,12 @@ fn on_off(value: &str) -> Result<bool, String> {
 }
 
 fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), String> {
-    let folder = |value: &str| (value != "default").then(|| PathBuf::from(value));
+    // One trim for every branch, as the GUI's setters and the value parsers
+    // do: a whitespace-only proxy clears the setting (not `Some("")`), a
+    // padded `default` still resets, and padded numbers/`on` parse.
+    let value = value.trim();
+    let folder =
+        |value: &str| (!value.is_empty() && value != "default").then(|| PathBuf::from(value));
     match key {
         "minecraft-dir" => s.minecraft_dir = folder(value),
         "server-dir" => s.server_dir = folder(value),
@@ -1131,7 +1139,10 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
             s.language = match value.trim() {
                 "system" | "default" => None,
                 code => Some(Language::parse(code).ok_or_else(|| {
-                    format!("{value}: say system, en, fr, ru, de, zh, es, uk, pl or pt-br")
+                    trf(
+                        "{value}: say system or a language code such as en, fr or de",
+                        &[("value", value)],
+                    )
                 })?),
             }
         }
@@ -1174,8 +1185,30 @@ pub fn run() -> Option<i32> {
             definition = definition.mut_subcommand(name, |c| c.hide(true));
         }
     }
-    let cli = Cli::from_arg_matches(&definition.get_matches()).unwrap_or_else(|e| e.exit());
+    let cli = definition
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+        .unwrap_or_else(|e| {
+            crate::startup::cleanup_updates();
+            e.exit()
+        });
     let command = cli.command?;
+    // A command may return or exec before background work finishes; only the GUI defers this.
+    crate::startup::cleanup_updates();
+    // Never log arguments (paths, credentials, etc.) or account activity.
+    let step = match command {
+        Cmd::Install { .. } => Some("CLI install"),
+        Cmd::ImportBuild { .. } => Some("CLI import build"),
+        Cmd::Remove { .. } => Some("CLI remove"),
+        Cmd::Prepare { .. } => Some("CLI prepare"),
+        Cmd::Play { .. } => Some("CLI play"),
+        Cmd::Update { .. } => Some("CLI update"),
+        _ => None,
+    };
+    if let Some(step) = step {
+        horizon_launcher::launcher_log::start();
+        horizon_launcher::launcher_log::info(step);
+    }
     // The one-time native-consent migration, before any command can install or build a
     // native mod: mods turned on now are grandfathered, later arrivals are not.
     // Best effort here: a build or a pack install runs the migration again and refuses to
@@ -1192,6 +1225,9 @@ pub fn run() -> Option<i32> {
             result
         }
     });
+    if let Some(step) = step {
+        horizon_launcher::launcher_log::outcome(step, matches!(result, Ok(0)));
+    }
     Some(match result {
         Ok(code) => code,
         Err(e) => {
@@ -1803,8 +1839,16 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             })?;
             println!("Deleted the shared log {id}.");
         }
-        Cmd::Logs { lines, crash } => {
-            let (path, text) = backend::read_logs(lines, crash)?;
+        Cmd::Logs {
+            lines,
+            crash,
+            launcher,
+        } => {
+            let (path, text) = if launcher {
+                backend::read_launcher_log(lines)?
+            } else {
+                backend::read_logs(lines, crash)?
+            };
             if as_json {
                 json(serde_json::json!({ "path": path, "text": text }));
             } else {
@@ -2099,17 +2143,26 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
             }
         }
         AccountCmd::SignIn { target: None } => {
-            let client_id = account::client_id().ok_or(account::NOT_CONFIGURED)?;
-            let ep = account::Endpoints::live();
-            let code = account::device_code(&ep, &client_id)?;
-            eprintln!(
-                "To sign in, open {} in a browser and enter the code {}",
-                code.verification_uri, code.user_code
-            );
-            let ms = account::wait_for_sign_in(&ep, &client_id, &code, &|| false)?;
-            let (signed_in, secrets) = account::finish_sign_in(&ep, ms)?;
-            accounts.add(account::store(), signed_in.clone(), &secrets)?;
-            accounts.save()?;
+            // Through `SignIn` like the targeted path: it reloads the accounts
+            // under the account lock when the browser approves, so accounts
+            // signed in/out or selected meanwhile (GUI, another CLI) survive.
+            // Adding to the copy loaded at entry here would save it stale.
+            let sign_in = account::SignIn::start();
+            let mut shown = false;
+            let signed_in = loop {
+                match sign_in.state() {
+                    account::SignInState::Code(code) if !shown => {
+                        shown = true;
+                        eprintln!(
+                            "To sign in, open {} in a browser and enter the code {}",
+                            code.verification_uri, code.user_code
+                        );
+                    }
+                    account::SignInState::Done(result) => break result?,
+                    _ => {}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            };
             println!("Signed in as {}.", signed_in.name);
             if let Some(said) = account::no_keychain() {
                 eprintln!("{said}");
@@ -2439,11 +2492,15 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            let query = Query {
+            let mut query = Query {
                 everything,
                 ..Query::new(&text.join(" "), kind)
             };
-            let found = source.get()?.search(&query)?;
+            let source = source.get()?;
+            if let Some(i) = &instance {
+                query.for_instance(source.id(), i);
+            }
+            let found = source.search(&query)?;
             let datapack = kind == Kind::DataPack;
             if as_json {
                 json(found.iter().map(|p| {
@@ -2452,6 +2509,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                         "id": p.id, "slug": p.slug, "title": p.title, "summary": p.summary,
                         "author": p.author, "downloads": p.downloads, "page": p.page,
                         "license": p.license, "support": support.label(), "reason": support.reason(),
+                        "built_for": p.built_for,
                         "about": if p.source == SourceId::Horizon { horizon::trust_and_capabilities(&p.id, instance.as_ref()) } else { Vec::new() },
                     })
                 }).collect());
@@ -2463,6 +2521,9 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                     let support = p.support();
                     if p.source == SourceId::Horizon {
                         println!("{}  ({})  {}\n  {}", p.title, p.slug, p.author, p.summary);
+                        if let Some(target) = &p.built_for {
+                            println!("  {target}");
+                        }
                         for line in horizon::trust_and_capabilities(&p.id, instance.as_ref()) {
                             println!("  {line}");
                         }
@@ -3925,10 +3986,45 @@ mod tests {
         }
         assert_eq!(
             set_setting(&mut settings, "language", "xx").unwrap_err(),
-            "xx: say system, en, fr, ru, de, zh, es, uk, pl or pt-br"
+            "xx: say system or a language code such as en, fr or de"
         );
         set_setting(&mut settings, "language", "system").unwrap();
         assert_eq!(settings.language, None);
+    }
+
+    #[test]
+    fn settings_trim_the_value_before_storing_it() {
+        // A whitespace-only proxy clears the setting, as the GUI stores it.
+        let mut settings = backend::Settings {
+            proxy: Some("http://127.0.0.1:8080".into()),
+            ..backend::Settings::default()
+        };
+        set_setting(&mut settings, "proxy", "   ").unwrap();
+        assert_eq!(settings.proxy, None);
+        set_setting(&mut settings, "proxy", "  http://127.0.0.1:8080  ").unwrap();
+        assert_eq!(settings.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        // Folder settings trim; whitespace clears; padded default resets.
+        set_setting(&mut settings, "minecraft-dir", "  /somewhere  ").unwrap();
+        assert_eq!(
+            settings.minecraft_dir.as_deref(),
+            Some(std::path::Path::new("/somewhere"))
+        );
+        set_setting(&mut settings, "minecraft-dir", "   ").unwrap();
+        assert_eq!(settings.minecraft_dir, None);
+        set_setting(&mut settings, "server-dir", "/servers").unwrap();
+        assert_eq!(
+            settings.server_dir.as_deref(),
+            Some(std::path::Path::new("/servers"))
+        );
+        set_setting(&mut settings, "server-dir", "  default  ").unwrap();
+        assert_eq!(settings.server_dir, None);
+        // Padded numbers and on/off parse like their trimmed forms.
+        set_setting(&mut settings, "keep-versions", " 10 ").unwrap();
+        assert_eq!(settings.keep_versions, Some(10));
+        set_setting(&mut settings, "cache-limit-gib", " 25 ").unwrap();
+        assert_eq!(settings.cache_limit_gib, Some(25));
+        set_setting(&mut settings, "install-new-versions", " on ").unwrap();
+        assert_eq!(settings.install_new_versions, Some(true));
     }
 
     #[test]

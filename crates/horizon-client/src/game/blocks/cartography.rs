@@ -169,11 +169,11 @@ impl Game<'_> {
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
     fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
-        let Some(map) = self.maps.data.get(&id) else {
+        let Some(map) = self.maps.data.get(id) else {
             return;
         };
         for d in map.decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -207,7 +207,7 @@ impl Game<'_> {
         }
         // A native mod's own icons (`native_map_decorations`).
         for d in self.mod_map_decorations(id, true) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite.as_str()).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(&d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -363,6 +363,7 @@ mod tests {
                 game.register_made_maps(maps);
                 let original = game.map(source).unwrap();
                 assert_eq!((original.scale, original.center), (0, [0, 0]));
+                drop(original);
                 let derived = game.map(source + 1).unwrap();
                 assert_eq!((derived.scale, derived.center), (1, [64, 64]));
             }

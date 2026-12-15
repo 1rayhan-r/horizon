@@ -14,7 +14,7 @@ again restores vanilla's behaviour completely.
 | Dynamic lights: item glow, nearest sources | `crates/horizon-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
 | HUD drawing (a native mod's minimap, corner stacking) | `crates/horizon-client/src/extras_hud.rs` |
 | Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
-| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`; its game glue (connect, join, leave, the countdown) in `game/interface/extras/reconnect.rs` |
+| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`, a hook on the engine's connection lifecycle (`horizon_hooks`: `connecting`, `joined`, `left`, `ended`), registered in `game/interface/player_hooks.rs`; the engine shows and runs the attempt it plans (`last_server.rs`, `game/world/world_session.rs`); `game/interface/extras/reconnect.rs` hands it the setting |
 | Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
 | Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
 | Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
@@ -319,12 +319,25 @@ of P1: the others follow P1's answer.
   `texts/splashes.txt` joins it (`crates/horizon-client/src/splashes.rs`). Read
   on each resource reload.
 
+### Shader pack key (`shaderPackKey`, default `K`; `lastShaderPack`)
+- Turns the currently picked shader pack off during play, or restores the last non-empty pick when pressed again.
+- Rebound click-then-press on the Extras page (Escape unbinds it), and stored in `horizon-extras.txt` beside `lastShaderPack` so the toggled-off state and remembered pack survive restarting.
+- Shared with the Shader Packs screen via `Settings::set_shader_pick`; `HORIZON_SHADER_PACK` overrides the pick and leaves the key a no-op.
+
 ### Finer far terrain while zoomed (`lodZoomDetail`, default off)
 - No Extras page entry yet: set `lodZoomDetail:true` in `horizon-extras.txt` with
   the game closed. While a zoom magnifies far terrain (LOD Distance on), its tiles
   are planned finer, at the cost of more tiles while the zoom is held
   (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
   while the zoom is still held.
+
+### 3D title banner parallax (`titleBannerParallax`, default off)
+- Off — the default — the title screen's 3D `"RUST EDITION"` banner stays at neutral
+  perspective (matching vanilla's static placement and silhouette).
+- On (`titleBannerParallax:true` under Extras → Menus), after a minute idle on the
+  main title screen (`60 s → 240 s`, excluding time spent in sub-screens), the
+  banner smoothly wakes into cursor-following 3D parallax (`±3.2°` yaw, `±2.5°`
+  pitch). Custom resource-pack `edition.png` textures remain untouched.
 
 ## Shared rules
 

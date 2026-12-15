@@ -134,7 +134,7 @@ def scenarios():
     # An enderman in the rain teleports away again and again (LivingEntity.randomTeleport): it lands
     # on the first #entities_can_teleport_to block below the spot, at the spot's own height less the
     # blocks it went down, never into a liquid, and not onto or into #enderman_does_not_teleport_to.
-    # The open field stops before a teleport lands past the probe's loaded 9x9 chunks.
+    # The open field stops before a teleport lands past the probe's loaded 13x13 chunks.
     add('enderman_rain_teleports', 46, ['mob minecraft:enderman 0.5 -60 0.5 0 351 persistent'], 'rain')
     add('enderman_rain_dangers', 300, [
         'fill -32 -61 -32 -1 -61 32 minecraft:magma_block',
@@ -636,6 +636,10 @@ def parse(path):
         head, *fields = line.split('\t')
         parts = head.split(' ', 2)
         t = int(parts[0])
+        if cur is result.get('heart_hurt') and parts[1] in ('entity', 'sound'):
+            cur.setdefault('ordered', {}).setdefault(t, []).append((parts[1], parts[2]))
+        if parts[1] == 'entity':
+            continue
         if parts[1] == 'sound':
             cur['sounds'].setdefault(t, []).append(parts[2])
             continue
@@ -860,7 +864,11 @@ def compare(vanilla, rust, fields=None, blame=None):
                 clean = False
                 break
         # Sounds, watched block changes, chest contents and hives: first differing tick.
-        for kind in ('sounds', 'blocks', 'chests', 'hives', 'leads'):
+        if name == 'heart_hurt' and not any(
+                ('entity', '66') in row for row in v.get('ordered', {}).values()):
+            report.append('heart_hurt: vanilla recorded no hurt event 66')
+            clean = False
+        for kind in ('ordered' if name == 'heart_hurt' else 'sounds', 'blocks', 'chests', 'hives', 'leads'):
             va, ra = v.get(kind, {}), r.get(kind, {})
             for t in sorted(set(va) | set(ra)):
                 if va.get(t, []) != ra.get(t, []):

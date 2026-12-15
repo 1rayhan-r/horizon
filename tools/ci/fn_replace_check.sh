@@ -7,7 +7,7 @@
 # signature) of this checkout's HEAD: the launcher reads its SDK from there (HORIZON_SDK_BASE), checking the signature
 # as it does a release's. A CI dry run signs its candidate SDK with a throwaway key and passes the public key in
 # HORIZON_SDK_TRUSTED_KEY, which only a launcher built with debug_assertions trusts (horizon_release_sign::sdk_keys_for);
-# a published release needs no key. With RESOURCES (a prepared `horizon-client/26.4` folder), the server starts, takes `/tick` commands
+# a published release needs no key. With RESOURCES (a prepared `horizon-client/26.3` folder), the server starts, takes `/tick` commands
 # and stops; every mixin helper prints a line starting `fnr:`.
 set -euo pipefail
 launcher=$(realpath "$1")
@@ -41,9 +41,11 @@ find "$source" -type l -delete
 printf '%s' "$revision" > "$source/.horizon-revision"
 
 base=$data/versions/ci
-mkdir -p "$base/.local/horizon-client/26.4"
+game=$(cd "$root/tools" && python3 -c 'import lab; print(lab.VERSION)')
+base_resources=$base/.local/horizon-client/$game
+mkdir -p "$base_resources"
 touch "$base/.installed"
-echo '{}' > "$base/.local/horizon-client/26.4/horizon-resources.json"
+echo '{}' > "$base_resources/horizon-resources.json"
 version=$data/versions/native-ci
 mkdir -p "$version"
 touch "$version/.installed"
@@ -56,7 +58,7 @@ mods=$scratch/mods/fnr
 mkdir -p "$mods"
 for mod in ${FNR_MODS:-alpha beta}; do
   cp -r "${FNR_MOD_ROOT:-$root/tools/ci/fn-replace-check}/$mod" "$mods/fnr_$mod"
-  sed -i "s/^horizon = \"HEAD\"$/horizon = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/horizon-mod.toml"
+  sed -i "s/^game = \"GAME\"$/game = \"$game\"/; s/^horizon = \"HEAD\"$/horizon = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/horizon-mod.toml"
 done
 # The game library (libhorizon_mod_host.so / .dylib, or horizon_mod_host.dll on Windows): its SHA-256 in the SDK's
 # runtime archive for this side, which the unpacked copy must still match once the mods are built.

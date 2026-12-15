@@ -485,18 +485,6 @@ fn read_list(text: &str) -> Result<Vec<String>, java_text::SyntaxError> {
     Ok(java_text::parse_strict_string_list(text)?.unwrap_or_default())
 }
 
-/// The bare name inside a quoted enum value (`"off"`), or the text itself
-/// when it is not a quoted string: `horizonBetterGrass` is stored bare
-/// everywhere except in the file, where it is written quoted.
-fn unquote(text: &str) -> String {
-    if text.starts_with('"')
-        && let Ok(Json::String(s)) = java_text::parse_lenient(text)
-    {
-        return s;
-    }
-    text.to_owned()
-}
-
 /// All option values in `processOptions` order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionsFile {
@@ -505,15 +493,7 @@ pub struct OptionsFile {
     pub fullscreen_resolution: Option<String>,
     /// Startup-only wasm compile setting, preserved verbatim, validated by the mod host.
     pub wasm_compile_timeout_secs: Option<String>,
-    /// Horizon's Better Grass mode (`horizonBetterGrass`), stored as its
-    /// bare name and written quoted like the other Named options: vanilla
-    /// has no such key, so it is written only when a file (or `Settings`)
-    /// carries a non-default value, never by default.
-    pub horizon_better_grass: Option<String>,
 }
-
-/// The `horizonBetterGrass` values `Settings` writes.
-pub const BETTER_GRASS_NAMES: [&str; 4] = ["auto", "off", "fast", "fancy"];
 
 impl Default for OptionsFile {
     fn default() -> Self {
@@ -521,7 +501,6 @@ impl Default for OptionsFile {
             values: TABLE.iter().map(|d| d.default.clone()).collect(),
             fullscreen_resolution: None,
             wasm_compile_timeout_secs: None,
-            horizon_better_grass: None,
         }
     }
 }
@@ -562,13 +541,6 @@ impl OptionsFile {
     }
     /// The serialized name of an enum-valued option.
     pub fn name(&self, key: &str) -> String {
-        if key == "horizonBetterGrass" {
-            return self
-                .horizon_better_grass
-                .as_deref()
-                .map(unquote)
-                .unwrap_or_else(|| "auto".to_owned());
-        }
         let Some(i) = Self::index(key) else {
             return String::new();
         };
@@ -596,12 +568,6 @@ impl OptionsFile {
     }
     /// Select an enum option by serialized name.
     pub fn set_name(&mut self, key: &str, name: &str) {
-        if key == "horizonBetterGrass" {
-            if BETTER_GRASS_NAMES.contains(&name) {
-                self.horizon_better_grass = Some(name.to_owned());
-            }
-            return;
-        }
         let Some(i) = Self::index(key) else { return };
         let names: &[&str] = match TABLE[i].kind {
             Kind::Option(Spec::Named(names)) => names,
@@ -636,7 +602,6 @@ impl OptionsFile {
             }
         }
         file.wasm_compile_timeout_secs = raw.get("wasm.compile_timeout_secs").cloned();
-        file.horizon_better_grass = raw.get("horizonBetterGrass").map(|v| unquote(v));
         let version = raw
             .get("version")
             .and_then(|v| crate::options_fixes::java_parse_int(v))
@@ -738,17 +703,6 @@ impl OptionsFile {
             out.push(':');
             out.push_str(&rendered);
             out.push('\n');
-            // Horizon's own key sits where the table entry was, after
-            // musicFrequency, as a quoted enum name like the other Named
-            // options; the default (`auto`) stays out of the file.
-            if d.key == "musicFrequency"
-                && let Some(value) = &self.horizon_better_grass
-                && unquote(value) != "auto"
-            {
-                out.push_str("horizonBetterGrass:");
-                out.push_str(&java_text::gson_string(&unquote(value)));
-                out.push('\n');
-            }
         }
         if let Some(r) = &self.fullscreen_resolution {
             out.push_str("fullscreenResolution:");
@@ -841,13 +795,6 @@ impl OptionsFile {
     /// An option for the control socket: `{"value", "type", ...}` with what
     /// it accepts (range, choices); enum values by name. None when unknown.
     pub fn describe(&self, key: &str) -> Option<serde_json::Value> {
-        if key == "horizonBetterGrass" {
-            return Some(serde_json::json!({
-                "type": "enum",
-                "choices": BETTER_GRASS_NAMES,
-                "value": self.name(key),
-            }));
-        }
         let i = Self::index(key)?;
         let kind = TABLE[i].kind;
         let value = match (choices(kind), &self.values[i]) {
@@ -871,16 +818,6 @@ impl OptionsFile {
     /// JSON. Unlike loading `options.txt`, a value the option refuses is an
     /// error naming what it accepts, and the option keeps its value.
     pub fn set_text(&mut self, key: &str, text: &str) -> Result<(), String> {
-        if key == "horizonBetterGrass" {
-            if BETTER_GRASS_NAMES.contains(&text) {
-                self.horizon_better_grass = Some(text.to_owned());
-                return Ok(());
-            }
-            return Err(format!(
-                "{key} refuses {text:?}; it accepts {}",
-                serde_json::json!({ "type": "enum", "choices": BETTER_GRASS_NAMES })
-            ));
-        }
         let i = Self::index(key).ok_or_else(|| format!("unknown option {key}"))?;
         let d = &TABLE[i];
         let refused = || format!("{key} refuses {text:?}; it accepts {}", accepts(d.kind));
@@ -969,13 +906,18 @@ mod control_tests {
     fn horizon_only_options_stay_out_of_a_default_file() {
         let saved = OptionsFile::default().serialize();
         assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        // Better Grass lives in horizon-extras.txt now, so the vanilla file
+        // never carries it, whatever value is asked for here.
         let mut f = OptionsFile::default();
         f.set_name("horizonBetterGrass", "off");
         let saved = f.serialize();
-        assert!(saved.contains("horizonBetterGrass:\"off\""), "{saved}");
-        assert_eq!(OptionsFile::parse(&saved).name("horizonBetterGrass"), "off");
-        f.set_name("horizonBetterGrass", "auto");
-        assert!(!f.serialize().contains("horizonBetterGrass"));
+        assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        assert_eq!(OptionsFile::parse(&saved).name("horizonBetterGrass"), "");
+        assert!(
+            !OptionsFile::parse("horizonBetterGrass:\"off\"\n")
+                .serialize()
+                .contains("horizonBetterGrass")
+        );
     }
 
     #[test]

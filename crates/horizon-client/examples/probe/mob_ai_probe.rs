@@ -951,8 +951,11 @@ pub fn main() -> horizon_client::Result<()> {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
-        // The oracle forces a 9x9 chunk area; 26.4 ticket propagation loads
-        // two more chunks each way, so vanilla `hasChunkAt` holds out to ±6.
+        // The oracle forces the origin±4 square (FORCED tickets at level 31);
+        // ticket propagation keeps the next two rings FULL (32, 33), which is
+        // the set `hasChunkAt` accepts a random teleport into. Loading only
+        // ±4 rejected teleports the oracle accepts; loading around the mob
+        // accepted ones into chunks the oracle never loads.
         const R: i32 = 6;
         for cz in ocz - R..=ocz + R {
             for cx in ocx - R..=ocx + R {
@@ -1131,7 +1134,8 @@ pub fn main() -> horizon_client::Result<()> {
                 horizon_client::mobs::bee::draw_cooldowns(&mut m);
             }
             if m.species() == Species::Armadillo {
-                // The oracle delays the brain's sensors again once seeded.
+                // The oracle delays the brain's sensors again with the seeded
+                // random, in BRAIN_PROVIDER order.
                 horizon_client::mobs::armadillo::delay_sensors(&mut m);
             }
             if horizon_client::mobs::monster_brain::has_brain(m.species()) {
@@ -1370,7 +1374,9 @@ pub fn main() -> horizon_client::Result<()> {
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
                 mobs[i].damage(&mut test_level.level(), 1.0, Damage::player(at));
                 // Creaking.hurtServer: the heart's reaction, then the sway.
-                if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
+                if let Some((home, by_player)) =
+                    creaking::take_hurt(&mut mobs[i], w.world, &mut events)
+                {
                     if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
                     {
                         let mut host = Host {
@@ -1784,6 +1790,9 @@ pub fn main() -> horizon_client::Result<()> {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
             }
             for e in &events {
+                if s.name == "heart_hurt" && matches!(e, MobEvent::EntityEvent { event: 66, .. }) {
+                    let _ = writeln!(out, "{t} entity 66");
+                }
                 // Each sound with the `SoundSource` its packet carries: the
                 // name table's for a plain sound, else the one it names.
                 let sound = match e {

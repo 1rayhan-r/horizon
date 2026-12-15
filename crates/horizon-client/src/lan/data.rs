@@ -105,9 +105,8 @@ pub fn client_biomes(
 pub const CORE_PACK: (&str, &str, &str) = ("minecraft", "core", horizon_protocol::GAME_VERSION);
 
 /// Synchronized registries a world's data packs add entries to (or replace
-/// them in). The others stay the game's own: Horizon's gameplay reads them
-/// from the prepared resources only.
-/// Item stacks carry enchantments and trim holders by the ids in these registries.
+/// them in). Item stacks carry banner patterns, enchantments, and trim holders
+/// by the ids in these registries.
 const PACK_REGISTRIES: &[&str] = &[
     "minecraft:banner_pattern",
     "minecraft:dialog",
@@ -177,6 +176,9 @@ pub struct SyncData {
     pub dynamic: Dynamic,
     registries: Vec<(String, Entries)>,
     pub tags: UpdateTags,
+    /// The tags made for synced enchantments' resolved sets too large to send as lists
+    /// (`holder_sets::expand_enchantments`): sent with `tags`, kept with `registries`.
+    bound_tags: Vec<holder_sets::BoundTag>,
     pub features: Vec<String>,
     /// Vanilla's command tree (the commands report), when found.
     pub commands: Option<super::commands::CommandTree>,
@@ -533,6 +535,7 @@ impl SyncData {
             tags: UpdateTags {
                 registries: Vec::new(),
             },
+            bound_tags: Vec::new(),
             features: Vec::new(),
             commands: None,
             recipes: Vec::new(),
@@ -617,10 +620,12 @@ impl SyncData {
     }
 
     /// First lazy load after world entry: damage definitions are the same
-    /// snapshot gameplay uses, even if `/reload` happened before the first hub.
+    /// snapshot gameplay uses, even if `/reload` happened before the first hub,
+    /// and the biome registry is the world's (`biomes`, when its packs add some).
     pub fn load_with_frozen_damage(
         resources: &Path,
         overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
         damage: &FrozenDamage,
         defaults: &horizon_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
@@ -628,7 +633,7 @@ impl SyncData {
         Self::load_with_frozen(
             resources,
             overlay,
-            None,
+            biomes,
             None,
             Some(damage),
             false,
@@ -661,6 +666,8 @@ impl SyncData {
             custom_components: horizon_protocol::item::custom::entries().next().is_some(),
             ..Default::default()
         };
+        // The tags made for enchantments' resolved sets: kept with the registries they name.
+        let mut bound_tags = kept.map(|kept| kept.bound_tags.clone()).unwrap_or_default();
         for key in SYNCHRONIZED {
             if let Some(kept) = kept.filter(|_| *key != BIOME_REGISTRY || biomes.is_none()) {
                 if let Some((_, entries)) = kept.registries.iter().find(|(name, _)| name == key) {
@@ -786,7 +793,8 @@ impl SyncData {
                 path,
             );
             if *key == "minecraft:enchantment" {
-                holder_sets::expand_enchantments(&mut entries, resources, overlay, defaults)?;
+                bound_tags =
+                    holder_sets::expand_enchantments(&mut entries, resources, overlay, defaults)?;
             }
             // A biome the mods' modifiers changed is not the client's own file any more:
             // its data is sent, as a pack's biome is.
@@ -856,6 +864,7 @@ impl SyncData {
         let mut tags = Self::load_tags(&root, &builtin, &dynamic, overlay.conditions);
         Self::merge_pack_tags(&mut tags, &root, overlay, &builtin, &dynamic);
         Self::merge_damage_tags(&mut tags, resources, overlay, &builtin, &dynamic)?;
+        Self::merge_bound_tags(&mut tags, &builtin, &dynamic, &bound_tags);
         drop(tags_step);
         let content_identity = if resources.join(crate::content_identity::MARKER).exists()
             || crate::content_identity::requires_horizon()
@@ -893,6 +902,7 @@ impl SyncData {
             dynamic,
             registries,
             tags,
+            bound_tags,
             features: vec!["minecraft:vanilla".to_owned()],
             commands: startup::time("sync.commands", || {
                 super::commands::CommandTree::load(resources)
@@ -941,9 +951,16 @@ impl SyncData {
     ) {
         self.dynamic = kept.dynamic.clone();
         self.registries = kept.registries.clone();
+        self.bound_tags = kept.bound_tags.clone();
         let root = resources.join("data/minecraft");
         self.tags = Self::load_tags(&root, &self.builtin, &self.dynamic, overlay.conditions);
         Self::merge_pack_tags(&mut self.tags, &root, overlay, &self.builtin, &self.dynamic);
+        Self::merge_bound_tags(
+            &mut self.tags,
+            &self.builtin,
+            &self.dynamic,
+            &self.bound_tags,
+        );
     }
 
     /// Whether a synchronized registry holds an entry from a world's pack.
@@ -1004,8 +1021,10 @@ impl SyncData {
         {
             return Some(id);
         }
-        if let Some(ids) = self.builtin.get(registry) {
-            return ids.id(name);
+        if let Some(ids) = self.builtin.get(registry)
+            && let Some(id) = ids.id(name)
+        {
+            return Some(id);
         }
         self.dynamic
             .registries
@@ -1073,6 +1092,38 @@ impl SyncData {
                 .collect(),
         });
         Ok(())
+    }
+
+    /// The tags made for synced enchantments' resolved sets join their registries' tags,
+    /// each member by its network id (`TagNetworkSerialization.serializeTagsToNetwork`).
+    fn merge_bound_tags(
+        tags: &mut UpdateTags,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+        bound: &[holder_sets::BoundTag],
+    ) {
+        for (registry, name, members) in bound {
+            let Some(names) = Self::registry_names(builtin, dynamic, registry) else {
+                continue;
+            };
+            let entry = TagEntry {
+                name: name.clone(),
+                ids: members
+                    .iter()
+                    .filter_map(|member| names.get(member.as_str()).copied())
+                    .collect(),
+            };
+            match tags.registries.iter_mut().find(|r| &r.registry == registry) {
+                Some(r) => {
+                    r.tags.retain(|tag| tag.name != entry.name);
+                    r.tags.push(entry);
+                }
+                None => tags.registries.push(RegistryTags {
+                    registry: registry.clone(),
+                    tags: vec![entry],
+                }),
+            }
+        }
     }
 
     /// The tags the server sends (`TagNetworkSerialization.serializeTagsToNetwork`

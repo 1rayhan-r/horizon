@@ -440,22 +440,31 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
             predicate.bytes(&component);
         }
         let partial_count = r.count(r.remaining())?;
-        predicate.varint(partial_count as i32);
+        // A matcher whose component the other side lacks drops out (it cannot match there).
+        let mut partials = Writer::new();
+        let mut kept = 0;
         for _ in 0..partial_count {
             let predicate_type = r.bool()?;
-            predicate.bool(predicate_type);
             let raw = r.varint()?;
+            let tag = r.nbt()?;
             let mapped = if predicate_type {
                 raw
             } else {
                 ids::component(raw)
             };
             if mapped < 0 {
+                if super::older_than_26_3() {
+                    continue;
+                }
                 return Err(Error::new("unmapped partial predicate component"));
             }
-            predicate.varint(mapped);
-            predicate.nbt(&r.nbt()?);
+            partials.bool(predicate_type);
+            partials.varint(mapped);
+            partials.nbt(&tag);
+            kept += 1;
         }
+        predicate.varint(kept);
+        predicate.bytes(&partials.data);
         predicates.push(predicate.data);
     }
     w.varint(predicates.len() as i32);

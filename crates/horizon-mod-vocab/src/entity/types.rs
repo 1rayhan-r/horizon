@@ -75,6 +75,16 @@ impl TryFrom<u32> for EntityTypeKey {
     }
 }
 
+impl EntityTypeKey {
+    /// Reads `EntityType.getCategory()` for this registered type on either side without
+    /// spawning an entity: a mob type's declared category (vanilla's and mods' mob types),
+    /// a mod's general entity type's declared category, `Monster` for the ender dragon,
+    /// and `Misc` for every other registered type. Returns `None` with no backend.
+    pub fn category(self, host: &dyn Host) -> Option<MobCategory> {
+        crate::backend_of(host)?.entity_type_category(self)
+    }
+}
+
 /// A playing sound's channel, for `play_sound_source` and
 /// `play_streaming_source`: an id only, to tell sounds apart across the two
 /// hooks. It gives no control over the channel.
@@ -161,6 +171,21 @@ impl EntityRef {
     /// The open of the world the handle belongs to.
     pub fn epoch(self) -> WorldEpoch {
         self.epoch
+    }
+    /// Side: both.
+    /// The entity's position interpolated between the start of the current tick
+    /// and now by `partial` (`Entity.getPosition(float)`:
+    /// `Mth.lerp(partial, xo, x)` per axis). Returns `None` if either position
+    /// read returns `None`.
+    pub fn position_at(self, host: &dyn crate::Host, partial: f32) -> Option<[f64; 3]> {
+        let prev = self.previous_position(host)?;
+        let curr = self.position(host)?;
+        let t = f64::from(partial);
+        Some([
+            prev[0] + t * (curr[0] - prev[0]),
+            prev[1] + t * (curr[1] - prev[1]),
+            prev[2] + t * (curr[2] - prev[2]),
+        ])
     }
 }
 
@@ -1148,6 +1173,34 @@ impl PlayerRef {
     /// The player's UUID.
     pub fn uuid(self) -> u128 {
         self.uuid
+    }
+    /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
+    /// inputs, baseline result and starting costs, in the same priority and dependency order
+    /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
+    ///
+    /// Returns `Some(edits)` with the listeners' resulting `output`, `xp_cost` and
+    /// `material_cost` when no listener cancelled, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when the player
+    /// handle is stale or unavailable, or when an input stack is refused at the game
+    /// boundary.
+    ///
+    /// Side: both. On the server (`HostSide::Server`), runs in this player's turn so
+    /// `host.players().acting_player()` is this player (real, local or fake). On the
+    /// client (`HostSide::Client`), accepts only the logged-in local player.
+    pub fn anvil_update(
+        self,
+        host: HostSide<'_>,
+        pos: [i32; 3],
+        inputs: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits> {
+        match host {
+            HostSide::Server(host) => {
+                crate::backend::backend_mut_of(host)?.anvil_update_server(self, pos, inputs)
+            }
+            HostSide::Client(host) => {
+                crate::backend::client_backend_mut_of(host)?.anvil_update_client(self, pos, inputs)
+            }
+        }
     }
 }
 

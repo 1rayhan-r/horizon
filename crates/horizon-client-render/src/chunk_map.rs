@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+use horizon_core::chunk_alias::LevelAlias;
 use horizon_mod_runtime::attachments::{
     ATTACHMENTS_KEY, AttachmentError, Attachments, Holder, attachment_compound,
     observer::AttachmentObserver,
@@ -132,6 +133,9 @@ pub struct ChunkMap {
     touched_base: u64,
     /// The sequence number from which every column may have changed (`values_mut`, `clear`).
     touched_all: u64,
+    /// The level's chunk alias (`horizon_core::chunk_alias`): a key names the stored column
+    /// `alias.chunk(key)`, so code walking `cx ± 1` crosses into an aliased column unknowingly.
+    alias: LevelAlias,
 }
 /// The columns `ChunkMap::touched_since` remembers; an older cursor rebuilds.
 const MAX_TOUCHED: usize = 8192;
@@ -155,6 +159,7 @@ impl Default for ChunkMap {
             touched: VecDeque::new(),
             touched_base: 0,
             touched_all: 0,
+            alias: LevelAlias::default(),
         }
     }
 }
@@ -188,6 +193,21 @@ impl Drop for ChunkMap {
 }
 
 impl ChunkMap {
+    /// Give this map its level's chunk alias. Set it on an empty map, before any column arrives.
+    pub fn set_alias(&mut self, alias: LevelAlias) {
+        debug_assert!(self.columns.is_empty(), "the alias of a map in use changed");
+        self.alias = alias;
+    }
+    /// The level's chunk alias.
+    #[inline(always)]
+    pub fn alias(&self) -> &LevelAlias {
+        &self.alias
+    }
+    /// The stored column a key names: itself, without an alias.
+    #[inline(always)]
+    pub fn canonical(&self, key: Key) -> Key {
+        self.alias.chunk(key.0, key.1)
+    }
     /// Install the authoritative dimension's observer, including already loaded
     /// saved entries before their first read. Client/worker maps have no observer.
     pub fn observe_attachments(&mut self, observer: Arc<dyn AttachmentObserver>) {
@@ -264,6 +284,7 @@ impl ChunkMap {
             debug_assert!(self.columns.is_empty());
             return None;
         }
+        let key = &self.canonical(*key);
         let (cx, cz) = *key;
         let idx = grid_index(cx, cz, mask, self.grid_shift);
         if let Some(slot) = self.grid.get(idx) {
@@ -309,6 +330,7 @@ impl ChunkMap {
         touch: bool,
         f: impl FnOnce(&mut Arc<Chunk>) -> R,
     ) -> Option<R> {
+        let key = self.canonical(key);
         let chunk = self.columns.get_mut(&key)?;
         if touch {
             touch_fields(&mut self.touched, &mut self.touched_base, key);
@@ -337,6 +359,7 @@ impl ChunkMap {
 
     /// The live map, rebound after extras COW but never merely for lighting COW.
     pub fn attachments_mut(&mut self, key: &Key) -> Result<&mut Attachments, AttachmentError> {
+        let key = &self.canonical(*key);
         let chunk = self
             .columns
             .get_mut(key)
@@ -435,7 +458,15 @@ impl ChunkMap {
         }
         Some(slice.copied())
     }
+    /// Put `chunk` at `key`, its stored column ([`Self::canonical`]): a chunk is stored once,
+    /// and every alias finds it there.
     pub fn insert(&mut self, key: Key, mut chunk: Arc<Chunk>) -> Option<Arc<Chunk>> {
+        debug_assert_eq!(
+            key,
+            self.canonical(key),
+            "an aliased map was handed an alias, not its stored key"
+        );
+        let key = self.canonical(key);
         self.touch(key);
         let limits = chunk
             .saved
@@ -476,9 +507,13 @@ impl ChunkMap {
             loads.push((key, crate::world::recorder_order()));
         }
         if previous.is_none() {
-            for z in key.1 - 1..=key.1 + 1 {
-                for x in key.0 - 1..=key.0 + 1 {
-                    *self.near.entry((x, z)).or_insert(0) += 1;
+            // The count is for maps without an alias (`surrounded`): under one, far-apart stored
+            // columns can all name the same neighbour, past what a `u8` holds.
+            if !self.alias.is_some() {
+                for z in key.1 - 1..=key.1 + 1 {
+                    for x in key.0 - 1..=key.0 + 1 {
+                        *self.near.entry((x, z)).or_insert(0) += 1;
+                    }
                 }
             }
             self.revision = next_revision();
@@ -506,7 +541,52 @@ impl ChunkMap {
         }
         previous
     }
+    /// Makes the grid serve the column at `key`, which is in `columns` already (what `insert` does after it adds
+    /// one): a map that was lent chunks, or got them back, reads them by `get` like any other. `new` is whether
+    /// the column was not in `columns` before.
+    fn cache_slot(&mut self, key: Key, new: bool) {
+        let Some(cached) = self.columns.get(&key).map(Arc::clone) else {
+            return;
+        };
+        if self.grid_mask == 0 {
+            self.rebuild_grid(4);
+        } else if self.columns.len() > 2048 && self.grid_shift < 7 {
+            self.rebuild_grid(7);
+        } else if self.columns.len() > 128 && self.grid_shift < 6 {
+            self.rebuild_grid(6);
+        } else {
+            let idx = self.grid_idx(key.0, key.1);
+            let packed = pack_key(key.0, key.1);
+            let slot = &mut self.grid[idx];
+            match (new, slot.chunk.is_none()) {
+                (true, false) => self.grid_missing += 1,
+                (false, true) => self.grid_missing -= 1,
+                _ => {}
+            }
+            *slot = CachedSlot {
+                key_packed: packed,
+                chunk: Some(cached),
+            };
+        }
+    }
+    /// Takes the grid's handle on a column that has just left `columns` (what `remove` does for it), keeping
+    /// the count of columns the grid does not hold exact.
+    fn forget_slot(&mut self, key: Key) {
+        let in_grid = self.grid_mask != 0 && {
+            let idx = self.grid_idx(key.0, key.1);
+            let slot = &mut self.grid[idx];
+            let held = slot.chunk.is_some() && slot.key_packed == pack_key(key.0, key.1);
+            if held {
+                slot.chunk = None;
+            }
+            held
+        };
+        if !in_grid {
+            self.grid_missing -= 1;
+        }
+    }
     pub fn remove(&mut self, key: &Key) -> Option<Arc<Chunk>> {
+        let key = &self.canonical(*key);
         let removed_from_grid = if self.grid_mask != 0 {
             let idx = self.grid_idx(key.0, key.1);
             let slot = &mut self.grid[idx];
@@ -530,12 +610,14 @@ impl ChunkMap {
             if let Some(observer) = &self.attachment_observer {
                 observer.unload(Holder::Chunk([key.0, key.1]));
             }
-            for z in key.1 - 1..=key.1 + 1 {
-                for x in key.0 - 1..=key.0 + 1 {
-                    if let Some(n) = self.near.get_mut(&(x, z)) {
-                        *n -= 1;
-                        if *n == 0 {
-                            self.near.remove(&(x, z));
+            if !self.alias.is_some() {
+                for z in key.1 - 1..=key.1 + 1 {
+                    for x in key.0 - 1..=key.0 + 1 {
+                        if let Some(n) = self.near.get_mut(&(x, z)) {
+                            *n -= 1;
+                            if *n == 0 {
+                                self.near.remove(&(x, z));
+                            }
                         }
                     }
                 }
@@ -567,10 +649,18 @@ impl ChunkMap {
             self.min_valid_revision = self.revision;
         }
     }
-    /// Whether the column at `key` and its eight neighbours are all resident.
+    /// Whether the column at `key` and its eight neighbours are all resident. With an alias the
+    /// count can't tell: two resident columns can name the same neighbour, so each of the nine
+    /// is looked up at the column it names.
     #[inline]
     pub fn surrounded(&self, key: Key) -> bool {
-        self.near.get(&key) == Some(&9)
+        if !self.alias.is_some() {
+            return self.near.get(&key) == Some(&9);
+        }
+        (key.1.saturating_sub(1)..=key.1.saturating_add(1)).all(|z| {
+            (key.0.saturating_sub(1)..=key.0.saturating_add(1))
+                .all(|x| self.columns.contains_key(&self.canonical((x, z))))
+        })
     }
     #[inline]
     pub fn has_fresh(&self) -> bool {
@@ -592,9 +682,10 @@ impl ChunkMap {
         }
     }
     pub fn remove_fresh(&mut self, key: &Key) {
-        self.fresh.remove(key);
+        self.fresh.remove(&self.canonical(*key));
     }
     pub fn get_mut(&mut self, key: &Key) -> Option<&mut Arc<Chunk>> {
+        let key = &self.canonical(*key);
         let chunk = self.columns.get_mut(key)?;
         touch_fields(&mut self.touched, &mut self.touched_base, *key);
         evict_grid_slot(
@@ -605,6 +696,83 @@ impl ChunkMap {
             *key,
         );
         Some(chunk)
+    }
+    /// The chunks `region_of` assigns to a region, moved out into one map each (`regions` of them), for the
+    /// regions' ticks on threads of their own. Not a membership change: nothing is recorded here, `near` keeps
+    /// counting them, and [`ChunkMap::take_back`] puts them back as they were. To a region every chunk not lent
+    /// to it is not loaded.
+    pub fn lend(
+        &mut self,
+        regions: usize,
+        region_of: impl Fn(Key) -> Option<usize>,
+        scope: Option<&[Key]>,
+    ) -> Vec<ChunkMap> {
+        let mut out: Vec<ChunkMap> = (0..regions)
+            .map(|_| {
+                let mut part = ChunkMap::default();
+                part.attachment_observer = self.attachment_observer.clone();
+                // A region's map names its columns by the level's alias, as this one does.
+                part.alias = self.alias.clone();
+                part
+            })
+            .collect();
+        let mut gone = Vec::new();
+        let (fresh, near) = (&mut self.fresh, &self.near);
+        let mut take = |key: Key, chunk: Arc<Chunk>| {
+            let r = region_of(key).expect("extracted for its region");
+            gone.push(key);
+            if fresh.remove(&key) {
+                out[r].fresh.insert(key);
+            }
+            // The count of resident neighbours as the whole map has it: a region owns a ring of chunks around the
+            // ones it ticks, so only the edge of what it owns counts neighbours it was not lent.
+            if let Some(&n) = near.get(&key) {
+                out[r].near.insert(key, n);
+            }
+            out[r].columns.insert(key, chunk);
+            out[r].cache_slot(key, true);
+        };
+        match scope {
+            // Only the chunks of `scope` can go: each is looked up, the map is not walked.
+            Some(keys) => {
+                for &key in keys {
+                    if region_of(key).is_some()
+                        && let Some(chunk) = self.columns.remove(&key)
+                    {
+                        take(key, chunk);
+                    }
+                }
+            }
+            None => {
+                for (key, chunk) in self.columns.extract_if(|key, _| region_of(*key).is_some()) {
+                    take(key, chunk);
+                }
+            }
+        }
+        // The grid kept a handle on each: a lent column must read as absent here, and a handle left behind would
+        // also make the region's first write copy the whole column.
+        for key in gone {
+            self.forget_slot(key);
+        }
+        out
+    }
+    /// The chunks [`ChunkMap::lend`] lent, back (a region's tick never loads or drops a chunk).
+    pub fn take_back(&mut self, mut lent: ChunkMap) {
+        if lent.touched_all != 0 || lent.touched_base != 0 {
+            self.touch_all();
+        } else {
+            // Every returned column, not only the ones touched while lent: `lend` logged none, so a consumer
+            // that fell back to a full re-read during the lend rebuilt without them and would never read an
+            // untouched one again.
+            for key in lent.columns.keys().copied().collect::<Vec<_>>() {
+                self.touch(key);
+            }
+        }
+        self.fresh.extend(lent.fresh.drain());
+        for (key, chunk) in lent.columns.drain() {
+            let new = self.columns.insert(key, chunk).is_none();
+            self.cache_slot(key, new);
+        }
     }
     pub fn values_mut(&mut self) -> ValuesMut<'_, Key, Arc<Chunk>> {
         self.touch_all();
@@ -657,7 +825,7 @@ impl crate::light::LightWorld for ChunkMap {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use horizon_core::nbt::Tag;
     use horizon_mod_runtime::attachments::{
@@ -893,6 +1061,99 @@ mod tests {
     }
 
     #[test]
+    fn lent_chunks_leave_and_come_back_without_a_membership_change() {
+        let mut map = ChunkMap::default();
+        for x in 0..4 {
+            map.insert((x, 0), Arc::new(Chunk::empty(0, 0)));
+        }
+        let revision = map.membership_revision();
+        let parts = map.lend(2, |(x, _)| Some((x / 2) as usize), None);
+        assert_eq!(map.len(), 0);
+        assert_eq!(parts[0].len(), 2);
+        assert_eq!(parts[1].len(), 2);
+        // A region sees only what it was lent: its edge chunk is not surrounded by the other region's.
+        assert!(!parts[0].surrounded((0, 0)));
+        for part in parts {
+            map.take_back(part);
+        }
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.membership_revision(), revision);
+    }
+
+    #[test]
+    fn a_lend_scoped_to_a_region_takes_what_the_whole_walk_takes() {
+        let build = || {
+            let mut map = ChunkMap::default();
+            for x in 0..8 {
+                map.insert((x, 0), Arc::new(Chunk::empty(0, 0)));
+            }
+            map
+        };
+        // Region 0 owns chunks 2..=5; the scope names a few more that are not loaded or not its.
+        let region = |(x, _): (i32, i32)| (2..=5).contains(&x).then_some(0);
+        let scope = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (50, 0)];
+        let (mut walked, mut scoped) = (build(), build());
+        let by_walk = walked.lend(1, region, None);
+        let by_scope = scoped.lend(1, region, Some(&scope));
+        let keys = |m: &ChunkMap| {
+            let mut k: Vec<_> = m.keys().copied().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&by_scope[0]), [(2, 0), (3, 0), (4, 0), (5, 0)]);
+        assert_eq!(keys(&by_scope[0]), keys(&by_walk[0]));
+        assert_eq!(keys(&scoped), keys(&walked));
+        assert_eq!(keys(&scoped), [(0, 0), (1, 0), (6, 0), (7, 0)]);
+        // The lookup grid agrees with the columns on both sides.
+        assert!(by_scope[0].get(&(3, 0)).is_some() && scoped.get(&(3, 0)).is_none());
+        assert!(scoped.get(&(1, 0)).is_some());
+    }
+
+    #[test]
+    fn lent_columns_read_by_get_where_they_are_and_nowhere_else() {
+        let mut map = ChunkMap::default();
+        for x in 0..4 {
+            map.insert((x, 0), Arc::new(Chunk::empty(x, 0)));
+        }
+        let mut parts = map.lend(2, |(x, _)| Some((x / 2) as usize), None);
+        // A lent column is gone from the map it left, whatever its lookup grid remembers, and found in the map it
+        // went to.
+        assert!(map.get(&(0, 0)).is_none());
+        assert!(!map.contains_key(&(3, 0)));
+        assert!(parts[0].get(&(1, 0)).is_some());
+        assert!(parts[0].get(&(2, 0)).is_none());
+        assert!(parts[1].contains_key(&(3, 0)));
+        // A column a region edits is the edited one when it comes back, by `get` too.
+        Arc::make_mut(parts[1].get_mut(&(3, 0)).unwrap()).lit = true;
+        for part in parts {
+            map.take_back(part);
+        }
+        assert!(map.get(&(3, 0)).unwrap().lit);
+        assert!(!map.get(&(0, 0)).unwrap().lit);
+    }
+
+    #[test]
+    fn columns_back_from_a_lend_are_all_in_the_touch_log() {
+        let mut map = ChunkMap::default();
+        for x in 0..3 {
+            map.insert((x, 0), Arc::new(Chunk::empty(0, 0)));
+        }
+        let cursor = map.touch_cursor();
+        let parts = map.lend(1, |_| Some(0), None);
+        for part in parts {
+            map.take_back(part);
+        }
+        // Nothing was touched while lent, yet a consumer that re-read during the lend missed these columns.
+        let mut seen: Vec<_> = map
+            .touched_since(cursor)
+            .expect("log kept")
+            .copied()
+            .collect();
+        seen.sort();
+        assert_eq!(seen, vec![(0, 0), (1, 0), (2, 0)]);
+    }
+
+    #[test]
     fn membership_tokens_track_keys_and_map_replacement_only() {
         let mut map = ChunkMap::default();
         let empty = map.membership_revision();
@@ -1068,6 +1329,36 @@ mod tests {
             .collect();
         assert_eq!(ordered, expected);
         assert_eq!(ordered.len(), 3);
+    }
+
+    #[test]
+    fn surrounded_counts_each_neighbour_once_under_an_alias() {
+        /// Only chunk 100 0 is an alias, of 0 0.
+        #[derive(Debug)]
+        struct One;
+        impl horizon_core::chunk_alias::ChunkAlias for One {
+            fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
+                if (cx, cz) == (100, 0) {
+                    [0, 0]
+                } else {
+                    [cx, cz]
+                }
+            }
+        }
+        let mut map = ChunkMap::default();
+        map.set_alias(LevelAlias::new(Some(Arc::new(One))));
+        for z in -1..=1 {
+            for x in -1..=1 {
+                map.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        assert!(map.surrounded((0, 0)));
+        // 99 0 neighbours 100 0, which names 0 0: still the same nine columns around 0 0.
+        map.insert((99, 0), Arc::new(Chunk::empty(99, 0)));
+        assert!(map.surrounded((0, 0)));
+        // One real neighbour gone: no longer surrounded, whatever else names 0 0.
+        map.remove(&(1, 0));
+        assert!(!map.surrounded((0, 0)));
     }
 
     #[test]
@@ -1496,6 +1787,46 @@ mod tests {
                 }
             }
         }
+        assert_grid_invariants(&map);
+    }
+
+    /// A stand-in alias: X repeats every `.0` chunks.
+    #[derive(Debug)]
+    pub(crate) struct RepeatX(pub(crate) i32);
+    impl horizon_core::chunk_alias::ChunkAlias for RepeatX {
+        fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
+            [cx.rem_euclid(self.0), cz]
+        }
+    }
+    pub(crate) fn repeat_x(chunks: i32) -> LevelAlias {
+        LevelAlias::new(Some(Arc::new(RepeatX(chunks))))
+    }
+
+    /// An aliased map stores each column once: any alias of a key reads, writes and removes the
+    /// stored column, and the neighbour counts meet across the aliased edge.
+    #[test]
+    fn an_aliased_map_names_one_column_by_every_alias() {
+        let mut map = ChunkMap::default();
+        map.set_alias(repeat_x(8));
+        for x in 0..8 {
+            for z in -1..=1 {
+                map.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        assert_eq!(map.len(), 24);
+        assert!(
+            map.contains_key(&(8, 0)) && map.contains_key(&(-1, 0)) && map.contains_key(&(-17, 1))
+        );
+        assert!(std::ptr::eq(
+            &**map.get(&(9, 0)).unwrap(),
+            &**map.get(&(1, 0)).unwrap()
+        ));
+        // Column 0's neighbours west are column 7's: all nine resident.
+        assert!(map.surrounded((0, 0)) && map.surrounded((8, 0)) && map.surrounded((7, 0)));
+        map.mutate_chunk((16, 0), |c| Arc::make_mut(c).fresh = true);
+        assert!(map.get(&(0, 0)).unwrap().fresh);
+        assert!(map.remove(&(-8, 0)).is_some());
+        assert!(!map.contains_key(&(0, 0)) && !map.surrounded((1, 0)) && !map.surrounded((7, 0)));
         assert_grid_invariants(&map);
     }
 }
