@@ -3035,7 +3035,11 @@ mod tests {
         }));
         let sent = s.clientbound(&moved.encode()).unwrap().unwrap();
         let mut want = Writer::new();
-        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::MOVE_ENTITY_POS).unwrap());
+        want.varint(
+            ServerVersion::V26_3
+                .clientbound_id_down(State::Play, packet_ids::play::clientbound::MOVE_ENTITY_POS)
+                .unwrap(),
+        );
         want.varint(7);
         want.varint(1 | 1 << 1);
         want.varint(1);
@@ -3051,7 +3055,14 @@ mod tests {
         });
         let sent = s.clientbound(&sync.encode()).unwrap().unwrap();
         let mut want = Writer::new();
-        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::ENTITY_POSITION_SYNC).unwrap());
+        want.varint(
+            ServerVersion::V26_3
+                .clientbound_id_down(
+                    State::Play,
+                    packet_ids::play::clientbound::ENTITY_POSITION_SYNC,
+                )
+                .unwrap(),
+        );
         want.varint(9);
         want.varint(1);
         want.varint(1);
@@ -3070,7 +3081,11 @@ mod tests {
         });
         let sent = s.clientbound(&swing.encode()).unwrap().unwrap();
         let mut want = Writer::new();
-        want.varint(ServerVersion::V26_3.clientbound_id_down(State::Play, packet_ids::play::clientbound::SWING_ANIMATION).unwrap());
+        want.varint(
+            ServerVersion::V26_3
+                .clientbound_id_down(State::Play, packet_ids::play::clientbound::SWING_ANIMATION)
+                .unwrap(),
+        );
         [7, 1, 2, 8].into_iter().for_each(|v| want.varint(v));
         assert_eq!(sent, want.data, "swing");
     }
