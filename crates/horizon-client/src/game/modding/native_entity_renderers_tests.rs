@@ -427,7 +427,7 @@ fn primed_tnt_and_experience_orbs_draw_their_registered_renderers() {
                 5,
             ));
             let mut orb_out = Vec::new();
-            let live = game.orbs.iter().map(|o| crate::game::entities::orb_draw::OrbFrame {
+            let live = game.orbs.iter().map(|o| crate::game::orb_draw::OrbFrame {
                 orb: o,
                 at: FEET,
                 previous: FEET,
