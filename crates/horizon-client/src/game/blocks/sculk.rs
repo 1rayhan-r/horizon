@@ -144,8 +144,9 @@ pub(super) struct SculkState {
     last_health: Option<f32>,
     /// The darkness effect's blend factor, previous and current tick.
     pub darkness: (f32, f32),
-    /// Who causes the block changes being processed (the player's actions).
-    pub actor: Option<Who>,
+    /// Who causes the block changes being processed (the player's actions, or a
+    /// breaking entity a mod named, living or not).
+    pub actor: Option<EventSource>,
     ticks: u32,
     pub tracker_loaded: bool,
     /// Who sets off the shrieker `try_shriek` is trying, whose tracker
@@ -378,7 +379,15 @@ fn dist_sqr(a: [i32; 3], b: (i32, i32, i32)) -> i64 {
 impl Game<'_> {
     /// Run `f` with the player as the cause of the block changes it makes.
     pub(super) fn with_player_actor<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let prior = self.sculk.actor.replace(Who::Player);
+        self.with_sculk_actor(Some(Who::Player.into()), f)
+    }
+    /// Run `f` with `actor` as the cause of the block changes it makes.
+    pub(super) fn with_sculk_actor<T>(
+        &mut self,
+        actor: Option<EventSource>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prior = std::mem::replace(&mut self.sculk.actor, actor);
         let out = f(self);
         self.sculk.actor = prior;
         out
@@ -498,9 +507,10 @@ impl Game<'_> {
             map.insert("warden_spawn_tracker".into(), tag);
         }
     }
-    /// Who is causing the block changes being processed.
+    /// Who is causing the block changes being processed, when it is a living
+    /// actor (a non-living cause has no `Who`).
     pub(super) fn sculk_actor(&self) -> Option<Who> {
-        self.sculk.actor
+        self.sculk.actor.and_then(EventSource::actor)
     }
 
     // ---- setup and the block entity index ----
@@ -723,6 +733,15 @@ impl Game<'_> {
             .player
             .as_ref()
             .map_or((true, true), |p| (p.health.dead_or_dying(), self.creative));
+        let hidden = self.lan.as_ref().is_some_and(|host| {
+            self.lan_acting_uuid
+                .or_else(|| {
+                    self.level
+                        .player_uuid
+                        .map(horizon_client::lan::playerdata::ints_uuid)
+                })
+                .is_some_and(|uuid| host.hub.hidden.contains_key(&uuid))
+        });
         Context {
             source: Some(Who::Player.into()),
             owner: None,
@@ -733,7 +752,7 @@ impl Game<'_> {
             spectator: self.spectator(),
             stepping_carefully: self.keys.held(Action::Sneak),
             dampens: false,
-            targetable: !dead && !creative && !self.spectator(),
+            targetable: !dead && !creative && !self.spectator() && !hidden,
             living: true,
             player: true,
         }
@@ -1103,8 +1122,21 @@ impl Game<'_> {
         state: Option<BlockStateId>,
         sourceless: bool,
     ) {
-        let who = if sourceless { None } else { self.sculk.actor };
-        self.post_block_game_event(event, [pos.x, pos.y, pos.z], who, state);
+        let source = if sourceless { None } else { self.sculk.actor };
+        match source {
+            // A non-living cause (an item or projectile a mod named as breaker)
+            // keeps its full entity source, as `post_contextual_game_event` posts it.
+            Some(EventSource::Entity(id)) => {
+                let ctx = self.entity_event_context(id, state);
+                self.post_game_event(event, center((pos.x, pos.y, pos.z)), ctx);
+            }
+            living => self.post_block_game_event(
+                event,
+                [pos.x, pos.y, pos.z],
+                living.and_then(EventSource::actor),
+                state,
+            ),
+        }
     }
 
     fn occluded(&self, origin: [f64; 3], dest: [f64; 3]) -> bool {
@@ -1280,8 +1312,7 @@ impl Game<'_> {
         let mut laps = horizon_client::spans::laps();
         self.sculk_prepare();
         laps.lap("sculk_prepare");
-        self.load_warden_tracker();
-        self.sculk.tracker.tick();
+        self.tick_warden_tracker();
         self.tick_darkness_blend();
         laps.lap("sculk_wardens");
         // Idle fast path (#14221): with no sculk block listener loaded, no
@@ -2872,8 +2903,11 @@ impl Game<'_> {
 
     /// `RedStoneOreBlock.spawnParticles`: a red dust puff for each face of the
     /// ore that is not against a solid block. Non-axis coordinates draw from
-    /// the client level random, x then y then z. It is `level.addParticle`, so
-    /// only the local player's own click or step draws it, not a guest's turn.
+    /// the level random, x then y then z: the server's `world.random` on the
+    /// server (`interact`/`attack`, whose `addParticle` draws still count),
+    /// the client level random in remote prediction. It is
+    /// `level.addParticle`, so only the local player's own click or step
+    /// draws it, not a guest's turn.
     pub(super) fn redstone_ore_particles(&mut self, pos: [i32; 3]) {
         if self.lan_acting.is_some()
             || !matches!(
@@ -2902,6 +2936,8 @@ impl Game<'_> {
             for axis in 0..3 {
                 at[axis] = if step[axis] != 0 {
                     0.5 + 0.5625 * f64::from(step[axis])
+                } else if self.remote.is_none() && !self.options.execution_role.is_client() {
+                    f64::from(self.world.random.next_float())
                 } else {
                     f64::from(self.particles.level_random().next_float())
                 };
@@ -2941,12 +2977,56 @@ impl Game<'_> {
         }
     }
 
-    /// `RedStoneOreBlock.useItemOn`: a right-click lights the ore whatever the
-    /// hand holds. PASS when the hand holds a block item, which goes on
-    /// to be placed; SUCCESS otherwise.
+    /// `BlockPlaceContext.canPlace` for a click on the ore at `pos` through
+    /// `face`, in the real placement context of the click (clicked face and
+    /// point, inside flag, the player's yaw, pitch and sneaking, the held
+    /// item): the clicked cell or the cell past the face can be replaced.
+    pub(super) fn redstone_ore_can_place(
+        &mut self,
+        pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
+        held: Option<&horizon_client::items::ItemStack>,
+    ) -> bool {
+        let Some(held) = held.filter(|s| {
+            self.res
+                .items()
+                .get(&s.item)
+                .is_some_and(|i| i.block.is_some())
+        }) else {
+            return false;
+        };
+        let face = Direction::ALL
+            .into_iter()
+            .find(|d| d.normal() == face)
+            .unwrap_or(Direction::Up);
+        let ctx = horizon_world::level::PlaceContext {
+            clicked_pos: BlockPos::new(pos[0], pos[1], pos[2]),
+            face,
+            hit: Vec3::new(point[0], point[1], point[2]),
+            inside,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            sneaking,
+            item: held.item.to_string(),
+            can_use_game_master_blocks: self.can_use_game_master_blocks(),
+        };
+        self.with_level(|b, level, ticks| b.block_place_can_place(level, ticks, &ctx))
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the ore's interact runs whatever the
+    /// hand holds — dust on the client, lit on the server. PASS (placement
+    /// continues) only when the hand holds a block item that can be placed
+    /// (`BlockPlaceContext.canPlace`); SUCCESS otherwise.
     pub(super) fn use_redstone_ore(
         &mut self,
         pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
         held: Option<&horizon_client::items::ItemStack>,
     ) -> Result<Option<mod_api::InteractionResult>> {
         use mod_api::InteractionResult as Answer;
@@ -2958,17 +3038,13 @@ impl Game<'_> {
         }
         self.redstone_ore_particles(pos);
         self.attack_block(pos)?;
-        let block_item = held.is_some_and(|s| {
-            self.res
-                .items()
-                .get(&s.item)
-                .is_some_and(|i| i.block.is_some())
-        });
-        Ok(Some(if block_item {
-            Answer::Pass
-        } else {
-            Answer::Success
-        }))
+        Ok(Some(
+            if self.redstone_ore_can_place(pos, face, point, inside, sneaking, held) {
+                Answer::Pass
+            } else {
+                Answer::Success
+            },
+        ))
     }
 
     pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
@@ -3550,6 +3626,90 @@ mod tests {
             Some(99)
         );
         assert_eq!(event_cause(None, Some(42)), None);
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the interact runs unconditionally —
+    /// dust and lit in every arm. PASS (placement continues) only for a
+    /// block item whose placement cell can be replaced; a solid cell or a
+    /// non-block item answers SUCCESS instead.
+    #[test]
+    #[ignore = "daily"]
+    fn redstone_ore_passes_only_when_the_held_block_can_be_placed() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, items::ItemStack};
+        use mod_api::InteractionResult;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            // The dust limiter drops particles past 32 blocks of the camera.
+            game.particles.camera = [1.5, 65.5, 1.5];
+            let registry = game.pack.assets.registry;
+            let ore = registry.default_state("minecraft:redstone_ore").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            let lit = |game: &Game<'_>| {
+                game.pack
+                    .assets
+                    .registry
+                    .state(game.world.block(1, 64, 1))
+                    .and_then(|s| s.properties.get("lit").cloned())
+                    == Some("true".into())
+            };
+            let click = |game: &mut Game<'_>, held: &ItemStack| {
+                game.particles.clear();
+                let answer = game
+                    .use_redstone_ore(
+                        [1, 64, 1],
+                        [0, 1, 0],
+                        [1.5, 65.0, 1.5],
+                        false,
+                        false,
+                        Some(held),
+                    )
+                    .unwrap();
+                // Spawned dust queues in the engine until its next tick.
+                let level = horizon_client::particles::ParticleLevel {
+                    world: &game.world,
+                    facts: game.res.facts(),
+                    collision: game.collision,
+                    player: None,
+                    cached_chunk: std::cell::Cell::new(None),
+                };
+                game.particles.tick(&level);
+                (answer, !game.particles.is_empty())
+            };
+            let block_item = ItemStack::new("minecraft:stone", 1);
+            let stick = ItemStack::new("minecraft:stick", 1);
+            game.world.set(1, 64, 1, ore).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Pass), true),
+                "air above: interact lights and dusts, then passes to placement"
+            );
+            assert!(lit(game), "the interact lit the ore even on the PASS arm");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, stone).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Success), true),
+                "a solid cell above cannot take the block: SUCCESS, still lit and dusted"
+            );
+            assert!(lit(game), "the ore lit");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, air).unwrap();
+            assert_eq!(
+                click(game, &stick),
+                (Some(InteractionResult::Success), true),
+                "a non-block item: SUCCESS, lit and dusted whatever stands above"
+            );
+            assert!(lit(game), "the ore lit");
+        });
     }
 
     #[test]

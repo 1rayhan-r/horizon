@@ -167,6 +167,10 @@ when the client level is replaced or the client disconnects; a same-level respaw
 keeps its epoch. Unlike `view_hit` and `raycast`, this does not find blocks
 in distant terrain or return a block behind a targeted entity.
 
+`ClientHost::crosshair_living()` is the vanilla attack-indicator target check: it is
+`true` for an alive living target inside the current main-hand attack reach,
+and `false` otherwise or without a logged-in local client player.
+
 A client `EntityRef` supports `bounding_box(host)`, `eye_height(host)` and
 `eye_position(host)`. For the local player these use the current predicted body and pose;
 for a tracked target they use the client's displayed body. Stale handles and entities the
@@ -212,9 +216,13 @@ These read the local player as the client sees it. None of them sends packets.
   order the server added them: `Vec<ClientBossBarEntry>` with each bar's `name` and `progress`
   (0 to 1, as drawn). It is `None` outside a world.
 - `ClientHost::client_session().client_fishing_hook()` is the local player's fishing hook:
-  `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
-  tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when
-  no hook is out.
+  `ClientFishingHook { position, biting, open_water }`. `position` is the bobber's position as
+  the client tracks it; `biting` is true while a fish is biting; `open_water` is the
+  `FishingHook.calculateOpenWater` condition vanilla's loot predicate tests, computed
+  live at the bobber's block on each read, so it answers during the lure wait too.
+  Before the bobber has floated on water it only reflects the surroundings at its
+  block, so a cast still in flight over land or high above water reads false. It is
+  `None` outside a world or when no hook is out.
 - `ClientHost::local_item_use()` is the item in use: `ItemUse { hand, ticks_used, ticks_remaining }`
   (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`, `getUseItemRemainingTicks`).
   `ticks_used + ticks_remaining` is the use duration. It is `None` when no item is in use or no world
@@ -223,6 +231,9 @@ These read the local player as the client sees it. None of them sends packets.
   `0.0..=1.0`, using the same ticker as the HUD. `local_attack_strength_delay()` gives the
   current full recharge in ticks, including attribute modifiers. A nonfinite `partial` or no
   local player gives `None` for the scale.
+- `ClientHost::jump_riding_scale()` is the local player's mount jump charge in `0.0..=1.0`,
+  matching the built-in jump bar (`LocalPlayer.getJumpRidingScale`). It returns `0.0` when not
+  controlling a jumpable mount or outside a client world.
 - `ClientHost::local_sleep_timer()` gives the timer that drives the bed overlay: awake is
   zero, sleep rises to 100, and the wake fade uses 100–109 before going back to zero.
   For current mining, use `host.local_player()?.block_breaking(host)`: it reads predicted

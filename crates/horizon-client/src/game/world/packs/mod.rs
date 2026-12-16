@@ -352,6 +352,10 @@ impl Game<'_> {
     /// progress meanwhile, and the overlay takes no input (`LoadingOverlay`),
     /// so what is held is released (`KeyMapping.releaseAll`).
     pub(super) fn spawn_pack_reload(&mut self, kind: ReloadKind) -> std::io::Result<()> {
+        // A fresh reload shows its overlay until a frame's `reload_overlay`
+        // listener hides it.
+        self.reload_overlay_hidden = false;
+        self.reload_overlay_draw = None;
         self.keys.clear();
         self.physical_keys.clear();
         self.left = false;
@@ -427,6 +431,16 @@ impl Game<'_> {
         self.pack_reload = Some(PackReload::spawn(kind, stage)?);
         Ok(())
     }
+    /// Whether the resource reload overlay (`LoadingOverlay`) is currently showing:
+    /// a reload is in flight and no mod hid it in `reload_overlay`.
+    pub(in crate::game) fn reload_overlay_visible(&self) -> bool {
+        self.reload_overlay_shown()
+    }
+    /// Whether the overlay covers the frame and takes input: a reload is in
+    /// flight and `reload_overlay` was not cancelled on its last frame.
+    pub(in crate::game) fn reload_overlay_shown(&self) -> bool {
+        self.pack_reload.is_some() && !self.reload_overlay_hidden
+    }
     /// `LoadingOverlay.tick` once the reload is done: the staged pack is
     /// applied on the render thread, and its outcome goes to whoever asked
     /// (`reloadResourcePacks`' callback, or `PackReloadConfig.Callbacks`).
@@ -435,6 +449,8 @@ impl Game<'_> {
             return;
         };
         self.pack_reload = None;
+        self.reload_overlay_hidden = false;
+        self.reload_overlay_draw = None;
         let result =
             staged.and_then(|staged| self.apply_staged_pack(staged).map_err(|e| e.to_string()));
         match kind {
@@ -451,6 +467,17 @@ impl Game<'_> {
                 self.finish_pack_reload(result.is_ok());
             }
         }
+    }
+    /// A pack reload still up, for a test: its worker is done at once and
+    /// nothing applies it, so the `LoadingOverlay` simply stays up.
+    #[cfg(test)]
+    pub(in crate::game) fn test_pack_reload(&mut self) {
+        self.pack_reload = Some(
+            PackReload::spawn_holding(ReloadKind::Selection, Duration::ZERO, |_| {
+                Err("staged".into())
+            })
+            .unwrap(),
+        );
     }
     /// The render-thread half: the renderer on the new pack's textures, then
     /// the swap (`ReloadInstance`'s application listeners).
@@ -543,6 +570,11 @@ impl Game<'_> {
         self.mods.root_feature_flags = root_feature_flags;
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
+        if let Some(remote) = &mut self.remote
+            && let Some(env) = &mut remote.level_environment
+        {
+            env.reload_packs(&remote.level, self.pack.environment_of(&remote.level));
+        }
         self.settings.packs_override_leaves = Some(self.pack.packs_override_leaves);
         let skip = self
             .settings
@@ -554,6 +586,7 @@ impl Game<'_> {
         self.dynamic_textures.rebind(&mut self.gui.atlas);
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         // The new atlas's skin and map slots are blank: players and maps
         // upload into it again instead of naming sprites it does not have.
         self.skin_slots.forget();
@@ -641,8 +674,14 @@ impl Game<'_> {
         if let Some(mut renderer) = renderer {
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
-            if let Some(old) = &self.renderer {
+            if let Some(old) = &mut self.renderer {
                 renderer.resize(old.config.width, old.config.height);
+                // A capture accepted before the swap (the keyboard's globals
+                // fire above the reload gate) must not die with the old
+                // renderer: its queued request, running readback and
+                // finished result move to the new one. A failed build
+                // above returned with the old renderer keeping its work.
+                renderer.adopt_screenshot_work(old);
             }
             self.renderer = Some(renderer);
             self.apply_ui_settings();
@@ -814,6 +853,16 @@ const RELOAD_LINES: [&str; 4] = [
 fn reload_waits(world_loading: bool, in_flight: bool) -> bool {
     world_loading || in_flight
 }
+/// The `reload_overlay` stage for a staging checkpoint index: the worker's
+/// `progress.set` calls walk `RELOAD_LINES` in this order.
+fn reload_overlay_stage(index: u32) -> mod_api::ReloadOverlayStage {
+    match index {
+        0 => mod_api::ReloadOverlayStage::Preparing,
+        1 => mod_api::ReloadOverlayStage::LoadingAssets,
+        2 => mod_api::ReloadOverlayStage::LoadingTables,
+        _ => mod_api::ReloadOverlayStage::Applying,
+    }
+}
 /// Who asked for a pack reload: its outcome goes back there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReloadKind {
@@ -869,6 +918,12 @@ impl PackReload {
     }
     pub(super) fn kind(&self) -> ReloadKind {
         self.kind
+    }
+    /// The overlay's checkpoint once: its line, fraction and stage describe one value,
+    /// not three loads the staging worker may have moved between.
+    pub(super) fn checkpoint(&self) -> (&'static str, f32, mod_api::ReloadOverlayStage) {
+        let (stage, line, fraction) = self.progress.checkpoint();
+        (line, fraction, reload_overlay_stage(stage))
     }
     /// The staged pack once the worker is done and the overlay has had its
     /// second (taken once); none while either is outstanding.
@@ -1248,5 +1303,77 @@ mod tests {
         assert!(reload_waits(true, false));
         assert!(reload_waits(false, true));
         assert!(reload_waits(true, true));
+    }
+
+    #[test]
+    fn reload_overlay_stages_follow_the_checkpoint_order() {
+        use mod_api::ReloadOverlayStage;
+        assert_eq!(reload_overlay_stage(0), ReloadOverlayStage::Preparing);
+        assert_eq!(reload_overlay_stage(1), ReloadOverlayStage::LoadingAssets);
+        assert_eq!(reload_overlay_stage(2), ReloadOverlayStage::LoadingTables);
+        assert_eq!(reload_overlay_stage(3), ReloadOverlayStage::Applying);
+        assert_eq!(
+            reload_overlay_stage(u32::MAX),
+            ReloadOverlayStage::Applying,
+            "past the last checkpoint stays Applying"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_reads_whether_the_reload_overlay_is_up() {
+        use mod_api::prelude::ScreensClientHost;
+
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!ScreensClientHost::reload_overlay_visible(game));
+
+            let (release, blocked) = mpsc::channel::<()>();
+            let hold = Duration::from_secs(3600);
+            game.pack_reload = Some(
+                PackReload::spawn_holding(ReloadKind::Selection, hold, move |_| {
+                    blocked.recv().unwrap();
+                    Err("staged".into())
+                })
+                .unwrap(),
+            );
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while a reload stages"
+            );
+
+            // Release the worker and wait for it to finish; the overlay hold still keeps it up.
+            release.send(()).unwrap();
+            for _ in 0..500 {
+                if game
+                    .pack_reload
+                    .as_ref()
+                    .and_then(|r| r.handle.as_ref())
+                    .is_some_and(|h| h.is_finished())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                game.pack_reload
+                    .as_ref()
+                    .and_then(|r| r.handle.as_ref())
+                    .is_some_and(|h| h.is_finished()),
+                "staging finished within the poll loop"
+            );
+            game.drive_pack_reload();
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while the overlay hold is still up after staging"
+            );
+
+            // Once the hold has passed and drive_pack_reload clears the overlay, it is gone.
+            game.pack_reload.as_mut().unwrap().hold = Duration::ZERO;
+            game.drive_pack_reload();
+            assert!(
+                !ScreensClientHost::reload_overlay_visible(game),
+                "false once the overlay is gone"
+            );
+        });
     }
 }

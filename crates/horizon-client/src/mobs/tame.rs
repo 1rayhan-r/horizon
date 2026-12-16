@@ -74,7 +74,14 @@ pub fn register(m: &mut Mob) {
     g.add(6, FollowOwner::new(1.0, 10.0, 2.0));
     g.add(7, Breed::new(1.0));
     g.add(8, Stroll::avoiding_water(1.0));
-    g.add(9, Beg { food, ticks: 0 });
+    g.add(
+        9,
+        Beg {
+            food,
+            ticks: 0,
+            player: None,
+        },
+    );
     g.add(10, LookAtPlayer::new(8.0));
     g.add(10, RandomLookAround::default());
     m.ai.targets.add(
@@ -263,6 +270,7 @@ fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
     if let Some(selection) = w.player_selection
         && let Some(p) = selection
             .players()
+            .iter()
             .find(|p| owned_by(Some(owner), p.view.uuid))
     {
         return Some(&p.view);
@@ -397,14 +405,14 @@ impl Goal for SitWhenOrdered {
         JUMP | MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !m.extra.sitting && !m.extra.tame {
+        if !m.extra.tame {
             return false;
         }
         if m.fluids.in_water || !m.on_ground {
             return false;
         }
         match owner_distance_sqr(m, cx.w) {
-            None => true,
+            None => m.extra.sitting,
             Some(d) => {
                 let attacked = owner_view(m, cx.w).is_some_and(|p| p.hurt_by.is_some());
                 !(d < 144.0 && attacked) && m.extra.sitting
@@ -558,7 +566,11 @@ fn owner_target_alive(m: &Mob, w: &MobWorld, record: Option<(HurtWho, i64)>) -> 
                 && w.difficulty.base != 0
                 && owner_view(m, w).is_some_and(|owner| {
                     w.player_by_uuid(uuid).is_some_and(|p| {
-                        p.alive && !p.creative && !p.spectator && !allied(&owner.team, &p.team)
+                        p.alive
+                            && !p.creative
+                            && !p.spectator
+                            && !p.hidden
+                            && !allied(&owner.team, &p.team)
                     })
                 })
         }
@@ -714,6 +726,7 @@ fn player_victim_accepted(
         && victim.alive
         && !victim.creative
         && !victim.spectator
+        && !victim.hidden
         && can_harm_player(pvp, owner, victim)
 }
 /// Whether two players are on the same scoreboard team.
@@ -765,10 +778,12 @@ fn wants_to_attack_mob(m: &Mob, w: &MobWorld, id: u32) -> bool {
 struct Beg {
     food: std::sync::Arc<[String]>,
     ticks: i32,
+    /// `BegGoal.player`, among the level's.
+    player: Option<super::PlayerKey>,
 }
 impl Beg {
     fn interesting(&self, w: &MobWorld) -> bool {
-        let Some(p) = w.selected_player() else {
+        let Some(p) = self.player.and_then(|key| w.player_view(key)) else {
             return false;
         };
         let held = |i: &Option<std::sync::Arc<str>>| {
@@ -785,12 +800,18 @@ impl Goal for Beg {
         LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.selected_player()
-            .is_some_and(|p| p.alive && !p.spectator && m.distance_sqr(p.position) <= 64.0)
-            && self.interesting(cx.w)
+        // `getNearestPlayer(begTargeting, wolf)`: the nearest of every player
+        // of the level (an owner or not), then whether they hold something.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| {
+            w.selected_player()
+                .is_some_and(|p| p.alive && !p.spectator && m.distance_sqr(p.position) <= 64.0)
+        });
+        self.player.is_some() && self.interesting(cx.w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.selected_player()
+        self.player
+            .and_then(|key| cx.w.player_view(key))
             .is_some_and(|p| p.alive && m.distance_sqr(p.position) <= 64.0)
             && self.ticks > 0
             && self.interesting(cx.w)
@@ -801,9 +822,10 @@ impl Goal for Beg {
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.flag = false;
+        self.player = None;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some(p) = cx.w.selected_player() {
+        if let Some(p) = self.player.and_then(|key| cx.w.player_view(key)) {
             let max = m.max_head_x_rot();
             m.look_at_speed([p.position.x, p.eye[1], p.position.z], 10.0, max);
         }
@@ -814,7 +836,7 @@ impl Goal for Beg {
 /// peaceful.
 fn valid_player_target(w: &MobWorld) -> bool {
     w.selected_player()
-        .is_some_and(|p| !p.creative && !p.spectator)
+        .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
         && w.difficulty.id != 0
 }
 /// `NeutralMob.stopBeingAngry`.
@@ -861,7 +883,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let target = m.ai.target.filter(|t| {
         *t != Who::Player
             || w.selected_player()
-                .is_some_and(|p| !p.creative && !p.spectator)
+                .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
     });
     if let Some(target) = target {
         m.extra.angry_at = Some(target);
@@ -882,7 +904,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     // joins) keeps the anger.
     if angry_at == Some(Who::Player)
         && w.selected_player()
-            .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
+            .is_some_and(|p| p.creative || p.spectator || p.hidden || w.difficulty.id == 0)
     {
         stop_being_angry_with_world(m, Some(w));
     }
@@ -1373,6 +1395,8 @@ impl Goal for OcelotAvoid {
     }
 }
 /// `TamableAnimal.readAdditionalSaveData`: the saved order sets the pose too.
+/// NoAI pets and retained-goal reloads keep it; goal start and stop maintain
+/// it after, and the owner standing the pet clears it explicitly.
 pub fn restore_sitting(m: &mut Mob, ordered: bool) {
     m.extra.sitting = ordered;
     m.extra.sitting_pose = ordered;
@@ -1400,7 +1424,11 @@ impl Goal for CatTempt {
             return false;
         }
         // CatTemptGoal.canScare: a selected player that is the tempter is not scared.
-        let picked = self.1.is_some() && self.1 == cx.w.selected_player().map(|p| p.uuid);
+        let tempter = self
+            .0
+            .tempting_player()
+            .and_then(|key| cx.w.player_view(key));
+        let picked = self.1.is_some() && self.1 == tempter.map(|p| p.uuid);
         let scare = self.0.can_scare;
         self.0.can_scare = scare && !picked;
         let go = self.0.can_continue(m, cx);
@@ -1430,7 +1458,11 @@ impl Goal for CatTempt {
         // CatTemptGoal.tick: pick the tempting player with a 1 in 600 chance a
         // tick while none is picked, else drop the pick with a 1 in 500 chance.
         if self.1.is_none() && m.random.next_int_bound(reduced(600)).unwrap_or(1) == 0 {
-            self.1 = cx.w.selected_player().map(|p| p.uuid);
+            self.1 = self
+                .0
+                .tempting_player()
+                .and_then(|key| cx.w.player_view(key))
+                .map(|p| p.uuid);
         } else if m.random.next_int_bound(reduced(500)).unwrap_or(1) == 0 {
             self.1 = None;
         }
@@ -2628,6 +2660,57 @@ mod tests {
         }
     }
 
+    /// `BegGoal.canUse`: `getNearestPlayer` over every player of the level, so
+    /// a player holding a bone makes the wolf beg though the tick started
+    /// with another one, out of range.
+    #[test]
+    #[ignore = "daily"]
+    fn a_wolf_begs_at_any_player_holding_a_bone() {
+        use crate::mobs::goals::Cx;
+        use crate::mobs::player_selection::{PlayerSelection, TickPlayer};
+        use crate::mobs::world::{test_player, with_test_world};
+        let far = test_player(Vec3::new(20.5, 64.0, 0.5));
+        let mut near = test_player(Vec3::new(2.5, 64.0, 0.5));
+        near.main_hand = Some("minecraft:bone".into());
+        let selection = PlayerSelection::new(
+            vec![
+                TickPlayer {
+                    entity_id: 100,
+                    connection: None,
+                    view: far.clone(),
+                },
+                TickPlayer {
+                    entity_id: 200,
+                    connection: Some(7),
+                    view: near,
+                },
+            ],
+            Some(100),
+        )
+        .unwrap();
+        assert!(with_test_world(&[], |w, _| {
+            let mut world = w.clone();
+            world.player = Some(far);
+            world.player_selection = Some(&selection);
+            let mut kind = (*kind()).clone();
+            kind.species = Species::Wolf;
+            let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut goal = super::Beg {
+                food: Arc::from(vec!["minecraft:bone".to_string()]),
+                ticks: 0,
+                player: None,
+            };
+            let mut lr = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut lr.level(),
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut m, &mut cx));
+        }));
+    }
+
     /// `BegGoal` finds its player with `TargetingConditions.forNonCombat()`,
     /// which never picks a spectator or a dead player.
     #[test]
@@ -2651,6 +2734,7 @@ mod tests {
                     super::Beg {
                         food: Arc::from(vec!["minecraft:bone".to_string()]),
                         ticks: 0,
+                        player: None,
                     },
                 );
                 let mut lr = crate::health::TestLevel::new(0);
@@ -2987,6 +3071,82 @@ mod cat_tempt_tests {
             outcomes,
             Some((true, false)),
             "a wild cat is tempted; once tamed the same goal must stop"
+        );
+    }
+
+    /// `CatTemptGoal.canScare` asks whether the tempter (`this.player` of the
+    /// inner `TemptGoal`) is the picked player, not the tick's player: with A
+    /// selected and B holding the fish, a pick of B is not scared off when B
+    /// moves.
+    #[test]
+    #[ignore = "daily"]
+    fn a_cat_picked_tempter_is_not_scared_off_when_they_move() {
+        use crate::mobs::player_selection::{PlayerSelection, TickPlayer};
+        let mut outcomes = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:cat"].clone());
+            let food = kind.food.clone();
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut a = test_player(Vec3::new(1.5, 64.0, 0.5));
+            a.uuid = [0, 0, 0, 1];
+            let make = |b_x: f64| {
+                let mut b = test_player(Vec3::new(b_x, 64.0, 0.5));
+                b.uuid = [0, 0, 0, 2];
+                b.main_hand = Some("minecraft:cod".into());
+                PlayerSelection::new(
+                    vec![
+                        TickPlayer {
+                            entity_id: 100,
+                            connection: None,
+                            view: a.clone(),
+                        },
+                        TickPlayer {
+                            entity_id: 200,
+                            connection: Some(7),
+                            view: b,
+                        },
+                    ],
+                    Some(100),
+                )
+                .unwrap()
+            };
+            let first = make(3.5);
+            let mut world = w.clone();
+            world.player = Some(a.clone());
+            world.player_identity = Some(([0, 0, 0, 1], 100));
+            world.player_selection = Some(&first);
+            let mut goal = CatTempt(
+                super::super::goals::Tempt::new(0.6, food, true),
+                Some([0, 0, 0, 2]),
+            );
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut fixture.level(),
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut m, &mut cx), "B tempts the cat");
+            goal.start(&mut m, &mut cx);
+            let second = make(4.5);
+            let mut world2 = w.clone();
+            world2.player = Some(a);
+            world2.player_identity = Some(([0, 0, 0, 1], 100));
+            world2.player_selection = Some(&second);
+            let mut cx2 = Cx {
+                w: &world2,
+                level: &mut fixture.level(),
+                events: &mut events,
+            };
+            outcomes = Some(goal.can_continue(&mut m, &mut cx2));
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            Some(true),
+            "the picked tempter moving does not scare the cat off"
         );
     }
 }

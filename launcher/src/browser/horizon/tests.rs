@@ -63,6 +63,97 @@ fn native_registry_entries_are_mods_that_say_they_run_native_code() {
 }
 
 #[test]
+fn build_filter_checks_the_install_target_before_paging() {
+    let mut index = sample();
+    let mut native = index.projects[0].clone();
+    native.kind = index::Kind::NativeMod;
+    native.id = "zoom".into();
+    native.downloads = 1_000_000;
+    native.versions[0].api = format!("native-1/{}/{}", "a".repeat(40), "b".repeat(40));
+    index.projects.push(native);
+
+    let mut q = Query::new("", Kind::Mod);
+    q.limit = 1;
+    // Without an installed build the pin is still useful.
+    let found = search(&index, &q);
+    assert_eq!(found[0].built_for.as_deref(), Some("Built for aaaaaaa"));
+    q.plays = Some(crate::native_fit::Plays {
+        revision: "a".repeat(40),
+    });
+    assert_eq!(search(&index, &q)[0].id, "zoom");
+    q.plays = Some(crate::native_fit::Plays {
+        revision: "c".repeat(40),
+    });
+    let found = search(&index, &q);
+    assert_eq!(found[0].id, "coords_hud");
+    assert_eq!(found[0].built_for.as_deref(), Some("Mod API 0.2"));
+    q.filters.works_on = false;
+    assert_eq!(search(&index, &q)[0].id, "zoom");
+}
+
+#[test]
+fn unfiltered_shaders_show_their_api_without_allowing_an_incompatible_install() {
+    with_game(&["0.2"], || {
+        let mut index = sample();
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        let mut newer = glow.versions[0].clone();
+        newer.api = "0.1".into();
+        glow.versions.insert(0, newer);
+        let mut q = Query::new("", Kind::Shader);
+        assert_eq!(
+            search(&index, &q)[0].built_for.as_deref(),
+            Some("Shader API 0.2")
+        );
+        index
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .versions
+            .truncate(1);
+        assert!(search(&index, &q).is_empty());
+        q.filters.works_on = false;
+        let found = search(&index, &q);
+        assert_eq!(found[0].built_for.as_deref(), Some("Shader API 0.1"));
+        assert!(!found[0].support().installable());
+    });
+}
+
+#[test]
+fn unfiltered_shaders_skip_revoked_versions_across_api_lines() {
+    with_game(&["0.2"], || {
+        let mut index = sample();
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        glow.versions[0].api = "0.3".into();
+        let mut revoked = glow.versions[0].clone();
+        revoked.api = "0.1".into();
+        revoked.file.sha256 = "1".repeat(64);
+        index.revoked.push(index::Revoked {
+            id: glow.id.clone(),
+            sha256: Some(revoked.file.sha256.clone()),
+            reason: "Test.".into(),
+            date: String::new(),
+        });
+        glow.versions.insert(0, revoked);
+        let mut unknown = glow.versions[1].clone();
+        unknown.api = "0.4".into();
+        unknown.capabilities = vec!["game-read".to_string()].into();
+        glow.versions.insert(1, unknown);
+        let mut q = Query::new("", Kind::Shader);
+        assert!(search(&index, &q).is_empty());
+        q.filters.works_on = false;
+        let found = search(&index, &q);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].built_for.as_deref(), Some("Shader API 0.3"));
+        assert!(!found[0].support().installable());
+        assert!(found[0].blocked.as_deref().unwrap().contains("0.3"));
+
+        index.revoked.last_mut().unwrap().sha256 = None;
+        assert!(search(&index, &q).is_empty());
+    });
+}
+
+#[test]
 fn only_horizons_own_projects_go_without_the_not_endorsed_line() {
     let mut p = sample().projects[0].clone();
     p.authors = vec!["Horizon".into()];
@@ -261,6 +352,111 @@ fn removing_native_mod_does_not_remove_a_separate_content_file() {
     assert!(home.join("horizon-mods/coords_hud.hmod").is_file());
     assert!(!home.join("horizon-native-mods/coords_hud.hmod").exists());
     fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn companions_group_under_their_primary_card() {
+    let mut index = sample();
+    {
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        glow.companion_of = Some("coords_hud".into());
+        glow.downloads = 30;
+    }
+    index
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .downloads = 70;
+    // The primary's kind lists one card, with the group's downloads.
+    let found = search(&index, &Query::new("", Kind::Mod));
+    assert_eq!(
+        found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    assert_eq!(found[0].downloads, 100);
+    // The companion's kind lists none of its own, even showing everything.
+    assert!(search(&index, &Query::new("", Kind::Shader)).is_empty());
+    let mut everything = Query::new("", Kind::Shader);
+    everything.everything = true;
+    assert!(search(&index, &everything).is_empty());
+    // The companion's own words find the primary's card in its kind.
+    assert_eq!(
+        search(&index, &Query::new("glow", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // Each companion is still its own project, looked up by id as before.
+    assert_eq!(
+        companion_projects_in(&index, "coords_hud")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["glow"]
+    );
+    let body = details_body(&index, index.project("coords_hud").unwrap());
+    assert!(body.contains("## Components"), "{body}");
+    assert!(body.contains("Soft Glow (shader) 1.0.0 for 26.3"), "{body}");
+    let body = details_body(&index, index.project("glow").unwrap());
+    assert!(body.starts_with("Part of Coordinates HUD."), "{body}");
+    // A group stays listed while any member supports the game: with the
+    // primary's only version gone, the companion's keeps the card.
+    let mut unavailable = sample();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .versions
+        .clear();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "glow")
+        .unwrap()
+        .companion_of = Some("coords_hud".into());
+    assert_eq!(
+        search(&unavailable, &Query::new("", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // A primary whose version for this game is taken down still lists the
+    // group when a companion installs; the card reads as usable.
+    with_game(&["0.2"], || {
+        let mut taken_down = sample();
+        taken_down
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .companion_of = Some("coords_hud".into());
+        let sha = taken_down
+            .projects
+            .iter()
+            .find(|p| p.id == "coords_hud")
+            .unwrap()
+            .versions[0]
+            .file
+            .sha256
+            .clone();
+        taken_down.revoked.push(index::Revoked {
+            id: "coords_hud".into(),
+            sha256: Some(sha),
+            reason: "Test.".into(),
+            date: String::new(),
+        });
+        let found = search(&taken_down, &Query::new("", Kind::Mod));
+        assert_eq!(
+            found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["coords_hud"]
+        );
+        assert!(found[0].support().installable(), "{:?}", found[0].support());
+        assert!(found[0].blocked.is_none(), "{:?}", found[0].blocked);
+    });
 }
 
 #[test]

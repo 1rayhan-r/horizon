@@ -31,6 +31,12 @@ pub trait ClientOptionsClientHost {
     #[access(ClientSetup)]
     fn gui_scale(&self) -> Option<u32>;
     /// Side: client.
+    /// Camera tilt strength when hurt (`Options.damageTiltStrength`), from 0
+    /// (off) to 1 (full vanilla tilt). Read through this call rather than
+    /// [`Self::gui_options`], whose wire layout never changes for a new option.
+    #[access(ClientSetup)]
+    fn damage_tilt_strength(&self) -> f64;
+    /// Side: client.
     /// A snapshot of the current chat preferences.
     #[access(ClientSetup)]
     fn chat_options(&self) -> ClientChatOptions;
@@ -38,6 +44,18 @@ pub trait ClientOptionsClientHost {
     /// A snapshot of the current audio preferences.
     #[access(ClientSetup)]
     fn audio_options(&self) -> ClientAudioOptions;
+    /// Side: client.
+    /// Applies one validated vanilla option change, as the Options screen would:
+    /// range and choice checks, the same live side effects (GUI scale, render
+    /// distance, fullscreen, VSync, audio), and the normal `options.txt` save.
+    /// Only the named option changes; every other option keeps its value. A
+    /// refused value leaves the option unchanged and returns [`ClientOptionError`].
+    #[access(ClientSetup)]
+    fn set_client_option(
+        &mut self,
+        option: ClientOption,
+        value: ClientOptionValue,
+    ) -> Result<(), ClientOptionError>;
     /// Side: client.
     /// The live glyph for a vanilla gameplay mapping id such as `key.jump` or `key.attack`.
     /// Uses the last input method and that device's current binding. Returns `None` for unknown or

@@ -38,6 +38,14 @@ impl Game<'_> {
         button: i32,
         input: horizon_client::menu::Input,
     ) -> bool {
+        // CreativeModeInventoryScreen.slotClicked checks before touching a
+        // display slot, hotbar stack or the Survival Inventory tab.
+        if self.screen == Screen::Creative
+            && input == horizon_client::menu::Input::Throw
+            && self.local_throw_limit() == Some(0)
+        {
+            return true;
+        }
         if let Some(slot) = slot
             && slot >= Creative::DISPLAY
             && self.creative_tab_open()
@@ -179,6 +187,15 @@ impl Game<'_> {
         if self.remote.is_some() && self.screen == Screen::Inventory {
             // On a server the clicks are the server's: predicted and sent.
             return self.remote_menu_ops(ops);
+        }
+        // The owner's shift-click in a mod block entity's menu asks the mods first, as a
+        // guest's does (`lan_mod_quick_move`).
+        if let [(Some(slot), button @ 0..=1, Input::QuickMove)] = ops
+            && self.owner_mod_quick_move(*slot, *button)
+        {
+            // The mod moved the stack: the selected tool may be gone, as after any menu click.
+            self.apply_equipment();
+            return true;
         }
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
@@ -612,12 +629,18 @@ impl Game<'_> {
         })
         .map(|held| self.level_maps(&held));
         let next_map = if merchant_open { self.peek_map_id() } else { 0 };
+        let map_pool = if merchant_open {
+            self.map_id_pool()
+        } else {
+            None
+        };
         let tag = |t: &str| self.structure_tag(t);
         let maps = trading::GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let trade_env = horizon_client::merchant::TradeEnv {
             trades: &self.stations().trades,
@@ -633,6 +656,7 @@ impl Game<'_> {
             ..self.menu_env()
         };
         menu.creative = creative;
+        menu.throws_left = self.local_throw_limit();
         menu.selected = self.selected;
         menu.levels = self.experience.level;
         if anvil_open {
@@ -835,7 +859,12 @@ impl Game<'_> {
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
             // AbstractFurnaceBlockEntity.setItem: only a new input restarts cooking.
-            f.input_clicked(&self.loop_context, world_recipes!(self), before[0].clone());
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before[0].clone(),
+            );
         }
         match equipment_before {
             Some(before) => self.player_equipment_changed(&before),
@@ -1053,7 +1082,12 @@ impl Game<'_> {
                 .container
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
-            f.input_clicked(&self.loop_context, world_recipes!(self), before);
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before,
+            );
         }
     }
 

@@ -246,6 +246,49 @@ fn pack_block_tag_missing_a_required_block_is_omitted() {
     assert_eq!(loaded["minecraft:logs"], ["minecraft:oak_log"]);
 }
 
+/// A goat-horn instrument tag naming an instrument no pack defines: an
+/// optional element adds nothing, a required one fails its tag (which
+/// `TagLoader.build` omits, publishing only built tags), and pack-defined
+/// instruments resolve.
+#[test]
+fn instrument_tag_elements_resolve_against_the_loaded_instruments() {
+    let root = std::env::temp_dir().join(format!("horizon-tag-instrument-{}", std::process::id()));
+    for (ns, name) in [("minecraft", "ponder_goat_horn"), ("test", "pack_horn")] {
+        let dir = root.join(format!("data/{ns}/instrument"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.json")), "{}").unwrap();
+    }
+    let files = [
+        tag(
+            "instrument",
+            "minecraft:regular_goat_horns",
+            vec![json!({"replace": true, "values": [
+                "test:pack_horn",
+                {"id": "test:missing", "required": false},
+                "minecraft:ponder_goat_horn",
+            ]})],
+        ),
+        tag(
+            "instrument",
+            "minecraft:screaming_goat_horns",
+            vec![json!({"values": [{"id": "test:missing", "required": true}]})],
+        ),
+        tag(
+            "instrument",
+            "minecraft:empty_horns",
+            vec![json!({"values": []})],
+        ),
+    ];
+    let loaded = load_tag_lists(&root, "instrument", &PackOverlay::new(&files)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        loaded["minecraft:regular_goat_horns"],
+        ["test:pack_horn", "minecraft:ponder_goat_horn"]
+    );
+    assert!(!loaded.contains_key("minecraft:screaming_goat_horns"));
+    assert!(loaded["minecraft:empty_horns"].is_empty());
+}
+
 /// #22352: a fluid tag naming a tank-only fluid a mod declared with
 /// `declare_fluid` loads (vanilla registers every declared fluid), while
 /// one naming a fluid nobody declared still fails as a whole.
@@ -319,6 +362,49 @@ fn enchantment_tag_cycle_rejects_its_dependent_tooltip_order() {
     for id in ["test:a", "test:b", "test:c", "minecraft:tooltip_order"] {
         assert!(enchantments.tag(id).is_empty(), "{id}");
     }
+}
+
+/// A data pack adding an enchantment to `#prevents_bee_spawns_when_mining`
+/// changes what `EnchantmentHelper.hasTag` answers for a stack carrying it,
+/// not only for the tag's built-in silk touch; a pack replacing the tag
+/// without silk touch takes the built-in answer away again.
+#[test]
+fn a_pack_added_enchantment_satisfies_has_tag() {
+    let files = [tag(
+        "enchantment",
+        "minecraft:prevents_bee_spawns_when_mining",
+        vec![
+            json!({"values": ["silk_touch"]}),
+            json!({"values": ["fortune"]}),
+        ],
+    )];
+    let enchantments = load_enchantments("bee-has-tag", &files);
+    let mut pick = crate::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
+    pick.enchant("minecraft:fortune", 3);
+    assert!(enchantments.has_tag(&pick, "minecraft:prevents_bee_spawns_when_mining"));
+    let mut silk = crate::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
+    silk.enchant("minecraft:silk_touch", 1);
+    assert!(enchantments.has_tag(&silk, "minecraft:prevents_bee_spawns_when_mining"));
+    let mut sharp = crate::items::ItemStack::new("minecraft:diamond_sword", 1);
+    sharp.enchant("minecraft:sharpness", 5);
+    assert!(!enchantments.has_tag(&sharp, "minecraft:prevents_bee_spawns_when_mining"));
+    assert!(!enchantments.has_tag(
+        &crate::items::ItemStack::new("minecraft:diamond_pickaxe", 1),
+        "minecraft:prevents_bee_spawns_when_mining"
+    ));
+    // A pack layer replacing the tag with fortune alone: silk touch no
+    // longer satisfies it, fortune still does.
+    let files = [tag(
+        "enchantment",
+        "minecraft:prevents_bee_spawns_when_mining",
+        vec![
+            json!({"values": ["silk_touch"]}),
+            json!({"replace": true, "values": ["fortune"]}),
+        ],
+    )];
+    let enchantments = load_enchantments("bee-has-tag-replaced", &files);
+    assert!(enchantments.has_tag(&pick, "minecraft:prevents_bee_spawns_when_mining"));
+    assert!(!enchantments.has_tag(&silk, "minecraft:prevents_bee_spawns_when_mining"));
 }
 
 #[test]

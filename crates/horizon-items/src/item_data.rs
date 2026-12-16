@@ -14,7 +14,9 @@ pub mod default_names;
 #[path = "item_data/ingredient_components.rs"]
 pub mod ingredient_components;
 use crate::items::{ItemInfo, ItemStack};
+use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::nbt::{JavaString, Tag};
+use std::collections::BTreeSet;
 
 /// One item attribute modifier, as `ItemAttributeModifiers.Entry` holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +30,11 @@ pub struct ModifierRow {
     pub operation: String,
     /// The `EquipmentSlotGroup` it applies in: `mainhand`, `armor`, `any`...
     pub slot: String,
+    /// Coverage of a mod's named slot group, carried in memory from the
+    /// mod API so evaluators apply the modifier only in covered slots.
+    /// `None` is unrestricted. Not part of the stored component: a row
+    /// read back from a stack has `None`.
+    pub coverage: Option<BTreeSet<EquipmentSlot>>,
 }
 impl ModifierRow {
     pub fn new(attribute: &str, id: &str, amount: f64, operation: &str, slot: &str) -> Self {
@@ -37,7 +44,13 @@ impl ModifierRow {
             amount,
             operation: operation.to_owned(),
             slot: slot.to_owned(),
+            coverage: None,
         }
+    }
+    /// This row with named-group `coverage`.
+    pub fn with_coverage(mut self, coverage: Option<BTreeSet<EquipmentSlot>>) -> Self {
+        self.coverage = coverage;
+        self
     }
 }
 
@@ -58,6 +71,7 @@ pub fn modifier_rows(tag: &Tag) -> Vec<ModifierRow> {
                 amount: float(e.get("amount"))?,
                 operation: text(e.get("operation"))?,
                 slot: text(e.get("slot")).unwrap_or_else(|| "any".to_owned()),
+                coverage: None,
             })
         })
         .collect()
@@ -1709,6 +1723,36 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
             }
         }
     }
+    // Codec defaults are elided on encode: an empty `death_effects` list
+    // and an attribute modifier's default `slot:"any"`.
+    match id {
+        "minecraft:death_protection" => {
+            if let Tag::Compound(fields) = &mut value
+                && matches!(fields.get(&JavaString::from("death_effects")), Some(Tag::List(effects)) if effects.is_empty())
+            {
+                fields.remove(&JavaString::from("death_effects"));
+            }
+        }
+        "minecraft:attribute_modifiers" => {
+            // Both the compound form and the retained bare-list form elide it.
+            let modifiers = match &mut value {
+                Tag::Compound(fields) => fields.get_mut(&JavaString::from("modifiers")),
+                list @ Tag::List(_) => Some(list),
+                _ => None,
+            };
+            if let Some(Tag::List(modifiers)) = modifiers {
+                for modifier in modifiers.iter_mut() {
+                    if let Some(Tag::String(slot)) = modifier.get("slot")
+                        && slot.to_string_lossy() == "any"
+                        && let Tag::Compound(entry) = modifier
+                    {
+                        entry.remove(&JavaString::from("slot"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
     value
 }
 /// The saved `DataComponentPatch.CODEC` compound, or None when default.
@@ -1888,6 +1932,12 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
     for (key, value) in &mut data.other {
         match key.as_str() {
             "minecraft:map_decorations" => *value = canonical_other_component(key, value),
+            // The save elides these codec defaults; comparison must see the
+            // same forms or a reloaded stack would not match the saved one.
+            "minecraft:death_protection" | "minecraft:attribute_modifiers" => {
+                *value = canonical_other_component(key, value);
+                crate::item_nbt::canonicalize_component_for_comparison(key, value);
+            }
             "minecraft:lodestone_tracker" => canonical_lodestone_tracker(value),
             _ => crate::item_nbt::canonicalize_component_for_comparison(key, value),
         }
@@ -2918,7 +2968,7 @@ mod tests {
                 .iter()
                 .all(|pearl| &*pearl.item == "minecraft:ender_pearl")
         );
-        let contents = crate::bundle::Contents::from_items(&items, pearls.clone());
+        let contents = crate::bundle::Contents::from_items(&items, pearls.clone()).unwrap();
         assert_eq!(contents.weight_fraction(), 0.25);
 
         apply_components_and_validate(

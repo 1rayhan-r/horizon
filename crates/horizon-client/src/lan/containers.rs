@@ -14,11 +14,12 @@ use horizon_core::{
     provenance::{Actor, Cause, Held, Location, Transaction},
 };
 use horizon_protocol::{
-    item::Hashed,
+    item::{Hashed, WirePatch},
     packets::{
         configuration::CustomPayload,
         play::{self, Clientbound as C},
     },
+    registry::SyncedNames,
 };
 use std::collections::HashMap;
 
@@ -259,6 +260,7 @@ impl Hub {
             sound.position,
             range,
             emitter,
+            except,
             || packet.encode(),
         );
     }
@@ -279,7 +281,9 @@ impl Hub {
         let packet = self.sound_packet(name, at, volume, pitch, source, seed);
         let range = f64::from(volume.max(1.0)) * 16.0;
         self.broadcast_near(at, range, &packet, except);
-        self.send_viewed_sound(&self.config.dimension, at, range, None, || packet.encode());
+        self.send_viewed_sound(&self.config.dimension, at, range, None, except, || {
+            packet.encode()
+        });
     }
 
     /// ClientboundLevelEventPacket (block break particles and sounds ...); wrapped, to the
@@ -462,6 +466,15 @@ impl Hub {
         );
     }
 
+    /// Record the backing block-entity generation of `conn`'s open menu.
+    pub fn set_menu_block_entity_generation(&mut self, conn: u32, generation: Option<u64>) {
+        let _ = self.update_guest(conn, |g| {
+            if let Some(m) = g.menu.as_mut() {
+                m.block_entity_generation = generation;
+            }
+        });
+    }
+
     /// Open menu type `menu_kind` for a guest, of a block at `pos` or of none:
     /// its window id, None for an unknown type or guest. `mod_type` is the
     /// caller's explicit choice (see [`Hub::open_container`]): the menu's
@@ -534,6 +547,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: super::menu::asks_still_valid(mod_type, menu_kind),
+                block_entity_generation: None,
             });
             window
         });
@@ -560,17 +574,36 @@ impl Hub {
         conn: u32,
         rows: u8,
         title: Tag,
-        mut items: Vec<Option<ItemStack>>,
+        items: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
         let rows = rows.clamp(1, 6);
+        self.open_native_menu_of(
+            conn,
+            &format!("minecraft:generic_9x{rows}"),
+            usize::from(rows) * 9,
+            title,
+            items,
+        )
+    }
+
+    /// [`Self::open_native_menu`] for any vanilla container menu type of `size` container slots
+    /// (`minecraft:hopper` 5, `minecraft:generic_3x3` 9): `items` are padded to `size`. None for
+    /// an unknown type or guest.
+    pub fn open_native_menu_of(
+        &mut self,
+        conn: u32,
+        menu_kind: &str,
+        size: usize,
+        title: Tag,
+        mut items: Vec<Option<ItemStack>>,
+    ) -> Option<i32> {
         let kind = self
             .sync
             .builtin
             .get("minecraft:menu")
-            .and_then(|m| m.id(&format!("minecraft:generic_9x{rows}")))?;
+            .and_then(|m| m.id(menu_kind))?;
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         self.close_container_at(i);
-        let size = usize::from(rows) * 9;
         items.resize(size, None);
         let window = self.guests.update(i, |g| {
             g.native_menu = items.clone();
@@ -583,7 +616,7 @@ impl Hub {
             g.menu = Some(Menu {
                 window,
                 kind,
-                registry_id: format!("minecraft:generic_9x{rows}").into_boxed_str(),
+                registry_id: menu_kind.into(),
                 pos: None,
                 slots: Slots::Native,
                 size,
@@ -596,6 +629,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: false,
+                block_entity_generation: None,
             });
             window
         });
@@ -700,9 +734,10 @@ impl Hub {
 
     /// `AbstractContainerMenu.sendAllDataToRemote` for the guest's open
     /// block container `window`: every slot and the carried stack again.
-    pub fn resend_menu(&mut self, conn: u32, window: i32, world: &World) {
+    /// True when the menu was read and sent.
+    pub fn resend_menu(&mut self, conn: u32, window: i32, world: &World) -> bool {
         let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
-            return;
+            return false;
         };
         let g = &self.guests[i];
         let Some(items) = g
@@ -711,9 +746,10 @@ impl Hub {
             .filter(|m| window != 0 && m.window == window)
             .and_then(|m| m.slots.read(world, g))
         else {
-            return;
+            return false;
         };
         self.send_menu_content(i, items);
+        true
     }
 
     fn close_container_at(&mut self, i: usize) {
@@ -773,6 +809,38 @@ impl Hub {
             (Some(h), Some(s)) => h.item == self.item_id(&s.item) && h.count == s.count as i32,
             _ => false,
         }
+    }
+
+    /// `RemoteSlot.matches`: the client's hash of a stack, components included, is the hash of
+    /// the server's. A component that has no hash here can't be compared, so a stack holding one
+    /// never matches.
+    pub fn claim_matches(&mut self, claimed: &Option<Hashed>, mine: &Option<ItemStack>) -> bool {
+        let (claimed, mine) = match (claimed, self.stack(mine)) {
+            (None, None) => return true,
+            (Some(claimed), Some(mine)) => (claimed, mine),
+            _ => return false,
+        };
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let mut hashed = Hashed::create(&mine, &names);
+        let components = mine
+            .wire
+            .0
+            .as_deref()
+            .and_then(|patch| WirePatch::decode(patch).ok())
+            .map_or(mine.added.len(), |(added, _)| added.len());
+        if hashed.added.len() != components {
+            return false;
+        }
+        // HashedPatchMap holds a map and a set: their order says nothing.
+        let mut claimed = claimed.clone();
+        for stack in [&mut claimed, &mut hashed] {
+            stack.added.sort_unstable();
+            stack.removed.sort_unstable();
+        }
+        claimed == hashed
     }
 
     /// The slot's stack as the menu holds it: borrowed where its storage can

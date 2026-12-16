@@ -109,7 +109,7 @@ impl MotionWorld<'_, '_, '_> {
                 .player
                 .attribute("minecraft:oxygen_bonus")?
                 .max(f64::from(self.player.respiration));
-            let sparing = oxygen > 0.0 && self.scene.random.next_double() >= 1.0 / (oxygen + 1.0);
+            let sparing = oxygen > 0.0 && self.player.random.next_double() >= 1.0 / (oxygen + 1.0);
             Breath {
                 can_breathe: false,
                 consume: i32::from(!sparing),
@@ -219,6 +219,31 @@ pub(crate) fn fire_contact(
     bounds: Aabb,
 ) -> f32 {
     let b = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    // Most boxes are in sections without fire: their palettes say so without
+    // reading a cell (a missing chunk reads as air there too).
+    let cells = (
+        [
+            b.min_position().x.floor_i32(),
+            b.min_position().y.floor_i32(),
+            b.min_position().z.floor_i32(),
+        ],
+        [
+            b.max_position().x.floor_i32(),
+            b.max_position().y.floor_i32(),
+            b.max_position().z.floor_i32(),
+        ],
+    );
+    if (0..3)
+        .all(|i| cells.0[i] <= cells.1[i] && i64::from(cells.1[i]) - i64::from(cells.0[i]) <= 64)
+        && !world.may_hold(cells.0, cells.1, |s| {
+            matches!(
+                registry.state(s).map(|d| d.name.as_str()),
+                Some("minecraft:fire") | Some("minecraft:soul_fire")
+            )
+        })
+    {
+        return 0.0;
+    }
     let mut damage = 0.0f32;
     for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
         for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {

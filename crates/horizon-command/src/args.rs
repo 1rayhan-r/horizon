@@ -23,6 +23,10 @@ pub enum CustomArgumentKind {
     /// One word or one quoted phrase (`"..."` / `'...'`), as Brigadier's `string()`
     /// (`QUOTABLE_PHRASE`).
     Quotable,
+    /// One vanilla identifier (`minecraft:resource_location`): lowercase ASCII letters and digits,
+    /// and `_ - . : /`, stopping at the first other character. The parser receives the original
+    /// spelling as written.
+    Id,
 }
 
 /// One completion a registered custom argument offers.
@@ -205,7 +209,9 @@ pub enum ArgType {
     /// NbtTagArgument: any SNBT value (kept as text).
     NbtTag,
     /// Vec2Argument: `x z` with `~` relative parts.
-    Vec2,
+    Vec2 {
+        center: bool,
+    },
     /// ColumnPosArgument: block `x z`.
     ColumnPos,
     /// ParticleArgument: a particle id and its options (kept as text).
@@ -1102,8 +1108,14 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
     }
 }
 /// The particle type's codec over the options (`RecordCodecBuilder` decodes
-/// the fields last to first, and every field's error joins with `; `).
-fn particle_options(id: &str, t: &horizon_core::nbt::Tag, reg: &Registries) -> Result<(), String> {
+/// the fields last to first, and every field's error joins with `; `). The
+/// command execution re-checks with it so a value the codec refuses never
+/// reports success from a caller that bypassed argument parsing.
+pub fn particle_options(
+    id: &str,
+    t: &horizon_core::nbt::Tag,
+    reg: &Registries,
+) -> Result<(), String> {
     use super::codec::{get, no_key, not_map};
     let horizon_core::nbt::Tag::Compound(map) = t else {
         return Err(not_map(t));
@@ -1140,27 +1152,197 @@ fn particle_value_checks(id: &str) -> &'static [(&'static str, OptionCheck)] {
         "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
             &[BLOCK_STATE]
         }
+        "geyser" | "geyser_plume" => &[("water_blocks", positive_int_option)],
+        "geyser_base" | "geyser_poof" => &[
+            ("water_blocks", positive_int_option),
+            ("burst_impulse_base", float_value_option),
+        ],
         "dust" => &[("color", rgb_color_option), SCALE],
         "dust_color_transition" => &[
             ("from_color", rgb_color_option),
             ("to_color", rgb_color_option),
             SCALE,
         ],
+        "entity_effect" | "tinted_leaves" | "flash" => &[("color", argb_color_option)],
+        "sculk_charge" => &[("roll", float_value_option)],
         "item" => &[ITEM],
+        "vibration" => &[
+            ("destination", vibration_destination_option),
+            ("arrival_in_ticks", int_value_option),
+        ],
+        "trail" => &[
+            ("target", vec3_option),
+            ("color", rgb_color_option),
+            ("duration", positive_int_option),
+        ],
+        "shriek" => &[("delay", int_value_option)],
         _ => &[],
     }
 }
-/// `BlockParticleOption.CODEC`: `BlockState.CODEC`, or a block id.
-fn block_state_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
-    use super::codec::{either, no_key, not_map};
-    if matches!(t, Tag::String(_)) {
-        return Ok(());
-    }
-    let first = match t {
-        Tag::Compound(_) => either("Not a string".into(), no_key("id", t)),
-        _ => not_map(t),
+/// `BlockParticleOption.CODEC` (`BLOCK_STATE_CODEC`):
+/// `BlockState.CODEC.withAlternative(block byName)`, where `BlockState.CODEC`
+/// is `either(block byName, FULL_CODEC)` (`{id, properties?}`). A string is a
+/// block id (the execution also reads `id[props]` text, so its id part is
+/// what is checked here).
+fn block_state_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    use super::codec::{as_string, either, get, no_key, not_map};
+    // The block registry key codec's error for a value that is no known block.
+    // An unloaded block registry (a bare parse tree) cannot refuse it, as
+    // `codec::dispatch` reads an empty registry the same way.
+    let block_error = |raw: &str| -> Option<String> {
+        let Some(id) = parse_identifier(raw) else {
+            return Some(format!("Not a valid resource location: {raw}"));
+        };
+        let known = reg.ids("minecraft:block");
+        if known.is_empty() || known.contains(&id) {
+            None
+        } else {
+            Some(format!(
+                "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
+            ))
+        }
     };
-    Err(either(first, "Not a string".into()))
+    match t {
+        Tag::String(raw) => {
+            let raw = raw.to_string_lossy();
+            let base = raw.split('[').next().unwrap_or(&raw);
+            match block_error(base) {
+                None => Ok(()),
+                Some(error) => {
+                    let first = either(error.clone(), not_map(t));
+                    Err(either(first, error))
+                }
+            }
+        }
+        Tag::Compound(map) => {
+            let full_error = match get(map, "id") {
+                None => no_key("id", t),
+                Some(id) => match as_string(id) {
+                    None => "Not a string".into(),
+                    Some(raw) => match block_error(&raw) {
+                        None => return Ok(()),
+                        Some(error) => error,
+                    },
+                },
+            };
+            let first = either("Not a string".into(), full_error);
+            Err(either(first, "Not a string".into()))
+        }
+        _ => {
+            let first = either("Not a string".into(), not_map(t));
+            Err(either(first, "Not a string".into()))
+        }
+    }
+}
+/// `Codec.INT` over an option field.
+fn int_value_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    if int_option(t).is_some() {
+        Ok(())
+    } else {
+        Err("Not a number".into())
+    }
+}
+/// `Codec.FLOAT` over an option field.
+fn float_value_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    if float_option(t).is_some() {
+        Ok(())
+    } else {
+        Err("Not a number".into())
+    }
+}
+/// `ExtraCodecs.POSITIVE_INT` (`intRange(1, 2147483647)`).
+fn positive_int_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    match int_option(t) {
+        None => Err("Not a number".into()),
+        Some(n) if (1..=i32::MAX).contains(&n) => Ok(()),
+        Some(n) => Err(format!("Value must be within range [1;2147483647]: {n}")),
+    }
+}
+/// `Vec3.CODEC` (`Codec.DOUBLE.list_of()` fixed to three elements). The NBT
+/// ops read a byte/int/long array as a list of its numbers, as they do a list.
+fn vec3_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+    use super::codec::{is_number, not_list};
+    let array_len = match t {
+        Tag::ByteArray(values) => Some(values.len()),
+        Tag::IntArray(values) => Some(values.len()),
+        Tag::LongArray(values) => Some(values.len()),
+        _ => None,
+    };
+    if let Some(len) = array_len {
+        return if len == 3 {
+            Ok(())
+        } else {
+            Err("Input is not a list of 3 elements".into())
+        };
+    }
+    let Tag::List(items) = t else {
+        return Err(not_list(t));
+    };
+    let bad = items.iter().filter(|i| !is_number(i)).count();
+    let parsed = items.len() - bad;
+    let mut message: Vec<String> = std::iter::repeat_n("Not a number".to_owned(), bad).collect();
+    if parsed != 3 {
+        message.push("Input is not a list of 3 elements".into());
+    }
+    if message.is_empty() {
+        Ok(())
+    } else {
+        Err(message.join("; "))
+    }
+}
+/// `VibrationParticleOption.SAFE_POSITION_SOURCE_CODEC`: `PositionSource.CODEC`
+/// validated to block sources only (`Entity position sources are not allowed`).
+fn vibration_destination_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    use super::codec::{as_string, get, no_key, not_map};
+    let Tag::Compound(map) = t else {
+        return Err(not_map(t));
+    };
+    let Some(kind_tag) = get(map, "type") else {
+        return Err(no_key("type", t));
+    };
+    let Some(kind) = as_string(kind_tag) else {
+        return Err("Not a string".into());
+    };
+    // The dispatch reads the type as a registry key (`byNameCodec`).
+    let canonical = parse_identifier(&kind);
+    let short = canonical
+        .as_deref()
+        .map(|id| id.trim_start_matches("minecraft:"))
+        .unwrap_or("");
+    match short {
+        // `EntityPositionSource.CODEC` decodes first (`source_entity`
+        // required, `y_offset` an optional float) and the safe codec's
+        // validate refuses the decoded source after it.
+        "entity" => {
+            use super::codec::is_number;
+            let mut errors: Vec<String> = Vec::new();
+            if let Some(y_offset) = get(map, "y_offset")
+                && !is_number(y_offset)
+            {
+                errors.push("Not a number".into());
+            }
+            if get(map, "source_entity").is_none() {
+                errors.push(no_key("source_entity", t));
+            }
+            if errors.is_empty() {
+                Err("Entity position sources are not allowed".into())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        "block" => {
+            let Some(pos) = get(map, "pos") else {
+                return Err(no_key("pos", t));
+            };
+            vec3_option(pos, reg)
+        }
+        _ => match canonical {
+            Some(id) => Err(format!(
+                "Unknown registry key in ResourceKey[minecraft:root / minecraft:position_source_type]: {id}"
+            )),
+            None => Err(format!("Not a valid resource location: {kind}")),
+        },
+    }
 }
 /// `Codec.FLOAT`'s value for an option (`getNumberValue().floatValue()`).
 fn float_option(t: &Tag) -> Option<f32> {
@@ -1201,7 +1383,14 @@ fn scale_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
     }
 }
 /// `ExtraCodecs.RGB_COLOR_CODEC`: an int, or `VECTOR3F` (three floats).
-fn rgb_color_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
+fn rgb_color_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    color_option(t, reg, 3)
+}
+/// `ExtraCodecs.ARGB_COLOR_CODEC`: an int, or `VECTOR4F` (four floats).
+fn argb_color_option(t: &Tag, reg: &Registries) -> Result<(), String> {
+    color_option(t, reg, 4)
+}
+fn color_option(t: &Tag, _reg: &Registries, floats: usize) -> Result<(), String> {
     use super::codec::{either, is_number, not_list};
     if is_number(t) {
         return Ok(());
@@ -1210,16 +1399,16 @@ fn rgb_color_option(t: &Tag, _reg: &Registries) -> Result<(), String> {
         return Err(either("Not a number".into(), not_list(t)));
     };
     // Codec.FLOAT.listOf(): the elements that parse, and one error for each
-    // that does not; then Util.fixedSize(list, 3).
+    // that does not; then Util.fixedSize(list, floats).
     let bad = items.iter().filter(|i| !is_number(i)).count();
     let parsed = items.len() - bad;
     let mut message: Vec<String> = std::iter::repeat_n("Not a number".to_owned(), bad).collect();
-    if parsed != 3 {
-        message.push("Input is not a list of 3 elements".into());
+    if parsed != floats {
+        message.push(format!("Input is not a list of {floats} elements"));
         let message = message.join("; ");
-        // fixedSize keeps the first three floats when it has them: that error
-        // carries a value, so the alternative reports it alone.
-        return Err(if parsed > 3 {
+        // fixedSize keeps the first `floats` floats when it has them: that
+        // error carries a value, so the alternative reports it alone.
+        return Err(if parsed > floats {
             message
         } else {
             either("Not a number".into(), message)
@@ -1823,15 +2012,12 @@ impl ArgType {
             ArgType::IntRange => Arg::IntRange(read_int_bounds(reader)?),
             ArgType::FloatRange => Arg::DoubleRange(read_double_bounds(reader)?),
             ArgType::Name(_) => Arg::Str(reader.read_string()?),
-            ArgType::Vec2 | ArgType::ColumnPos => {
-                let block = matches!(self, ArgType::ColumnPos);
-                let one = |reader: &mut Reader| {
-                    if block {
-                        parse_coord_int(reader)
-                    } else {
-                        // Vec2Argument.vec2(): integers are centred on the block.
-                        parse_coord_double(reader, true)
-                    }
+            ArgType::Vec2 { .. } | ArgType::ColumnPos => {
+                let one = |reader: &mut Reader| match self {
+                    ArgType::ColumnPos => parse_coord_int(reader),
+                    // Vec2Argument.vec2() centres integers on the block; vec2(false) does not.
+                    ArgType::Vec2 { center } => parse_coord_double(reader, *center),
+                    _ => unreachable!(),
                 };
                 let x = one(reader)?;
                 if !reader.can_read() || reader.peek() != ' ' {
@@ -1975,6 +2161,10 @@ impl ArgType {
                         token
                     }
                     CustomArgumentKind::Quotable => reader.read_string()?,
+                    CustomArgumentKind::Id => {
+                        read_identifier(reader)?;
+                        reader.string[start..reader.cursor].to_owned()
+                    }
                 };
                 match (custom.parse)(&text) {
                     Ok(value) => Arg::Custom {
@@ -2130,7 +2320,7 @@ impl ArgType {
                     suggest_resources(builder, known, "");
                 }
             }
-            ArgType::Vec2 => suggest_coordinates(builder, reg, self, false),
+            ArgType::Vec2 { .. } => suggest_coordinates(builder, reg, self, false),
             ArgType::ColumnPos => suggest_coordinates(builder, reg, self, true),
             ArgType::Name(list) => {
                 let names = match *list {

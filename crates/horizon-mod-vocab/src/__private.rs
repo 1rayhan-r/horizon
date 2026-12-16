@@ -107,6 +107,7 @@ pub fn install(mods: Mods) {
 }
 
 /// Whether an installed mod subscribes to `hook`.
+#[inline]
 pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
@@ -431,6 +432,11 @@ pub mod built {
     /// Wrap a slot in the persistent instance group store.
     pub fn instance_group_ref(generation: u64, slot: u32) -> crate::InstanceGroupRef {
         crate::InstanceGroupRef::from_parts(generation, slot).expect("published group generation")
+    }
+    /// Wrap a slot in the retained prepared world text store.
+    pub fn prepared_world_text_ref(generation: u64, slot: u32) -> crate::PreparedWorldTextRef {
+        crate::PreparedWorldTextRef::from_parts(generation, slot)
+            .expect("published prepared world text generation")
     }
     /// Wrap a slot in the model store's published generation.
     pub fn model_ref(generation: u64, slot: u32) -> crate::ModelRef {

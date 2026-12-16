@@ -1194,10 +1194,68 @@ pub fn resources(
     for (name, bytes) in merged {
         index.insert(name, Resource::bytes(bytes));
     }
+    // A pack's root `pack.mcmeta` is not an `assets/` file, so nothing above
+    // indexes it — but language discovery reads its declarations from the
+    // merged source's `pack.mcmeta`. Union them in (see `merged_pack_mcmeta`).
+    if let Some(bytes) = merged_pack_mcmeta(&base, packs) {
+        index.insert("pack.mcmeta".into(), Resource::bytes(bytes));
+    }
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
     Ok(ResourceSource::layered_stack(index, shadowed, base))
+}
+
+/// The merged source's `pack.mcmeta`: the topmost readable pack document
+/// (the game's own base first, then the packs in load order, overlays after
+/// their pack's root) with every pack's `language` declarations unioned in,
+/// first declaration winning per code (matching vanilla's
+/// `LanguageManager.extractLanguages`, which uses `putIfAbsent` over
+/// `listPacks()`). Vanilla's LanguageManager collects the languages per pack;
+/// discovery here reads one document, and `pack_files` never indexes a pack's
+/// root `pack.mcmeta`, so without this a pack-only language is loadable but
+/// never offered. `None` when nothing declares a language (the base document
+/// already in the index then stands).
+fn merged_pack_mcmeta(
+    base: &crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> Option<Vec<u8>> {
+    let mut languages = serde_json::Map::new();
+    let mut topmost: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut visit = |bytes: &[u8]| {
+        let Some(serde_json::Value::Object(obj)) = parse_meta(bytes) else {
+            return;
+        };
+        if let Some(map) = obj.get("language").and_then(|l| l.as_object()) {
+            for (code, info) in map {
+                languages
+                    .entry(code.clone())
+                    .or_insert_with(|| info.clone());
+            }
+        }
+        topmost = Some(obj);
+    };
+    if let Ok(bytes) = base.read("pack.mcmeta") {
+        visit(&bytes);
+    }
+    for pack in packs {
+        let Ok(source) = pack.source.open() else {
+            continue;
+        };
+        for root in
+            std::iter::once(String::new()).chain(pack.overlays.iter().map(|o| format!("{o}/")))
+        {
+            if let Ok(bytes) = source.read(&format!("{root}pack.mcmeta")) {
+                visit(&bytes);
+            }
+        }
+    }
+    if languages.is_empty() {
+        return None;
+    }
+    let mut top = topmost?;
+    top.insert("language".into(), serde_json::Value::Object(languages));
+    serde_json::to_vec(&serde_json::Value::Object(top)).ok()
 }
 
 fn merged_resources(
@@ -1558,6 +1616,7 @@ fn unpack_budget(packs: &[Pack]) -> u64 {
 enum Merge {
     /// `ClientLanguage.appendFrom`: later packs override keys.
     Lang,
+    Deprecated,
     /// `SoundManager.Preparations.handleRegistration`: sounds add up unless
     /// an event says `replace`.
     Sounds,
@@ -1581,6 +1640,9 @@ pub fn merge_stacks(name: &str) -> bool {
 
 fn merge_kind(name: &str) -> Option<Merge> {
     let (_, rest) = name.strip_prefix("assets/")?.split_once('/')?;
+    if name == "assets/minecraft/lang/deprecated.json" {
+        return Some(Merge::Deprecated);
+    }
     if rest == "sounds.json" {
         return Some(Merge::Sounds);
     }
@@ -1596,29 +1658,17 @@ fn merge_kind(name: &str) -> Option<Merge> {
 /// One file with the effect of loading `layers` (bottom first) as vanilla
 /// does. Layers that do not parse are skipped, as vanilla logs and skips them.
 fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if kind == Merge::Lang {
+        return horizon_client_core::lang::merge_lang_file(layers);
+    }
     use serde_json::{Map, Value};
     let mut parsed: Vec<Map<String, Value>> = layers
         .iter()
         // SoundManager skips a sounds.json Gson rejects, whole.
         .filter(|b| kind != Merge::Sounds || crate::sound_events::is_valid_file(b))
-        .filter_map(|b| {
-            match serde_json::from_slice(b) {
-                Ok(Value::Object(m)) => Some(m),
-                // `Language.loadFromJson` reads with Gson's lenient reader, so
-                // a lang file with `#` comments still counts; a file that
-                // strict JSON accepts keeps its bytes as they are.
-                _ if kind == Merge::Lang => {
-                    let mut strings = std::collections::HashMap::new();
-                    horizon_client_core::lang::read_lang_file(b, &mut strings);
-                    Some(
-                        strings
-                            .into_iter()
-                            .map(|(k, v)| (k, Value::String(v)))
-                            .collect(),
-                    )
-                }
-                _ => None,
-            }
+        .filter_map(|b| match serde_json::from_slice(b) {
+            Ok(Value::Object(m)) => Some(m),
+            _ => None,
         })
         .collect();
     let list = |key: &str, layers: &mut dyn Iterator<Item = &Map<String, Value>>| {
@@ -1630,7 +1680,8 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         Value::Object(Map::from_iter([(key.to_owned(), Value::Array(items))]))
     };
     let out = match kind {
-        Merge::Lang => Value::Object(parsed.into_iter().flatten().collect()),
+        Merge::Lang => unreachable!("handled above"),
+        Merge::Deprecated => Value::Object(parsed.into_iter().flatten().collect()),
         Merge::Sounds => {
             let mut events = Map::new();
             for (event, def) in parsed.into_iter().flatten() {
@@ -1987,6 +2038,19 @@ impl SelectionModel {
         let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
         player_pack_ids(self.rebuild(&ids).into_iter().map(|p| p.id))
     }
+    /// `Options.updateResourcePacks`' second list: the committed selection's
+    /// non-fixed packs that are not compatible, in the same order `commit`
+    /// writes them. Vanilla keeps a selected incompatible pack only while it
+    /// is listed here, and drops it from `resourcePacks` at startup otherwise.
+    pub fn incompatible_committed(&self) -> Vec<String> {
+        let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
+        player_pack_ids(
+            self.rebuild(&ids)
+                .into_iter()
+                .filter(|p| !p.fixed && !p.compatible)
+                .map(|p| p.id),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2122,6 +2186,68 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// The merged source's `pack.mcmeta` unions every pack's language
+    /// declarations (later packs win per code), so discovery offers pack-only
+    /// languages; the rest of the document is the topmost pack's.
+    #[test]
+    fn merged_pack_mcmeta_unions_the_packs_languages() {
+        use crate::resource_source::ResourceSource;
+        let root =
+            std::env::temp_dir().join(format!("horizon-packs-languages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |base: &Path, name: &str, bytes: &[u8]| {
+            let path = base.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let vanilla = root.join("vanilla");
+        write(
+            &vanilla,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":15},"language":{"en_us":{"name":"English","region":"US"}}}"#,
+        );
+        write(&vanilla, "assets/minecraft/lang/en_us.json", b"{}");
+        let low = root.join("low");
+        write(
+            &low,
+            "pack.mcmeta",
+            b"\xEF\xBB\xBF{\"pack\":{\"pack_format\":99},\"language\":{\"xx_yy\":{\"name\":\"Xh\",\"region\":\"Yland\"}}} // signed",
+        );
+        write(&low, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let high = root.join("high");
+        write(
+            &high,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":100},"language":{"zz_zz":{"name":"Zed","region":"Zland"},"xx_yy":{"name":"Xh2","region":"Yland"}}}"#,
+        );
+        write(&high, "bad_overlay/pack.mcmeta", b"[]");
+        write(&high, "assets/minecraft/lang/zz_zz.json", b"{}");
+        write(&high, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let mut high_pack = Pack::mod_layer("high".into(), Source::Dir(high));
+        high_pack.overlays.push("bad_overlay".into());
+        let packs = [Pack::mod_layer("low".into(), Source::Dir(low)), high_pack];
+        let loaded = resources(ResourceSource::directory(vanilla), &packs).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&loaded.read("pack.mcmeta").unwrap()).unwrap();
+        assert_eq!(
+            meta["pack"]["pack_format"], 100,
+            "the topmost object pack document"
+        );
+        let languages = meta["language"].as_object().unwrap();
+        assert_eq!(
+            languages["xx_yy"]["name"], "Xh",
+            "the first declaration wins per code (vanilla putIfAbsent)"
+        );
+        assert!(languages.contains_key("zz_zz") && languages.contains_key("en_us"));
+        let codes: Vec<String> = crate::lang::available(&[&loaded])
+            .into_iter()
+            .map(|info| info.code)
+            .collect();
+        assert!(codes.iter().any(|c| c == "xx_yy"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "zz_zz"), "{codes:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// `FolderRepositorySource.discoverPacks` + `PackDetector.detectPackResources`:
     /// an entry that is a link, or holds one, is not a pack the game lists.
     #[cfg(unix)]
@@ -2234,6 +2360,38 @@ mod tests {
         );
         assert!(is_downloaded_pack_id(server));
         assert!(!is_downloaded_pack_id("file/Mine"));
+    }
+
+    /// `updateResourcePacks`: an incompatible pack the player confirmed stays
+    /// in `resourcePacks` and is also listed in `incompatibleResourcePacks`;
+    /// a fixed downloaded one is in neither.
+    #[test]
+    fn an_incompatible_selection_is_committed_beside_the_compatible_ones() {
+        let server = "server/00000000000000000000000000000001/hash.zip";
+        let available = vec![
+            Selectable::optional("file/Old", false),
+            Selectable::optional("file/New", true),
+            Selectable::downloaded(server, false),
+            Selectable::vanilla(),
+        ];
+        let model = SelectionModel::new(available, &["file/Old".into(), "file/New".into()]);
+        assert_eq!(
+            model.commit(),
+            vec![
+                "vanilla".to_owned(),
+                "file/Old".to_owned(),
+                "file/New".to_owned()
+            ]
+        );
+        assert_eq!(model.incompatible_committed(), ["file/Old"]);
+        // The saved file carries the list (and keeps it across a round-trip).
+        let mut s = crate::settings::Settings::default();
+        s.file.set(
+            "incompatibleResourcePacks",
+            crate::options_file::V::List(model.incompatible_committed()),
+        );
+        let back = crate::settings::Settings::parse(&s.serialize());
+        assert_eq!(back.file.list("incompatibleResourcePacks"), ["file/Old"]);
     }
 
     #[test]
@@ -2531,6 +2689,18 @@ mod tests {
             parse(lenient.unwrap()),
             serde_json::json!({"a":"pack a","b":"pack b"})
         );
+        // Pack over mod: lenient values and `%d` -> `%s` rewriting are preserved.
+        let pack_over_mod = merge(
+            Merge::Lang,
+            &[
+                json("// mod lang\n{\"item.mod.gem\": \"Mod %d\", \"item.mod.rank\": 5}"),
+                json("# pack lang\n{\"item.mod.gem\": \"Pack %d\"}"),
+            ],
+        );
+        assert_eq!(
+            parse(pack_over_mod.unwrap()),
+            serde_json::json!({"item.mod.gem":"Pack %s","item.mod.rank":"5"})
+        );
         // SoundManager: sounds add up; `replace` starts the event over.
         let sounds = merge(
             Merge::Sounds,
@@ -2629,6 +2799,12 @@ mod tests {
         assert_eq!(
             parse(alone.unwrap()),
             serde_json::json!({"variants":{"":{"model":"p"}}})
+        );
+        let metadata = json(r#"{"removed":["old"],"renamed":{"before":"after"}}"#);
+        let kind = merge_kind("assets/minecraft/lang/deprecated.json").unwrap();
+        assert_eq!(
+            parse(merge(kind, &[metadata, json("{}")]).unwrap()),
+            serde_json::json!({"removed":["old"],"renamed":{"before":"after"}})
         );
         assert_eq!(
             merge_kind("assets/minecraft/blockstates/oak_fence_gate.json"),

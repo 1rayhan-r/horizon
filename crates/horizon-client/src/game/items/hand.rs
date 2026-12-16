@@ -17,12 +17,19 @@ use horizon_client::{
 /// (`CLICK_QUEUES`).
 pub(super) const ATTACK_CLICKS: ClickQueue = click_queue(Button::Attack);
 pub(super) const USE_CLICKS: ClickQueue = click_queue(Button::Use);
-/// The bounds of `Game::hotbar_presses`: each selection from the queue takes 64 number keys, oldest
-/// first, and 1024 wait at most. A player presses a few a tick.
+/// The bounds of `Game::hotbar_presses` (mod `ClientHost::click_mapping`): each drain takes 64
+/// number keys, FIFO, and 1024 wait at most.
 pub(super) const HOTBAR_PRESSES: QueueLimits = QueueLimits {
     name: "number keys",
     max_len: 1024,
     per_tick: 64,
+};
+/// The bounds of each slot in `Game::physical_hotbar_presses`: each tick consumes at most one
+/// click per key in ascending slot order (`0..9`), and each slot holds 1024 clicks at most.
+pub(super) const PHYSICAL_HOTBAR_PRESSES: QueueLimits = QueueLimits {
+    name: "number keys",
+    max_len: 1024,
+    per_tick: 1,
 };
 use horizon_core::geometry::{Aabb, Vec3};
 
@@ -38,7 +45,7 @@ const OFFHAND: usize = usize::MAX;
 
 /// `AttackRange.effectiveMinRange`, `effectiveMaxRange` (for a player) and
 /// `hitboxMargin` of an `attack_range` component.
-fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
+pub(super) fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
     let value = |key: &str, default: f32| range[key].as_f64().map_or(default, |v| v as f32);
     let (min, max) = if creative {
         (
@@ -81,10 +88,11 @@ fn attack_range_contains(range: &serde_json::Value, distance: f64, creative: boo
 
 /// `FirstPersonHandsAndItems.shouldInstantlyReplaceVisibleItem`'s
 /// `ItemStack.matchesIgnoringComponents(visible, held,
-/// DataComponentType::ignoreSwapAnimation)` for one hand (every item plays
-/// the swap animation, `ItemModelResolver.shouldPlaySwapAnimation`): the same
+/// DataComponentType::ignoreSwapAnimation)` for one hand: the same
 /// stack object, or an equal one, whose damage (the one component built
-/// with `ignoreSwapAnimation`) may differ.
+/// with `ignoreSwapAnimation`) may differ. The caller's other half of
+/// vanilla's test — a held stack whose model plays no swap animation
+/// (`ItemModelResolver.shouldPlaySwapAnimation`) — is shown at once too.
 ///
 /// A stack that stays in its slot with the same item is the same object,
 /// whatever its count or damage (vanilla shrinks, grows and damages it in
@@ -152,7 +160,7 @@ impl Game<'_> {
 
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
     /// default reach (`spear::REACH`) for spear items unless explicitly removed.
-    fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
+    pub(super) fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
         let view_stack = horizon_client::item_render::stack_view_shared(stack);
         let view = self.pack.item_renderer.models.components_view(&view_stack);
         if let Some(val) = view.get("minecraft:attack_range") {
@@ -304,6 +312,9 @@ impl Game<'_> {
     }
     /// `swing(hand)` for the hand that acts, with the default animation.
     pub(super) fn swing_arm(&mut self) {
+        if self.fake_action.suppress_swing() {
+            return;
+        }
         self.swing_hand(self.hand, SwingAnimation::DEFAULT);
     }
     /// `swing_arm` for a use whose result is `SwingSource.PREDICTED`: the
@@ -353,8 +364,21 @@ impl Game<'_> {
         self.select_queued_hotbar();
     }
     /// `handleKeybinds`' number keys (`keyHotbarSlots[i].consumeClick`).
+    ///
+    /// Keep the arrival positions of physical presses among FIFO mod clicks, but
+    /// assign physical slots in ascending order. Only the final selection is observable.
     pub(super) fn select_queued_hotbar(&mut self) {
-        for slot in self.hotbar_presses.take_tick() {
+        let physical = self.physical_hotbar_presses.take_tick();
+        let mods = self.hotbar_presses.take_tick();
+        let physical_at = physical
+            .iter()
+            .filter_map(|&slot| self.physical_hotbar_stamps[slot].pop_front())
+            .max();
+        if let Some(&(stamp, slot)) = mods.last()
+            && Some(stamp) > physical_at
+        {
+            self.selected = slot;
+        } else if let Some(&slot) = physical.last() {
             self.selected = slot;
         }
     }
@@ -362,6 +386,7 @@ impl Game<'_> {
     pub(super) fn release_tick_targets(&mut self) {
         self.tick_hit.set(None);
         self.tick_mob = None;
+        self.physical_hotbar_presses.end_tick();
     }
     /// `Minecraft.startAttack` on an entity: a main-hand item with an
     /// `attack_range` attacks only a hit inside it.
@@ -393,9 +418,20 @@ impl Game<'_> {
         let eye = v3(self.eye_position()?);
         let look = v3(super::view_vector(self.yaw, self.pitch));
         let reach = attack_reach(range, self.creative);
-        let camera = self.remote_camera_id();
+        // The camera root vehicle and the passenger links are resolved once
+        // for the whole filter, not once per mob.
+        let parents = self.vehicle_parents();
+        let camera_root = self.camera_root_vehicle();
         let boxes: Vec<(usize, Aabb)> = (self.mobs.iter().enumerate())
-            .filter(|(_, m)| !m.removed && Some(m.id) != self.riding && Some(m.id) != camera)
+            .filter(|(_, m)| {
+                !m.removed
+                    && !m.extra.spectator
+                    && !camera_root.is_some_and(|root| {
+                        super::pick_entity::root_with_parents(m.id, &|id| {
+                            parents.get(&id).copied()
+                        }) == root
+                    })
+            })
             .map(|(i, m)| (i, m.bounds()))
             .collect();
         let clip = |from: Vec3, to: Vec3| {
@@ -522,6 +558,10 @@ impl Game<'_> {
             self.attack_clicks.clear();
             self.use_clicks.clear();
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
         }
         let d = &self.clicks.destroying;
         self.mining = d.active.then_some(Mining {
@@ -556,9 +596,55 @@ impl Game<'_> {
     }
     /// `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`, whose
     /// end asks the mods' `native_player_break_speed`. Every dig's progress comes from
-    /// here: single player's, a host's for each guest, a remote client's own.
+    /// here: single player's, a host's for each guest, a remote client's own. A block's
+    /// part may answer first (`native_destroy_progress`), as a block overriding
+    /// `getDestroyProgress` replaces the whole rule; it is told vanilla's answer, the
+    /// override's `super.getDestroyProgress(...)`.
     pub(super) fn destroy_progress(&mut self, pos: [i32; 3]) -> f32 {
+        self.destroy_progress_parts(pos).0
+    }
+    /// The part's answer alone, when it answers: `tick_mining` must tell an answered
+    /// dig on an unbreakable block (the answer replaces the whole rule, hardness
+    /// included) from an unanswered one, whose ticks it still counts without a swing.
+    /// A state with no `destroy_progress` part answers nothing here and vanilla's
+    /// rule is not worked out, so no hook fires for it on this path.
+    pub(super) fn destroy_progress_answered(&mut self, pos: [i32; 3]) -> Option<f32> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return None;
+        }
+        let (progress, answered) = self.destroy_progress_parts(pos);
+        answered.then_some(progress)
+    }
+    /// `destroy_progress` as (progress, whether a block part answered it): an answered
+    /// `0.0` differs from vanilla's unanswered `0.0` only in this flag.
+    fn destroy_progress_parts(&mut self, pos: [i32; 3]) -> (f32, bool) {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let vanilla = self.vanilla_destroy_progress(pos, state);
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return (vanilla, false);
+        }
+        let mut answered = None;
+        let player = self.own_entity_id() as u32;
+        self.native_destroy_progress(player, pos, state, vanilla, &mut answered);
+        match answered {
+            Some(progress) if progress.is_finite() => (progress.max(0.0), true),
+            Some(_) => (0.0, true),
+            None => (vanilla, false),
+        }
+    }
+    /// `BlockBehaviour.getDestroyProgress`'s own rule, before any block part.
+    fn vanilla_destroy_progress(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+    ) -> f32 {
         let facts = self.res.facts().get(state);
         if facts.hardness == -1.0 {
             return 0.0;
@@ -670,6 +756,7 @@ impl Game<'_> {
             // The local world's dragon (`dragon_hit`) is not among the server's entities.
             || before(self.dragon_hit().map(|h| h.1))
             || before(self.primed_tnt_hit(far).map(|(_, d)| d))
+            || before(self.falling_block_hit(far).map(|(_, d)| d))
             || before(self.mob_hit_within(far).map(|h| h.1))
     }
     /// `LocalPlayer.isHandsBusy`: paddling a boat this player controls
@@ -719,8 +806,10 @@ impl Game<'_> {
     /// strength and item swap tickers (`Player.tick`), then
     /// `FirstPersonHandsAndItems.tick`.
     pub(super) fn tick_hand(&mut self) {
-        // LocalPlayer.applyInput (the camera is the player's own).
-        if self.player.is_some() {
+        // LocalPlayer.applyInput: while the view is the player's own
+        // (`isControlledCamera`) the hands ease toward it; the branch for a
+        // server-attached camera skips the ease.
+        if self.player.is_some() && self.controls_camera() {
             self.sway.tick_wrapped(self.pitch, self.yaw);
         }
         self.swing.tick();
@@ -741,11 +830,25 @@ impl Game<'_> {
             self.apply_equipment();
         }
         self.attack_item = main.as_ref().map(|s| s.item.clone());
+        self.attack_item_broken = main.as_ref().is_some_and(|s| self.stack_broken(s));
         let next = [(self.selected, main), (OFFHAND, self.offhand.clone())];
         let mut changed = [false; 2];
         for h in 0..2 {
             let replaced = self.hands_replaced[h];
             let mut same = shows_held_stack(&self.visible_hands[h], &next[h], replaced);
+            // `shouldInstantlyReplaceVisibleItem`'s other half: a held stack
+            // whose model plays no swap animation is shown at once.
+            if !same
+                && next[h].1.as_ref().is_some_and(|s| {
+                    !self
+                        .pack
+                        .item_renderer
+                        .models
+                        .hand_animation_on_swap(&horizon_client::item_render::stack_view(s))
+                })
+            {
+                same = true;
+            }
             self.reequip_part(h, &next[h], &mut same);
             if same {
                 self.visible_hands[h] = next[h].clone();
@@ -835,6 +938,7 @@ impl Game<'_> {
             self.cart_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
             self.primed_tnt_hit(self.entity_reach).map(|(_, d)| d),
+            self.falling_block_hit(self.entity_reach).map(|(_, d)| d),
         ]);
         let active = self
             .using
@@ -876,6 +980,15 @@ impl Game<'_> {
         // Only alive mobs are hit, so a picked living entity is alive.
         Some(true)
     }
+
+    /// Host-API forwarding for `ClientViewClientHost::crosshair_living`.
+    /// Outside a logged-in client world it is `false`.
+    pub(in crate::game) fn native_crosshair_living(&self) -> bool {
+        if !self.native_window() || self.title.is_some() || self.player.is_none() {
+            return false;
+        }
+        self.crosshair_living() == Some(true)
+    }
     /// `Hud.canRenderCrosshairForSpectator` for the nearest hit in reach: an
     /// entity that is a `MenuProvider` (a chest or hopper minecart, a chest
     /// boat), or a block whose `showAsInteractableInSpectatorMode` holds.
@@ -892,9 +1005,11 @@ impl Game<'_> {
             self.painting_hit().map(|h| h.1),
             self.frame_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
-            // A nearer TNT outside the entity reach becomes a miss after
-            // `LocalPlayer.pick` filters it, hiding a block menu behind it too.
+            // A nearer TNT or falling block outside the entity reach becomes a miss
+            // after `LocalPlayer.pick` filters it, hiding a block menu behind it too.
             self.primed_tnt_hit(self.block_reach.max(self.entity_reach))
+                .map(|(_, d)| d),
+            self.falling_block_hit(self.block_reach.max(self.entity_reach))
                 .map(|(_, d)| d),
         ];
         let nearest = cart
@@ -992,6 +1107,7 @@ impl Game<'_> {
                 .computed_value_of("minecraft:attack_speed")
                 .ok()
         }) && (self.remote.is_some()
+            || self.equipment_modifiers_applied
             || !self.applied_modifiers.is_empty()
             || !self.potions.applied.is_empty())
         {
