@@ -933,6 +933,12 @@ fn normalize_block_entity_component_map(
     known_holder: &dyn Fn(&str, &str) -> bool,
     mut decode_value: impl FnMut(&str, &mut Tag) -> bool,
 ) {
+    // Most saved block entities carry no components map; the `Tag::get` check
+    // reuses a thread-local key, so the allocating key below is built only
+    // when the mutable lookup can succeed.
+    if tag.get("components").is_none() {
+        return;
+    }
     let Tag::Compound(tag) = tag else { return };
     let Some(input) = tag.get_mut(&"components".into()) else {
         return;
@@ -1150,16 +1156,34 @@ fn decode_mod_block_entity(id: String, tag: &Tag) -> Option<crate::containers::M
         },
     ))
 }
+/// Whether a compound key is `key_text`, compared unit-wise so a walk over a
+/// saved tag allocates no key string per entry.
+fn key_is(key: &JavaString, key_text: &str) -> bool {
+    if key_text.is_ascii() {
+        key.0.len() == key_text.len()
+            && key
+                .0
+                .iter()
+                .zip(key_text.bytes())
+                .all(|(&unit, byte)| unit == u16::from(byte))
+    } else {
+        key.0.iter().copied().eq(key_text.encode_utf16())
+    }
+}
 // The raw block-entity overlay can reach /data and chunk packets.
 #[doc(hidden)]
 pub fn strip_provenance(tag: &mut Tag) {
+    // The id check reads through `Tag::get`, which reuses a thread-local key,
+    // and the removal retains rather than building the stack-id key string.
+    if matches!(tag.get("id"), Some(Tag::String(_)))
+        && let Tag::Compound(map) = tag
+    {
+        map.retain(|key, _| !key_is(key, horizon_items::item_nbt::STACK_ID_NBT_KEY));
+    }
     match tag {
         Tag::Compound(map) => {
-            if matches!(map.get(&"id".into()), Some(Tag::String(_))) {
-                map.remove(&horizon_items::item_nbt::STACK_ID_NBT_KEY.into());
-            }
             for (key, value) in map {
-                if key != &"minecraft:custom_data".into() {
+                if !key_is(key, "minecraft:custom_data") {
                     strip_provenance(value);
                 }
             }
@@ -1285,8 +1309,8 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Furnace(f) => {
-            let items = decode_items(tag.get("Items"), 3);
-            f.items = [items[0].clone(), items[1].clone(), items[2].clone()];
+            let mut items = decode_items(tag.get("Items"), 3);
+            f.items = [items[0].take(), items[1].take(), items[2].take()];
             f.lit_remaining = int("lit_time_remaining").unwrap_or(0);
             f.lit_total = int("lit_total_time").unwrap_or(0);
             f.cooking_timer = int("cooking_time_spent").unwrap_or(0);
@@ -1309,13 +1333,13 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Brewing(b) => {
-            let items = decode_items(tag.get("Items"), 5);
+            let mut items = decode_items(tag.get("Items"), 5);
             b.items = [
-                items[0].clone(),
-                items[1].clone(),
-                items[2].clone(),
-                items[3].clone(),
-                items[4].clone(),
+                items[0].take(),
+                items[1].take(),
+                items[2].take(),
+                items[3].take(),
+                items[4].take(),
             ];
             b.brew_time = int("BrewTime").unwrap_or(0);
             b.total_brew_time = int("total_brew_time").unwrap_or(400);
@@ -1805,23 +1829,25 @@ fn fresh_encode_is_canonical(
     }
     match name {
         None | Some(Tag::String(_)) | Some(Tag::List(_)) => {}
-        Some(Tag::Compound(c))
-            if !(c.len() == 1 && matches!(c.get(&"text".into()), Some(Tag::String(_)))) => {}
+        Some(tag @ Tag::Compound(c))
+            if !(c.len() == 1 && matches!(tag.get("text"), Some(Tag::String(_)))) => {}
         Some(_) => return false,
     }
     let Some(Tag::List(items)) = current.get("Items") else {
         return false;
     };
     items.iter().all(|entry| {
+        // `Tag::get` reuses a thread-local key buffer; looking the fields up
+        // on the entry builds no key strings per item.
+        let present = [
+            entry.get("Slot"),
+            entry.get("id"),
+            entry.get("count"),
+            entry.get("components"),
+        ];
         let Tag::Compound(map) = entry else {
             return false;
         };
-        let present = [
-            map.get(&"Slot".into()),
-            map.get(&"id".into()),
-            map.get(&"count".into()),
-            map.get(&"components".into()),
-        ];
         if map.len() != present.iter().filter(|v| v.is_some()).count() {
             return false;
         }
@@ -2351,8 +2377,7 @@ pub(crate) fn retain_entity_metadata(
     let mut source = entry;
     strip_provenance(&mut source);
     if randomizable && let Tag::Compound(map) = &mut source {
-        map.remove(&"LootTable".into());
-        map.remove(&"LootTableSeed".into());
+        map.retain(|key, _| !key_is(key, "LootTable") && !key_is(key, "LootTableSeed"));
     }
     extras.block_entity_sources.push((be.0, source));
 }
@@ -4379,21 +4404,29 @@ impl SaveDir {
     /// authoritative again. This never clears a native backend's world-wide
     /// write stop, including when a present record has no valid entity list.
     pub fn load_entities(&self, x: i32, z: i32) -> Vec<Tag> {
+        self.try_load_entities(x, z).unwrap_or_default()
+    }
+    /// Like [`Self::load_entities`], returning `Err` when reading the stored entity
+    /// record failed (or a native backend returned an invalid entity list), so callers
+    /// performing a limbo-chunk merge can distinguish a read failure from a genuinely
+    /// absent or empty record. A failed read is remembered in `failed_entity_reads` to
+    /// protect the stored record; a later successful read clears the mark.
+    pub fn try_load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
         let Ok(root) = self.try_read_record("entities", x, z) else {
             self.note_entity_read_failure(x, z);
-            return Vec::new();
+            return Err(format!("failed to read saved entities for chunk ({x}, {z})").into());
         };
         let entities = match root.as_ref().and_then(|root| root.tag.get("Entities")) {
             Some(Tag::List(list)) => list.clone(),
             _ if root.is_some() && self.backend.is_some() => {
                 self.report_read_failure("entities", x, z, &"invalid saved entity list");
                 self.note_entity_read_failure(x, z);
-                return Vec::new();
+                return Err(format!("invalid saved entity list for chunk ({x}, {z})").into());
             }
             _ => Vec::new(),
         };
         self.forget_entity_read_failure(x, z);
-        entities
+        Ok(entities)
     }
     fn note_entity_read_failure(&self, x: i32, z: i32) {
         self.failed_entity_reads
@@ -4493,13 +4526,14 @@ impl SaveDir {
         Err(error)
     }
     fn save_poi(&self, chunks: &[Arc<Chunk>], wait: bool) -> Result<()> {
-        self.save_poi_fenced(chunks, wait, None)
+        self.save_poi_fenced_with_claims(chunks, wait, None, None)
     }
-    fn save_poi_fenced(
+    fn save_poi_fenced_with_claims(
         &self,
         chunks: &[Arc<Chunk>],
         wait: bool,
         fence: Option<&std::sync::atomic::AtomicBool>,
+        poi_taken: Option<Arc<HashMap<[i32; 3], i32>>>,
     ) -> Result<()> {
         let Some(tables) = self.tables.get() else {
             return Ok(());
@@ -4509,11 +4543,12 @@ impl SaveDir {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let taken = self
-            .poi_taken
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let taken = poi_taken.or_else(|| {
+            self.poi_taken
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
         let records = chunks
             .iter()
             .map(|c| {
@@ -4538,7 +4573,7 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
     ) -> Result<usize> {
-        self.save_later_fenced(chunks, registry, biomes, None)
+        self.save_later_with_poi_claims(chunks, registry, biomes, None, None)
     }
     /// `save_later` gated by an optional region-abandonment fence checked atomically right before
     /// registering pending records.
@@ -4548,6 +4583,18 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
         fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<usize> {
+        self.save_later_with_poi_claims(chunks, registry, biomes, fence, None)
+    }
+    /// `save_later_fenced` carrying an explicit per-batch POI claim snapshot so concurrent
+    /// region saves never overwrite each other's villager ticket counts in a shared slot.
+    pub fn save_later_with_poi_claims(
+        &self,
+        chunks: &[Arc<Chunk>],
+        registry: &'static BlockRegistry,
+        biomes: &Arc<Biomes>,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+        poi_taken: Option<Arc<HashMap<[i32; 3], i32>>>,
     ) -> Result<usize> {
         let encoding = self.encoding_for_save_later(chunks, registry, biomes)?;
         let records = chunks
@@ -4561,7 +4608,7 @@ impl SaveDir {
             })
             .collect();
         self.queue_fenced(Folder::Region, records, false, fence)?;
-        self.save_poi_fenced(chunks, false, fence)?;
+        self.save_poi_fenced_with_claims(chunks, false, fence, poi_taken)?;
         Ok(chunks.len())
     }
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
@@ -5319,6 +5366,23 @@ pub(crate) fn back_up_unreadable_player(path: &Path) {
 /// Write a gzip NBT file the way vanilla does (`<name>_new`, keep `_old`).
 pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
     write_dat_as(path, tag, false)
+}
+
+/// Like [`write_dat`], checking `allow_commit` before staging and again immediately before
+/// renaming the staged file into place. Returns `Ok(false)` without replacing `path` when
+/// `allow_commit` rejects the commit, removing any staged temporary file.
+pub fn write_dat_fenced(path: &Path, tag: Tag, allow_commit: impl Fn() -> bool) -> Result<bool> {
+    if !allow_commit() {
+        return Ok(false);
+    }
+    let bytes = encode_dat(tag)?;
+    let temporary = stage_dat_bytes(path, &bytes, false)?;
+    if !allow_commit() {
+        let _ = fs::remove_file(&temporary);
+        return Ok(false);
+    }
+    put_in_place(path, &temporary)?;
+    Ok(true)
 }
 
 /// Validate the NBT that a reload will see before replacing either file.
@@ -7815,6 +7879,18 @@ mod fresh_encode_canonical_tests {
             Some(&Tag::String("Box".into())),
             "canonical rewrites the lone-text compound to a plain string"
         );
+        // An item entry carrying a key the encoder never writes is not the
+        // tag canonical rebuilds, so the entry check refuses the skip.
+        let with_extra = {
+            let mut tag = fresh_tag(pos, &chest, "minecraft:chest", None);
+            if let Some(Tag::List(items)) = tag.get_mut("Items")
+                && let Some(Tag::Compound(entry)) = items.first_mut()
+            {
+                entry.insert("Damage".into(), Tag::Int(1));
+            }
+            tag
+        };
+        assert!(!fresh_encode_is_canonical(&chest, &with_extra, None));
         let mut furnace = crate::containers::BlockEntity::for_block("minecraft:furnace").unwrap();
         if let crate::containers::BlockEntity::Furnace(f) = &mut furnace {
             f.items[0] = Some(stack(3));

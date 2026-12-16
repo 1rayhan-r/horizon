@@ -2316,7 +2316,8 @@ struct Game<'a> {
     /// Boolean node answers kept per player for their command tree and what they see of players
     /// hidden by a node, until a resend or an operator change drops them.
     node_answers: node_answers::NodeAnswerCache,
-    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them.
+    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them. Mirrored
+    /// from `Hub::node_hidden` (shared across hubs via `SharedNames`).
     node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// State of `/spectate`, `/posteffect`, `/debug`, `/waypoint` and friends.
     cmds: commands::extra::CommandExtras,
@@ -7297,6 +7298,10 @@ impl Game<'_> {
             // Shift no longer counts.
             let sneaking = self.keys.held(Mapping::Sneak);
             let creative = self.creative;
+            // A lit campfire at either place the pour can land, before the
+            // water puts it out (`CampfireBlock.placeLiquid`).
+            let douse_target = self.lit_campfire_signal(target);
+            let douse_beside = self.lit_campfire_signal(hit.beside());
             let emptied = self.with_level(|b, level, ticks| {
                 b.bucket_empty(
                     level, ticks, pos, beside, content, sound, sneaking, creative,
@@ -7308,6 +7313,27 @@ impl Game<'_> {
             };
             if self.dimension_type().water_evaporates && content.is_water() {
                 self.evaporation_smoke([emptied.x, emptied.y, emptied.z]);
+            }
+            // `CampfireBlock.douse` draws its twenty puffs on the pouring
+            // player's own client only (a guest's client predicts them on
+            // its DryLevel, as the shovel's are drawn in
+            // `use_campfire_douse`); where water evaporates the pour hisses
+            // away instead and puts nothing out.
+            if self.lan_acting.is_none()
+                && content.is_water()
+                && !self.dimension_type().water_evaporates
+            {
+                let at = [emptied.x, emptied.y, emptied.z];
+                let signal = if at == target {
+                    douse_target
+                } else if at == hit.beside() {
+                    douse_beside
+                } else {
+                    None
+                };
+                if let Some(signal) = signal {
+                    self.campfire_douse_puffs(at, signal);
+                }
             }
             // `BucketItem.emptyContents` uses `playSound(player, …)`: the
             // actor's client already played the empty / evaporate sound from
@@ -8006,8 +8032,9 @@ impl Game<'_> {
             self.wake_guests();
             // The resident regions wake their players on their next tick.
             if let Some(h) = self.lan.as_mut() {
-                h.hub.wake_request = true;
-                h.hub.away_sleep = (0, 0, 0);
+                let dim = self.dim.id();
+                h.hub.request_wake(dim);
+                h.hub.set_away_sleep(dim, (0, 0, 0));
             }
             // SleepStatus.removeAllSleepers: waking everyone is not announced.
             self.sleep_seen.1 = 0;
@@ -8245,9 +8272,10 @@ impl Game<'_> {
         let deadline = self
             .server_tick_deadline
             .unwrap_or_else(|| Instant::now() + self.clock.tick_duration());
-        // The records queued below capture this snapshot: install the live
-        // claims once for the batch, not the previous save's.
-        self.install_poi_claim_snapshot();
+        // The records queued below carry this batch's live villager claim snapshot directly,
+        // without mutating a shared global slot across concurrent regions.
+        let poi_claims = self.poi_claim_snapshot();
+        let fence = self.regions.abandoned.as_deref();
         let mut modified = std::mem::take(&mut self.world.modified);
         modified.save_eagerly(
             Instant::now(),
@@ -8260,10 +8288,13 @@ impl Game<'_> {
                     return false;
                 };
                 let chunks = self.with_entities([chunk]);
-                match self
-                    .save
-                    .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))
-                {
+                match self.save.save_later_with_poi_claims(
+                    &chunks,
+                    self.pack.assets.registry,
+                    world_biomes!(self),
+                    fence,
+                    Some(poi_claims.clone()),
+                ) {
                     Ok(_) => true,
                     Err(e) => {
                         log::warn!("Horizon: failed to save changed chunks: {e}");
