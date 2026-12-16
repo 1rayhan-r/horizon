@@ -43,7 +43,7 @@ struct PendingAttacker {
 }
 
 /// `LivingEntity.lastHurtByPlayer`: a reference that survives a disconnect.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlayerCredit(pub(super) u128);
 impl CombatTracker {
     /// `LivingEntity.lastHurtByPlayer`, remembered for 100 ticks (taken, as a
@@ -77,7 +77,8 @@ pub(super) struct AirMemo {
     pub(super) asked: u32,
     pub(super) built: bool,
     pub(super) lo: [i32; 3],
-    pub(super) stamps: Vec<Option<horizon_client::world::RegionStamp>>,
+    /// `World::section_stamps` of the table's box when it was built.
+    pub(super) stamps: Vec<Option<(u64, u32)>>,
     pub(super) table: horizon_core::geometry::SummedVolume,
 }
 
@@ -108,6 +109,8 @@ pub(super) struct CombatTracker {
     noted_since: Option<(usize, usize)>,
     /// `LivingEntity.lastHurtByMob` and its timestamp (the kill credit).
     last_hurt_by: Option<((u32, Text), i64)>,
+    /// UUID of the last hurting mob, preserved when it departs for another dimension.
+    last_hurt_by_uuid: Option<[i32; 4]>,
     /// `LivingEntity.lastHurtByPlayer` and its timestamp.
     last_hurt_by_player: Option<(PlayerCredit, i64)>,
     /// The mob the player last hurt (`getLastHurtMob`) and when.
@@ -163,6 +166,10 @@ pub(super) struct CombatTracker {
     /// once `super.doHurtTarget` did (`MobEvent::IgniteIfHit` follows the
     /// attack it rides).
     pub(super) hit_landed: bool,
+    /// Whether `MobEvent::IronGolemHit` should also record its `hurt` result in `hit_landed`
+    /// (enabled only during a mod's `MobRef::do_hurt_target` so a mob tick's golem hit cannot
+    /// leak into a `StabMemory` read in the same batch).
+    pub(super) record_golem_hit: bool,
     /// A firework rocket's burst is hurting the player now: the rocket is
     /// the direct entity (`rocket_hurt_player`).
     pub(super) rocket_hit: bool,
@@ -263,6 +270,14 @@ impl CombatTracker {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn arm_death_leave_for_test(&mut self, duration: i32) {
+        self.in_combat = false;
+        self.combat_start = 0;
+        self.combat_end = i64::from(duration);
+        self.death_leave_pending = true;
+    }
+
     /// Whether the blast now hurting entities visits `id`: the storages are
     /// the walk, unless a listening `explosion_detonate` left a list, and
     /// then only what that list names is.
@@ -300,6 +315,28 @@ impl CombatTracker {
     pub(super) fn kill_credit(&self, now: i64) -> Option<u32> {
         let ((id, _), at) = self.last_hurt_by.as_ref()?;
         (now - at <= 100).then_some(*id)
+    }
+    /// The credited attacker id and any preserved UUID for cross-dimension
+    /// resolution, within a hundred ticks of the hurt.
+    pub(super) fn kill_credit_ref(&self, now: i64) -> Option<(u32, Option<[i32; 4]>)> {
+        let ((id, _), at) = self.last_hurt_by.as_ref()?;
+        (now - at <= 100).then_some((*id, self.last_hurt_by_uuid))
+    }
+    /// Preserve the attacker's UUID when it leaves this level for another
+    /// dimension so kill credit follows it to its new entity id.
+    pub(super) fn remember_last_hurt_by_uuid(&mut self, id: u32, uuid: [i32; 4]) {
+        if self
+            .last_hurt_by
+            .as_ref()
+            .is_some_and(|((attacker, _), _)| *attacker == id)
+        {
+            self.last_hurt_by_uuid = Some(uuid);
+        }
+    }
+    #[cfg(test)]
+    pub(in crate::game) fn set_last_hurt_by_for_test(&mut self, id: u32, name: Text, at: i64) {
+        self.last_hurt_by = Some(((id, name), at));
+        self.last_hurt_by_uuid = None;
     }
     /// `LivingEntity.getLastDamageSource` for an advancement's
     /// `killing_blow`: the newest combat entry's type and causing entity.
@@ -595,8 +632,10 @@ impl Game<'_> {
                                     .iter()
                                     .find(|pending| pending.damage_type == d.name)
                                 {
+                                    let attacker_uuid = self.persist.uuid_of(pending.attacker.0);
                                     self.combat.last_hurt_by =
                                         Some((pending.attacker.clone(), self.world.game_time));
+                                    self.combat.last_hurt_by_uuid = attacker_uuid;
                                     Some(pending.attacker.0)
                                 } else {
                                     None
@@ -665,6 +704,11 @@ impl Game<'_> {
             if let Some(a) = &attacker {
                 if living {
                     self.combat.last_hurt_by = credit.then(|| (a.clone(), now));
+                    self.combat.last_hurt_by_uuid = if credit {
+                        self.persist.uuid_of(a.0)
+                    } else {
+                        None
+                    };
                 }
                 recorded = Some((name.clone(), a.0));
                 if living && !self.combat.in_combat {
@@ -1073,12 +1117,97 @@ fn has_custom_name(stack: &horizon_client::items::ItemStack) -> bool {
 }
 
 /// `Entity.getDisplayName` of a mob: its custom name or its type's name.
-fn mob_name(m: &Mob) -> Text {
+pub(in crate::game) fn mob_name(m: &Mob) -> Text {
     match (&m.custom_name_text, &m.custom_name) {
         (Some(text), _) => text.clone(),
         (None, Some(name)) => Text::literal(name.clone()),
         (None, None) => Text::translate(&format!("entity.{}", m.kind.id.replace(':', ".")), &[]),
     }
+}
+
+/// `LivingEntity.die`'s server log line for a named entity: `Named entity `
+/// with `Entity.toString` (the class's simple name, its plain name and id,
+/// the level and the position at two decimals) and the combat tracker's
+/// death message as plain text.
+/// `Entity.getClass().getSimpleName()` for an entity type id: the registry
+/// id in PascalCase, excepting the types whose class is named differently
+/// (`EntityTypes.java`: `mooshroom` is `MushroomCow`, `wither` is
+/// `WitherBoss`).
+fn entity_class_name(class_id: &str) -> String {
+    let short = class_id.rsplit(':').next().unwrap_or_default();
+    let exception = match short {
+        "acacia_boat" => "Boat",
+        "acacia_chest_boat" => "ChestBoat",
+        "bamboo_chest_raft" => "ChestRaft",
+        "bamboo_raft" => "Raft",
+        "birch_boat" => "Boat",
+        "birch_chest_boat" => "ChestBoat",
+        "cherry_boat" => "Boat",
+        "cherry_chest_boat" => "ChestBoat",
+        "chest_minecart" => "MinecartChest",
+        "command_block_minecart" => "MinecartCommandBlock",
+        "dark_oak_boat" => "Boat",
+        "dark_oak_chest_boat" => "ChestBoat",
+        "egg" => "ThrownEgg",
+        "ender_pearl" => "ThrownEnderpearl",
+        "experience_bottle" => "ThrownExperienceBottle",
+        "falling_block" => "FallingBlockEntity",
+        "fireball" => "LargeFireball",
+        "firework_rocket" => "FireworkRocketEntity",
+        "fishing_bobber" => "FishingHook",
+        "furnace_minecart" => "MinecartFurnace",
+        "hopper_minecart" => "MinecartHopper",
+        "item" => "ItemEntity",
+        "jungle_boat" => "Boat",
+        "jungle_chest_boat" => "ChestBoat",
+        "lingering_potion" => "ThrownLingeringPotion",
+        "mangrove_boat" => "Boat",
+        "mangrove_chest_boat" => "ChestBoat",
+        "mooshroom" => "MushroomCow",
+        "oak_boat" => "Boat",
+        "oak_chest_boat" => "ChestBoat",
+        "pale_oak_boat" => "Boat",
+        "pale_oak_chest_boat" => "ChestBoat",
+        "poplar_boat" => "Boat",
+        "poplar_chest_boat" => "ChestBoat",
+        "spawner_minecart" => "MinecartSpawner",
+        "splash_potion" => "ThrownSplashPotion",
+        "spruce_boat" => "Boat",
+        "spruce_chest_boat" => "ChestBoat",
+        "tnt" => "PrimedTnt",
+        "tnt_minecart" => "MinecartTNT",
+        "trident" => "ThrownTrident",
+        "wither" => "WitherBoss",
+        _ => "",
+    };
+    if !exception.is_empty() {
+        return exception.to_owned();
+    }
+    short
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+pub(in crate::game) fn named_death_line(m: &Mob, level_name: &str, message: &str) -> String {
+    let class = entity_class_name(m.kind.class_id());
+    // `Entity.toString` formats the coordinates with Java's `%.2f` (half-up
+    // on the shortest decimal, `Infinity` for infinity), which Rust's
+    // `{:.2}` does not reproduce.
+    let x = horizon_core::java_number::format_fixed2(m.position.x);
+    let y = horizon_core::java_number::format_fixed2(m.position.y);
+    let z = horizon_core::java_number::format_fixed2(m.position.z);
+    format!(
+        "Named entity {class}['{}'/{}, l='ServerLevel[{level_name}]', x={x}, y={y}, z={z}] died: {message}",
+        mob_name(m).plain(),
+        m.id,
+    )
 }
 
 /// `Player.actuallyHurt`'s DAMAGE_TAKEN award: `dmg * 10.0F` rounded as Java
@@ -1122,6 +1251,28 @@ pub(super) fn killed_by_player(m: &Mob) -> bool {
 /// `playerAttack`, a mace's or a spear's, a ram's no-aggro blow, a sting, a
 /// sonic boom, thorns): the fork's one answer lives with the damage sources.
 pub(super) use horizon_client::health::melee;
+
+#[cfg(test)]
+mod entity_class_name_tests {
+    use super::entity_class_name;
+
+    /// `Entity.toString` names the class, not the registry id: the types
+    /// whose class name is not the id in PascalCase keep their class name
+    /// (`EntityTypes.java`), the rest are the id title-cased.
+    #[test]
+    fn class_names_follow_the_vanilla_classes() {
+        for (id, want) in [
+            ("minecraft:mooshroom", "MushroomCow"),
+            ("minecraft:wither", "WitherBoss"),
+            ("minecraft:sheep", "Sheep"),
+            ("minecraft:polar_bear", "PolarBear"),
+            ("minecraft:zombified_piglin", "ZombifiedPiglin"),
+            ("minecraft:tnt", "PrimedTnt"),
+        ] {
+            assert_eq!(entity_class_name(id), want, "{id}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod fall_location_tests {
@@ -1348,6 +1499,24 @@ mod kill_credit_tests {
             Some(123)
         );
         assert!(tracker.player_credit(1_100).is_none());
+    }
+
+    #[test]
+    fn remember_last_hurt_by_uuid_follows_only_the_matching_attacker() {
+        let mut tracker = CombatTracker::default();
+        tracker.set_last_hurt_by_for_test(7, Text::literal("zombie"), 1_000);
+        tracker.remember_last_hurt_by_uuid(8, [9, 9, 9, 9]);
+        assert_eq!(tracker.kill_credit_ref(1_050), Some((7, None)));
+        tracker.remember_last_hurt_by_uuid(7, [1, 2, 3, 4]);
+        assert_eq!(
+            tracker.kill_credit_ref(1_050),
+            Some((7, Some([1, 2, 3, 4])))
+        );
+        assert_eq!(
+            tracker.kill_credit_ref(1_100),
+            Some((7, Some([1, 2, 3, 4])))
+        );
+        assert_eq!(tracker.kill_credit_ref(1_101), None);
     }
 
     /// `CombatTracker.getKiller`'s window: a hundred ticks after the hurt

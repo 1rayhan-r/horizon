@@ -154,7 +154,8 @@ pub trait BlockStatesBackend {
     fn block_state_has_block_entity(&self, state: BlockState) -> Option<bool>;
     /// Side: both.
     /// The id of the block entity type a block of this state carries (`minecraft:chest`): the type
-    /// its `newBlockEntity` makes, as the game picks it when the block is placed. None for an
+    /// its `newBlockEntity` makes, as the game picks it when the block is placed; for a mod's block,
+    /// the type the mod declared for it (`r.block_entity_type(..).blocks(..)`). None for an
     /// unknown state and for a state with no block entity, as `has_block_entity` answers `false`.
     /// A Horizon addition: vanilla has no single call for it.
     #[access(Metadata)]
@@ -307,6 +308,11 @@ pub trait BlockStatesBackend {
         stack: &ItemStack,
     ) -> Option<bool>;
     /// Side: both.
+    /// Whether `state`'s block belongs to `class` (`block instanceof ...`), read from the game's
+    /// exported block-behaviour tables (including mod blocks inheriting a vanilla template).
+    /// None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_block_class(&self, state: BlockState, class: BlockClass) -> Option<bool>;
     /// `PoiTypes.forState(state)`: the point-of-interest type identifier `state` belongs to
     /// (`minecraft:home` for a bed head, `minecraft:meeting` for a bell, `minecraft:librarian`
     /// for a lectern), including states mods added via `extend_poi_types`. None for a state

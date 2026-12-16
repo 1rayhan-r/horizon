@@ -13,7 +13,7 @@ pub(in crate::game) struct PlayerObservation {
     before: Vec<Held>,
     menu_inputs: Vec<Held>,
     token: std::sync::Arc<()>,
-    first_entity: u32,
+    existing_dropped: horizon_client::fast_hash::FxHashSet<u32>,
     pickup: Option<(u32, u128)>,
     blocks: Vec<(i32, i32, i32)>,
     mount: Option<(u32, u128)>,
@@ -215,7 +215,7 @@ impl Game<'_> {
             before,
             menu_inputs: Vec::new(),
             token,
-            first_entity: self.next_entity,
+            existing_dropped: self.provenance_dropped_snapshot(),
             pickup,
             blocks: Vec::new(),
             mount: None,
@@ -479,7 +479,7 @@ impl Game<'_> {
         let mut entities: Vec<_> = self
             .dropped
             .iter()
-            .filter(|item| item.age != 5999 && item.id > before.first_entity)
+            .filter(|item| item.age != 5999 && !before.existing_dropped.contains(&item.id))
             .map(|item| item.id)
             .collect();
         let mut locations: horizon_client::fast_hash::FxHashMap<_, _> = entities
@@ -724,30 +724,60 @@ impl Game<'_> {
         }
     }
 
+    /// What a guest's menu gives back when it closes (`Player.drop(stack, false)`): each stack is thrown
+    /// as the guest, so a mod's `item_toss` hears it.
     pub(in crate::game) fn drop_guest_items(&mut self, gi: usize, stacks: Vec<ItemStack>) {
-        self.drop_guest_items_reporting(gi, stacks, |_, _| {});
+        self.drop_guest_items_reporting(gi, stacks, false, |_, _| {});
     }
 
+    /// What a click of the guest's menu threw out (a click outside the window, a throw key over a
+    /// slot): `Player.drop(stack, true)`.
+    pub(in crate::game) fn drop_guest_items_thrown(&mut self, gi: usize, stacks: Vec<ItemStack>) {
+        self.drop_guest_items_reporting(gi, stacks, true, |_, _| {});
+    }
+
+    /// Throws each stack as the guest `gi`, the way the host's own drops go: through `Player.drop`, so the
+    /// `item_toss` hook hears it, a cancel with `return_on_cancel` gives the stack back and the item entity
+    /// has the guest as its thrower. `thrown_from_hand` is `Player.drop(stack, true)`, a click outside the
+    /// window and a menu's throw; `false` is what a menu hands back when it closes. `spawned` hears each
+    /// item's id (none for a toss a mod canceled).
     pub(super) fn drop_guest_items_reporting(
         &mut self,
         gi: usize,
         stacks: Vec<ItemStack>,
+        thrown_from_hand: bool,
         mut spawned: impl FnMut(&mut Self, Option<u32>),
     ) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
         let g = &host.hub.guests[gi];
+        let conn = g.conn;
         let eye = [
             g.position[0],
             g.position[1] + g.eye_height() - f64::from(0.3f32),
             g.position[2],
         ];
         let (yaw, pitch) = (g.yaw, g.pitch);
-        let mut r = horizon_client::random_source::entity(); // the guest's Entity.random
         for stack in stacks {
-            let v = horizon_client::entities::drop_motion(&mut r, yaw, pitch, false);
-            let id = self.spawn_item(stack, eye, v, 40);
+            let kept = stack.clone();
+            let thrown = self.as_guest_here(conn, |game| {
+                if thrown_from_hand {
+                    game.player_drop(stack)
+                } else {
+                    game.drop_stack_from_eyes(stack, false)
+                }
+            });
+            let id = match thrown {
+                Some(id) => id,
+                // The guest could not be put in place (another turn is running): the stack is thrown
+                // from where the guest stands, as before, rather than lost.
+                None => {
+                    let mut r = horizon_client::random_source::entity();
+                    let v = horizon_client::entities::drop_motion(&mut r, yaw, pitch, false);
+                    self.spawn_item(kept, eye, v, 40)
+                }
+            };
             spawned(self, id);
         }
     }
@@ -855,7 +885,7 @@ impl Game<'_> {
         let players = self.stab_players_for(conn);
         let sound = self
             .guest_hit_by(conn, |g| {
-                if g.cannot_attack_with_item(g.attack_ticks as i32, 5) {
+                if g.cannot_attack_with_item(g.attack_ticks, 5) {
                     None
                 } else {
                     let outer = std::mem::replace(&mut g.stab_players, players);
@@ -887,13 +917,14 @@ impl Game<'_> {
     /// an id the level doesn't have (the handlers then find nothing either).
     pub(in crate::game) fn guest_target_box(&self, gi: usize, id: i32) -> Option<Aabb> {
         let host = self.lan.as_ref()?;
-        let conn = host.hub.guests[gi].conn;
-        if let Some(g) = host
-            .hub
-            .guests
-            .simulation_iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
-        {
+        let viewer = &host.hub.guests[gi];
+        let conn = viewer.conn;
+        if let Some(g) = host.hub.guests.simulation_iter().find(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && host.hub.viewer_sees_guest(viewer, g)
+        }) {
             return Some(g.bounds());
         }
         // A mob discarded earlier this tick waits in the list for the creature pass, but
@@ -1118,7 +1149,9 @@ impl Game<'_> {
         } else {
             g.inventory.get(g.selected).and_then(Option::as_ref)
         };
-        if held.is_some_and(|s| s.item.ends_with("_spawn_egg")) {
+        if held.is_some_and(|s| {
+            horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+        }) {
             let hit = self
                 .as_guest_at(gi, conn, |g| g.with_hand(hand, |g| g.spawn_egg_fluid_hit()))
                 .ok()
@@ -1260,7 +1293,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Err(ActionRefused::Stale);
         };
-        if host.hub.guests[gi].spectator() {
+        let attacker = &host.hub.guests[gi];
+        if attacker.spectator() {
+            return Ok(false);
+        }
+        // Reject attacks on players hidden from this attacker (`player_hide` / `player_hide_node` /
+        // per-viewer entity hiding) before range, hook, or combat processing.
+        if host.hub.guests.iter().any(|g| {
+            g.entity_id == id
+                && g.conn != conn
+                && host.hub.here(g)
+                && !host.hub.viewer_sees_guest(attacker, g)
+        }) {
             return Ok(false);
         }
         // handleAttack: a target inside the world border, then
@@ -1274,22 +1318,55 @@ impl Game<'_> {
                 return Err(ActionRefused::OutOfReach);
             }
         }
+        // `handleAttack`, next: a main hand with a `PIERCING_WEAPON` ends
+        // the attack here, before the invalid-target disconnect in
+        // `guest_attack_stops` — a spear only jabs, through the Stab
+        // player action (`guest_jab`), so a raw Attack packet naming a
+        // mob, a player or a fireball lands nothing.
+        if self.as_guest_at(gi, conn, |g| g.holds_piercing_weapon()) == Ok(true) {
+            return Ok(false);
+        }
         if self.guest_attack_stops(gi, id) {
             return Ok(false);
         }
+        self.guest_player_attack(conn, gi, id, true)
+            .map_err(|refused| match refused {
+                mod_api::AttackRefused::Stale | mod_api::AttackRefused::OtherLevel => {
+                    ActionRefused::Stale
+                }
+                mod_api::AttackRefused::Busy => ActionRefused::Busy,
+                _ => ActionRefused::InvalidTarget,
+            })
+    }
+
+    /// `Player.attack(target)` for guest `conn` (at `gi`) hitting entity `id`.
+    /// Both the packet path (`guest_attack`, with `packet_reach = true`) and `PlayerRef::attack`
+    /// (`packet_reach = false`, under an unswung `Acting` guard) run through here.
+    pub(in crate::game) fn guest_player_attack(
+        &mut self,
+        conn: u32,
+        gi: usize,
+        id: i32,
+        packet_reach: bool,
+    ) -> Result<bool, mod_api::AttackRefused> {
+        use mod_api::AttackRefused;
         // Native mods, where Player.attack starts: the global `attack_entity`,
         // then the held item's `on_left_click_entity` Part. A canceled blow
         // does nothing (game/native_hooks.rs).
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
-        let aimed = if let Some(g) = host
+        let attacker = &host.hub.guests[gi];
+        let target_entity = if let Some(g) = host
             .hub
             .guests
             .iter()
             .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
         {
-            Some(("minecraft:player".to_owned(), g.position, None))
+            if !host.hub.viewer_sees_guest(attacker, g) {
+                return Ok(false);
+            }
+            Some((None, "minecraft:player".to_owned(), g.position, None))
         } else {
             // The mod hooks hear no natural fence knot (#13036).
             self.level_entity(id)
@@ -1300,13 +1377,14 @@ impl Game<'_> {
                         _ => None,
                     };
                     (
+                        Some(t),
                         self.target_type(t),
                         self.target_position(t).unwrap_or_default(),
                         primed_tnt,
                     )
                 })
         };
-        if let Some((kind, at, primed_tnt)) = aimed {
+        if let Some((target_opt, kind, at, primed_tnt)) = target_entity {
             if self.as_guest_at(gi, conn, |g| {
                 let mut canceled = false;
                 let dimension = g.dim.id();
@@ -1316,11 +1394,17 @@ impl Game<'_> {
             {
                 return Ok(false);
             }
+            // `Player.cannotAttack`: `!target.isAttackable()` stops the attack cleanly.
+            if let Some(target) = target_opt
+                && !self.entity_is_attackable(target)
+            {
+                return Ok(false);
+            }
             if let Some(tnt) = primed_tnt {
                 // The packet names the TNT. Its refused hit must never be
                 // redirected to a mob intersecting the server's recomputed ray.
                 let _ = self.as_guest_at(gi, conn, |g| g.attack_primed_tnt(tnt));
-                return Ok(false);
+                return Ok(!packet_reach);
             }
         }
         // `Interaction.skipAttackInteraction` keeps the blow on itself, and
@@ -1347,7 +1431,7 @@ impl Game<'_> {
                 self.send_guest_motion(conn, sent);
                 return Ok(true);
             }
-            return Ok(false);
+            return Ok(!packet_reach);
         }
         // A ghast's fireball or a wind charge: turned along the guest's own
         // view (ServerGamePacketListenerImpl.handleInteract, then
@@ -1359,7 +1443,7 @@ impl Game<'_> {
             .position(|p| p.id != 0 && p.id as i32 == id && self.attackable_projectile(p))
         {
             return Ok(self.as_guest_at(gi, conn, |g| {
-                if !g.within_interaction_range(i) {
+                if packet_reach && !g.within_interaction_range(i) {
                     return false;
                 }
                 if matches!(
@@ -1380,7 +1464,7 @@ impl Game<'_> {
             .filter(|_| self.dragon.as_ref().is_none_or(|d| d.id as i32 != id))
         {
             let Some(host) = self.lan.as_ref() else {
-                return Err(ActionRefused::Stale);
+                return Err(AttackRefused::Stale);
             };
             if host.hub.guests[gi].vehicle == Some(self.mobs[index].id) {
                 return Ok(false);
@@ -1412,14 +1496,19 @@ impl Game<'_> {
             return Ok(true);
         }
         let Some(host) = self.lan.as_ref() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         let (old_yaw, old_pitch) = (host.hub.guests[gi].yaw, host.hub.guests[gi].pitch);
         let boat = self.boats.iter().position(|boat| boat.id as i32 == id);
+        if !packet_reach && boat.is_none() {
+            return self
+                .as_guest_at(gi, conn, |g| g.strike_named_special(id as u32))
+                .map_err(|_| AttackRefused::Stale)?;
+        }
         // A packet names its target already. Keep the attacker's actual yaw
         // for the boat's knockback instead of aiming a ray at its center.
         if boat.is_none() && self.look_at_entity(gi, id, None).is_none() {
-            return Err(ActionRefused::InvalidTarget);
+            return Err(AttackRefused::Unsupported);
         }
         // A mace's smash sets the attacker's velocity and sends it at once, before the
         // Wind Burst's push (MaceItem.hurtEnemy, then the post-attack effects).
@@ -1444,7 +1533,7 @@ impl Game<'_> {
         self.send_guest_motion(conn, sent);
         // The mob now answers to this guest (game/network/lan_mobs.rs).
         let Some(host) = self.lan.as_mut() else {
-            return Err(ActionRefused::Stale);
+            return Err(AttackRefused::Stale);
         };
         if host.hub.guests[gi].participates_in_player_simulation()
             && let Ok(id) = u32::try_from(id)
@@ -2878,6 +2967,162 @@ mod display_provenance_tests {
                 "{left:?} stay, and the payment is {paid}"
             );
             assert_ne!(paid, 0);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_closed_menu_click_ignores_higher_id_ground_items_from_other_regions() {
+        use crate::game::ItemEntity;
+        use horizon_core::{geometry::Vec3, provenance::AlertKind};
+        use horizon_protocol::packets::play;
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger")
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            // Seed a pre-existing ground item with an entity ID higher than this region's
+            // `next_entity` (as happens after region merge or entity handoff between regions with
+            // disjoint entity ID blocks).
+            let higher_id = game.next_entity.saturating_add(5000);
+            game.dropped.push(ItemEntity::new(
+                higher_id,
+                ItemStack::new("minecraft:bone", 4),
+                Vec3::new(0.5, 64.0, 0.5),
+                Vec3::ZERO,
+                0.0,
+            ));
+            game.as_guest(12, |game| {
+                game.inventory[0] = Some(ItemStack::new("minecraft:wheat_seeds", 3));
+            })
+            .unwrap();
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+
+            // Pick up the stack in menu 0 (slot 36 = hotbar 0): a closed survival transaction.
+            let click = play::ContainerClick {
+                container: 0,
+                state: 0,
+                slot: 36,
+                button: 0,
+                input: 0,
+                changed: Vec::new(),
+                carried: None,
+            };
+            assert!(game.lan_inventory_click(12, &click));
+            sink.alerts(&mut alerts);
+            assert!(
+                alerts.is_empty(),
+                "pre-existing higher-ID ground items must not inflate menu 0 clicks: {alerts:?}"
+            );
+
+            // Genuine count inflation inside a closed menu 0 transaction must still trigger.
+            let mut obs = game.provenance_click_before(12, &click).unwrap();
+            obs.closed = true;
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| {
+                    guest.inventory[1] = Some(ItemStack::new("minecraft:bone", 2));
+                })
+                .unwrap();
+            game.provenance_click_after(Some(obs), &click);
+            sink.alerts(&mut alerts);
+            assert!(
+                alerts.iter().any(|a| {
+                    matches!(a.kind, AlertKind::CountInflation)
+                        && a.item.as_ref() == "minecraft:bone"
+                }),
+                "genuine closed-transaction inflation must still alert: {alerts:?}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_hooked_grindstone_quick_move_does_not_inflate_count() {
+        use crate::game::stations::Kind as StationKind;
+        use horizon_protocol::packets::play;
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) =
+            horizon_antidupe::load_from_server_toml("[antidupe]\nenabled=true\nlog=''", dir.path())
+        else {
+            panic!("expected ledger")
+        };
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            let mut enchanted_book = ItemStack::new("minecraft:enchanted_book", 1);
+            enchanted_book
+                .data_mut()
+                .stored_enchantments
+                .push(("minecraft:sharpness".into(), 1));
+            let window = game
+                .lan_open_station_at(
+                    12,
+                    StationKind::Grindstone,
+                    [0, 64, 0],
+                    vec![Some(enchanted_book)],
+                )
+                .expect("guests use grindstones")
+                .expect("grindstone window opened");
+            // Simulate a loaded native mod deferring Grindstone onTake until after menu.click().
+            game.lan
+                .as_mut()
+                .unwrap()
+                .menus
+                .get_mut(&12)
+                .unwrap()
+                .station
+                .as_mut()
+                .unwrap()
+                .menu
+                .grind_hook = true;
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:?}");
+
+            // QUICK_MOVE (mode 1) on the grindstone result slot (slot 2) disenchants
+            // `enchanted_book` into `minecraft:book`.
+            let click = play::ContainerClick {
+                container: window,
+                state: 0,
+                slot: 2,
+                button: 0,
+                input: 1,
+                changed: Vec::new(),
+                carried: None,
+            };
+            assert!(game.lan_station_click(12, &click));
+            sink.alerts(&mut alerts);
+            assert!(
+                alerts.is_empty(),
+                "hooked grindstone QUICK_MOVE result take must not trigger CountInflation: {alerts:?}"
+            );
+            let has_book = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .inventory
+                .iter()
+                .flatten()
+                .any(|stack| stack.item.as_ref() == "minecraft:book");
+            assert!(has_book, "player should receive the disenchanted book");
         });
     }
 }

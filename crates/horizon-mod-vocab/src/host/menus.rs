@@ -26,6 +26,30 @@ pub trait MenusServerHost {
         replace: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError>;
     /// Side: server.
+    /// `open_menu` for a hopper's menu (`minecraft:hopper`: five slots in a row, titled
+    /// `title`), which Paper's `InventoryType.HOPPER` opens. `items` are by slot, padded with
+    /// empty ones and cut at five; everything else, the window id, `replace`, the clicks that go
+    /// to `menu_clicked` and the writes through `menu`, is as for `open_menu`.
+    #[access(WorldOnly)]
+    fn open_hopper_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, StackWriteError>;
+    /// Side: server.
+    /// `open_menu` for a dispenser's or dropper's menu (`minecraft:generic_3x3`: nine slots in a
+    /// square), which Paper's `InventoryType.DISPENSER` and `DROPPER` open. `items` are by slot,
+    /// padded with empty ones and cut at nine; everything else is as for `open_menu`.
+    #[access(WorldOnly)]
+    fn open_dispenser_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, StackWriteError>;
     /// The menu `open_menu` opened that the player has open as window
     /// `window` (the window id `open_menu`, `menu_clicked` and `menu_closed`
     /// give). Its slots are written as `ItemPlace::MenuSlot` in a
@@ -89,8 +113,8 @@ pub trait MenusBackend {
     /// window 0. None for a stale, foreign or closed menu handle.
     #[access(WorldOnly)]
     fn menu_state_id(&self, menu: MenuRef) -> Option<i32>;
-    /// Side: server.
-    /// Registry menu type; the inventory menu has no MenuType in vanilla.
+    /// Side: both.
+    /// Registry menu type; the inventory and mount menus have no MenuType in vanilla.
     /// The outer None means an unavailable menu.
     #[access(WorldOnly)]
     fn menu_kind(&self, menu: MenuRef) -> Option<Option<String>>;
@@ -137,9 +161,12 @@ pub trait MenusBackend {
 #[horizon_mod_api_macros::host_area]
 pub trait MenusClientBackend {
     /// Side: client.
-    /// The open inventory screen's slot boxes in menu slot order
+    /// The open inventory or creative screen's slot boxes in menu slot order
     /// (`AbstractContainerScreen.leftPos`/`topPos` plus each `Slot.x`/`Slot.y`, 16x16). A box
     /// is `[x, y, width, height]` in GUI pixels, with `None` for a hidden slot.
+    /// On the creative screen, answers for `InventoryMenu`'s 46 slots at the selected tab's
+    /// positions (inventory tab: armour `5..=8`, main `9..=35`, hotbar `36..=44`, offhand `45`,
+    /// with crafting `0..=4` as `None`; item and search tabs: hotbar `36..=44` only).
     /// Returns `None` for a stale menu, another screen, or an inventory covered
     /// by the recipe book. The boxes follow the actual layout, including GUI
     /// scale and the recipe book's horizontal offset.

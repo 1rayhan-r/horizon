@@ -388,8 +388,11 @@ struct GameLevel<'w> {
     positions: piston_carry_state::PositionState<'w>,
     border: &'w horizon_core::geometry::border::BorderGeometry,
     world: &'w mut World,
+    /// `ClientLevel.random` (`particles.level_random`), lent to client-side hooks.
+    client_random: &'w mut horizon_core::random::LegacyRandom,
     command_block_transition: Option<command_blocks::CommandBlockTransition>,
     redstone_experiments: bool,
+    exploits: horizon_server_files::exploits::Exploits,
     facts: &'w BlockFacts,
     collision: &'w BlockCollisionRegistry<'w>,
     events: &'w mut Vec<LevelEvent>,
@@ -399,7 +402,7 @@ struct GameLevel<'w> {
     environment: &'w Environment,
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
     /// for the level's timeline environment attributes.
-    clock_times: std::collections::HashMap<String, i64>,
+    clock_times: Vec<(&'w str, i64)>,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -598,11 +601,7 @@ impl GameLevel<'_> {
             .chain(b.boats.iter().map(boats::Boat::bounds))
             .chain(self.crystals.iter().map(dragon::Crystal::bounds))
             .chain(b.tnts.iter().map(tnt::PrimedTnt::bounds))
-            .chain(
-                b.falling
-                    .iter()
-                    .map(|f| horizon_client::falling_block::bounds(f.position)),
-            )
+            .chain(b.falling.iter().map(FallingBlock::bounds))
             .collect()
     }
 }
@@ -647,10 +646,36 @@ struct FallingBlock {
     damage: horizon_client::falling_block::Damage,
     /// The UUID and compound it was loaded with, kept while it moves.
     saved: Option<Box<([i32; 4], horizon_core::nbt::Tag)>>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 horizon_mod_runtime::impl_attachment_lifetime!(FallingBlock);
 
 impl FallingBlock {
+    /// Vanilla `[width, height, eye_height]` (`EntityType.FALLING_BLOCK`).
+    fn vanilla_dims(&self) -> [f32; 3] {
+        [0.98_f32, 0.98_f32, 0.98_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    fn bounds(&self) -> Aabb {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
+        let p = self.position;
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
+        )
+    }
     /// Where `FallingBlockRenderer` draws the block's model corner, `alpha`
     /// into the tick: centred on the entity, then moved by `offset`, the
     /// block's random model offset (`ModelBlockRenderer.tesselateBlock`:
@@ -772,6 +797,10 @@ struct WorldTables {
     /// over the game's own, by registry (`TagLoader.loadTagsForExistingRegistries`):
     /// what the predicates' `#tag`s of those registries read.
     pack_tags: HashMap<&'static str, HashMap<String, HashSet<String>>>,
+    /// The mob variant registries with the packs' entries over the game's own
+    /// (`RegistryDataLoader.WORLDGEN_REGISTRIES`): read when the world opens and
+    /// kept through `/reload`, as vanilla freezes them with the server.
+    spawn_registries: Arc<horizon_client::mobs::finalize::SpawnRegistries>,
 }
 
 struct PreparedParts {
@@ -963,7 +992,7 @@ impl ResizeState {
 struct TickScratch {
     ticking: Vec<(i32, i32)>,
     inside: Vec<BlockPos>,
-    standing: Vec<(BlockPos, bool, f64)>,
+    standing: Vec<(BlockPos, bool, f64, u32)>,
     boat_cells: Vec<BlockPos>,
     touched: Vec<BlockPos>,
     sensing: Vec<BlockPos>,
@@ -1003,6 +1032,8 @@ impl FallingVertexCache {
 struct Game<'a> {
     /// What ticking by regions keeps (`regions.rs`).
     regions: regions::RegionState,
+    /// Opt-in `[exploits]` toggles from `server.toml` (all `false` by default for 1:1 vanilla parity).
+    pub(in crate::game) exploits: horizon_server_files::exploits::Exploits,
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
     res: Arc<Resources>,
     rest_loader: Option<WorldRestLoader>,
@@ -1053,6 +1084,7 @@ struct Game<'a> {
     /// The title and menu bundle (GUI atlas, font and panorama).
     gui: UiResources,
     instance_groups: std::cell::RefCell<native_instance_groups::InstanceGroupStorage>,
+    prepared_world_texts: std::cell::RefCell<native_prepared_world_text::PreparedWorldTextStorage>,
     standalone_geometry: native_block_entity_draw::StandaloneGeometry,
     /// `FogRenderer`'s evolving state.
     fog: horizon_client::fog::FogState,
@@ -1293,6 +1325,10 @@ struct Game<'a> {
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
+    /// The frame rate limit this frame's draw was answered with (`framerate_limit_and_cap`),
+    /// kept so splitscreen pacing and the debug overlay read the same answer instead of asking
+    /// again.
+    framerate_limit_answer: Option<options::FrameLimit>,
     /// The glint clock and options, read once per frame (game/interface/item_draw.rs).
     glint_frame: horizon_client::item_render::GlintFrame,
     /// Mod block entities' kept geometry (game/modding/native_block_entity_draw.rs).
@@ -1347,6 +1383,11 @@ struct Game<'a> {
     error: Option<held_error::HeldError>,
     message: Option<(String, Instant)>,
     save: Arc<SaveDir>,
+    /// Chunk save seals wait until the player files for the same world save are durable.
+    pending_provenance_saves: Vec<(
+        horizon_core::provenance::Place,
+        Vec<horizon_core::provenance::Held>,
+    )>,
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
@@ -1448,12 +1489,17 @@ struct Game<'a> {
     arrow_columns: crate::game::lan_actions::ArrowColumns,
     sculk: sculk::SculkState,
     raiding: raids::Raiding,
-    attack_ticks: u32,
+    attack_ticks: i32,
     /// The main hand's item at the last player tick, whose attack damage and
     /// speed modifiers apply (`LivingEntity.detectEquipmentUpdates`): a hotbar
     /// swap just before an attack keeps them, with the new item's enchantments
     /// (attribute swapping).
     attack_item: Option<Arc<str>>,
+    /// Whether the last-tick main-hand stack named by `attack_item` was broken
+    /// at that tick: a broken stack's modifiers never apply
+    /// (`collectEquipmentChanges`), so a between-turns read must gate on the
+    /// last-tick stack, not the stack a swap since put in hand.
+    attack_item_broken: bool,
     /// Mobs a player hurt (`LivingEntity.lastHurtByPlayer`), by player UUID.
     last_hurt_by_player: HashMap<u32, combat::PlayerCredit>,
     /// Leashed mobs a player killed, with the killer's UUID: the lead drops
@@ -1534,6 +1580,12 @@ struct Game<'a> {
     /// `AUTOSAVE_RETRY_TICKS` later (game/world/levels.rs), and only some are logged.
     autosave_failures: u32,
     applied_modifiers: Vec<(String, String)>,
+    /// `apply_equipment` has run for the player in place: its equipment
+    /// modifiers (an empty set included, e.g. only a broken stack worn) are
+    /// on the attributes, so `main_hand_attack_speed` reads the computed
+    /// value instead of adding the held item's speed itself. Swapped per
+    /// guest with `applied_modifiers`.
+    equipment_modifiers_applied: bool,
     experience: Experience,
     orbs: horizon_client::join_seq::JoinList<ExperienceOrb>,
     xp_delay: u32,
@@ -1563,6 +1615,8 @@ struct Game<'a> {
     use_clicks: horizon_client::input_queue::ClickQueue,
     hand_strength: horizon_client::attack_strength::AttackStrength,
     settings: Settings,
+    /// This player's touch layout (`horizon-touch.json`), loaded at client start.
+    touch_settings: horizon_client_render::touch::Settings,
     tutorial: tutorial::Tutorial,
     tutorial_toasts: Vec<tutorial::HintToast>,
     /// The `SystemToastId.NARRATOR_TOGGLE` toast, wherever the player is.
@@ -1639,6 +1693,8 @@ struct Game<'a> {
     tick_chunks: horizon_client::tick_chunk_membership::TickChunkMembership,
     tickets: horizon_client::ticket_levels::ChunkTickets,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
+    /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
+    postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
     /// Falling models by state and selected-model slot list; cleared on pack/atlas replacement.
     falling_vertices: RefCell<FallingVertexCache>,
@@ -1664,8 +1720,9 @@ struct Game<'a> {
     map_frame_model: frames::FrameModel,
     glow_map_frame_model: frames::FrameModel,
     armor_stands: horizon_client::join_seq::JoinList<horizon_client::entities::ArmorStand>,
-    /// Worn armor as of the last equipment check (frost walker).
-    location_armor: [Option<ItemStack>; 4],
+    /// Every equipment slot as of the last equipment check (frost walker),
+    /// in `EquipmentSlot` order.
+    location_equipment: [Option<ItemStack>; 8],
     /// `Cushion` decoration entities (game/entities/cushions.rs).
     cushions: horizon_client::join_seq::JoinList<horizon_client::entities::Cushion>,
     /// Entities of types Horizon does not simulate.
@@ -1678,6 +1735,9 @@ struct Game<'a> {
     /// The camera the last frame drew from (position, yaw, pitch, fov), for the locator bar.
     locator_camera: Option<([f64; 3], f32, f32, f32)>,
     native_camera_frame: Option<mod_api::Camera>,
+    /// This frame's `resolve_player_skin` override on `player_model`, while it is active
+    /// between its resolution and the restore after hand extraction.
+    local_player_skin_override: Option<native_hooks::ActiveLocalPlayerSkin>,
     /// The yaw and pitch a native mod's camera drew the last frame from (`native_camera_pose`),
     /// none when it drew from vanilla's.
     posed_rotation: Option<(f32, f32)>,
@@ -1706,6 +1766,9 @@ struct Game<'a> {
     spectated_camera_last: std::cell::Cell<Option<(u32, horizon_client::camera::CameraEntity)>>,
     /// `LocalPlayer.experienceDisplayStartTick`: (last progress, seen a change, tick).
     experience_display: (f32, bool, u64),
+    /// The mods pinning the experience bar (`set_experience_bar_pinned`):
+    /// calling-mod ids, counted only while the owner is an enabled mod.
+    experience_bar_pins: Vec<&'static str>,
     boats: horizon_client::join_seq::JoinList<boats::Boat, false>,
     /// The boats a mob's lead can hang on, for this tick's mob ticks.
     leash_boats: Vec<(u32, horizon_client::mobs::leash::HolderState)>,
@@ -1723,7 +1786,7 @@ struct Game<'a> {
     /// The boats and minecarts `native_vehicle_moved` follows (lan_vehicles.rs).
     watched_vehicles: Vec<lan_vehicles::WatchedVehicle>,
     /// Songs playing from jukeboxes (tracked sound handles).
-    jukebox_sounds: HashMap<(i32, i32, i32), u64>,
+    jukebox_sounds: HashMap<(i32, i32, i32), jukebox::PlayingSong>,
     bolts: Vec<lightning::Bolt>,
     maps: maps::Maps,
     /// The ender dragon fight (game/mobs/dragon.rs).
@@ -1783,7 +1846,7 @@ struct Game<'a> {
     pending_vehicle: Option<[i32; 4]>,
     /// The ender inventory (27 slots) and the ender chest showing it.
     ender_items: Vec<Option<ItemStack>>,
-    ender_open: Option<(i32, i32, i32)>,
+    ender_open: Option<((i32, i32, i32), Option<u64>)>,
     /// Block entity data of broken blocks waiting for their dropped item.
     pending: spill::Pending,
     /// Item entities spawned and block entities removed while the block
@@ -1969,6 +2032,9 @@ struct Game<'a> {
     attachment_indexes: attachment_index::Indexes,
     /// Connected to a server: the world comes from the network (game/network/remote/mod.rs).
     remote: Option<remote::Remote>,
+    /// The local chat tree `chat_tree_for(None)` last built, kept so checking a submitted client
+    /// command's level does not re-ask the mods on every submission.
+    local_chat_tree: Option<horizon_client::command::Dispatcher>,
     /// The multiplayer server connected to last, and whether it is a Realm; the connection's
     /// lifecycle reaches the hooks through it (`last_server.rs`).
     last_server: horizon_client::last_server::LastServer,
@@ -2266,7 +2332,8 @@ struct Game<'a> {
     /// Boolean node answers kept per player for their command tree and what they see of players
     /// hidden by a node, until a resend or an operator change drops them.
     node_answers: node_answers::NodeAnswerCache,
-    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them.
+    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them. Mirrored
+    /// from `Hub::node_hidden` (shared across hubs via `SharedNames`).
     node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// State of `/spectate`, `/posteffect`, `/debug`, `/waypoint` and friends.
     cmds: commands::extra::CommandExtras,
@@ -2332,15 +2399,37 @@ fn place_whole_in_empty(inventory: &mut [Option<ItemStack>], max: u32, stack: &I
 /// (`getSlotWithRemainingSpace`: the selected slot, the off hand, then the
 /// hotbar and the main inventory), then into empty slots of the inventory
 /// (`getFreeSlot`, never the off hand). What does not fit stays in `stack`;
-/// true when some of it is left.
+/// true when some of it is left. A damaged stack (`damaged`:
+/// `ItemStack.isDamaged`) never merges or splits by `max`: the whole of it
+/// goes into the first free slot at pop time 5, as the menu path; with no
+/// free slot a player with infinite materials (`instabuild`:
+/// `hasInfiniteMaterials`) loses it, anyone else keeps it all.
 fn inventory_add(
     inventory: &mut [Option<ItemStack>],
     offhand: &mut Option<ItemStack>,
     selected: usize,
     max: u32,
+    instabuild: bool,
+    damaged: bool,
+    hotbar_pop: &mut [u8; 10],
     stack: &mut ItemStack,
 ) -> bool {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
+        return false;
+    }
+    if damaged {
+        let Some(slot) = inventory.iter().take(36).position(Option::is_none) else {
+            if instabuild {
+                stack.count = 0;
+                return false;
+            }
+            return true;
+        };
+        if slot < 9 {
+            hotbar_pop[slot] = 5;
+        }
+        inventory[slot] = Some(stack.clone());
+        stack.count = 0;
         return false;
     }
     if stack.has_provenance() {
@@ -2397,6 +2486,7 @@ mod inventory_add_tests {
 
         let mut inventory = [const { None }; 36];
         let mut offhand = None;
+        let mut hotbar_pop = [0; 10];
         let mut source = ItemStack::new("minecraft:diamond", 65);
         source.stack_id = StackId::from_raw(1);
         inventory[0] = Some(ItemStack::new("minecraft:diamond", 60));
@@ -2405,6 +2495,9 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
+            false,
+            &mut hotbar_pop,
             &mut source
         ));
         assert_eq!(source.count, 65);
@@ -2418,6 +2511,9 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
+            false,
+            &mut hotbar_pop,
             &mut source
         ));
         assert_eq!(source.count, 4);
@@ -2430,6 +2526,9 @@ mod inventory_add_tests {
             &mut offhand,
             0,
             64,
+            false,
+            false,
+            &mut hotbar_pop,
             &mut source
         ));
         assert_eq!(inventory[0].as_ref().unwrap().count, 60);
@@ -2445,17 +2544,98 @@ mod inventory_add_tests {
         ] {
             let mut inventory = [const { None }; 36];
             let mut offhand = None;
+            let mut hotbar_pop = [0; 10];
             let count = stack.count;
             assert!(!inventory_add(
                 &mut inventory,
                 &mut offhand,
                 0,
                 64,
+                false,
+                false,
+                &mut hotbar_pop,
                 &mut stack
             ));
             assert!(inventory.iter().all(Option::is_none));
             assert!(offhand.is_none());
             assert_eq!(stack.count, count);
+        }
+    }
+
+    #[test]
+    fn damaged_stack_is_placed_whole_in_the_first_free_slot() {
+        let sword = |count| {
+            let mut stack = ItemStack::new("minecraft:iron_sword", count);
+            stack.damage = 40;
+            stack
+        };
+        let mut inventory = [const { None }; 36];
+        let mut offhand = None;
+        let mut hotbar_pop = [0; 10];
+        // The selected slot holds an equally damaged sword with room to
+        // spare (`max` 64, as a stack-size patch would allow): a damaged
+        // stack still never merges onto it, and never splits by `max`.
+        inventory[0] = Some(sword(10));
+        inventory[1] = Some(ItemStack::new("minecraft:stone", 64));
+        let mut incoming = sword(5);
+        assert!(!inventory_add(
+            &mut inventory,
+            &mut offhand,
+            0,
+            64,
+            false,
+            true,
+            &mut hotbar_pop,
+            &mut incoming
+        ));
+        assert_eq!(incoming.count, 0);
+        assert_eq!(inventory[0].as_ref().unwrap().count, 10);
+        let placed = inventory[2].as_ref().unwrap();
+        assert_eq!((placed.count, placed.damage), (5, 40));
+        assert!(inventory[3..].iter().all(Option::is_none));
+        assert!(offhand.is_none());
+        assert_eq!(hotbar_pop[2], 5, "the placed hotbar stack pops");
+
+        // Count one is placed the same way, not merged onto the equal stack.
+        let mut incoming = sword(1);
+        assert!(!inventory_add(
+            &mut inventory,
+            &mut offhand,
+            0,
+            64,
+            false,
+            true,
+            &mut hotbar_pop,
+            &mut incoming
+        ));
+        assert_eq!(inventory[0].as_ref().unwrap().count, 10);
+        assert_eq!(inventory[3].as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    fn damaged_stack_with_no_free_slot_is_lost_in_creative_and_kept_in_survival() {
+        let mut sword = ItemStack::new("minecraft:iron_sword", 5);
+        sword.damage = 40;
+        for instabuild in [false, true] {
+            let mut inventory = [const { None }; 36];
+            inventory.fill(Some(ItemStack::new("minecraft:stone", 64)));
+            let mut offhand = None;
+            let mut hotbar_pop = [0; 10];
+            let mut incoming = sword.clone();
+            let left = inventory_add(
+                &mut inventory,
+                &mut offhand,
+                0,
+                1,
+                instabuild,
+                true,
+                &mut hotbar_pop,
+                &mut incoming,
+            );
+            assert_eq!(left, !instabuild);
+            assert_eq!(incoming.count, if instabuild { 0 } else { 5 });
+            assert!(offhand.is_none(), "never into an empty off hand");
+            assert_eq!(hotbar_pop, [0; 10]);
         }
     }
 }
@@ -2896,7 +3076,7 @@ impl Game<'_> {
             entity,
             block,
             source,
-            self.world.block_names.get(&key),
+            self.world.block_name(key),
             self.world.block_lock(key),
         ))
     }
@@ -3248,10 +3428,10 @@ impl Game<'_> {
             .carts
             .iter()
             .map(|c| {
-                let p = c.position;
+                let bounds = c.bounds();
                 (
-                    [p.x - 0.49, p.y, p.z - 0.49],
-                    [p.x + 0.49, p.y + 0.7, p.z + 0.49],
+                    bounds.min_position().components(),
+                    bounds.max_position().components(),
                 )
             })
             .collect();
@@ -3267,8 +3447,8 @@ impl Game<'_> {
                 (b.min_position().components(), b.max_position().components())
             })
             .collect();
-        let guest_boxes = if players {
-            self.lan_block_trigger_boxes()
+        let (guest_boxes, guest_fire, guest_hooks, guest_containers) = if players {
+            self.lan_level_guests()
         } else {
             Default::default()
         };
@@ -3281,22 +3461,14 @@ impl Game<'_> {
             .iter()
             .filter(|_| !spectator)
             .map(|p| [p.position.x, p.position.y, p.position.z])
-            .chain(self.lan.iter().filter(|_| players).flat_map(|h| {
-                h.hub
-                    .guests
-                    .simulation_iter()
-                    .filter(|g| h.hub.here(g) && !g.spectator())
-                    .map(|g| g.position)
-            }))
+            .chain(guest_fire)
             .collect();
         let mut trigger_hooks: Vec<(Aabb, bool)> = self
             .hook
             .iter()
             .map(|h| (h.bounds(), h.applies_block_effects()))
             .collect();
-        if players {
-            self.lan_hook_triggers(&mut trigger_hooks);
-        }
+        trigger_hooks.extend(guest_hooks);
         // EntityType.LIGHTNING_BOLT: 0 x 0.
         let trigger_extras: Vec<Aabb> = self
             .bolts
@@ -3311,18 +3483,12 @@ impl Game<'_> {
         // double chest answers for both halves (`ChestBlockEntity$1` takes a
         // `CompoundContainer`), and a spectator's menu counts for nothing.
         let mut open_containers: Vec<(i32, i32, i32)> = Vec::new();
-        for key in self.container.into_iter().filter(|_| !spectator).chain(
-            self.lan
-                .iter()
-                .filter(|_| players)
-                .flat_map(|h| {
-                    h.hub
-                        .guests
-                        .simulation_iter()
-                        .filter(|g| h.hub.here(g) && !g.spectator())
-                })
-                .filter_map(|g| g.menu.as_ref().and_then(|m| m.pos)),
-        ) {
+        for key in self
+            .container
+            .into_iter()
+            .filter(|_| !spectator)
+            .chain(guest_containers)
+        {
             open_containers.push(key);
             if let Some(other) = self.chest_other_half(key) {
                 open_containers.push(other);
@@ -3335,20 +3501,43 @@ impl Game<'_> {
             golem_chests.extend(self.chest_other_half(key));
         }
         let native_authoritative = self.native_authoritative();
-        let environment = self.res.environment_of(&self.dimension_type().id);
+        // The selection `level_environment_in` makes, by field so the level
+        // below can still borrow the world mutably: a server's own stack for
+        // a mod level, else this dimension's, a datapack or mod dimension's
+        // from its own dimension type.
+        let environment = match self
+            .remote
+            .as_ref()
+            .and_then(|r| r.level_environment.as_ref())
+        {
+            Some(own) => &own.base,
+            None => match self.dim {
+                Dim::Overworld => self.res.environment(),
+                Dim::Extra(_) => horizon_client::environment::Environment::for_level(
+                    self.dim.id(),
+                    self.res.environment(),
+                ),
+                Dim::Nether => self.res.nether_environment(),
+                Dim::End => self.res.end_environment(),
+            },
+        };
         // The clocks a timeline layer may read: the active and End clocks and
         // every clock this world has met, at this tick's totals.
-        let mut clock_times: std::collections::HashMap<String, i64> = Default::default();
-        for name in [
-            self.active_clock().to_owned(),
-            "minecraft:the_end".to_owned(),
-        ] {
-            let total = self.named_clock_time(&name);
-            clock_times.insert(name, total);
-        }
+        let mut clock_times: Vec<(&str, i64)> =
+            Vec::with_capacity(self.ui.command_clocks.len() + 2);
+        let active = if self.ui.active_clock.is_empty() {
+            // `OVERWORLD_CLOCK` (game/interface/chat.rs).
+            "minecraft:overworld"
+        } else {
+            &self.ui.active_clock
+        };
+        clock_times.push((active, self.named_clock_time(active)));
+        clock_times.push((
+            "minecraft:the_end",
+            self.named_clock_time("minecraft:the_end"),
+        ));
         for name in self.ui.command_clocks.keys() {
-            let total = self.named_clock_time(name);
-            clock_times.insert(name.clone(), total);
+            clock_times.push((name, self.named_clock_time(name)));
         }
         let other_entities = entity::entity_lists_of!(self, without_carts);
         let mut level = GameLevel {
@@ -3368,6 +3557,7 @@ impl Game<'_> {
                 .enabled_features
                 .iter()
                 .any(|feature| feature == "minecraft:redstone_experiments"),
+            exploits: self.exploits,
             cart_boxes,
             item_frames: &self.item_frames,
             carts: &mut self.carts,
@@ -3377,6 +3567,7 @@ impl Game<'_> {
             trigger_hooks,
             trigger_extras,
             world: &mut self.world,
+            client_random: self.particles.level_random(),
             facts: self.res.facts(),
             collision: self.collision,
             events: &mut self.level_events,
@@ -3550,85 +3741,6 @@ impl Game<'_> {
             self.award_custom_stat("play_noteblock", 1);
         }
         self.process_level_events()
-    }
-    /// `AbstractCandleBlock.getParticleOffsets`, in sixteenths of a block:
-    /// `CandleBlock.PARTICLE_OFFSETS` by its `candles` (one to four wicks),
-    /// then `CandleCakeBlock.PARTICLE_OFFSETS`, whose one wick sits a block up.
-    fn candle_offsets(name: &str, candles: Option<usize>) -> &'static [[u8; 3]] {
-        const OFFSETS: [&[[u8; 3]]; 5] = [
-            &[[8, 8, 8]],
-            &[[6, 7, 8], [10, 8, 7]],
-            &[[8, 5, 10], [6, 7, 8], [9, 8, 7]],
-            &[[7, 5, 9], [10, 7, 9], [6, 7, 6], [9, 8, 6]],
-            &[[8, 16, 8]],
-        ];
-        if name.ends_with("candle_cake") {
-            OFFSETS[4]
-        } else {
-            OFFSETS[candles.unwrap_or(1).clamp(1, 4) - 1]
-        }
-    }
-    /// `AbstractCandleBlock.extinguish`: the smoke from each wick, at the
-    /// block's `getParticleOffsets` (sixteenths of a block), rising 0.1.
-    fn candle_smoke(&mut self, pos: [i32; 3], state: BlockStateId) {
-        use horizon_client::particles::{ParticleOptions, ParticleType};
-        let candles = self
-            .pack
-            .assets
-            .registry
-            .state(state)
-            .and_then(|s| s.properties.get("candles")?.parse::<usize>().ok());
-        let offsets = Self::candle_offsets(&self.res.facts().get(state).name, candles);
-        for o in offsets {
-            self.particles.add(
-                &ParticleOptions::simple(ParticleType::Smoke),
-                [
-                    f64::from(pos[0]) + f64::from(o[0]) / 16.0,
-                    f64::from(pos[1]) + f64::from(o[1]) / 16.0,
-                    f64::from(pos[2]) + f64::from(o[2]) / 16.0,
-                ],
-                // AbstractCandleBlock.extinguish: ySpeed 0.1F, widened.
-                [0.0, f64::from(0.1_f32), 0.0],
-            );
-        }
-    }
-    /// `LeverBlock.makeParticle` at full scale: a powered lever puffs one red
-    /// dust on the clicking client (`LeverBlock.useWithoutItem`).
-    fn lever_puff(&mut self, pos: [i32; 3]) {
-        // The server's side of a guest's pull draws nothing.
-        if self.lan_acting.is_some() {
-            return;
-        }
-        let state = self.world.block(pos[0], pos[1], pos[2]);
-        let Some(registry_state) = self.pack.assets.registry.state(state) else {
-            return;
-        };
-        let prop = |key: &str| registry_state.properties.get(key).map(String::as_str);
-        if prop("powered") != Some("true") {
-            return;
-        }
-        // FACING is horizontal; getConnectedDirection is the face's direction.
-        let facing = match prop("facing") {
-            Some("north") => [0, 0, -1],
-            Some("south") => [0, 0, 1],
-            Some("west") => [-1, 0, 0],
-            Some("east") => [1, 0, 0],
-            _ => return,
-        };
-        let connected = match prop("face") {
-            Some("ceiling") => [0, -1, 0],
-            Some("floor") => [0, 1, 0],
-            _ => facing,
-        };
-        let at = |base: i32, i: usize| {
-            f64::from(base) + 0.5 + 0.1 * f64::from(-facing[i]) + 0.2 * f64::from(-connected[i])
-        };
-        let p = [at(pos[0], 0), at(pos[1], 1), at(pos[2], 2)];
-        self.particles.add(
-            &horizon_client::particles::ParticleOptions::dust([1.0, 0.0, 0.0], 1.0),
-            p,
-            [0.0; 3],
-        );
     }
     /// `DistanceManager`'s tickets of the level in place, from every player in
     /// it (the local player, LAN guests, a server's players; a spectator the
@@ -4218,11 +4330,12 @@ impl Game<'_> {
                         stuck: Vec3::ZERO,
                         damage,
                         saved: None,
+                        size_answer: None,
                     });
                 }
                 LevelEvent::Player { pos, effect, .. } => match effect {
                     PlayerEffect::OpenMenu => self.open_block_effect_menu([pos.x, pos.y, pos.z]),
-                    PlayerEffect::Sleep if self.beds_destroy_on_use() => {
+                    PlayerEffect::Sleep if self.beds_destroy_on_use([pos.x, pos.y, pos.z]) => {
                         self.destroy_bed_on_use([pos.x, pos.y, pos.z])?
                     }
                     PlayerEffect::Sleep => self.try_sleep([pos.x, pos.y, pos.z]),
@@ -4467,7 +4580,11 @@ impl Game<'_> {
             return;
         }
         // The game master blocks' screens open on the player's own client
-        // (`StructureBlockEntity.usedBy`); the server has nothing to open.
+        // (`TestInstanceBlock.useWithoutItem`: `level.isClientSide()` ->
+        // `player.openTestInstanceBlock(be)`, and the structure, jigsaw and
+        // test blocks likewise); the server has nothing to open. A remote
+        // client already opened it by prediction, and a LAN guest's client
+        // opens its own, so only the integrated local player opens here.
         if matches!(
             &*name,
             "minecraft:structure_block"
@@ -4475,6 +4592,9 @@ impl Game<'_> {
                 | "minecraft:test_block"
                 | "minecraft:test_instance_block"
         ) {
+            if self.remote.is_none() && self.lan_acting.is_none() {
+                self.open_block_editor_if_editable(key);
+            }
             return;
         }
         // SignBlock.useWithoutItem: the text editor, not a container.
@@ -4683,6 +4803,14 @@ impl Game<'_> {
                 let silk = held
                     .as_ref()
                     .is_some_and(|h| h.enchantment_level("minecraft:silk_touch") > 0);
+                // `BeehiveBlock.playerDestroy`: `EnchantmentHelper.hasTag`
+                // for `#prevents_bee_spawns_when_mining`, which a data pack
+                // may add enchantments to beyond silk touch.
+                let prevent_bee_spawns = held.as_ref().is_some_and(|h| {
+                    self.stations()
+                        .enchantments
+                        .has_tag(h, "minecraft:prevents_bee_spawns_when_mining")
+                });
                 // Block.dropResources: the item entities, then spawnAfterBreak's
                 // experience, with the mods' say between the two.
                 let breaker = Some(self.native_acting_id());
@@ -4700,11 +4828,16 @@ impl Game<'_> {
                 } else {
                     self.spawn_block_drops(pos, dropped);
                 }
-                // BeehiveBlock.playerDestroy: silk touch keeps the bees in, so
-                // the trigger counts them; otherwise they are out already.
+                // BeehiveBlock.playerDestroy: a preventing enchantment keeps
+                // the bees in, so the trigger counts them; otherwise they
+                // are out already.
                 if let Some((hive, (honey, facing))) = hive {
-                    let bees = if silk { hive.bees.len() as i64 } else { 0 };
-                    if !silk {
+                    let bees = if prevent_bee_spawns {
+                        hive.bees.len() as i64
+                    } else {
+                        0
+                    };
+                    if !prevent_bee_spawns {
                         self.hive_broken_by_player(pos, hive, honey, facing);
                     }
                     self.trigger_bee_nest_destroyed(broken, held.as_ref(), bees);
@@ -5271,7 +5404,7 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::General)?;
             horizon_client::spans::time("tick_general", || self.tick_general())?;
             // Orbs, primed TNT and falling blocks still to tick, in join order.
-            self.run_ordered_ticks(horizon_client::join_seq::JoinSeq::MAX, false)?;
+            self.finish_ordered_ticks()?;
             horizon_client::spans::time("tick_experience", || self.tick_experience());
             // Merged, despawned or picked up.
             span("mods_leaves_flush", || self.native_leaves_flush());
@@ -5360,633 +5493,6 @@ impl Game<'_> {
     /// Only UI dispatch ignores it; world loading and simulation still see it.
     fn title_input_active(&self) -> bool {
         self.title.is_some() && !matches!(self.screen, Screen::DebugOptions | Screen::ConfirmLink)
-    }
-    fn gui_metrics(size: [u32; 2], inputs: horizon_client_render::hud::GuiScale) -> GuiMetrics {
-        let gui =
-            horizon_client_input::window::GuiSize::new(size, inputs.requested, inputs.unicode);
-        GuiMetrics {
-            gui,
-            scale: gui.scale as f32,
-            width: gui.size[0] as f32,
-            height: gui.size[1] as f32,
-        }
-    }
-    #[cfg(test)]
-    fn hud(&mut self, size: [u32; 2]) -> HudBatch {
-        let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        self.hud_into(size, &mut batch);
-        batch
-    }
-    fn hud_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
-        // Off a world (title, options, Win, a prompt before joining) the HUD shows nothing to
-        // keep clear of; `hud_layers_into` fills it in once the world's HUD draws.
-        let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
-        self.ui.room = horizon_client::hud_kit::room::Room::new(gui.width, gui.height);
-        // What the HUD layers draw now is what mods read from the next frame on
-        // (`frame_start` at the top of `render_with`).
-        self.hud_layers_drawn.begin_hud();
-        // The pack prompt replaces the connecting screen (setScreen), but
-        // in game it opens over the world.
-        if (self.server_packs.prompt.is_some()
-            || self.code_of_conduct.is_some()
-            || self.dialog_open())
-            && self.player.is_none()
-        {
-            batch.reset_with_gui_size(gui.gui);
-        } else {
-            self.hud_layers_into(size, batch);
-        }
-        // Vanilla's confirmation replaces the dialog as the screen.
-        if self.command_prompt.is_none() {
-            self.draw_dialog(batch);
-        }
-        self.draw_pack_prompt(batch);
-        self.draw_code_of_conduct(batch);
-        self.draw_link_prompt(batch);
-        self.draw_command_prompt(batch);
-        // The ToastManager draws over every screen, the title and the
-        // options included: the narrator's toast follows the player there.
-        self.draw_narrator_toast(batch);
-        // Gui.extractRenderState: the debug overlay comes after the screen
-        // and the toasts, so it is over everything, menus included.
-        self.draw_debug_overlay(batch, size);
-        self.frame_graph
-            .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
-        self.draw_pad_over_hud(batch);
-    }
-    #[cfg(test)]
-    fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
-        let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        self.hud_layers_into(size, &mut batch);
-        batch
-    }
-    fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
-        self.input_hud_begin();
-        if self.title.is_some() {
-            self.flush_skin_atlas();
-        }
-        batch.reset(size, self.settings.gui_scale_inputs());
-        batch.glint_colour = self.pvp_glint_texel();
-        // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
-        batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
-            + self.clock.fraction() as f32)
-            / 24000.0;
-        let (w, h) = (batch.width, batch.height);
-        // DialogScreen keeps its previous screen for closing, but only the
-        // active screen is rendered by Gui.extractRenderState.
-        let dialog = self.dialog_open();
-        // HDR calibration ends when its page does, whatever moved the screen
-        // off Options (a death screen opened by a server, say).
-        if self.screen != Screen::Options && self.ui.options.calibration_window.is_some() {
-            self.show_calibration((w, h));
-        }
-        if !dialog && self.screen == Screen::Win {
-            let drawn = self.draw_screen_with_pre_hook(batch);
-            if drawn {
-                self.draw_win_screen(batch);
-            }
-            // The early return skips the match below: the hooks still see the
-            // screen, after its own drawing.
-            self.draw_screen_with_post_hook(batch);
-            return;
-        }
-        if !dialog && self.screen == Screen::Options {
-            if self.title.is_none() {
-                self.flush_skin_slots();
-                self.update_remote_skins();
-            }
-            let drawn = self.draw_screen_with_pre_hook(batch);
-            if drawn {
-                self.draw_options(batch);
-            } else {
-                self.ui.options.discard_draw();
-            }
-            self.draw_screen_with_post_hook(batch);
-            self.draw_split_hud(batch, true);
-            return;
-        }
-        self.settle_title_toasts();
-        if let Some(title) = &mut self.title {
-            title.mods = self.settings.mods.installed.len();
-            if std::mem::take(&mut title.onboarding_finished) {
-                // Options.onboardingAccessibilityFinished.
-                self.settings.file.set(
-                    "onboardAccessibility",
-                    horizon_client::options_file::V::Bool(false),
-                );
-                self.settings.save(&Self::options_path());
-            }
-            if let Some(sound) = title.update_toast(self.settings.notification_display_time) {
-                self.audio.play(sound, None, 1.0, 1.0);
-            }
-        }
-        if let Some(title) = &self.title {
-            for found in title.lan_found_narrations((w, h)) {
-                self.say_system_queued(&found);
-            }
-        }
-        if self.screen == Screen::DebugOptions && self.title.is_some() {
-            // DebugOptionsScreen replaces the title; no level HUD is behind it.
-            let drawn = self.draw_screen_with_pre_hook(batch);
-            if drawn {
-                self.draw_debug_options(batch);
-            }
-            self.draw_screen_with_post_hook(batch);
-            self.draw_toasts(batch, false);
-            self.draw_tutorial_toasts(batch, false);
-            self.draw_pack_toasts(batch, false);
-            self.draw_music_toast(batch, false);
-            return;
-        }
-        // A link confirmation asked from Options over the title (the Mods
-        // screen's Homepage, Issues and License links, Accessibility Help and
-        // Browse Mods' Open project page) replaces the title for the frame,
-        // with its own render hooks and then the toasts as over the title (#23695).
-        if !dialog && self.screen == Screen::ConfirmLink && self.title.is_some() {
-            let drawn = self.draw_screen_with_pre_hook(batch);
-            if drawn {
-                self.draw_confirm_link(batch);
-            }
-            self.draw_screen_with_post_hook(batch);
-            self.draw_toasts(batch, false);
-            self.draw_tutorial_toasts(batch, false);
-            self.draw_pack_toasts(batch, false);
-            self.draw_music_toast(batch, false);
-            return;
-        }
-        if self.title.is_some() {
-            // TitleScreen.extractRenderState, then ToastManager over it: vanilla
-            // draws the toast manager on every screen, so a pack download or a
-            // resource-reload failure still shows on the title (#4428).
-            let drawn = self.draw_title_screen_with_pre_hook(batch);
-            if drawn && let Some(title) = &self.title {
-                let mut decorate = |row: horizon_client::multiplayer::SavedServerRow<'_>,
-                                    batch: &mut HudBatch| {
-                    self.decorate_server_row(row, batch)
-                };
-                let decorate =
-                    (mod_api::__private::listened(mod_api::HookId::ServerListRowDecorations)
-                        && self.title_screen_render_uncovered())
-                    .then_some(
-                        &mut decorate as &mut horizon_client::multiplayer::DecorateServerRow<'_>,
-                    );
-                title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
-                title.draw_with_items(
-                    &self.gui.atlas,
-                    Some(&self.pack.item_renderer),
-                    batch,
-                    self.cursor,
-                    self.settings.file.bool("hideSplashTexts"),
-                    self.settings.file.bool("hideServerAddress"),
-                    &mut |phase, batch| self.draw_screen_phase(batch, phase),
-                    decorate,
-                );
-            }
-            // ScreenEvent.Render.Post over the title's own screens: a mod draws
-            // over them here (a pack browser over Create New World, say), and the
-            // toasts still come after, as over any screen.
-            self.draw_title_screen_with_post_hook(batch);
-            self.draw_toasts(batch, false);
-            self.draw_tutorial_toasts(batch, false);
-            self.draw_pack_toasts(batch, false);
-            self.draw_music_toast(batch, false);
-            return;
-        }
-        let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-        let _ = atlas_ptr;
-        // The ToastManager draws over every screen: a server's packs
-        // download while the connection screen shows.
-        if self.remote_overlay(batch) {
-            self.draw_pack_toasts(batch, false);
-            self.draw_music_toast(batch, false);
-            return;
-        }
-        // Hud.extractRenderState: F1 (keyToggleGui) hides camera overlays, the
-        // crosshair, hotbar, effects, bars, sidebar, action bar, titles and chat;
-        // the sleep overlay, debug screen and open screens still draw.
-        let spectator = self.spectator();
-        let (wi, hi) = (w as i32, h as i32);
-        let mut gui_canceled = false;
-        if !self.ui.hide_gui {
-            self.native_render_gui_pre(&mut gui_canceled);
-        }
-        // RenderGuiEvent.Pre: a mod's cancel hides the HUD as F1 does.
-        let show_hud = !self.ui.hide_gui && !gui_canceled && !self.replay.playing();
-        // Hud.extractRenderState asks `Screen.isInGameUi` twice: such a screen
-        // defers the subtitles over itself, and keeps them while F1 hides the
-        // rest of the HUD.
-        let subtitles = subtitles(
-            show_hud,
-            !dialog && in_game_ui(self.screen, self.book.is_some() || self.sign_edit.is_some()),
-        );
-        // The mods' layers (`register_gui_layers`) draw among vanilla's while the HUD shows.
-        self.hud_layer_next = show_hud.then_some(0);
-        self.ui.room = self.hud_room(w, h, show_hud);
-        let mut guide_from = 0;
-        let mut draws = std::mem::take(&mut self.hud_draws);
-        let mut glyph_scratch = std::mem::take(&mut self.hud_glyph_scratch);
-        if show_hud {
-            self.draw_spyglass(batch);
-            guide_from = batch.vertices.len();
-            // Hud.extractCrosshair / extractItemHotbar / extractPlayerHealth /
-            // extractVehicleHealth and the experience bar, laid out by hud_layout.
-            // Combat feel Legacy hides the attack indicator unless the player keeps it.
-            let indicator = if self.pvp_hides_attack_indicator() {
-                0
-            } else {
-                self.settings.attack_indicator
-            };
-            let delay = horizon_client::attack_strength::delay(self.main_hand_attack_speed());
-            let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
-            // The 3D crosshair (F3) takes the 2D one's place.
-            // Hud.extractCrosshair: a spectator only sees it over something to open.
-            if self.camera_type.is_first_person()
-                && (!spectator || self.spectator_crosshair())
-                && !self.debug_crosshair()
-                && !self.overlay_holds_view()
-            {
-                let attack = (indicator == 1).then_some(strength);
-                let full = attack.is_some_and(|a| {
-                    hud_layout::full_attack_indicator(a, delay, self.crosshair_living())
-                });
-                draws.clear();
-                hud_layout::crosshair_into(wi, hi, attack, full, &mut draws);
-                self.gui_layer("minecraft:crosshair", batch, |g, batch| {
-                    // The custom crosshair takes the sprite's place (the first draw); the
-                    // attack indicator stays.
-                    if g.custom_crosshair() {
-                        g.draw_custom_crosshair(batch, wi, hi);
-                        hud_layout::paint_with_scratch(
-                            batch,
-                            &g.gui.atlas,
-                            &draws[1..],
-                            &mut glyph_scratch,
-                        );
-                    } else {
-                        hud_layout::paint_with_scratch(
-                            batch,
-                            &g.gui.atlas,
-                            &draws,
-                            &mut glyph_scratch,
-                        );
-                    }
-                });
-            }
-            self.gui_layer("minecraft:hotbar", batch, |g, batch| {
-                if spectator {
-                    g.draw_spectator_hotbar(batch);
-                } else {
-                    let attack = (indicator == 2).then(|| {
-                        let mut progress = strength;
-                        g.native_hotbar_attack_indicator_progress(&mut progress);
-                        if (0.0..=1.0).contains(&progress) {
-                            progress
-                        } else {
-                            strength
-                        }
-                    });
-                    let partial = g.clock.fraction() as f32;
-                    let inputs = hud_layout::HotbarInputs {
-                        selected: g.selected as i32,
-                        right_handed: !g.settings.main_hand_left,
-                        offhand: g.offhand.is_some(),
-                        slots: std::array::from_fn(|i| {
-                            g.inventory[i]
-                                .as_ref()
-                                .map(|_| (f32::from(g.hotbar_pop[i]) - partial).max(0.0))
-                        }),
-                        offhand_pop: (f32::from(g.hotbar_pop[9]) - partial).max(0.0),
-                        attack,
-                    };
-                    draws.clear();
-                    hud_layout::hotbar_into(wi, hi, &inputs, &mut draws);
-                    batch.stock_hotbar_origin =
-                        Some(hud_layout::hotbar_origin(wi, hi).map(|v| v as f32));
-                    hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
-                    for d in &draws {
-                        if let hud_layout::GuiDraw::Item { slot, x, y, .. } = *d {
-                            let stack = if slot == 40 {
-                                g.offhand.as_ref()
-                            } else {
-                                g.inventory[slot as usize].as_ref()
-                            };
-                            if let Some(stack) = stack {
-                                g.draw_item(batch, stack, x as f32, y as f32);
-                            }
-                        }
-                    }
-                }
-            });
-            batch.stock_hotbar_origin = None;
-            self.gui_layer("minecraft:effects", batch, |g, batch| {
-                // The PvP & HUD effects widget takes the icons' place.
-                if !g.pvp_effects_shown() {
-                    g.draw_effect_icons(batch);
-                }
-            });
-            // Hud: the action bar and titles draw over the hotbar (nextStratum).
-            self.gui_layer("minecraft:boss_overlay", batch, |g, batch| {
-                g.draw_boss_bars(batch);
-            });
-            self.draw_extras(batch);
-        }
-        if show_hud {
-            // Hud.nextContextualInfoState: the jump bar, the experience bar or
-            // the locator bar above the hotbar.
-            let has_experience = !self.creative && !spectator;
-            let contextual = horizon_client::locator_bar::ContextualBar::next(
-                self.waypoints.has_waypoints(),
-                !spectator && self.jumpable_mount(),
-                self.mount_jumping(),
-                has_experience,
-                self.experience_recent(),
-            );
-            use horizon_client::locator_bar::ContextualBar;
-            // The mount's hearts.
-            let vehicle_hearts = if spectator {
-                0
-            } else {
-                self.draw_mount_hud(batch, wi, hi)
-            };
-            let (visual_ticks, visual_millis) = (self.visual_ticks(), self.visual_millis());
-            let kind = (!self.creative && !spectator)
-                .then(|| self.player_heart_kind())
-                .flatten();
-            if let Some(kind) = kind
-                && let Some(p) = &mut self.player
-            {
-                let effects = &self.potions.effects;
-                // Hud.extractAirBubbles: `isEyeInFluidMatching`, so the eyes are below
-                // the surface, not merely in the water block.
-                let under_water = p.is_eye_in_fluid(horizon_client::motion::WATER);
-                let inputs = hud_layout::HealthInputs {
-                    tick: visual_ticks as i32,
-                    millis: visual_millis,
-                    health: p.health.health(),
-                    max_health: p.attribute("minecraft:max_health").unwrap_or(20.0) as f32,
-                    absorption: p.health.absorption(),
-                    armor: p
-                        .attribute("minecraft:armor")
-                        .or_else(|_| p.attribute("armor"))
-                        .unwrap_or(0.0) as i32,
-                    food: p.health.food.food,
-                    saturation: p.health.food.saturation,
-                    kind,
-                    regeneration: effects.get("regeneration").is_some(),
-                    hunger: effects.get("hunger").is_some(),
-                    hardcore: self.level.hardcore,
-                    damage_cooldown: p.health.hurt.cooldown > 0,
-                    air: p.air,
-                    max_air: 300,
-                    under_water,
-                    vehicle_hearts,
-                };
-                let at = [p.position.x, p.position.y, p.position.z];
-                // The native mods' health HUD (`native_health_hud`): a mod
-                // that answers draws every row instead.
-                let mut native_health_hud = None;
-                self.native_health_hud(&inputs, wi, hi, &mut native_health_hud);
-                let health_draws: &[hud_layout::GuiDraw] = match &native_health_hud {
-                    Some(native) => native.as_slice(),
-                    None => {
-                        let mut blink = self.health_hud.heart_blink(inputs.tick);
-                        self.native_heart_blink(&mut blink);
-                        draws.clear();
-                        self.health_hud
-                            .layout_into_with_heart_blink(&inputs, wi, hi, blink, &mut draws);
-                        draws.as_slice()
-                    }
-                };
-                self.keep_status_rows(health_draws, wi, hi);
-                // The rows draw in one pass here, so a mod's `player_health`
-                // layer stands for the armor, food and air rows too.
-                self.gui_layer("minecraft:player_health", batch, |g, batch| {
-                    hud_layout::paint_with_scratch(
-                        batch,
-                        &g.gui.atlas,
-                        health_draws,
-                        &mut glyph_scratch,
-                    );
-                });
-                // Hud.playAirBubblePoppedSound: Player.playSound (PLAYERS), heard
-                // by this client only.
-                if let Some((volume, pitch)) = self.health_hud.bubble_pop_sound.take() {
-                    let players = horizon_client::settings::SOUND_SOURCES
-                        .iter()
-                        .position(|s| *s == "player")
-                        .unwrap_or(0);
-                    let capture = self.audio.capture.take();
-                    self.audio
-                        .play_on(players, "ui.hud.bubble_pop", Some(at), volume, pitch);
-                    self.audio.capture = capture;
-                }
-            }
-            // After the health rows (Hud.extractHotbarAndDecorations): jump, locator or XP bar.
-            self.gui_layer("minecraft:contextual_info_bar", batch, |g, batch| {
-                if contextual == ContextualBar::JumpableVehicle {
-                    g.draw_jump_bar(batch, wi, hi);
-                }
-                if contextual == ContextualBar::Locator {
-                    let (sprite, [x, y, w, h]) = horizon_client::locator_bar::background(wi, hi);
-                    horizon_client::ui::nine_slice(
-                        batch,
-                        &g.gui.atlas,
-                        sprite,
-                        x as f32,
-                        y as f32,
-                        w as f32,
-                        h as f32,
-                        u32::MAX,
-                    );
-                }
-                if has_experience && g.player.is_some() {
-                    let atlas = &g.gui.atlas;
-                    let width = |s: &str| HudBatch::text_width(atlas, s) as i32;
-                    draws.clear();
-                    hud_layout::experience_colored_into(
-                        g.pack.polytone_colors.xp_bar,
-                        wi,
-                        hi,
-                        g.experience.progress,
-                        g.experience.level,
-                        contextual == ContextualBar::Experience,
-                        &width,
-                        &mut draws,
-                    );
-                    hud_layout::paint_with_scratch(batch, atlas, &draws, &mut glyph_scratch);
-                }
-                if contextual == ContextualBar::Locator {
-                    let draws = g.locator_bar_draws(wi, hi);
-                    hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
-                }
-            });
-            // Hud.extractHotbarAndDecorations, after the contextual bar: the held item's name,
-            // or SpectatorGui.extractAction for a spectator (NeoForge's `spectator_tooltip`).
-            if spectator {
-                self.gui_layer("minecraft:spectator_tooltip", batch, |g, batch| {
-                    g.draw_spectator_action(batch);
-                });
-            } else {
-                self.gui_layer("minecraft:selected_item_name", batch, |g, batch| {
-                    g.draw_selected_name(batch, !g.creative);
-                });
-            }
-        }
-        draws.clear();
-        self.hud_draws = draws;
-        // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-        let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
-        self.gui_layer("minecraft:sleep_overlay", batch, |g, batch| {
-            hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
-        });
-        if show_hud {
-            self.gui_layer("minecraft:overlay_message", batch, |g, batch| {
-                g.draw_overlay_message(batch);
-            });
-            self.gui_layer("minecraft:title", batch, |g, batch| {
-                g.draw_title(batch);
-            });
-            self.gui_layer("minecraft:scoreboard_sidebar", batch, |g, batch| {
-                g.draw_scoreboard(batch);
-            });
-            if subtitles != Subtitles::Hidden {
-                self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
-                    g.draw_subtitles(batch);
-                });
-            }
-        } else if subtitles == Subtitles::Deferred {
-            // F1 hid the HUD, but an in-game screen still shows the subtitles.
-            self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
-                g.draw_subtitles(batch);
-            });
-        }
-        let atlas = &self.gui.atlas;
-        if show_hud
-            && let Some((text, at)) = &self.message
-            && at.elapsed() < Duration::from_secs(3)
-        {
-            let tw = HudBatch::text_width(atlas, text);
-            batch.text_with_scratch(
-                atlas,
-                text,
-                (w - tw) / 2.0,
-                h - 59.0,
-                u32::MAX,
-                true,
-                &mut glyph_scratch,
-            );
-        }
-        // The chat screen draws the focused chat itself; F1 hides the rest.
-        let mut tab_list_drawn = false;
-        if self.screen == Screen::Chat {
-            // The mod layers under the chat stay under the focused chat.
-            self.draw_mod_gui_layers(Some("minecraft:chat"), batch);
-        } else if show_hud {
-            if !self.overlay_holds_view() {
-                self.gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch));
-            }
-            tab_list_drawn = self
-                .gui_layer("minecraft:tab_list", batch, |g, batch| {
-                    g.draw_tab_list(batch);
-                })
-                .is_some();
-        }
-        if !tab_list_drawn {
-            // ClientMannequin.tick and PlayerInfo.getSkin don't wait for the
-            // HUD: the world's skins still resolve with chat open, F1 or a
-            // mod hiding the tab list.
-            self.skins_frame_without_tab_list();
-        }
-        // The mod layers above the last vanilla layer drawn.
-        self.draw_mod_gui_layers(None, batch);
-        self.hud_layer_next = None;
-        // Screen.extractBlurredBackground blurs the world and HUD, while the
-        // screen's background, widgets, toasts and debug overlay stay sharp.
-        batch.blur_at = batch.vertices.len() as u32;
-        // PackConfirmScreen takes the open screen's place (it comes back once
-        // the prompt is answered): the screen under the prompt isn't drawn.
-        let screen = if self.server_packs.prompt.is_some() || self.book.is_some() {
-            Screen::Playing
-        } else {
-            self.screen
-        };
-        let drawn = !dialog && self.draw_screen_with_pre_hook(batch);
-        match screen {
-            _ if !drawn => {}
-            Screen::Paused if self.pause_menu => self.draw_pause_menu(batch),
-            // PauseScreen(false): only its title, at the top.
-            Screen::Paused => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                let title = self.translate_with_fallback("menu.paused", "Game Paused");
-                horizon_client::widgets::begin_screen(|| {
-                    horizon_client::widgets::ScreenInfo::new("paused", title.clone())
-                });
-                let tw = HudBatch::text_width(&self.gui.atlas, &title);
-                batch.text_with_scratch(
-                    &self.gui.atlas,
-                    &title,
-                    ((batch.width / 2.0).floor() - (tw / 2.0).floor()).floor(),
-                    10.0,
-                    u32::MAX,
-                    true,
-                    &mut glyph_scratch,
-                );
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
-            }
-            Screen::GameModeSwitcher => self.draw_gamemode_switcher(batch),
-            Screen::EmoteWheel => self.draw_emote_wheel(batch),
-            Screen::Dead => self.draw_death_screen(batch),
-            Screen::Stats => self.draw_stats(batch),
-            Screen::Advancements => self.draw_advancements(batch),
-            Screen::Mod => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
-            }
-            Screen::WorldOptions => self.draw_world_options(batch),
-            Screen::Friends => self.draw_friends_screen(batch),
-            Screen::Social => self.draw_social_screen(batch),
-            Screen::ServerLinks => self.draw_server_links(batch),
-            Screen::ConfirmLink => self.draw_confirm_link(batch),
-            Screen::DialogWarning => self.draw_dialog_warning(batch),
-            Screen::DemoIntro => self.draw_demo_intro(batch),
-            Screen::CommandBlock => self.draw_command_block(batch),
-            Screen::BlockEditor => self.draw_block_editor(batch),
-            Screen::DebugOptions => self.draw_debug_options(batch),
-            Screen::HudEditor => self.draw_hud_editor(batch),
-            Screen::Studio => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
-            }
-            Screen::Inventory => {
-                let from = batch.vertices.len();
-                self.draw_inventory(batch);
-                self.draw_pad_menu_guide(batch, from);
-            }
-            Screen::Creative => {
-                let from = batch.vertices.len();
-                self.draw_creative(batch);
-                self.draw_pad_menu_guide(batch, from);
-            }
-            Screen::Chat => self.draw_chat_screen(batch),
-            Screen::Playing | Screen::Options | Screen::Win => {}
-        }
-        glyph_scratch.clear();
-        self.hud_glyph_scratch = glyph_scratch;
-        // An ordinary screen's Post follows its tooltips. Gameplay editors
-        // own a separate boundary below, at the point they actually draw.
-        if !dialog {
-            self.draw_screen_with_post_hook(batch);
-        }
-        self.draw_saving_indicator(batch);
-        self.draw_every_toast(batch, !show_hud);
-        if !dialog && self.server_packs.prompt.is_none() {
-            self.remote_hud(batch);
-            self.draw_editor_overlays(batch);
-        }
-        self.draw_studio_bars(batch);
-        if show_hud {
-            self.draw_pad_guide(batch, guide_from);
-        }
     }
 
     pub(super) fn close_container(&mut self) {
@@ -6233,6 +5739,7 @@ impl Game<'_> {
         self.mark_entity(out.len(), "minecraft:evoker_fangs");
         self.lit(&mut out, |g, o| g.fangs_geometry(camera, alpha, o));
         self.block_item_display_geometry(camera, alpha, &mut out);
+        self.general_entity_geometry(camera, alpha, &mut out);
         laps.lap("eg_players");
         let mut see_through = std::mem::take(&mut self.see_through_vertices);
         see_through.clear();
@@ -6245,7 +5752,7 @@ impl Game<'_> {
         // Entity shadows (EntityRenderer.extractShadow); a native pack's sun shadows replace them.
         self.mark_translucent_entity(out.len(), "minecraft:entity_shadow");
         let pack_shadows = self.renderer.as_ref().is_some_and(|r| {
-            r.pack_entity_shadows() || (self.overworld_skybox() && r.native_shadow())
+            r.pack_entity_shadows() || (self.overworld_skybox() && r.native_entity_shadow())
         });
         let shadows = self.settings.entity_shadows && self.pack.polytone_colors.entity_shadows();
         let shadow_sprite = (shadows && !pack_shadows)
@@ -6667,83 +6174,6 @@ impl Game<'_> {
         )
     }
 
-    fn orb_geometry<'a>(
-        &self,
-        camera: glam::DVec3,
-        orbs: impl Iterator<Item = (&'a horizon_client::entities::ExperienceOrb, [f64; 3], f32)>,
-        orb_view: Option<&horizon_client::gfx::JoinedFrusta>,
-        out: &mut Vec<Vertex>,
-    ) {
-        if let Some(r) = self
-            .gui
-            .atlas
-            .sprites
-            .get("entity/experience/experience_orb")
-            .copied()
-        {
-            let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-            let forward = glam::Vec3::new(
-                -yaw.sin() * pitch.cos(),
-                -pitch.sin(),
-                yaw.cos() * pitch.cos(),
-            );
-            let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
-            let up = right.cross(forward).normalize_or_zero();
-            for (o, at, partial) in orbs {
-                let p = glam::DVec3::new(at[0], at[1] + 0.1, at[2]) - camera;
-                let c = p.as_vec3();
-                if orb_view.is_some_and(|view| {
-                    forward.dot(c) < 0.0 && !entity_culling::orb_in_view(view, c)
-                }) {
-                    continue;
-                }
-                let icon = o.icon();
-                let (du, dv) = ((r.u1 - r.u0) / 4.0, (r.v1 - r.v0) / 4.0);
-                let (u0, v0) = (r.u0 + (icon % 4) as f32 * du, r.v0 + (icon / 4) as f32 * dv);
-                let t = (o.age as f32 + partial) / 2.0;
-                let red = ((t.sin() + 1.0) * 0.5 * 255.0) as u32;
-                let blue = (((t + 4.188_79).sin() + 1.0) * 0.1 * 255.0) as u32;
-                let color = 0x8000_0000 | blue << 16 | 255 << 8 | red;
-                // `ExperienceOrbRenderer.getBlockLightLevel` (the block light
-                // plus 7, clamped) at the block the orb's eye is in.
-                let light = self.world.light(
-                    o.position.x.floor() as i32,
-                    o.light_probe_y().floor() as i32,
-                    o.position.z.floor() as i32,
-                );
-                let packed = o.render_light(i32::from(light));
-                // `ExperienceOrbRenderer.submit`: the quad runs from
-                // (-0.5, -0.25) to (0.5, 0.75) and is scaled by 0.3, so the
-                // sprite hangs a quarter of its height below the orb's centre.
-                let s = horizon_client::entities::ORB_QUAD_SCALE;
-                for (k, uv) in horizon_client::entities::ORB_QUAD.iter().zip([
-                    [u0, v0 + dv],
-                    [u0 + du, v0 + dv],
-                    [u0 + du, v0],
-                    [u0, v0],
-                ]) {
-                    let v = c + right * (k[0] * s) + up * (k[1] * s);
-                    out.push(Vertex {
-                        normal: [0; 4],
-                        pos: v.to_array(),
-                        uv,
-                        // ExperienceOrbRenderer: `RenderTypes.entityTranslucent`; in HDR
-                        // output the orbs shine (entity.wgsl hdr_entity_mark).
-                        layer: horizon_client::gfx::OIT_ENTITY
-                            | u32::from(horizon_client::mesher::VERY_BRIGHT) << 16,
-                        color,
-                        light: packed,
-
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
-                // Each orb is a run of its own: the group's mark reaches only the first.
-                self.mark_entity_material(out.len() - 4, "minecraft:experience_orb", false);
-                self.lit_entity(out.len() - 4..out.len());
-            }
-        }
-    }
-
     /// Extract every particle group after the frame's entity, screen and hand callbacks.
     /// Item model callbacks can clear during extraction too: roll back only this tail of
     /// geometry (including GPU jobs and outlines), never the frame's ordinary entities.
@@ -6918,12 +6348,18 @@ impl Game<'_> {
     /// (`ProjectileUtil.getHitResultOnViewVector` with another range).
     pub(super) fn mob_hit_within(&self, reach: f64) -> Option<(usize, f64, [f64; 3])> {
         let (eye, dir) = self.aim()?;
+        // ProjectileUtil.getEntityHitResult also skips whatever shares the
+        // camera entity's root vehicle chain: resolve that root and the
+        // passenger links once for the whole pick.
+        let parents = self.vehicle_parents();
         pick_entity::pick_mob_within(
             &self.mobs,
             eye,
             dir,
             reach,
             [self.riding, self.remote_camera_id()],
+            self.camera_root_vehicle(),
+            &|id| parents.get(&id).copied(),
         )
     }
     /// `Player.isSweepAttack` with the player's speed as it is, then
@@ -7178,6 +6614,9 @@ impl Game<'_> {
         self.world_flat = wg.is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Flat);
         self.world_debug = wg.is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Debug);
         self.block_ticks = self.levels.new_ticks(self.level.seed as i32);
+        // The level's alias reaches its ticks at once, before a level-load handler schedules any.
+        self.block_ticks
+            .set_alias(self.world.chunks.alias().clone());
         self.tick_chunks.clear();
         self.clear_entities();
         self.player = None;
@@ -7276,8 +6715,7 @@ impl Game<'_> {
         self.ambience.clear(&mut self.audio);
         // updateLevelInEngines(null): every sound stops; the music manager
         // lets go of its track.
-        self.music.stop_playing(None, &mut self.audio);
-        self.audio.stop_all();
+        self.stop_audio_for_close();
         if self.remote.is_some() {
             self.world_icon = None;
             return self.leave_server(None);
@@ -7829,6 +7267,10 @@ impl Game<'_> {
             // Shift no longer counts.
             let sneaking = self.keys.held(Mapping::Sneak);
             let creative = self.creative;
+            // A lit campfire at either place the pour can land, before the
+            // water puts it out (`CampfireBlock.placeLiquid`).
+            let douse_target = self.lit_campfire_signal(target);
+            let douse_beside = self.lit_campfire_signal(hit.beside());
             let emptied = self.with_level(|b, level, ticks| {
                 b.bucket_empty(
                     level, ticks, pos, beside, content, sound, sneaking, creative,
@@ -7840,6 +7282,27 @@ impl Game<'_> {
             };
             if self.dimension_type().water_evaporates && content.is_water() {
                 self.evaporation_smoke([emptied.x, emptied.y, emptied.z]);
+            }
+            // `CampfireBlock.douse` draws its twenty puffs on the pouring
+            // player's own client only (a guest's client predicts them on
+            // its DryLevel, as the shovel's are drawn in
+            // `use_campfire_douse`); where water evaporates the pour hisses
+            // away instead and puts nothing out.
+            if self.lan_acting.is_none()
+                && content.is_water()
+                && !self.dimension_type().water_evaporates
+            {
+                let at = [emptied.x, emptied.y, emptied.z];
+                let signal = if at == target {
+                    douse_target
+                } else if at == hit.beside() {
+                    douse_beside
+                } else {
+                    None
+                };
+                if let Some(signal) = signal {
+                    self.campfire_douse_puffs(at, signal);
+                }
             }
             // `BucketItem.emptyContents` uses `playSound(player, …)`: the
             // actor's client already played the empty / evaporate sound from
@@ -8298,7 +7761,7 @@ impl Game<'_> {
                 };
             }
         }
-        if problem.is_none() && !self.bed_can_sleep_now() {
+        if problem.is_none() && !self.bed_can_sleep_now(pos) {
             problem = Some("not_possible_now");
         }
         let universal_anger = self
@@ -8344,11 +7807,14 @@ impl Game<'_> {
                     "You may not rest now; there are monsters nearby",
                     true,
                 ),
-                "not_possible_now" => self.tell_sleeper(
-                    "block.minecraft.bed.no_sleep",
-                    "You can sleep only at night or during thunderstorms",
-                    true,
-                ),
+                // `BedRule.asProblem`: the bed's own rule names the
+                // message a bed that cannot be slept in now reports; a
+                // rule naming none (`DESTROY_ON_USE`) reports nothing.
+                "not_possible_now" => {
+                    if let Some(message) = self.bed_rule_for(state).error_message.clone() {
+                        self.send_overlay_message(horizon_client::text::Text::from(message));
+                    }
+                }
                 // `other_problem` and any name a mod invents: refused without a message.
                 _ => {}
             }
@@ -8538,8 +8004,9 @@ impl Game<'_> {
             self.wake_guests();
             // The resident regions wake their players on their next tick.
             if let Some(h) = self.lan.as_mut() {
-                h.hub.wake_request = true;
-                h.hub.away_sleep = (0, 0, 0);
+                let dim = self.dim.id();
+                h.hub.request_wake(dim);
+                h.hub.set_away_sleep(dim, (0, 0, 0));
             }
             // SleepStatus.removeAllSleepers: waking everyone is not announced.
             self.sleep_seen.1 = 0;
@@ -8642,6 +8109,9 @@ impl Game<'_> {
                 map.insert("attributes".into(), p.saved_attributes());
             }
             level.fall_distance = p.fall_distance;
+            // Entity.saveWithoutId: `putBoolean("OnGround", onGround())`, the live flag (a
+            // server sets it from every move packet), not the value the world was loaded with.
+            level.on_ground = p.ground.on_ground;
             // LivingEntity.addAdditionalSaveData: `putBoolean("FallFlying",
             // isFallFlying())` reads the live glide flag, so `/data get`
             // and `nbt=` selectors see a gliding player as 1b.
@@ -8695,8 +8165,13 @@ impl Game<'_> {
             }
         }
         level.dimension = self.dim.id().to_owned();
-        // An open ender chest holds the live copy.
-        if let Some(key) = self.ender_open
+        // An open ender chest holds the live copy. Only the same block entity
+        // counts: a replacement's items must not overwrite the player's own
+        // ender inventory (`close_ender_chest` guards the same way).
+        if let Some((key, expected)) = self.ender_open
+            && expected.is_none_or(|generation| {
+                self.world.block_entities.generation(&key) == Some(generation)
+            })
             && let Some(BlockEntity::Chest(items)) = self.world.block_entities.get(&key)
         {
             self.ender_items = items.clone();
@@ -8769,25 +8244,72 @@ impl Game<'_> {
         let deadline = self
             .server_tick_deadline
             .unwrap_or_else(|| Instant::now() + self.clock.tick_duration());
-        // The records queued below capture this snapshot: install the live
-        // claims once for the batch, not the previous save's.
-        self.install_poi_claim_snapshot();
+        if self.world.modified.is_empty() {
+            return;
+        }
+        // The records queued below carry this batch's live villager claim snapshot directly,
+        // without mutating a shared global slot across concurrent regions.
+        let poi_claims = self.poi_claim_snapshot();
+        let abandoned = self.regions.abandoned.clone();
         let mut modified = std::mem::take(&mut self.world.modified);
+        let save = Arc::clone(&self.save);
+        let loaded: horizon_client::fast_hash::FxHashSet<_> = modified
+            .iter()
+            .copied()
+            .filter(|key| self.world.chunks.contains_key(key))
+            .collect();
+        let provenance_sink = self
+            .provenance_on()
+            .then(|| {
+                self.lan
+                    .as_ref()
+                    .and_then(|host| host.hub.provenance().map(|sink| (sink, host.hub.ticks)))
+            })
+            .flatten();
         modified.save_eagerly(
             Instant::now(),
-            || Instant::now() < deadline && self.save.active_chunk_writes() < 128,
-            |key| self.world.chunks.contains_key(&key),
+            || Instant::now() < deadline && save.active_chunk_writes() < 128,
+            |key| loaded.contains(&key),
             |key| {
                 // `saveChunkIfNeeded` saves only a LevelChunk, so a lit one; a
                 // column still waiting for its light keeps its queue entry.
-                let Some(chunk) = self.world.chunks.get(&key).filter(|c| c.lit) else {
+                if self.world.chunks.get(&key).is_none_or(|c| !c.lit) {
+                    return false;
+                }
+                // Stamp and snapshot provenance before `with_entities` captures the chunk for disk,
+                // and defer publishing `Pass::Save` until the writer thread durably persists the
+                // chunk so a queued or failed write cannot seal the ledger ahead of disk.
+                let on_persisted: Option<Box<dyn FnOnce() + Send>> =
+                    provenance_sink.as_ref().and_then(|(sink, tick)| {
+                        let census = self.collect_chunk_provenance([key])?;
+                        if census.is_empty() {
+                            return None;
+                        }
+                        let sink = Arc::clone(sink);
+                        let tick = *tick;
+                        Some(Box::new(move || {
+                            for (place, held) in &census {
+                                sink.census(&horizon_core::provenance::Census {
+                                    tick,
+                                    pass: horizon_core::provenance::Pass::Save,
+                                    place: *place,
+                                    held,
+                                });
+                            }
+                        }) as Box<dyn FnOnce() + Send>)
+                    });
+                let Some(chunk) = self.world.chunks.get(&key) else {
                     return false;
                 };
                 let chunks = self.with_entities([chunk]);
-                match self
-                    .save
-                    .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))
-                {
+                match save.save_later_with_poi_claims_on_persisted(
+                    &chunks,
+                    self.pack.assets.registry,
+                    world_biomes!(self),
+                    abandoned.as_deref(),
+                    Some(poi_claims.clone()),
+                    on_persisted,
+                ) {
                     Ok(_) => true,
                     Err(e) => {
                         log::warn!("Horizon: failed to save changed chunks: {e}");
@@ -9201,8 +8723,7 @@ impl Game<'_> {
             ),
         };
         pr.lap("pr_camera");
-        self.audio
-            .set_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
+        self.update_audio_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
         pr.lap("pr_listener");
         let block = [
             camera.x.floor() as i32,
@@ -9553,6 +9074,12 @@ impl Game<'_> {
         );
         let _projection_frame = world_camera_active.then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
+        // Resolved once here; the HUD's skin resolution re-applies it (see
+        // `reapply_local_player_skin_override`) so previews and world/hand extraction
+        // below all draw the override, and it is restored after the hand.
+        if !title {
+            self.apply_local_player_skin_override();
+        }
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
         let mut hud = self.prepare_frame_hud(size);
         pr.lap("pr_hud");
@@ -9563,7 +9090,7 @@ impl Game<'_> {
         let game_ticks = self.world.game_time as f64 + alpha;
         let delta_ticks = (game_ticks - self.polytone_post_ticks).clamp(0.0, 20.0) as f32;
         self.polytone_post_ticks = game_ticks;
-        let polytone_extras = match (&self.pack.polytone_post, &polytone_frame) {
+        let mut polytone_extras = match (&self.pack.polytone_post, &polytone_frame) {
             (Some(post), Some(frame)) => {
                 let view = bob * spin * horizon_client::camera::view_matrix(yaw, pitch);
                 let globals = horizon_client::polytone_post::PolyGlobals {
@@ -9588,6 +9115,31 @@ impl Game<'_> {
             }
             _ => None,
         };
+        if !title && self.player.is_some() {
+            let mut requests = Vec::new();
+            self.native_mod_post_effects(alpha as f32, self.screen_effect_scale(), &mut requests);
+            for entry in requests {
+                let effect = entry.answer;
+                if !mod_api::__private::owns_namespace(entry.mod_id, effect.id.namespace())
+                    || effect
+                        .id
+                        .path()
+                        .split('/')
+                        .any(|p| matches!(p, "" | "." | ".."))
+                {
+                    continue;
+                }
+                let params = effect.params.map(|v| if v.is_finite() { v } else { 0.0 });
+                polytone_extras
+                    .get_or_insert_with(Default::default)
+                    .mod_effects
+                    .insert(effect.id.to_string(), params);
+            }
+            if let Some(extras) = &polytone_extras {
+                requested_post_effects.extend(extras.mod_effects.keys().cloned());
+            }
+        }
+
         // This frame's warp, before the culls that keep what it bends into view.
         let world_warp = if title {
             None
@@ -9716,6 +9268,7 @@ impl Game<'_> {
             self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
         }
         pr.lap("pr_hand");
+        self.restore_local_player_skin();
         let hud_fov = self.hud_fov_degrees(camera_alpha as f32, camera.to_array());
         let screen = if title {
             Vec::new()
@@ -9738,10 +9291,10 @@ impl Game<'_> {
         }
         self.outline_fill(&outline, camera, &mut entities);
         pr.lap("pr_screen_end");
-        let weather = if !title && self.can_have_weather() && self.settings.horizon.weather {
-            horizon_client::spans::time("weather", || self.weather_geometry(camera, alpha))
-        } else {
+        let weather = if title {
             Vec::new()
+        } else {
+            self.frame_weather(camera, alpha)
         };
         let border = (!title)
             .then(|| self.border_draw(camera.to_array(), alpha as f32))
@@ -9760,6 +9313,11 @@ impl Game<'_> {
         // boundary, not while constructing Frame after geometry has been extracted.
         let fog = self.frame_fog(camera, &sky, biome, water_fog);
         if !title {
+            // Cloud colour follows the frame's sky, as fog does: a client mod may tint it
+            // or hide the clouds, and only the picture follows.
+            let mut cloud_color = sky.cloud_color;
+            self.native_compute_cloud_color(alpha as f32, camera.to_array(), &mut cloud_color);
+            sky.cloud_color = horizon_client::clouds::accepted_color(sky.cloud_color, cloud_color);
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
         let mut world_geometry = self.world_geometry.take().expect("view storage");
@@ -9847,15 +9405,16 @@ impl Game<'_> {
             outline,
             outline_after_terrain,
             outline_high_contrast: self.settings.file.bool("highContrastBlockOutline"),
-            pvp: self.pvp_render_frame(),
+            look: self.pvp_render_frame(),
             debug_lines: &debug_lines,
             debug_lines_on_top: &debug_lines_on_top,
             debug_crosshair: &debug_crosshair,
             hud: &hud,
             glint_alpha: self.glint_frame.alpha,
             glint_ticks: self.glint_frame.scroll_ticks(),
+            // LevelExtractor.extract / LevelRenderer.prepareTranslucents: the sampled
+            // color controls visibility, even for a dimension without an overworld skybox.
             clouds: (!title
-                && self.overworld_skybox()
                 && horizon_client::clouds::visible(&self.settings.clouds, sky.cloud_color[3]))
             .then(|| self.gui.atlas.sprites.get("horizon/white"))
             .flatten()
@@ -9863,6 +9422,7 @@ impl Game<'_> {
                 texture: &self.pack.clouds,
                 uv: [(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0],
                 camera,
+                height: sky.cloud_height,
                 time: self.world.game_time,
                 partial_tick: alpha,
                 range: self.settings.cloud_range,
@@ -10799,19 +10359,18 @@ impl Game<'_> {
                         ) {
                             return Ok(());
                         }
-                        if scroll.is_none() {
+                        let Some((wheel, _)) = scroll else {
                             return Ok(());
-                        }
+                        };
                         // MC-266429, off by default: on macOS with Shift held,
                         // the wheel arrived horizontal and vanilla's negated
-                        // value runs the hotbar backwards. The fix keeps its
-                        // sign. Disabled, this is vanilla's wheel value.
-                        let wheel = horizon_client::mouse::hotbar_wheel(
+                        // value runs the hotbar backwards.
+                        #[cfg(all(target_os = "macos", feature = "horizon-extras"))]
+                        let wheel = macos_shift_hotbar_scroll::adjusted_wheel(
                             horizontal_steps,
                             vertical_steps,
                             self.has_shift_down(),
                             self.settings.extras.macos_shift_hotbar_scroll_fix,
-                            cfg!(target_os = "macos"),
                         );
                         self.hotbar_wheel_step(wheel, vertical_steps);
                     }
@@ -11008,10 +10567,10 @@ impl Game<'_> {
                         return Ok(());
                     }
                     if pressed
-                        && (self.sort_mouse_press(button)
-                            || self.hud_editor_key_press(&horizon_client::keybinds::mouse_name(
-                                button,
-                            )))
+                        && (self.sort_mouse_press(button) || {
+                            let name = horizon_client::keybinds::mouse_name(button);
+                            self.hud_editor_key_press(&name)
+                        })
                     {
                         return Ok(());
                     }
@@ -11046,6 +10605,12 @@ impl Game<'_> {
                             // is. It is not swallowed: the mappings on this button still run below.
                             if pressed {
                                 self.fullbright_key_press(&input);
+                            }
+                            // The Extras shader pack key on a button, likewise: it
+                            // toggles here, inside the captured path, without taking
+                            // the button's mappings below.
+                            if pressed {
+                                self.shader_pack_key_press(&input);
                             }
                             for mapped in self.settings.keys.translate_mouse_all(button) {
                                 match mapped {
@@ -11593,9 +11158,17 @@ impl Game<'_> {
                     }
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
+                    let framerate_limit = if exporting {
+                        options::FrameLimit::UNLIMITED
+                    } else {
+                        self.framerate_limit_and_cap()
+                    };
+                    self.framerate_limit_answer = Some(framerate_limit);
                     let rendered = if exporting {
                         self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
+                    } else if self.skips_render(framerate_limit.value) {
+                        false
                     } else {
                         self.render_and_flip(elapsed)?
                     };
@@ -11676,7 +11249,7 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
-                        self.limit_frame();
+                        self.limit_frame(framerate_limit.value);
                     }
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -11898,6 +11471,7 @@ impl<'a> Game<'a> {
         );
         let resource_source = pack.source.clone();
         let mut game = Game {
+            exploits: Default::default(),
             structure_spawns: horizon_client::mobs::spawn_selection::StructureSpawns::load(
                 &options.resources,
             ),
@@ -11929,6 +11503,7 @@ impl<'a> Game<'a> {
             pack,
             gui,
             instance_groups: Default::default(),
+            prepared_world_texts: Default::default(),
             standalone_geometry,
             fog: Default::default(),
             screen_fx: Default::default(),
@@ -12060,6 +11635,7 @@ impl<'a> Game<'a> {
             pad: Default::default(),
             input_source: play_input::input_source(role),
             frames: 0,
+            framerate_limit_answer: None,
             glint_frame: Default::default(),
             kept_block_entities: Default::default(),
             live_scenes: Default::default(),
@@ -12083,6 +11659,7 @@ impl<'a> Game<'a> {
             error: None,
             message: None,
             save,
+            pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),
             session_lock: None,
@@ -12146,6 +11723,7 @@ impl<'a> Game<'a> {
             raiding: Default::default(),
             attack_ticks: 100,
             attack_item: None,
+            attack_item_broken: false,
             last_hurt_by_player: HashMap::new(),
             lead_killers: HashMap::new(),
             love_cause: HashMap::new(),
@@ -12185,6 +11763,7 @@ impl<'a> Game<'a> {
             ticks_until_autosave: 6000,
             autosave_failures: 0,
             applied_modifiers: Vec::new(),
+            equipment_modifiers_applied: false,
             experience: Experience::default(),
             orbs: Default::default(),
             xp_delay: 0,
@@ -12202,6 +11781,11 @@ impl<'a> Game<'a> {
             use_clicks: hand::USE_CLICKS,
             hand_strength: Default::default(),
             settings,
+            // A missing or unreadable file gives the defaults; mod buttons are
+            // merged at read time, never persisted.
+            touch_settings: horizon_client_render::touch::Settings::load(
+                &Self::touch_settings_path(),
+            ),
             tutorial,
             tutorial_toasts: Vec::new(),
             narrator_toast: None,
@@ -12239,6 +11823,7 @@ impl<'a> Game<'a> {
             tick_chunks: Default::default(),
             tickets: Default::default(),
             random_tick_sections: Default::default(),
+            postprocess_ready: Default::default(),
             level_events: Vec::new(),
             falling_vertices: Default::default(),
             falling_slots: Default::default(),
@@ -12256,7 +11841,7 @@ impl<'a> Game<'a> {
             map_frame_model: prepared.map_frame_model,
             glow_map_frame_model: prepared.glow_map_frame_model,
             armor_stands: Default::default(),
-            location_armor: Default::default(),
+            location_equipment: Default::default(),
             cushions: Default::default(),
             others: Default::default(),
             armor_stand_assets: prepared.armor_stand_assets,
@@ -12264,6 +11849,7 @@ impl<'a> Game<'a> {
             waypoints: Default::default(),
             locator_camera: None,
             native_camera_frame: None,
+            local_player_skin_override: None,
             posed_rotation: None,
             posed_roll: 0.0,
             sequence_frame_roll: None,
@@ -12274,6 +11860,7 @@ impl<'a> Game<'a> {
             spectated_effect_active: false,
             spectated_camera_last: std::cell::Cell::new(None),
             experience_display: Default::default(),
+            experience_bar_pins: Vec::new(),
             boats: Default::default(),
             leash_boats: Vec::new(),
             stand_targets: Vec::new(),
@@ -12419,6 +12006,7 @@ impl<'a> Game<'a> {
             entity_initialization: Default::default(),
             attachment_indexes: Default::default(),
             remote: None,
+            local_chat_tree: None,
             last_server: Default::default(),
             replay: Default::default(),
             studio: Default::default(),
@@ -12641,7 +12229,10 @@ pub(crate) fn run_with(
     let mut options = Options::read(options)?;
     options.mods.native = Arc::new(native);
     options.mods.startup_packages = Some(Arc::new(packages));
+    // `convert --server` takes the dedicated server's mod side but runs no server: no EULA or
+    // server.properties step.
     if options.execution_role == execution_role::ExecutionRole::DedicatedServer
+        && options.convert.is_none()
         && !dedicated::preflight(&mut options)?
     {
         return Ok(());
@@ -12661,11 +12252,12 @@ pub(crate) fn run_with(
     }
     // A dedicated server too: vanilla's "Server Shutdown Thread" (`DedicatedServer.initServer`'s
     // shutdown hook) halts the server and saves its players and levels on SIGTERM, SIGINT or SIGHUP.
-    // A cache-only run (`--warm-cache`) never enters an event loop that would consume the counted
-    // request, so it keeps the default handling: one Ctrl-C or SIGTERM stops the preparation.
+    // Neither `convert` nor `--warm-cache` runs the event loop that consumes stop
+    // requests. Keep the default signal handling for both one-shot commands.
     if (options.execution_role.is_client()
         || options.execution_role == execution_role::ExecutionRole::DedicatedServer)
         && !options.prepare_caches
+        && options.convert.is_none()
     {
         horizon_threads::catch_stop_signals();
     }
@@ -12705,7 +12297,7 @@ pub(crate) fn run_with(
     // (`gfx::safe_start`); held in memory too, for a hold its settings file didn't keep.
     let marker_dir = Game::options_path()
         .parent()
-        .filter(|_| owns_device_loss_marker(&options))
+        .filter(|_| options.convert.is_none() && owns_device_loss_marker(&options))
         .map(std::path::Path::to_path_buf);
     if let Some(dir) = &marker_dir {
         horizon_client::gfx::safe_start::arm_watchdog_dir(dir);
@@ -12759,13 +12351,13 @@ pub(crate) fn run_with(
     {
         log::warn!("Mod dimensions already installed; keeping the first table");
     }
-    // Their chunk generators and biome sources, which those levels' and the packs' stems name,
-    // and density function types, which the packs' density JSON names, and feature types, which
-    // the packs' features name.
+    // Their chunk generators, biome sources, density functions, feature types,
+    // and custom holder-set kinds, which data packs name.
     native_chunk_generator::install();
     native_biome_source::install();
     native_density_function::install();
     native_feature_types::install();
+    native_holder_set_kinds::install();
     mods::register_components(&vanilla_root)?;
     mods::register_standalone_models(options.execution_role);
     mods::register_layer_definitions(options.execution_role, &vanilla_root);
@@ -12781,6 +12373,9 @@ pub(crate) fn run_with(
     mods::register_particles(options.execution_role);
     mods::freeze_declarations()?;
     mod_phase.advance(mod_api::__private::ModPhase::Setup)?;
+    if let Some(convert) = options.convert.as_ref() {
+        return world_convert::run(&vanilla_root, &options, convert);
+    }
     // Only the caches: before the start's own marks in options.txt, so the player's first
     // launch still is one.
     if options.prepare_caches {
@@ -13013,7 +12608,6 @@ fn reset_world_progress(adv: &mut advancements::AdvState, stats: &mut stats::Sta
 pub(crate) use closest_space::closest_space_nudge;
 #[cfg(test)]
 use inventory_input::drop_whole_stack;
-use subtitles::{Subtitles, in_game_ui, subtitles};
 
 use hud_render::{block_outline_drawn, debug_crosshair_drawn, is_game_master_block};
 #[cfg(test)]

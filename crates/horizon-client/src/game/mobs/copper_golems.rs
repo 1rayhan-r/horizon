@@ -42,7 +42,11 @@ impl Game<'_> {
     /// (`ContainerOpenersCounter.incrementOpeners` / `decrementOpeners`), and
     /// the clients see the block event (`openerCountChanged`).
     pub(super) fn golem_chest_open(&mut self, chest: [i32; 3], open: bool, mob: u32) {
-        let key = (chest[0], chest[1], chest[2]);
+        // Kept at the chest's stored position: every alias of a chest is the one chest.
+        let key = self
+            .world
+            .block_entities
+            .stored((chest[0], chest[1], chest[2]));
         let entry = self.world.chest_openers.entry(key).or_insert((0, 0.0));
         let before = entry.0;
         if open {
@@ -75,8 +79,17 @@ impl Game<'_> {
         slot: usize,
         stack: Option<ItemStack>,
     ) {
+        let name = self
+            .res
+            .facts()
+            .get(self.world.block(chest[0], chest[1], chest[2]))
+            .name
+            .clone();
+        if !horizon_client::containers::is_chest_block(&name) {
+            return;
+        }
         let key = (chest[0], chest[1], chest[2]);
-        if let Some(e) = self.world.block_entities.get_mut(&key)
+        if let Some(e @ BlockEntity::Chest(_)) = self.world.block_entities.get_mut(&key)
             && let Some(s) = e.slots_mut().get_mut(slot)
         {
             *s = stack;
@@ -114,10 +127,20 @@ impl Game<'_> {
                 .filter(|m| {
                     m.species() == Species::CopperGolem
                         && !m.removed
-                        && m.extra
-                            .opened_chest
-                            .is_some_and(|o| o == p || Some(o) == other)
-                        && m.bounds().intersects(area)
+                        && m.extra.opened_chest.is_some_and(|o| {
+                            // A golem at an alias of the chest counts near its own copy.
+                            let stored = self.world.block_entities.stored((o[0], o[1], o[2]));
+                            let shift = [o[0] - stored.0, o[1] - stored.1, o[2] - stored.2];
+                            let (o, near) = (
+                                [stored.0, stored.1, stored.2],
+                                area.move_by(horizon_core::geometry::Vec3::new(
+                                    f64::from(shift[0]),
+                                    f64::from(shift[1]),
+                                    f64::from(shift[2]),
+                                )),
+                            );
+                            (o == p || Some(o) == other) && m.bounds().intersects(near)
+                        })
                 })
                 .count() as i32;
             let before = self.world.chest_openers.get(&key).map_or(0, |o| o.0);
@@ -320,20 +343,45 @@ impl Game<'_> {
             raw.insert("CustomName".into(), name);
         }
     }
-    /// `Mob.dropPreservedEquipment`: the guaranteed drops in `EquipmentSlot`
-    /// order, the carried stack (main hand) then the antenna flower (saddle),
-    /// taken off the golem.
+    /// `Mob.dropPreservedEquipment`: every equipment slot whose drop chance
+    /// is preserved (> 1.0), in `EquipmentSlot` order, taken off the golem.
+    /// Clear the transport copy of the carried stack when the main hand went
+    /// with the preserved drops. The carried stack itself drops, not the
+    /// plain stack the generic port synthesizes for a count-1 held stack
+    /// with no components, so its provenance id survives; any enchantments
+    /// or trim the synthesized stack carried from the gear store stay on it.
+    /// That swap is only for the main hand the generic port took in this
+    /// call: on the death path `finish_death` may already have dropped and
+    /// cleared it while the transport copy remains, leaving a later
+    /// preserved slot first in the drops.
     pub(super) fn golem_preserved_equipment(m: &mut Mob) -> Vec<ItemStack> {
-        let mut stacks = Vec::new();
-        if let Some(stack) = held(m).cloned() {
+        let carried = held(m).cloned();
+        let preserved_mainhand = carried.is_some()
+            && horizon_client::mobs::drops::is_preserved(m, "mainhand")
+            && horizon_client::mobs::finalize::equipment_stack(
+                m,
+                horizon_core::equipment_slot::EquipmentSlot::MainHand,
+            )
+            .is_some_and(|s| s.count > 0 && &*s.item != "minecraft:air");
+        let mut dropped = horizon_client::mobs::drops::drop_preserved_equipment(m);
+        if preserved_mainhand
+            && let Some(stack) = dropped.first_mut()
+            && let Some(held_stack) = carried.as_ref()
+            && *stack.item == *held_stack.item
+        {
+            let mut held_stack = held_stack.clone();
+            if !stack.enchantments().is_empty() {
+                held_stack.set_crafting_enchantments(stack.enchantments().to_vec());
+            }
+            if let Some(trim) = stack.data().and_then(|d| d.trim.clone()) {
+                held_stack.data_mut().trim = Some(trim);
+            }
+            *stack = held_stack;
+        }
+        if m.extra.main_hand_stack().is_none() {
             set_held(m, None);
-            stacks.push(stack);
         }
-        if let Some(antenna) = m.saddle_item() {
-            m.set_saddle(None);
-            stacks.push(antenna);
-        }
-        stacks
+        dropped
     }
     /// `golem_preserved_equipment`, each `spawnAtLocation` at the golem's feet
     /// (a golem turning into a statue).
@@ -527,6 +575,10 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "copper_golems/lifetime_tests.rs"]
 mod lifetime_tests;
+
+#[cfg(test)]
+#[path = "copper_golems/preserved_equipment_tests.rs"]
+mod preserved_equipment_tests;
 
 #[cfg(test)]
 #[path = "copper_golems/chest_sound_tests.rs"]

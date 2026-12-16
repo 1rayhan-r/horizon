@@ -208,6 +208,14 @@ pub(super) fn write_in_client_ids(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
 
 impl ClientSession {
     /// A client whose login handshake stated `version`'s protocol: both directions are in login.
+    /// A session already in play both ways, as a play connection's is, for tests.
+    #[cfg(test)]
+    pub(crate) fn in_play(version: ServerVersion) -> Self {
+        let session = Self::new(version);
+        session.reading.store(to_u8(State::Play), Ordering::Release);
+        session.writing.store(to_u8(State::Play), Ordering::Release);
+        session
+    }
     pub fn new(version: ServerVersion) -> Self {
         Self {
             version,
@@ -911,7 +919,7 @@ impl ClientSession {
                 }
                 // 1.21.5's indexes go back to 1.21.4's last.
                 if self.version.at_most(ServerVersion::V1_21_4) {
-                    step_1_21_4::entity_data(kind, d);
+                    step_1_21_4::entity_data(kind, d, self.version.ids());
                 }
                 // A horse's saddle is a bit of its flags: keep the other bits and set that one while it is saddled.
                 if self.version.at_most(ServerVersion::V1_21_4)
@@ -1072,6 +1080,23 @@ impl ClientSession {
             && matches!(pinned, sb::PLACE_RECIPE | sb::RECIPE_BOOK_SEEN_RECIPE)
         {
             return Ok(None);
+        }
+        // A <=1.20.2 client's set_jigsaw_block ends after its fifth string: the selection and
+        // placement priorities pinned sends after it did not exist yet and take their defaults.
+        if v.at_most(ServerVersion::V1_20_2)
+            && state == State::Play
+            && pinned == sb::SET_JIGSAW_BLOCK
+        {
+            let mut r = Reader::new(&payload);
+            r.i64()?;
+            for _ in 0..5 {
+                r.string(32767)?;
+            }
+            if r.remaining() != 0 {
+                return Err(crate::Error::new("trailing legacy set_jigsaw_block bytes"));
+            }
+            payload.push(0);
+            payload.push(0);
         }
         // A <=1.20.2 client's resource-pack answer is its action alone, with no pack UUID (the
         // legacy single-pack slot): the pinned packet wants the legacy pack id (0, the id the
@@ -1857,6 +1882,83 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
 mod tests {
     use super::*;
     use crate::buf::Codec;
+
+    #[test]
+    fn a_1_20_2_set_jigsaw_block_gains_its_priorities() {
+        use packet_ids::play::serverbound as sb;
+        let s = ClientSession::new(ServerVersion::V1_20_2);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = (0..512)
+            .find(|&id| {
+                ServerVersion::V1_20_2.serverbound_id_up(State::Play, id)
+                    == Some(sb::SET_JIGSAW_BLOCK)
+            })
+            .unwrap();
+        let mut w = Writer::new();
+        w.i64(123456789);
+        for name in [
+            "minecraft:jigsaw",
+            "minecraft:target",
+            "minecraft:pool",
+            "minecraft:air",
+            "aligned",
+        ] {
+            w.string(name);
+        }
+        let (id, body) = s.serverbound(old_id, w.data.clone()).unwrap().unwrap();
+        assert_eq!(id, sb::SET_JIGSAW_BLOCK);
+        let p = play::SetJigsawBlock::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!(p.name, "minecraft:jigsaw");
+        assert_eq!(p.joint, "aligned");
+        assert_eq!((p.selection_priority, p.placement_priority), (0, 0));
+        // Down again through the existing arm: the original legacy bytes.
+        let legacy_session = crate::adapter::session::Session::new(ServerVersion::V1_20_2);
+        let (_, back) = crate::adapter::translate::serverbound(
+            &legacy_session,
+            State::Play,
+            sb::SET_JIGSAW_BLOCK,
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(back, w.data);
+    }
+
+    #[test]
+    fn a_minecarts_display_block_takes_the_clients_state_id() {
+        use crate::entity_data::{Value, serializer};
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let add = play::Clientbound::AddEntity(play::AddEntity {
+            id: 42,
+            uuid: 7,
+            kind: crate::adapter::pinned_ids::entity_type::MINECART,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        });
+        s.clientbound(&add.encode()).unwrap();
+        let packet = play::Clientbound::SetEntityData(play::SetEntityData {
+            id: 42,
+            values: vec![(11, serializer::OPTIONAL_BLOCK_STATE, Value::Id(100))],
+        });
+        let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        let out = play::SetEntityData::read(&mut r).unwrap();
+        assert!(
+            out.values.contains(&(8, serializer::INT, Value::Int(97))),
+            "{:?}",
+            out.values
+        );
+        assert!(
+            out.values
+                .contains(&(10, serializer::BOOLEAN, Value::Bool(true)))
+        );
+    }
 
     #[test]
     fn a_cow_variant_id_is_the_identity_until_a_map_exists_then_renumbered() {

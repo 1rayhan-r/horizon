@@ -183,57 +183,57 @@ impl Game<'_> {
                         }
                     }
                 }
-                Target::Stand(id) => {
+                Target::Stand(stand_id) => {
                     // An armor stand is a `LivingEntity`: `giveEffect` asks
                     // its `addEffect`, whose `canBeAffected` is the tag check.
                     let name = namespaced(effect.id);
-                    if !self.can_be_affected(Some(id as i32), "minecraft:armor_stand", name) {
+                    let Some(index) = self.armor_stands.iter().position(|a| a.id == stand_id) else {
                         tracker.track(t, false);
                         continue;
-                    }
-                    let outcome = match self.armor_stands.iter_mut().find(|a| a.id == id) {
-                        Some(a) => {
-                            let new = !a.has_effect(name);
-                            let changed =
-                                a.add_effect_with(name, duration, amplifier, false, particles);
-                            let at = [a.position.x, a.position.y, a.position.z];
-                            Some((new, changed, at))
-                        }
-                        None => None,
                     };
-                    match outcome {
-                        Some((new, changed, at)) => {
-                            // `LivingEntity.onEffectAdded` / `onEffectUpdated`:
-                            // the stand's effect attribute modifiers follow
-                            // the add (a hidden-only update changes none).
-                            // An accepted absorption give also reconciles
-                            // when the active instance is unchanged:
-                            // vanilla's addEffect fires onEffectStarted on
-                            // every accepted give, topping the amount up
-                            // to the incoming grant.
-                            let absorption_grant =
-                                (name == "minecraft:absorption").then_some(amplifier);
-                            if changed || absorption_grant.is_some() {
-                                self.sync_stand_effect_modifiers(id, absorption_grant);
-                            }
-                            if new
-                                && changed
-                                && let Some(sound) = super::super::potions::sound_on_added(name)
-                            {
-                                self.audio.play(sound, Some(at), 1.0, 1.0);
-                            }
-                            self.mod_effect_added(name, Some(id as i32), amplifier, new);
-                            self.effect_added_detail(
-                                name,
-                                Some(id as i32),
-                                amplifier,
-                                duration,
+                    if !self.can_be_affected(Some(stand_id as i32), "minecraft:armor_stand", name) {
+                        false
+                    } else {
+                        let (changed, new, at) = {
+                            let stand = &mut self.armor_stands[index];
+                            let new = !stand.has_effect(name);
+                            let changed =
+                                stand.add_effect_with(name, duration, amplifier, false, particles);
+                            (
+                                changed,
                                 new,
-                                "command",
-                            );
-                            changed
+                                [stand.position.x, stand.position.y, stand.position.z],
+                            )
+                        };
+                        // `LivingEntity.onEffectAdded` / `onEffectUpdated`:
+                        // the stand's effect attribute modifiers follow
+                        // the add (a hidden-only update changes none).
+                        // An accepted absorption give also reconciles
+                        // when the active instance is unchanged:
+                        // vanilla's addEffect fires onEffectStarted on
+                        // every accepted give, topping the amount up
+                        // to the incoming grant.
+                        let absorption_grant =
+                            (name == "minecraft:absorption").then_some(amplifier);
+                        if changed || absorption_grant.is_some() {
+                            self.sync_stand_effect_modifiers(stand_id, absorption_grant);
                         }
-                        None => false,
+                        if new
+                            && changed
+                            && let Some(sound) = super::super::potions::sound_on_added(name)
+                        {
+                            self.audio.play(sound, Some(at), 1.0, 1.0);
+                        }
+                        self.mod_effect_added(name, Some(stand_id as i32), amplifier, new);
+                        self.effect_added_detail(
+                            name,
+                            Some(stand_id as i32),
+                            amplifier,
+                            duration,
+                            new,
+                            "command",
+                        );
+                        changed
                     }
                 }
                 _ => continue,

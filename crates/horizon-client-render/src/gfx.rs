@@ -10,6 +10,11 @@ use crate::{
     section_mask::SectionMask,
     sprites::SpriteAnimation,
 };
+use display_watch::{
+    DISPLAY_POLL, DisplayWatch, flush_display_log, log_os_reported, window_on_wayland,
+};
+#[cfg(test)]
+use display_watch::{macos_hdr, os_reported};
 #[cfg(any(test, feature = "test-support"))]
 use glam::Vec4;
 use glam::{DVec3, Mat4, Vec3};
@@ -690,6 +695,7 @@ pub(crate) mod core_models;
 pub(crate) mod core_sky;
 pub(crate) mod core_text;
 mod cull;
+mod display_watch;
 mod dx12_compiler;
 mod end_sky;
 pub mod entity_skin;
@@ -1216,10 +1222,11 @@ impl Part {
         }
     }
 }
-/// Starts moving a page of a large arena far larger than its ranges in use
-/// (`Arena::oversized`) into a new page of the size they get (`Arena::open_page`),
-/// for `Renderer::shrink_translucent`: the page closes and `move_off_page` empties
-/// it. None: no page to shrink. False, and nothing changes: no video memory for
+/// Starts moving a page far larger than its ranges in use (`pick`:
+/// `Arena::oversized` for `Renderer::shrink_translucent`'s large pages,
+/// `Arena::settled_oversized` for `Renderer::compact_arena`'s section pages) into
+/// a new page of the size they get (`Arena::open_page`): the page closes and
+/// `move_off_page` empties it. None: no page to shrink. False, and nothing changes: no video memory for
 /// the new page, or a range there without its mesh in `meshes`, which would keep
 /// the page from ever emptying.
 fn begin_shrink<'a>(
@@ -1227,8 +1234,9 @@ fn begin_shrink<'a>(
     device: &wgpu::Device,
     meshes: impl Iterator<Item = &'a mut SectionGpu>,
     part: Part,
+    pick: fn(&arena::Arena) -> Option<(u32, u64)>,
 ) -> Option<bool> {
-    let (page, capacity) = arena.oversized()?;
+    let (page, capacity) = pick(arena)?;
     let held: u64 = meshes
         .filter_map(|s| part.of(s).filter(|r| r.0 == page))
         .map(|(.., n)| arena::Arena::span(n))
@@ -1446,8 +1454,8 @@ pub struct Frame<'a> {
     pub outline_after_terrain: bool,
     /// `BlockOutlineRenderState.highContrast`: a thick black outline under a bright one.
     pub outline_high_contrast: bool,
-    /// The PvP & HUD page's outline and hit colour (`pvp::Frame`; default: vanilla's).
-    pub pvp: crate::pvp::Frame,
+    /// The outline, hurt overlay and glint colours a crate above set (`horizon_hooks::look`).
+    pub look: horizon_hooks::look::Frame,
     /// `lines` with a colour and pixel width (`gizmos::camera_relative`):
     /// the fishing line and debug gizmos, depth tested, then gizmos drawn
     /// over everything.
@@ -2101,6 +2109,8 @@ pub struct Renderer {
     particle_expand: Option<particle_expand::ParticleExpand>,
     /// The entity buffer's per-quad `[[entity_materials]]` ids, for an entity stage that reads them.
     entity_quads: native_entity::EntityQuads,
+    /// The held items' ids in the next frame's hand (`take_hand_materials`).
+    hand_materials: Vec<(u32, u32)>,
     group: wgpu::BindGroup,
     fluid_group: wgpu::BindGroup,
     fluid_sampler: wgpu::Sampler,
@@ -2415,6 +2425,8 @@ pub struct Renderer {
     /// panics when such a surface is acquired from (it never had one that
     /// worked), so frames configure it again first and skip until it takes.
     surface_unconfigured: bool,
+    /// The last `configure_surface` failed, so a resize to the same size configures it again.
+    configure_failed: bool,
     /// The last frame's statistics, all of one frame (`show_stats`): its sections drawn
     /// (F3's `C:`, the world icon's check), section draws (face ranges and translucent
     /// sections) and the draw calls the backend issued for them. A CPU frame's are its own;
@@ -2938,36 +2950,68 @@ fn mip_chain(
     let layer_bytes = (size * size * 4) as usize;
     // Exactly the chain's size: cached animation frames count their capacity.
     let chain_bytes: usize = (0..levels).map(|l| layer_bytes >> (2 * l)).sum();
-    let mut out = Vec::with_capacity(chain_bytes * layers as usize);
+    let mut out = vec![0u8; chain_bytes * layers as usize];
     // Every layer makes its own mips from its own pixels, and a pack's array holds
     // thousands of them: the layers run on every thread, in chunks so a worker
-    // allocates one chain per chunk rather than one per layer. The chunks are
-    // appended in order, so the chain stays layer major.
-    const LAYERS_PER_CHUNK: u32 = 16;
-    let chunks: Vec<(u32, u32)> = (0..layers)
-        .step_by(LAYERS_PER_CHUNK as usize)
-        .map(|start| (start, (layers - start).min(LAYERS_PER_CHUNK)))
-        .collect();
-    let parts = crate::par::par_map(&chunks, |&(start, count)| {
-        mip_chain_layers(
-            &pixels[start as usize * layer_bytes..],
-            size,
-            settings,
-            first + start,
-            count,
-            levels - 1,
-            layer_bytes,
-        )
-    });
-    for part in parts {
-        out.extend_from_slice(&part);
+    // takes one chunk at a time. Each chunk writes straight into its slice of
+    // `out`, so no chunk chain is built only to be copied into it; the chunks
+    // are layer major by construction.
+    if !out.is_empty() {
+        const LAYERS_PER_CHUNK: u32 = 16;
+        let queue = std::sync::Mutex::new(
+            out.chunks_mut(chain_bytes * LAYERS_PER_CHUNK as usize)
+                .enumerate()
+                .map(|(chunk, slice)| (chunk as u32 * LAYERS_PER_CHUNK, slice))
+                .collect::<Vec<_>>(),
+        );
+        let process = |start: u32, slice: &mut [u8]| {
+            mip_chain_layers(
+                &pixels[start as usize * layer_bytes..],
+                size,
+                settings,
+                first + start,
+                (layers - start).min(LAYERS_PER_CHUNK),
+                levels - 1,
+                layer_bytes,
+                chain_bytes,
+                slice,
+            );
+        };
+        let threads =
+            horizon_threads::worker_count().min(layers.div_ceil(LAYERS_PER_CHUNK) as usize);
+        if threads <= 1 {
+            let queue = queue
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (start, slice) in queue {
+                process(start, slice);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        loop {
+                            let next = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop();
+                            let Some((start, slice)) = next else {
+                                break;
+                            };
+                            process(start, slice);
+                        }
+                    });
+                }
+            });
+        }
     }
     debug_assert_eq!(out.len(), chain_bytes * layers as usize);
     (out, levels)
 }
 
-/// The mip chain of `layers` layers from `pixels` that start at layer `first`:
-/// `layers`' base levels followed by their reductions, layer major.
+/// The mip chain of `layers` layers from `pixels` that start at layer `first`,
+/// written into `out` (exactly `chain_bytes` per layer): each layer's base
+/// level followed by its reductions, layer major.
 fn mip_chain_layers(
     pixels: &[u8],
     size: u32,
@@ -2976,36 +3020,38 @@ fn mip_chain_layers(
     layers: u32,
     levels: u32,
     layer_bytes: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        (0..=levels).map(|l| layer_bytes >> (2 * l)).sum::<usize>() * layers as usize,
-    );
+    chain_bytes: usize,
+    out: &mut [u8],
+) {
     for layer in 0..layers as usize {
-        let base = crate::mipmap::Image {
-            width: size,
-            height: size,
-            pixels: pixels[layer * layer_bytes..(layer + 1) * layer_bytes]
-                .as_chunks::<4>()
-                .0
-                .to_vec(),
-        };
+        let src = &pixels[layer * layer_bytes..(layer + 1) * layer_bytes];
         let s = settings
             .get(first as usize + layer)
             .copied()
             .unwrap_or_default();
-        let has_transparent = s.has_transparent || base.pixels.iter().any(|p| p[3] == 0);
-        for image in crate::mipmap::generate(
-            base,
-            levels,
-            crate::mipmap::Settings {
-                has_transparent,
-                ..s
-            },
-        ) {
-            out.extend(image.pixels.iter().flatten());
+        let has_transparent = s.has_transparent || src.as_chunks::<4>().0.iter().any(|p| p[3] == 0);
+        let settings = crate::mipmap::Settings {
+            has_transparent,
+            ..s
+        };
+        let dst = &mut out[layer * chain_bytes..(layer + 1) * chain_bytes];
+        if crate::mipmap::generate_mean_into(src, size, levels, settings, dst) {
+            continue;
         }
+        let base = crate::mipmap::Image {
+            width: size,
+            height: size,
+            pixels: src.as_chunks::<4>().0.to_vec(),
+        };
+        let mut cursor = 0;
+        for image in crate::mipmap::generate(base, levels, settings) {
+            for px in &image.pixels {
+                dst[cursor..cursor + 4].copy_from_slice(px);
+                cursor += 4;
+            }
+        }
+        debug_assert_eq!(cursor, dst.len());
     }
-    out
 }
 mod device;
 pub use device::*;
@@ -5417,7 +5463,7 @@ impl Renderer {
             world_primitives::WorldPrimitives::new(&device, (frame_format, linear_light));
         world_primitives.reserve(
             &device,
-            &mut |buffer, bytes| queue.write_buffer(buffer, 0, bytes),
+            &mut |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
             world_primitives::DEFAULT_CAPACITY,
             world_primitives::DEFAULT_CAPACITY,
         );
@@ -5589,6 +5635,7 @@ impl Renderer {
             particle_quads: ParticleQuads::default(),
             particle_expand,
             entity_quads: Default::default(),
+            hand_materials: Vec::new(),
             group,
             fluid_group,
             fluid_sampler,
@@ -5745,6 +5792,7 @@ impl Renderer {
             refusal: None,
             acquire_validation_failures: 0,
             surface_unconfigured: false,
+            configure_failed: false,
             drawn_sections: 0,
             section_draws: 0,
             section_draw_calls: 0,
@@ -5991,6 +6039,7 @@ impl Renderer {
     /// After a frame given up whose uploads never reached the GPU (#13624): what frames upload
     /// only when it changes is uploaded again.
     fn upload_again(&mut self) {
+        self.world_primitives.pipelines.forget();
         // The kept terrain shadow was saved by commands that never ran.
         if let Some(native) = &mut self.external {
             native.forget_kept_shadow();
@@ -6165,9 +6214,9 @@ impl Renderer {
         });
         self.depth.is_some()
     }
-    /// VSync on presents with Fifo, capped to the display's refresh rate in a
-    /// window and in fullscreen alike; Horizon's present-mode setting applies
-    /// only with VSync off (`window::chosen_present_mode`).
+    /// VSync on presents with Fifo first, capped to the display's refresh
+    /// rate in a window and in fullscreen alike; Horizon's present-mode
+    /// setting applies only with VSync off (`window::chosen_present_mode`).
     pub fn set_present_mode(&mut self, vsync: bool, mode: crate::graphics::PresentMode) {
         use crate::graphics::PresentMode as P;
         use crate::window::{PresentMode, chosen_present_mode};
@@ -6190,11 +6239,20 @@ impl Renderer {
         let mode = match chosen_present_mode(&supported, vsync, setting) {
             Some(PresentMode::Mailbox) => wgpu::PresentMode::Mailbox,
             Some(PresentMode::Immediate) => wgpu::PresentMode::Immediate,
-            _ => wgpu::PresentMode::Fifo,
+            Some(PresentMode::Fifo) => wgpu::PresentMode::Fifo,
+            // No known mode is offered (an offscreen renderer was given
+            // none): keep the configured mode instead of forcing a Fifo
+            // the surface may not offer (#21436).
+            None => return,
         };
-        if self.config.present_mode != mode && self.surface.is_some() {
+        if self.config.present_mode != mode {
             self.config.present_mode = mode;
-            self.configure_surface();
+            // With no surface yet the mode is kept in the config, so the
+            // surface takes it when one is made, instead of dropping the
+            // caller's choice until the settings next apply.
+            if self.surface.is_some() {
+                self.configure_surface();
+            }
         }
     }
     /// Follows the window to `width` x `height`. A size the swapchain can't take
@@ -6206,6 +6264,15 @@ impl Renderer {
         let max = self.device.limits().max_texture_dimension_2d;
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
+            return;
+        }
+        if !resize_needs_reconfigure(
+            [self.config.width, self.config.height],
+            [width, height],
+            self.surface_unconfigured || self.configure_failed,
+            // A depth target that failed to allocate is retried too (frame export relies on it).
+            (self.surface.is_some() || self.offscreen.is_some()) && self.depth.is_some(),
+        ) {
             return;
         }
         self.config.width = width;
@@ -6438,6 +6505,11 @@ impl Renderer {
     /// frame's `shadow_only` quads.
     pub fn native_shadow(&self) -> bool {
         self.executor.is_some_and(|c| c.shadow)
+    }
+    /// Whether the running Horizon pack's shadow map takes the entities
+    /// (`[shadow] entities_option`), in place of their round shadows.
+    pub fn native_entity_shadow(&self) -> bool {
+        self.executor.is_some_and(|c| c.entity_shadow)
     }
     /// What a shader pack's shadow pass draws of the entities this frame: (entities or block
     /// entities other than the player, so those Horizon's culling hides from the camera are
@@ -6900,13 +6972,16 @@ impl Renderer {
     /// off one page at a time, a few MiB a frame, and `Arena::trim` returns the
     /// page once it is empty. While terrain is loading, compact only when at
     /// least half of the arena is free; after it settles, also reclaim a page
-    /// whose ranges fit in the free space elsewhere. The large pages of the
-    /// translucent arena and sorted indices are `shrink_translucent`'s.
+    /// whose ranges fit in the free space elsewhere, or else move a page travel
+    /// grew far past its ranges into a new one of their size (#24131). The large
+    /// pages of the translucent arena and sorted indices are `shrink_translucent`'s.
     /// Returns what is left of the frame's `COMPACT_BUDGET`.
     fn compact_arena(&mut self) -> u64 {
         let mut budget = COMPACT_BUDGET;
         if self.arena.closing().is_none() {
-            let page = if self.shrink_gate.may_start(Instant::now(), budget) {
+            let now = Instant::now();
+            let settled = self.shrink_gate.may_start(now, budget);
+            let page = if settled {
                 self.arena
                     .sparsest_after_settle()
                     .or_else(|| self.arena.sparsest())
@@ -6915,6 +6990,18 @@ impl Renderer {
             };
             if let Some(page) = page {
                 self.arena.close(page);
+            } else if settled {
+                let meshes = self
+                    .sections
+                    .values_mut()
+                    .chain(self.lods.values_mut().flat_map(|tile| tile.meshes_mut()));
+                let split = self.translucent_arena.is_some();
+                let part = Part::Section { split };
+                let pick = arena::Arena::settled_oversized;
+                if begin_shrink(&mut self.arena, &self.device, meshes, part, pick) == Some(false) {
+                    // No video memory for the new page: try again later, not every frame.
+                    self.shrink_gate.wait(now, SHRINK_RETRY);
+                }
             }
         }
         let Some(page) = self.arena.closing() else {
@@ -6984,7 +7071,7 @@ impl Renderer {
                     .sections
                     .values_mut()
                     .chain(self.lods.values_mut().flat_map(|tile| tile.meshes_mut()));
-                match begin_shrink(arena, &self.device, meshes, *part) {
+                match begin_shrink(arena, &self.device, meshes, *part, arena::Arena::oversized) {
                     Some(true) => break,
                     Some(false) => wait = SHRINK_RETRY, // the other arena may still go
                     None => {}
@@ -7783,16 +7870,19 @@ impl Renderer {
         self.frame_gen.stop_to_configure();
         // The submit thread may still present to the old swapchain.
         self.queue.wait();
-        if let Some(surface) = &self.surface
-            && let Err(e) = Self::configure(
-                &self.device,
-                surface,
-                &self.surface_config(),
-                self.hdr.as_ref(),
-                window_on_wayland(&self.window),
-                &self.device_lost,
-            )
-        {
+        let Some(surface) = &self.surface else {
+            return;
+        };
+        let configured = Self::configure(
+            &self.device,
+            surface,
+            &self.surface_config(),
+            self.hdr.as_ref(),
+            window_on_wayland(&self.window),
+            &self.device_lost,
+        );
+        self.configure_failed = configured.is_err();
+        if let Err(e) = configured {
             log::warn!("Horizon renderer: the window surface did not configure ({e})");
             self.frame_gen.refused = true;
             self.surface_refused();
@@ -8511,6 +8601,7 @@ impl Renderer {
             sprite_views: self.sprite_views.clone(),
             format: self.output.frame.format,
             linear: self.output.frame.linear_light,
+            overlay: self.output.frame.overlay_format,
             msaa: self.msaa.built(),
             entities: self.entity_bindings.clone(),
             retained_entities: self.static_entity_pipeline.get_bind_group_layout(1),
@@ -8519,6 +8610,7 @@ impl Renderer {
                 self.weather.time_layout.clone(),
             ],
             pbr: native_pbr,
+            entity_maps: self.shared_material_maps.clone(),
             looks_layout: self.looks_layout.clone(),
             mesh: self
                 .mesh_terrain
@@ -8701,6 +8793,7 @@ impl Renderer {
             sprite_views: &self.sprite_views,
             format: self.output.frame.format,
             linear: self.output.frame.linear_light,
+            overlay: self.output.frame.overlay_format,
             msaa: self.msaa.built(),
             sprite_tags: &sprite_tags,
             sprite_materials: &sprite_materials,
@@ -8708,6 +8801,7 @@ impl Renderer {
             retained_entities: &self.static_entity_pipeline.get_bind_group_layout(1),
             weather_groups: [&self.weather.entity_layout, &self.weather.time_layout],
             pbr: native_pbr.as_ref(),
+            entity_maps: self.shared_material_maps.each_ref().map(Option::as_ref),
             looks: self.looks_layout.as_ref().filter(|_| terrain_looks),
             mesh: mesh_shape.as_ref(),
         };
@@ -10140,9 +10234,9 @@ impl Renderer {
             colored_count: [
                 frame.colored_lights.len().min(crate::dynamic_light::MAX) as u32,
                 // PvP & HUD's hit colour: entity.wgsl's hurt texel, 0 for vanilla's.
-                frame.pvp.hurt_texel,
+                frame.look.hurt_texel,
                 // PvP & HUD's glint colour: entity.wgsl's `tinted_glint`, 0 for vanilla's.
-                frame.pvp.glint,
+                frame.look.glint,
                 0,
             ],
             emissive_layers: {
@@ -11422,7 +11516,7 @@ impl Renderer {
                 .set_world_warp(WorldWarp::uniform(frame.world_warp));
             self.world_primitives.prepare(
                 &self.device,
-                &mut |buffer, bytes| uploads.buffer(encoder, buffer, 0, bytes),
+                &mut |buffer, offset, bytes| uploads.buffer(encoder, buffer, offset, bytes),
                 &frame.world_primitives,
                 jittered,
                 [self.config.width, self.config.height],
@@ -11454,7 +11548,7 @@ impl Renderer {
                 }
             };
             // A custom outline (PvP & HUD) takes the bright stroke's colour, scales both widths.
-            let (custom, scale) = frame.pvp.outline.map_or((None, 1.0), |(c, s)| (Some(c), s));
+            let (custom, scale) = frame.look.outline.map_or((None, 1.0), |o| (Some(o.0), o.1));
             if frame.outline_high_contrast {
                 stroke(0xff00_0000, 7.0 * scale, lines);
                 stroke(custom.unwrap_or(0xff57_ffe1), width * scale, lines);
@@ -11692,6 +11786,23 @@ impl Renderer {
             oit_on,
             particle_room,
         );
+        // A Horizon pack's entity stage lights the first-person hand where Horizon draws it, over
+        // the finished frame (`draw_overlay`), with the stage's colour-only pipeline built in the
+        // overlays' format. Only where that frame holds vanilla's gamma (no linear blend) and is
+        // the real one alone (no HDR output, no frame generation): else the hand stays Horizon's.
+        let stage_hand = frame.hand.len() >= 4
+            && !pack_draws_hand
+            && fg_frames.is_none()
+            && self.hdr.is_none()
+            && !self.output.frame.linear_light
+            && (self.external.as_deref())
+                .filter(|_| !frame.title)
+                .and_then(|n| n.entity_layers())
+                .and_then(|l| l.hand(self.output.frame.overlay_format))
+                .is_some();
+        if stage_hand {
+            self.entity_batch.stage_hand(&self.hand_materials);
+        }
         let pack_polygon_text = self
             .core_text
             .as_ref()
@@ -11732,7 +11843,18 @@ impl Renderer {
             - native_solid_quads
             - native_cutout_quads
             - native_cutout_mipped_quads;
-        let native_clouds = self.executor.is_none_or(|c| !c.hides_clouds);
+        let pack_draws_clouds = pack_post
+            && self
+                .pack_post
+                .as_ref()
+                .and_then(|p| p.1.as_ref())
+                .is_some_and(|p| p.has_clouds());
+        // A native mod replacing the clouds (`world_clouds`) draws them itself in the classic
+        // pass below, so the vanilla mesh is not prepared or uploaded for it. Under the OIT
+        // composite the hook is not called and the vanilla clouds stay, and a shader pack's
+        // cloud program still draws the vanilla mesh.
+        let mod_clouds = native_render::world_clouds_hooked() && !oit_on && !pack_draws_clouds;
+        let native_clouds = self.executor.is_none_or(|c| !c.hides_clouds) && !mod_clouds;
         let (cloud_quads, cloud_offset, cloud_alpha) = if let Some(input) =
             frame.clouds.as_ref().filter(|_| native_clouds)
         {
@@ -12726,12 +12848,6 @@ impl Renderer {
                 .as_ref()
                 .and_then(|p| p.1.as_ref())
                 .is_some_and(|p| p.has_water());
-        let pack_draws_clouds = pack_post
-            && self
-                .pack_post
-                .as_ref()
-                .and_then(|p| p.1.as_ref())
-                .is_some_and(|p| p.has_clouds());
         let pack_draws_outline = pack_post
             && self
                 .pack_post
@@ -13065,7 +13181,12 @@ impl Renderer {
         });
         // A material stage's translucent pass reads a copy of the depth the solid terrain
         // left: it is stored across the pass that ends before the copy.
-        let keep_depth = keep_depth || material.is_some() || msaa_on;
+        // So does a mod pipeline that reads the scene depth: its copy is taken where
+        // `AfterOpaqueBlocks` draws.
+        let scene_depth = world_primitives
+            && !pack_draws_terrain
+            && self.world_primitives.pipelines.wants_scene_depth();
+        let keep_depth = keep_depth || material.is_some() || msaa_on || scene_depth;
         let pack_frame = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(m) = material {
                 m.bind(pass);
@@ -13316,7 +13437,7 @@ impl Renderer {
             };
             if let Some(msaa) = msaa {
                 drop(pass);
-                msaa.seed(&self.device, &mut encoder, world_view);
+                msaa.seed(&self.device, &mut encoder, world_view, world_depth);
                 let mut multisampled = msaa.begin(&mut encoder).forget_lifetime();
                 multisampled.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut multisampled);
@@ -13896,6 +14017,27 @@ impl Renderer {
             // RenderLevelStageEvent.AfterOpaqueBlocks: after solid and cutout terrain, before
             // entities.
             if pass_primitives && !pack_draws_terrain {
+                // The opaque world's depth for the mods' pipelines that read it: the pass ends,
+                // the depth is copied, and a pass that loads both targets carries on.
+                if scene_depth {
+                    drop(pass);
+                    self.world_primitives.pipelines.copy_scene_depth(
+                        &self.device,
+                        &mut encoder,
+                        world_depth.texture(),
+                    );
+                    pass = world_pass_after_culling(
+                        &mut encoder,
+                        world_view,
+                        world_depth,
+                        keep_depth,
+                        self.own_timing.as_mut(),
+                        "World after scene depth",
+                        world_pixels,
+                    );
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pack_frame(&mut pass);
+                }
                 self.world_primitives
                     .draw_through(&mut pass, &mut primitive_stage, 1);
                 pass.set_bind_group(0, &self.group, &[]);
@@ -14580,7 +14722,52 @@ impl Renderer {
                     0..1,
                 );
             }
-            if clouds_in_view && !pack_draws_clouds && !oit_on {
+            if mod_clouds && !pack_draws_clouds {
+                // A native mod's clouds: it draws into the open world pass where the vanilla
+                // clouds would, on the pass's own colour and reversed-depth attachments.
+                if let Some(input) = frame.clouds.as_ref() {
+                    pass.stage(self.own_timing.as_mut(), "clouds");
+                    // The pass attachments' size: smaller than the window when the world
+                    // draws at a lower resolution.
+                    let pass_size = match &scaled {
+                        Some(_) => self.world_post.size().unwrap_or(size),
+                        None => size,
+                    };
+                    let look = pack_uniforms::world_look(
+                        frame,
+                        (self.pack_post.as_ref())
+                            .and_then(|p| p.1.as_ref())
+                            .map(|p| (p.sun_path_rotation(), frame.sky.moon_angle))
+                            .or_else(|| {
+                                (self.external.as_ref())
+                                    .map(|p| (p.sun_path_rotation(), p.moon_angle(frame)))
+                            }),
+                    );
+                    native_render::world_clouds(&mut native_render::WorldClouds {
+                        device: &self.device,
+                        queue: &self.queue,
+                        pass: &mut pass,
+                        color_format: self.output.frame.format,
+                        linear_light: self.output.frame.linear_light,
+                        size: pass_size,
+                        view_proj,
+                        jittered,
+                        camera: frame.camera,
+                        look,
+                        height: input.height,
+                        time: input.time,
+                        partial_tick: input.partial_tick,
+                        color: input.color,
+                    });
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pack_frame(&mut pass);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    // A mod can leave its own viewport or scissor set: put the pass's full
+                    // ones back for the draws after it.
+                    pass.set_viewport(0.0, 0.0, pass_size[0] as f32, pass_size[1] as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, pass_size[0], pass_size[1]);
+                }
+            } else if clouds_in_view && !pack_draws_clouds && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "clouds");
                 pass.set_pipeline(&self.cloud_pipeline);
                 pass.set_bind_group(0, &self.entity_group, &[]);
@@ -14982,6 +15169,7 @@ impl Renderer {
             };
             let overlay = Overlay {
                 hand_quads: hand_quads * u32::from(!pack_draws_hand),
+                stage_hand: false,
                 first_hand_vertex: made_hand_vertex,
                 crosshair,
                 first_crosshair: debug_depth + debug_top,
@@ -15049,6 +15237,7 @@ impl Renderer {
         }
         let overlay = Overlay {
             hand_quads: hand_quads * u32::from(!pack_draws_hand && !hand_in_world),
+            stage_hand: stage_hand && !hand_in_world,
             first_hand_vertex: match fg_made && frame_gen::generated_only() && self.hdr.is_some() {
                 true => made_hand_vertex,
                 false => ((world_quads + additive_quads) * 4) as i32,
@@ -15527,7 +15716,12 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(self.overlay_hand.as_ref().unwrap_or(&self.entity_pipeline));
+            let own = self.overlay_hand.as_ref().unwrap_or(&self.entity_pipeline);
+            let stage = (self.external.as_deref())
+                .filter(|_| overlay.stage_hand)
+                .and_then(|n| n.entity_layers());
+            let stage = stage.and_then(|l| l.hand(self.output.frame.overlay_format));
+            external::set_entity_pipeline(&mut pass, stage, own, false, self.entity_quads.group());
             pass.set_bind_group(0, &self.hand_group, &[]);
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
@@ -15993,6 +16187,8 @@ struct DrawnWorld {
 struct Overlay {
     /// Zero when a shader pack draws the hand.
     hand_quads: u32,
+    /// The hand is lit by a Horizon pack's entity stage (`EntityBatch::stage_hand`).
+    stage_hand: bool,
     first_hand_vertex: i32,
     crosshair: u32,
     first_crosshair: u32,
@@ -16052,6 +16248,18 @@ fn want_packed_layout(
     packed_on: bool,
 ) -> bool {
     has_flat && (!has_pack || pack_terrain_flat) && packed_on
+}
+
+/// Whether [`Renderer::resize`] has to reconfigure the surface (or rebuild the offscreen
+/// target) and its depth/shader buffers. Same-size resizes on an already-configured target
+/// (e.g. restoring from minimize) return early; acquire still handles `Outdated`/`Lost`.
+fn resize_needs_reconfigure(
+    current: [u32; 2],
+    next: [u32; 2],
+    surface_unconfigured: bool,
+    has_target: bool,
+) -> bool {
+    current != next || surface_unconfigured || !has_target
 }
 
 #[cfg(test)]
@@ -16572,6 +16780,42 @@ mod tests {
         // The crash: a window `SetWindowPos` made 65535 pixels tall, on an RTX 5080 (32768).
         assert!(!drawable_size(984, 65496, 32768));
         assert!(!drawable_size(984, u32::MAX, 32768));
+    }
+
+    #[test]
+    fn same_size_resize_skips_reconfigure_when_configured() {
+        use super::resize_needs_reconfigure;
+        assert!(!resize_needs_reconfigure(
+            [1920, 1080],
+            [1920, 1080],
+            false,
+            true
+        ));
+        assert!(resize_needs_reconfigure(
+            [1920, 1080],
+            [1280, 1080],
+            false,
+            true
+        ));
+        assert!(resize_needs_reconfigure(
+            [1920, 1080],
+            [1920, 720],
+            false,
+            true
+        ));
+        // Retry if the last configure failed, or if an offscreen target hasn't been made yet.
+        assert!(resize_needs_reconfigure(
+            [1920, 1080],
+            [1920, 1080],
+            true,
+            true
+        ));
+        assert!(resize_needs_reconfigure(
+            [1920, 1080],
+            [1920, 1080],
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -18450,256 +18694,6 @@ mod tests {
 
 #[cfg(test)]
 mod sprite_upload_tests;
-
-/// What the system says about the window's display, kept up to date: on Wayland, the
-/// compositor's preferred image description of the surface; elsewhere what wgpu reads
-/// from the OS (on Windows, DXGI's luminances and the SDR white level).
-#[derive(Default)]
-struct DisplayWatch {
-    #[cfg(target_os = "linux")]
-    wayland: Option<horizon_hdr::wayland::Watch>,
-    /// Without Wayland's event, when to read wgpu's values again: the OS sends no event for
-    /// a moved window or a changed SDR brightness slider.
-    polled: Option<std::time::Instant>,
-    /// The thread that makes those reads for a window surface (`output_apply::DisplayReader`).
-    reader: Option<output_apply::DisplayReader>,
-}
-
-impl DisplayReading {
-    /// What wgpu reads from the OS for `surface`'s display; without one, `hdr::offscreen_display`.
-    fn read(surface: Option<&wgpu::Surface>, adapter: &wgpu::Adapter) -> Self {
-        surface.map_or_else(hdr::offscreen_display, |s| {
-            Self::os(&s.display_hdr_info(adapter))
-        })
-    }
-    fn os(info: &wgpu::DisplayHdrInfo) -> Self {
-        #[cfg(target_os = "macos")]
-        let hdr = macos_hdr(info);
-        #[cfg(not(target_os = "macos"))]
-        let hdr = info.coarse.and_then(|coarse| coarse.high_dynamic_range);
-        Self {
-            luminance: os_reported(info),
-            primaries: os_primaries(info),
-            hdr,
-            compositor: false,
-        }
-    }
-}
-/// The display's primaries as the OS reports them (Windows: DXGI's output description).
-fn os_primaries(info: &wgpu::DisplayHdrInfo) -> Option<hdr::Primaries> {
-    let c = info.chromaticity.as_ref()?;
-    hdr::reported_primaries([c.red?, c.green?, c.blue?])
-}
-/// Potential EDR is fixed for a screen; current EDR follows brightness and must not
-/// repeatedly switch HDR output as the player adjusts the desktop's brightness.
-#[cfg(any(target_os = "macos", test))]
-fn macos_hdr(info: &wgpu::DisplayHdrInfo) -> Option<bool> {
-    info.headroom?
-        .potential
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .map(|n| n > 1.0)
-}
-/// How often [`DisplayWatch`] reads the OS's values again where no event says they changed.
-const DISPLAY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-impl DisplayWatch {
-    /// Starts watching, with what the system reports now.
-    fn new(
-        window: &Window,
-        surface: Option<&wgpu::Surface>,
-        adapter: &wgpu::Adapter,
-    ) -> (Self, DisplayReading) {
-        #[cfg(target_os = "linux")]
-        if surface.is_some()
-            && let Some((wayland, now)) = horizon_hdr::wayland::Watch::new(window)
-        {
-            let watch = Self {
-                wayland: Some(wayland),
-                polled: None,
-                reader: None,
-            };
-            return (watch, wayland_reading(now));
-        }
-        let _ = window;
-        let now = DisplayReading::read(surface, adapter);
-        log_os_reported(now.luminance);
-        let watch = Self {
-            #[cfg(target_os = "linux")]
-            wayland: None,
-            polled: Some(std::time::Instant::now() + DISPLAY_POLL),
-            reader: None,
-        };
-        (watch, now)
-    }
-    /// Whether the reading comes from a Wayland compositor.
-    fn wayland(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.wayland.is_some()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
-    /// What the system reports at each poll that is due at `time` (`read`; on Wayland, at each
-    /// event), whether or not it is `last` again: the surface's capabilities are read with it.
-    fn poll(
-        &mut self,
-        last: DisplayReading,
-        time: std::time::Instant,
-        read: impl FnOnce() -> DisplayReading,
-    ) -> Option<DisplayReading> {
-        #[cfg(target_os = "linux")]
-        if let Some(wayland) = &mut self.wayland {
-            return wayland.changed().map(wayland_reading);
-        }
-        let next = self.polled.as_mut()?;
-        if time < *next {
-            return None;
-        }
-        *next = time + DISPLAY_POLL;
-        let now = read();
-        if now != last {
-            log_os_reported(now.luminance);
-        }
-        Some(now)
-    }
-}
-
-/// Whether `window` is a Wayland window: the compositor that scans fullscreen frames out
-/// directly and hands swapchain images back only at the refresh
-/// (`output_apply::frame_latency`). The window's own handle, so it holds with HDR output
-/// off (no watch), where the compositor has no colour management, and not on X11 inside a
-/// Wayland session. Read only when a surface is configured, never per frame.
-fn window_on_wayland(window: &Window) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
-        matches!(
-            window.display_handle().map(|handle| handle.as_raw()),
-            Ok(RawDisplayHandle::Wayland(_))
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = window;
-        false
-    }
-}
-
-/// The log of what the system reports about the display: one line per change. The
-/// renderer is made anew a few times while the game starts and each asks again, and a
-/// slider dragged in the desktop's settings changes the values many times a second, so
-/// a change within [`DISPLAY_LOG_QUIET`] of the last line waits until the values have
-/// held that long, and only the one they settled on is logged.
-struct DisplayLog {
-    last: String,
-    at: Option<std::time::Instant>,
-    pending: Option<(String, std::time::Instant)>,
-}
-static DISPLAY_LOG: std::sync::Mutex<DisplayLog> = std::sync::Mutex::new(DisplayLog {
-    last: String::new(),
-    at: None,
-    pending: None,
-});
-const DISPLAY_LOG_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
-fn log_display(line: String) {
-    let now = std::time::Instant::now();
-    let mut log = DISPLAY_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if line == log.last {
-        log.pending = None;
-    } else if log.at.is_none_or(|at| now - at >= DISPLAY_LOG_QUIET) {
-        log::info!("{line}");
-        (log.last, log.at, log.pending) = (line, Some(now), None);
-    } else {
-        log.pending = Some((line, now));
-    }
-}
-/// Logs a change [`log_display`] held back, once the values have held for
-/// [`DISPLAY_LOG_QUIET`].
-fn flush_display_log() {
-    let now = std::time::Instant::now();
-    let mut log = DISPLAY_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, since)) = &log.pending
-        && now - *since >= DISPLAY_LOG_QUIET
-        && let Some((line, _)) = log.pending.take()
-    {
-        log::info!("{line}");
-        (log.last, log.at) = (line, Some(now));
-    }
-}
-fn log_os_reported(reported: Option<crate::graphics::Reported>) {
-    log_display(match reported {
-        Some(r) => format!(
-            "Horizon renderer: the system reports SDR white at {} nits and a peak of {} nits",
-            r.paper_white, r.peak
-        ),
-        None => "Horizon renderer: the system doesn't report the display's luminance".into(),
-    });
-}
-/// What the OS reports in absolute nits, HDR output's scale (Windows: DXGI's SDR white level,
-/// the brightness slider's, as Paper White, and its `MaxLuminance`, the display's or a calibration
-/// profile's, as Peak Brightness), kept within the settings' ranges. The player's values win.
-fn os_reported(info: &wgpu::DisplayHdrInfo) -> Option<crate::graphics::Reported> {
-    let luminance = info.luminance?;
-    let usable = |n: f32| n.is_finite() && n > 0.0;
-    let peak = luminance.max_nits.filter(|&n| usable(n))?;
-    let white = luminance.sdr_white_nits.filter(|&n| usable(n))?;
-    let paper_white = (white.round() as u32).clamp(80, 480);
-    Some(crate::graphics::Reported {
-        paper_white,
-        // Windows' SDR brightness slider can set white above the reported peak (480 against
-        // a calibrated 380): the highlights then stay at white instead of dropping below it.
-        peak: (peak.round() as u32).clamp(200, 10_000).max(paper_white),
-        peak_guessed: true,
-    })
-}
-
-/// What a compositor's luminances mean in HDR output's scale.
-///
-/// KWin maps content's reference white (203 nits in PQ, BT.2408) onto its own, so the
-/// desktop's white is 203 there and the peak is the target's maximum over that ratio.
-/// Checked on KWin. Hyprland (0.57) reports the standard 203, and shows HDR windows below
-/// the SDR white of its desktop (which it doesn't report), so Auto can't match its desktop
-/// there. Other compositors are unchecked. The peak is kept within the settings' lowest and
-/// PQ's top, so the metadata never ends below the black level.
-#[cfg(target_os = "linux")]
-fn wayland_reading(now: Option<horizon_hdr::wayland::Luminances>) -> DisplayReading {
-    let compositor = DisplayReading {
-        compositor: true,
-        ..DisplayReading::default()
-    };
-    now.map_or(compositor, |l| DisplayReading {
-        luminance: Some(reported(l)),
-        primaries: l.target_primaries.and_then(hdr::reported_primaries),
-        // The preferred target's headroom is the compositor's live report, not the
-        // swapchain's supported formats. Invalid or absent readings stay unknown.
-        hdr: (l.reference.is_finite()
-            && l.reference > 0.0
-            && l.target_max.is_finite()
-            && l.target_max > 0.0)
-            .then_some(l.target_max > l.reference),
-        ..compositor
-    })
-}
-#[cfg(target_os = "linux")]
-fn reported(l: horizon_hdr::wayland::Luminances) -> crate::graphics::Reported {
-    let peak = (l.target_max * 203.0 / l.reference.max(1.0)).round() as u32;
-    log_display(format!(
-        "Horizon renderer: the compositor shows this window with reference white {} nits, \
-         {}..{} nits: peak {peak} nits in HDR output's scale",
-        l.reference, l.target_min, l.target_max,
-    ));
-    crate::graphics::Reported {
-        paper_white: 203,
-        peak: peak.clamp(200, 10_000),
-        peak_guessed: false,
-    }
-}
 
 #[cfg(test)]
 mod shadow_face_tests {

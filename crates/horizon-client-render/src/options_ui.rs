@@ -3115,7 +3115,7 @@ impl OptionsUi {
                 // Horizon's macOS-only Shift-scroll fix (MC-266429), after
                 // vanilla's rows and off by default. A whole row: the caption
                 // is long in every language.
-                if cfg!(target_os = "macos") {
+                if horizon_extras() && cfg!(target_os = "macos") {
                     rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
                 }
                 // Horizon's controller page, after vanilla's rows.
@@ -3169,7 +3169,7 @@ impl OptionsUi {
             Page::ModBrowser => self.mod_browser_rows(),
             Page::ModProject => self.mod_project_rows(),
             Page::NativeMod(i) => self.native_rows(s, i),
-            Page::Added(i) => self.added_rows(i),
+            Page::Added(i) => self.added_rows(s, i),
             _ => {
                 let _ = s;
                 Vec::new()
@@ -3380,11 +3380,13 @@ impl OptionsUi {
         if self.page() == Page::ControllerRadialName {
             return self.click_radial_name(s, atlas, (x, y), size, drag || right);
         }
+        // Waiting on a controller button: a click cancels the wait, on a registered
+        // page as on a shell one, and the waiting highlight leaves the layout.
+        if !drag && self.selected_pad_action.take().is_some() {
+            self.relayout();
+            return Vec::new();
+        }
         if self.shell().is_some() {
-            // Waiting on a controller button: a click cancels the wait.
-            if !drag && self.selected_pad_action.take().is_some() {
-                return Vec::new();
-            }
             // Waiting on a key: a mouse button binds, as on Key Binds.
             if self.selected_key.is_some() && !drag {
                 let button = if right {
@@ -5265,7 +5267,7 @@ mod tests {
         let mut expected = vanilla_control_options();
         // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
         // rows on macOS, off by default.
-        if cfg!(target_os = "macos") {
+        if horizon_extras() && cfg!(target_os = "macos") {
             expected.push(Opt::MacosShiftHotbarScrollFix);
         }
         assert_eq!(options, expected);

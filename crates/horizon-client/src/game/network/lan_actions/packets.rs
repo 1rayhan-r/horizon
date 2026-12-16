@@ -231,10 +231,18 @@ impl Game<'_> {
                         return;
                     };
                     host.hub.ack(conn, a.sequence);
-                    if spectator {
+                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
                         return;
                     }
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                    // Past the reach check, above the build limit
+                    // `handleBlockBreakAction` fails, sending the block back:
+                    // no dig starts (before the spectator and restricted
+                    // returns below).
+                    if a.pos[1] > self.world.shape.max_y() - 1 {
+                        host.hub.send_block_correction(conn, &self.world, a.pos);
+                        return;
+                    }
+                    if spectator {
                         return;
                     }
                     // ServerPlayerGameMode.handleBlockBreakAction: no dig starts
@@ -262,6 +270,9 @@ impl Game<'_> {
                         canceled
                     });
                     if canceled == Some(true) {
+                        if let Some(host) = self.lan.as_mut() {
+                            host.hub.send_block_correction(conn, &self.world, a.pos);
+                        }
                         return;
                     }
                     // ServerPlayerGameMode.handleBlockBreakAction: a creative START
@@ -352,6 +363,10 @@ impl Game<'_> {
                     if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
                         return;
                     }
+                    if a.pos[1] > self.world.shape.max_y() - 1 {
+                        host.hub.send_block_correction(conn, &self.world, a.pos);
+                        return;
+                    }
                     let face = crate::game::hit::direction(i32::from(a.direction));
                     if let Some((_, dig_face)) =
                         host.play.get_mut(&conn).and_then(|p| p.digging.as_mut())
@@ -363,14 +378,21 @@ impl Game<'_> {
                     let Some(host) = self.lan.as_mut() else {
                         return;
                     };
+                    // Past the reach check (inside `apply_dig_end_action`), an action
+                    // above the build limit is sent the block back and its dig is left
+                    // untouched: `handleBlockBreakAction`'s maxY branch.
+                    let above_limit = a.pos[1] > self.world.shape.max_y() - 1;
                     let outcome = {
                         let play = host.play.entry(conn).or_default();
                         host.hub.guests.update(gi, |g| {
-                            apply_dig_end_action(g, play, a.action, a.pos, a.sequence)
+                            apply_dig_end_action(g, play, a.action, a.pos, a.sequence, above_limit)
                         })
                     };
                     match outcome {
                         DigEndAction::Ignored => {}
+                        DigEndAction::Corrected => {
+                            host.hub.send_block_correction(conn, &self.world, a.pos);
+                        }
                         DigEndAction::Stop => self.guest_stop_digging(conn, a.pos),
                         DigEndAction::Abort => {
                             self.guest_crack_progress(conn, a.pos, -1);
@@ -649,6 +671,31 @@ impl Game<'_> {
                 };
                 host.hub.ack(conn, p.sequence);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
+                // A `UseItem` notice: the held item's id (minecraft:air only if a client sent
+                // `UseItem` holding nothing; vanilla clients send none with an empty hand).
+                let (player, name, item) = {
+                    let Some(host) = self.lan.as_ref() else {
+                        return;
+                    };
+                    let g = &host.hub.guests[gi];
+                    let held = if hand == Hand::Off {
+                        g.offhand.as_ref()
+                    } else {
+                        g.inventory.get(g.selected).and_then(Option::as_ref)
+                    };
+                    let item = held.map_or_else(|| "minecraft:air".to_owned(), |s| s.item.to_string());
+                    (g.uuid, g.name.clone(), item)
+                };
+                let hand_name = if hand == Hand::Off { "offhand" } else { "mainhand" };
+                // Inside the guest's turn, as documented: listeners see the guest swapped in.
+                let _ = self.as_guest(conn, |g| {
+                    g.native_player_air_right_click(mod_api::__private::PlayerAirRightClickCall {
+                        player,
+                        name: &name,
+                        hand: hand_name,
+                        item: &item,
+                    });
+                });
                 let _ = self.guest_use_item(conn, gi, hand, Some((p.yaw, p.pitch)));
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
@@ -901,14 +948,14 @@ impl Game<'_> {
                 }
                 if let Some(observed) = observed {
                     let mut spawned = Vec::with_capacity(drops.len());
-                    self.drop_guest_items_reporting(gi, drops, |game, id| {
+                    self.drop_guest_items_reporting(gi, drops, true, |game, id| {
                         spawned.push(id.map(|id| game.provenance_entity_uuid(id)));
                     });
                     if let Some(host) = self.lan.as_mut() {
                         observed.record(&mut host.hub, &p, &spawned);
                     }
                 } else {
-                    self.drop_guest_items(gi, drops);
+                    self.drop_guest_items_reporting(gi, drops, true, |_, _| {});
                 }
             }
             S::ContainerClose(p) => {
@@ -1006,9 +1053,10 @@ impl Game<'_> {
                     self.global_change(crate::game::global_tick::Change::Difficulty {
                         difficulty: self.ui.difficulty,
                     });
+                    // As for /difficulty, Mob.checkDespawn applies each type's Peaceful rule.
                     if self.ui.difficulty == 0 {
                         self.mobs.retain(|m| {
-                            let keep = !m.hostile();
+                            let keep = m.kind.allowed_in_peaceful();
                             if !keep {
                                 self.last_hurt_by_player.remove(&m.id);
                             }
@@ -1495,6 +1543,9 @@ impl Game<'_> {
 enum DigEndAction {
     /// Out of reach (or ABORT with no active dig): acknowledged and ignored.
     Ignored,
+    /// In reach but above the build limit: acknowledged, sent the block back, and the
+    /// active dig is left untouched (`handleBlockBreakAction`'s maxY branch).
+    Corrected,
     /// In-reach STOP: hand off to `guest_stop_digging`.
     Stop,
     /// ABORT (in reach, or out of reach with an active dig): `dig_ended()` has been called;
@@ -1509,12 +1560,16 @@ enum DigEndAction {
 ///   active dig (`digging`/`mining`) or its clock (`destroy_pos`/`dig_start`).
 /// - ABORT clears the active dig (`dig_ended()`) even from out of reach when a dig is active,
 ///   leaving `destroy_pos`/`dig_start` for a later START (arismoko/horizon#4124).
+/// - Past the reach gate, an action above the build limit (`above_limit`) is corrected
+///   instead: the block is sent back and the active dig is left untouched. An ABORT from
+///   out of reach is never corrected; it still ends the dig in progress.
 fn apply_dig_end_action(
     guest: &mut horizon_client::lan::guest::Guest,
     play: &mut GuestPlay,
     action: i32,
     pos: [i32; 3],
     sequence: i32,
+    above_limit: bool,
 ) -> DigEndAction {
     if sequence >= 0 {
         guest.ack_up_to.set(guest.ack_up_to.get().max(sequence));
@@ -1524,11 +1579,18 @@ fn apply_dig_end_action(
             if !guest.may_reach_block(pos) {
                 return DigEndAction::Ignored;
             }
+            if above_limit {
+                return DigEndAction::Corrected;
+            }
             DigEndAction::Stop
         }
         2 => {
             let digging = play.digging.is_some();
-            if !digging && !guest.may_reach_block(pos) {
+            let in_reach = guest.may_reach_block(pos);
+            if in_reach && above_limit {
+                return DigEndAction::Corrected;
+            }
+            if !digging && !in_reach {
                 return DigEndAction::Ignored;
             }
             play.dig_ended();

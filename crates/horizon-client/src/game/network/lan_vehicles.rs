@@ -43,14 +43,27 @@ fn corners(b: Aabb) -> ([f64; 3], [f64; 3]) {
 /// A boat or minecart a server player rode, followed for
 /// `native_vehicle_moved`.
 pub(super) struct WatchedVehicle {
-    id: u32,
-    dim: Dim,
+    pub(super) id: u32,
+    pub(super) dim: Dim,
     /// The server player it carries now.
     rider: Option<u128>,
     /// Where the hook last heard of it.
     at: [f64; 3],
     /// Ticks it has stood still.
     still: u32,
+}
+
+#[cfg(test)]
+impl WatchedVehicle {
+    pub(super) fn stub(id: u32, dim: Dim) -> Self {
+        Self {
+            id,
+            dim,
+            rider: None,
+            at: [0.0; 3],
+            still: 0,
+        }
+    }
 }
 
 impl Game<'_> {
@@ -354,6 +367,11 @@ impl Game<'_> {
             host.hub.guests.update(gi, |g| {
                 g.previous_position = g.position;
                 g.position = at;
+                // LivingEntity.rideTick: no vehicle's rider keeps a fall, so one that
+                // boards in mid-air gets out unhurt. A rider getting out skips it.
+                if let Some(m) = g.motion.as_mut() {
+                    m.fall_distance = 0.0;
+                }
             });
         }
     }
@@ -661,7 +679,7 @@ impl Game<'_> {
                             && (m.kind.flags.flying || m.has_effect("minecraft:levitation"))),
                 )
             }
-            None => (0.04, false),
+            None => (0.04, boat.is_some_and(|i| self.boats[i].no_gravity)),
         };
         let around = moved_box
             .inflate(Vec3::new(0.0625, 0.0625, 0.0625))
@@ -740,7 +758,10 @@ impl Game<'_> {
                     Some(self.items()),
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
-                );
+                )
+                .with_attributes(&self.motion.attributes)
+                .with_epoch(self.native_lifecycle.epoch())
+                .with_entity_attachments(&self.entity_attachments);
                 m.client_moved_fall(&w, &mut level, delta, p.on_ground, &mut events);
             }));
             lent.give_back(&mut self.world);
@@ -810,6 +831,7 @@ impl Game<'_> {
             b.velocity = Vec3::ZERO;
             b.position = target;
             b.previous_yaw = b.yaw;
+            b.previous_pitch = b.pitch;
             b.yaw = p.yaw;
             b.on_ground = p.on_ground;
         });
@@ -1683,6 +1705,43 @@ mod controller_tests {
         assert_eq!(
             game.boats[0].fall_distance, 0.0,
             "a cobweb resets the fall of a boat its guest drives"
+        );
+        // `clientVehicleIsFloating`: a boat held in the air with nothing around
+        // it floats -- unless it is NoGravity, which never floats.
+        for _ in 0..20 {
+            let cur = game.boats[0].position;
+            game.guest_move_vehicle(
+                3,
+                &play::MoveVehicleRequest {
+                    position: [cur.x, cur.y + 0.5, cur.z],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: false,
+                },
+            );
+        }
+        let level = |game: &mut Game<'_>| {
+            let cur = game.boats[0].position;
+            game.guest_move_vehicle(
+                3,
+                &play::MoveVehicleRequest {
+                    position: [cur.x, cur.y, cur.z],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: false,
+                },
+            );
+        };
+        level(&mut game);
+        assert!(
+            game.lan.as_ref().unwrap().hub.guests[1].vehicle_floating,
+            "a boat held in the air floats"
+        );
+        game.boats.update(0, |b| b.no_gravity = true);
+        level(&mut game);
+        assert!(
+            !game.lan.as_ref().unwrap().hub.guests[1].vehicle_floating,
+            "a NoGravity boat never floats"
         );
     }
 

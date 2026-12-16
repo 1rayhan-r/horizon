@@ -130,10 +130,14 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first.
-            if settings.file.bool("onboardAccessibility") {
+            // Gui.addInitialScreens: the accessibility onboarding comes first,
+            // and having queued it makes the initial title keep its logo
+            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
+            let onboarding = settings.file.bool("onboardAccessibility");
+            if onboarding {
                 title.start_onboarding();
             }
+            title.start_title_fade(onboarding);
             self.title = Some(title);
         }
         if let Some(title) = &mut self.title {
@@ -701,7 +705,7 @@ impl Loading {
                         &self.settings.horizon.shader_pack,
                     );
                     if key != self.settings.horizon.shader_pack {
-                        self.settings.horizon.shader_pack = key;
+                        self.settings.set_shader_pick(key);
                         self.save_menu_settings();
                     }
                     self.settings.shader_packs =

@@ -441,8 +441,15 @@ pub struct Ai {
     pub last_hurt_by_time: i32,
     /// The bare UUID of an unresolved `lastHurtByMob` (see `hurt_by`).
     pub last_hurt_by_ref: Option<[i32; 4]>,
-    /// Ticks left during which kills count as player kills.
+    /// `LivingEntity.lastHurtByPlayerMemoryTime`: ticks left during which
+    /// kills count as player kills.
     pub last_hurt_by_player: i32,
+    /// The age until which a goal's or sensor's choice keeps the tick's
+    /// player on this mob (`MobWorld::see_player`, `lan_mobs::player_for`).
+    pub player_hold: i32,
+    /// `LivingEntity.lastHurtByPlayer`: the player reference (its UUID), saved
+    /// beside the memory time above; `baseTick` drops it once that runs out.
+    pub last_hurt_by_player_ref: Option<[i32; 4]>,
     pub no_action_time: i32,
     pub ai_paused: bool, // A mod paused serverAiStep (`MobRef::set_ai_paused`): mobs/ai_pause.rs.
     pub dab_turns: u32,
@@ -1051,8 +1058,9 @@ pub fn hostile_species(s: Species) -> bool {
 pub(super) fn drop_invalid_player_target(m: &mut Mob, w: &MobWorld) {
     let phantom = m.species() == Species::Phantom;
     if m.ai.target == Some(Who::Player)
-        && w.selected_player()
-            .is_some_and(|p| p.spectator || w.difficulty.base == 0 || (p.creative && !phantom))
+        && w.selected_player().is_some_and(|p| {
+            p.spectator || p.hidden || w.difficulty.base == 0 || (p.creative && !phantom)
+        })
     {
         m.set_ai_target(w, None);
         if matches!(m.species(), Species::ZombifiedPiglin | Species::IronGolem) {
@@ -1123,6 +1131,9 @@ pub fn tick_until_consumption(
     m.ai.seen_cache.clear();
     if m.ai.last_hurt_by_player > 0 {
         m.ai.last_hurt_by_player -= 1;
+    } else {
+        // `LivingEntity.baseTick`: the memory spent, the reference goes too.
+        m.ai.last_hurt_by_player_ref = None;
     }
     drop_invalid_player_target(m, w);
     // Mob.tick pre-update hooks (Creeper.tick swells before super.tick).
@@ -1782,7 +1793,7 @@ fn apply_entity_write(
                     id,
                     duration,
                     amplifier: i32::from(amplifier),
-                    registry_index: None,
+                    registry_index: mod_api::__private::effect_index(effect),
                     show_icon: true,
                     pass_slot: None,
                 });
@@ -2841,11 +2852,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
-    if matches!(
-        m.species(),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin
-    ) && m.alive()
-    {
+    if m.species() == Species::PiglinBrute && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
     // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
@@ -2991,16 +2998,22 @@ pub(super) fn push_entities(
     {
         targets.push((Who::Player, p.position, p.passenger, false, false));
     }
-    let root = root_vehicle(w, m.id, m.extra.mount);
+    // The pusher's root vehicle, walked only for a candidate it could
+    // share: most push queries meet nobody, and the walk reads the
+    // snapshot by id for every link of a ridden stack.
+    let mut root: Option<u32> = None;
     for o in w.others_near(bounds) {
         if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
+            let root = *root.get_or_insert_with(|| root_vehicle(w, m.id, m.extra.mount));
             let same = root_vehicle(w, o.id, o.vehicle) == root;
             targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
         }
     }
     // EntitySelector.pushableBy(this): the teams' collision rules.
-    let own = w.teams.of(Who::Mob(m.id));
-    targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    if !targets.is_empty() {
+        let own = w.teams.of(Who::Mob(m.id));
+        targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    }
     // Cramming: a quarter of the ticks spent with `maxEntityCramming` or more
     // others around that are not riding anything hurts it by 6.
     let limit = w.max_entity_cramming;
@@ -3362,6 +3375,11 @@ pub(super) fn server_ai_step(
         super::equine::ridden_step(m, w.loop_context);
         return;
     }
+    // React to hits and dead targets before the selectors can replace them,
+    // but only on the turns that will actually run the brain.
+    if matches!(m.species(), Species::Piglin | Species::Hoglin) {
+        super::piglin::before_goals(m, w, level.random(), events);
+    }
     super::riders::drive(m, w);
     let tick_count = super::dab::selector_tick(m);
     let id_based = tick_count + i64::from(m.id);
@@ -3484,7 +3502,7 @@ fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         Species::Bat => super::bat::server_ai_step(m, cx.w, cx.events),
         Species::Bee => super::bee::server_ai_step(m, cx),
         Species::Frog => super::frog::server_ai_step(m, cx.w),
-        // Hoglin and Piglin.customServerAiStep: the brain, then updateActivity.
+        // Hoglin and Piglin.customServerAiStep: brain, activity, conversion.
         Species::Piglin | Species::Hoglin => super::piglin::brain_step(m, cx),
         Species::Zoglin => super::piglin::zoglin_step(m, cx),
         _ => {}
@@ -3507,12 +3525,16 @@ fn species_ai_step(
         Species::Wolf => super::tame::ai_step(m, w, events),
         Species::Cat => super::tame::cat_ai_step(m, events),
         Species::IronGolem => super::golem::iron_ai_step(m, w),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin => {
-            super::piglin::ai_step(m, w, level.random(), events)
+        Species::Piglin | Species::PiglinBrute | Species::Hoglin | Species::Zoglin => {
+            if m.extra.anim_ticks > 0 {
+                m.extra.anim_ticks -= 1;
+            }
+            if m.species() == Species::PiglinBrute && m.alive() {
+                super::piglin::brute_step(m, w, level.random(), events);
+            }
         }
-        Species::Zoglin if m.extra.anim_ticks > 0 => m.extra.anim_ticks -= 1,
         s if super::equine::is_equine(s) => super::equine::ai_step(m, w, events),
-        Species::Phantom => super::phantom::flap_sound(m, events),
+        Species::Phantom => super::phantom::flap_sound_server(m, events),
         Species::Warden => super::warden::ai_step(m, events),
         Species::Guardian | Species::ElderGuardian => super::guardian::ai_step(m, w, events),
         Species::Vex => super::vex::ai_step(m, w, level),
@@ -3583,25 +3605,23 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
         || m.species() == Species::SulfurCube
             && (super::sulfur_cube::has_body(m) || m.extra.scratch[3] != 0)
 }
-/// Mob.checkDespawn, before the tick (players are the only despawn
-/// reference). Returns false when the mob is discarded.
+/// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
-    check_despawn_at(m, w.difficulty.effective, w.nearest_player)
+    check_despawn_at(m, w.difficulty.effective == 0.0, w.nearest_player)
 }
-fn check_despawn_at(m: &mut Mob, difficulty: f32, nearest_player: Option<Vec3>) -> bool {
+pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Option<Vec3>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
     }
-    // `MobDespawnEvent` comes first in NeoForge's `Mob.checkDespawn`, so an answer
-    // other than `Default` skips vanilla's checks and their `nextInt(800)` draw.
+    // `MobDespawnEvent` runs first; non-`Default` skips vanilla checks and `nextInt(800)`.
     match std::mem::take(&mut m.despawn) {
         mod_api::Despawn::Allow => return false,
         mod_api::Despawn::Deny => return true,
         _ => {}
     }
     // Mob.checkDespawn discards disallowed types even when persistent or NoAI.
-    if difficulty == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
+    if peaceful && !m.kind.allowed_in_peaceful() {
         return false;
     }
     let Some(p) = nearest_player else {
@@ -4137,7 +4157,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage, attack: &crate::health::Attack) 
     }
 }
 /// Mob.doHurtTarget: attack damage (+ species extras) to the target.
-pub use super::combat::do_hurt_target;
+pub use super::combat::{do_hurt_target, do_hurt_target_any};
 /// Mob.ate: `gameEvent(GameEvent.EAT)`, then (Sheep.ate) the wool grows back and a baby
 /// grows.
 pub fn ate(m: &mut Mob, events: &mut Vec<MobEvent>) {
@@ -4633,68 +4653,68 @@ mod despawn_tests {
 
         // Unpersisted zombie at 85 blocks stays under vanilla (128), despawns immediately under hard = 80.
         let mut zombie = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
-        assert!(check_despawn_at(&mut zombie, 2.0, player_at(85.0)));
+        assert!(check_despawn_at(&mut zombie, false, player_at(85.0)));
         with_despawn_ranges(Some(28), Some(80), || {
             let mut z_far = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             assert!(
-                !check_despawn_at(&mut z_far, 2.0, player_at(85.0)),
+                !check_despawn_at(&mut z_far, false, player_at(85.0)),
                 "85 blocks > hard 80 despawns immediately"
             );
             let mut z_edge = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             assert!(
-                check_despawn_at(&mut z_edge, 2.0, player_at(80.0)),
+                check_despawn_at(&mut z_edge, false, player_at(80.0)),
                 "exact hard boundary stays (strict >)"
             );
 
             // Persistent, leashed, riding, boss, and named aquatic mobs still never despawn.
             let mut persistent = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             persistent.persistent = true;
-            assert!(check_despawn_at(&mut persistent, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut persistent, false, player_at(85.0)));
 
             let mut leashed = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             leashed.extra.leash = Some(crate::mobs::leash::Holder::Knot([0, 64, 0]));
-            assert!(check_despawn_at(&mut leashed, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut leashed, false, player_at(85.0)));
 
             let mut riding = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             riding.extra.mount = Some(99);
-            assert!(check_despawn_at(&mut riding, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut riding, false, player_at(85.0)));
 
             let mut wither = mob_of("minecraft:wither", Species::Wither, "monster", false);
-            assert!(check_despawn_at(&mut wither, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut wither, false, player_at(85.0)));
 
             let mut named_cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
             named_cod.custom_name = Some("Bubbles".into());
-            assert!(check_despawn_at(&mut named_cod, 2.0, player_at(85.0)));
+            assert!(check_despawn_at(&mut named_cod, false, player_at(85.0)));
 
             // Unnamed water_ambient keeps vanilla's 64-block hard cap when hard = 80 (never expanded).
             let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
-            assert!(!check_despawn_at(&mut cod, 2.0, player_at(70.0)));
+            assert!(!check_despawn_at(&mut cod, false, player_at(70.0)));
         });
 
         // Setting hard < 64 shrinks water_ambient too.
         with_despawn_ranges(Some(20), Some(48), || {
             let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
-            assert!(!check_despawn_at(&mut cod, 2.0, player_at(50.0)));
+            assert!(!check_despawn_at(&mut cod, false, player_at(50.0)));
         });
 
         // Soft range: at 30 blocks with no_action_time > 600, vanilla (32) resets no_action_time to 0,
         // while soft = 28 leaves no_action_time > 600 and rolls the random despawn check.
         let mut vanilla_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
         vanilla_soft.ai.no_action_time = 601;
-        assert!(check_despawn_at(&mut vanilla_soft, 2.0, player_at(30.0)));
+        assert!(check_despawn_at(&mut vanilla_soft, false, player_at(30.0)));
         assert_eq!(vanilla_soft.ai.no_action_time, 0);
 
         with_despawn_ranges(Some(28), Some(80), || {
             let mut inside_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             inside_soft.ai.no_action_time = 601;
-            assert!(check_despawn_at(&mut inside_soft, 2.0, player_at(25.0)));
+            assert!(check_despawn_at(&mut inside_soft, false, player_at(25.0)));
             assert_eq!(inside_soft.ai.no_action_time, 0);
 
             let mut between = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             between.ai.no_action_time = 601;
             let mut despawned = false;
             for _ in 0..8000 {
-                if !check_despawn_at(&mut between, 2.0, player_at(30.0)) {
+                if !check_despawn_at(&mut between, false, player_at(30.0)) {
                     despawned = true;
                     break;
                 }
@@ -4708,7 +4728,7 @@ mod despawn_tests {
         with_despawn_ranges(Some(40), None, || {
             let mut widened = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
             widened.ai.no_action_time = 601;
-            assert!(check_despawn_at(&mut widened, 2.0, player_at(36.0)));
+            assert!(check_despawn_at(&mut widened, false, player_at(36.0)));
             assert_eq!(widened.ai.no_action_time, 0);
         });
     }
