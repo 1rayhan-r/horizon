@@ -1053,6 +1053,7 @@ impl Game<'_> {
         }
         let mut draw = BlockEntityDraw {
             partial,
+            entity_transform: None,
             game_time: self.world.game_time,
             animation: self.animation_time(),
             light: 0,
@@ -1786,6 +1787,7 @@ mod tests {
     fn draw() -> BlockEntityDraw {
         BlockEntityDraw {
             partial: 0.0,
+            entity_transform: None,
             game_time: 0,
             animation: 0.0,
             light: 0xF0F0,

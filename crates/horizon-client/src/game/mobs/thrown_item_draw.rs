@@ -57,12 +57,12 @@ impl Game<'_> {
                 );
             }
             let block = at.map(|x| x.floor() as i32);
-            let transform = mod_api::EntityTransform {
-                position: [a.position.x, a.position.y, a.position.z],
-                previous_position: [a.previous.x, a.previous.y, a.previous.z],
-                rotation: [a.yaw, a.pitch],
-                previous_rotation: Some([a.previous_yaw, a.previous_pitch]),
-            };
+            let transform = mod_api::EntityTransform::new(
+                [a.position.x, a.position.y, a.position.z],
+                [a.previous.x, a.previous.y, a.previous.z],
+                [a.yaw, a.pitch],
+                Some([a.previous_yaw, a.previous_pitch]),
+            );
             if self.mod_entity_renderer_geometry(
                 &resolved,
                 &entity,

@@ -166,6 +166,22 @@ pub struct EntityTransform {
 }
 
 impl EntityTransform {
+    /// An entity's pose between two ticks: where it is and was, and its rotation now and before
+    /// (`previous_rotation` none for a kind that stores none).
+    pub fn new(
+        position: [f64; 3],
+        previous_position: [f64; 3],
+        rotation: [f32; 2],
+        previous_rotation: Option<[f32; 2]>,
+    ) -> Self {
+        Self {
+            position,
+            previous_position,
+            rotation,
+            previous_rotation,
+        }
+    }
+
     /// `Entity.getPosition(partial)`: `previous_position` lerped to
     /// `position` by `partial`, per axis. `partial` is the frame's partial
     /// tick (0 to 1); like vanilla's lerp it is not clamped, so a renderer

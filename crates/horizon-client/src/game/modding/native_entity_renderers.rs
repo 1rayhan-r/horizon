@@ -473,12 +473,12 @@ impl Game<'_> {
                     &mut entity,
                 );
             }
-            let transform = mod_api::EntityTransform {
-                position: [row.position.x, row.position.y, row.position.z],
-                previous_position: [row.previous.x, row.previous.y, row.previous.z],
-                rotation: row.rotation,
-                previous_rotation: Some(row.previous_rotation),
-            };
+            let transform = mod_api::EntityTransform::new(
+                [row.position.x, row.position.y, row.position.z],
+                [row.previous.x, row.previous.y, row.previous.z],
+                row.rotation,
+                Some(row.previous_rotation),
+            );
             if self.mod_entity_renderer_geometry(
                 &resolved,
                 &entity,

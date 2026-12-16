@@ -112,12 +112,12 @@ impl Game<'_> {
                     );
                 }
                 // Primed TNT stores no previous rotation: its transform repeats the current one.
-                let transform = mod_api::EntityTransform {
-                    position: [t.position.x, t.position.y, t.position.z],
-                    previous_position: [t.previous.x, t.previous.y, t.previous.z],
-                    rotation: t.rotation,
-                    previous_rotation: None,
-                };
+                let transform = mod_api::EntityTransform::new(
+                    [t.position.x, t.position.y, t.position.z],
+                    [t.previous.x, t.previous.y, t.previous.z],
+                    t.rotation,
+                    None,
+                );
                 if self.mod_entity_renderer_geometry(
                     resolved, &entity, transform, feet, block, packed, out,
                 ) {

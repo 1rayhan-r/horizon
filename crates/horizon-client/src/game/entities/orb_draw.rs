@@ -96,12 +96,7 @@ impl Game<'_> {
                 }
                 let feet = glam::DVec3::new(at[0], at[1], at[2]) - camera;
                 // An orb stores no previous rotation: its transform repeats the current one.
-                let transform = mod_api::EntityTransform {
-                    position,
-                    previous_position: previous,
-                    rotation: o.rotation,
-                    previous_rotation: None,
-                };
+                let transform = mod_api::EntityTransform::new(position, previous, o.rotation, None);
                 if self.mod_entity_renderer_geometry(
                     resolved, &entity, transform, feet, block, packed, out,
                 ) {
