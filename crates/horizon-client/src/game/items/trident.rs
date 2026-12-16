@@ -1535,6 +1535,48 @@ mod tests {
         });
     }
 
+    /// The block-face arm of the same clip: `clipIncludingBorder` stops the
+    /// movement at the block face before the entity search, so a pig behind
+    /// a stone block on the flight path (no border involved) is not hit
+    /// through the wall — the trident sticks in the block instead.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_does_not_hit_a_mob_past_a_block_face() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(2, 64, 0, stone).unwrap();
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mob = Mob::new(81, pig, Vec3::new(4.2, 64.0, 0.5), 0.0);
+            let health = mob.health;
+            game.mobs.push(mob);
+            let mut t = super::ThrownTrident::remote(82, Vec3::new(0.5, 64.5, 0.5), 0.0, 0.0);
+            t.velocity = Vec3::new(4.0, 0.0, 0.0);
+            game.tridents.push(t);
+            // The forced chunk ticks entities once its ticket is applied.
+            game.tickets.update(None);
+            game.tick_tridents();
+            assert_eq!(game.mobs[0].health, health, "no hit through the block");
+            let t = &game.tridents[0];
+            assert!(!t.dealt_damage);
+            assert!(t.in_ground, "stuck in the block short of the pig");
+            assert_eq!(t.position.x, 2.0 - f64::from(0.05_f32));
+            assert_eq!(t.position.y, 64.5);
+            assert_eq!(t.position.z, 0.5);
+            assert_eq!(t.velocity, Vec3::ZERO);
+        });
+    }
+
     /// `ThrownTrident.tick`: a returning Loyalty trident owned by a mob (a
     /// drowned that threw its own) is discarded within `getBbWidth() + 1.0`
     /// of the owner's eye — a drowned's width is 0.6, so at 1.0 block from
