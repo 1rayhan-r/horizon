@@ -430,8 +430,12 @@ fn consume_rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
     if kind == component::CONSUMABLE {
         w.f32(r.f32()?);
         w.varint(r.varint()?);
-        // The pinned 26.4 sound is optional (absent: the default eating sound).
-        if r.bool()? {
+        // The pinned 26.4 sound is optional (absent: the default eating sound); an older
+        // client writes it directly, so reading one writes the flag as present.
+        if up {
+            w.bool(true);
+            consume_sound(r, &mut w, true)?;
+        } else if r.bool()? {
             consume_sound(r, &mut w, true)?;
         } else {
             w.varint(0);

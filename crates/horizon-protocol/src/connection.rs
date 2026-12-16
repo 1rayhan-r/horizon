@@ -1278,8 +1278,8 @@ mod tests {
     }
 
     /// A published body for an older client is in that client's numbering: the rewriter reads it
-    /// under this release's id and what it makes goes back down. 1.21.4 numbers custom_payload one
-    /// up from 26.3.
+    /// under this release's id and what it makes goes back down. 1.21.5 numbers custom_payload
+    /// 26, one up from pinned 26.4's 25 (1.21.4's 25 is the pinned one now).
     #[test]
     fn a_rewriter_reads_an_older_clients_published_payload() {
         use crate::packets::custom_payload::CustomPayload;
@@ -1296,7 +1296,7 @@ mod tests {
                 true
             }
         }
-        let version = crate::adapter::ServerVersion::V1_21_4;
+        let version = crate::adapter::ServerVersion::V1_21_5;
         let body = Clientbound::CustomPayload(CustomPayload {
             channel: "test:small".into(),
             data: vec![1, 2],
@@ -1340,7 +1340,8 @@ mod tests {
             Clientbound::AddEntity(AddEntity {
                 id: 5,
                 uuid: 9,
-                kind: 100,
+                // Pinned 100 has no 1.21.4 counterpart (the spawn would be dropped); 1 maps to 1.
+                kind: 1,
                 position: [1.5, 64.0, -3.25],
                 velocity: [0.25, 0.5, -0.125],
                 pitch: 0,

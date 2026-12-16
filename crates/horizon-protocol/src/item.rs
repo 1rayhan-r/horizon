@@ -3108,8 +3108,9 @@ mod tests {
     #[test]
     fn teleport_randomly_has_no_flag_for_older_clients() {
         use crate::adapter::{ServerVersion, ids::Way};
-        // consumeSeconds 1.0, animation EAT, sound 0, particles, one effect: teleport_randomly 16.0, flag true.
-        let pinned: [u8; 14] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
+        // consumeSeconds 1.0, animation EAT, sound present as holder 0, particles, one effect:
+        // teleport_randomly 16.0, flag true.
+        let pinned: [u8; 15] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
         let written = |version: Option<ServerVersion>| {
             let _down = version.map(|v| ids::renumbering(v.ids().unwrap(), Way::Down));
             let mut w = Writer::new();
@@ -3146,7 +3147,7 @@ mod tests {
     fn teleport_randomly_from_an_older_client_gets_the_flag() {
         use crate::adapter::{ServerVersion, ids::Way};
         let older: [u8; 13] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0];
-        let pinned: [u8; 14] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
+        let pinned: [u8; 15] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
         for version in [ServerVersion::V1_21_8, ServerVersion::V26_2] {
             let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
             let mut r = Reader::new(&older);
