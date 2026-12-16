@@ -671,11 +671,19 @@ jobs:
   verify-windows-wasm-cache:
     name: verify (Windows Wasm cache)
     needs: verify-scope
-    if: github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.verify-scope.outputs.windows_wasm_cache != 'false'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: mod-wasm
+            cache-key: windows-mod-wasm-cache
+          - leg: chunk-store
+            cache-key: windows-chunk-store-cache
     defaults:
       run:
         shell: bash
@@ -688,9 +696,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: ${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the Windows Wasm module cache
+        if: ${{ matrix.leg == 'mod-wasm' }}
         run: cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache
       - name: Test the Windows chunk store
+        if: ${{ matrix.leg == 'chunk-store' }}
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "2"
         run: cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support
