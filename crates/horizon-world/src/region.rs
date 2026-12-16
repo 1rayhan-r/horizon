@@ -142,19 +142,15 @@ impl Write for Disk {
                     if buf.is_empty() {
                         continue;
                     }
-                    match sim.write(buf) {
-                        Ok(n) => {
-                            total += n;
-                            if n < buf.len() {
-                                break;
-                            }
-                        }
-                        // A torn write reports an error after its prefix
-                        // reached the drive, so its bytes cannot be counted
-                        // in `total`: returning Ok(total) would make the
-                        // caller retry the rest from the wrong position.
-                        // The error stays terminal, as `write_all` left it.
-                        Err(e) => return Err(e),
+                    // A torn write reports an error after its prefix
+                    // reached the drive, so its bytes cannot be counted
+                    // in `total`: returning Ok(total) would make the
+                    // caller retry the rest from the wrong position.
+                    // The error stays terminal, as `write_all` left it.
+                    let n = sim.write(buf)?;
+                    total += n;
+                    if n < buf.len() {
+                        break;
                     }
                 }
                 Ok(total)
