@@ -677,7 +677,14 @@ fn a_save_in_flight_at_close_refreshes_the_list_when_it_lands() {
     if let SubScreen::Configure { saving, .. } = &mut screen.subscreen {
         *saving = Some(job.clone());
     }
+    // The save was started for Play (`save_then`); closing abandons that
+    // action, so it cannot fire on a later, unrelated settings save.
+    screen.after_save = Some(AfterSave::Play(server(7, None)));
     screen.back_to_list();
+    assert!(
+        screen.after_save.is_none(),
+        "closing drops the abandoned save's queued action"
+    );
     assert!(matches!(screen.subscreen, SubScreen::Main));
     assert_eq!(
         screen.selected,

@@ -2247,8 +2247,16 @@ impl Screen {
             // The save outlived the configure screen: read the list again so
             // it shows the saved name/description. A failure has no screen
             // left to report to (the close already happened).
-            if result.is_ok() && matches!(self.subscreen, SubScreen::Main) {
-                self.refresh();
+            if matches!(self.subscreen, SubScreen::Main) {
+                // No configure screen is live to consume the action the save
+                // was started for (`save_then`'s Play/Open/Close) — Back
+                // abandoned it — so drop it here rather than let it fire on
+                // the next unrelated settings save. While a configure screen
+                // is open again, its own save owns `after_save`.
+                self.after_save = None;
+                if result.is_ok() {
+                    self.refresh();
+                }
             }
         }
         let mut refresh = false;
@@ -3601,6 +3609,9 @@ impl Screen {
             && let Some(job) = saving.take()
         {
             self.pending_save_job = Some(job);
+            // Closing abandons the action that save was started for: the
+            // retained job only refreshes the list when it lands.
+            self.after_save = None;
         }
         // `RealmsConfigureWorldScreen.onClose`: `stateChanged` resets the
         // list screen at once; the pending-invites screen's list reloads too

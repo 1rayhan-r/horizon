@@ -1073,10 +1073,26 @@ impl Game<'_> {
         if self.riding == Some(vehicle) {
             // `AbstractBoat.getControllingPassenger`: only the first
             // passenger drives a boat, and only when it is a player.
-            if self.boats.iter().any(|b| b.id == vehicle) && !self.controls_boat(vehicle) {
+            let boat = self.boats.iter().any(|b| b.id == vehicle);
+            if boat && !self.controls_boat(vehicle) {
                 return None;
             }
-            return Some(self.known_player_movement());
+            // Local/LAN play: `controls_boat` holds whenever there is no
+            // remote player, without asking who boarded first. A guest
+            // seated first (`seated_passengers` is in boarding order, and
+            // lists the acting guest for itself) drives the boat, so the
+            // window player's move is not the controlling one — fall
+            // through to the guest-driver reading below. A mob seated
+            // first likewise leaves the boat driverless there.
+            let seated_first_is_other = boat
+                && self.remote.is_none()
+                && self
+                    .seated_passengers(vehicle)
+                    .first()
+                    .is_some_and(|&(_, first, _)| Some(first) != self.lan_acting_entity);
+            if !seated_first_is_other {
+                return Some(self.known_player_movement());
+            }
         }
         // The same first-passenger rule for a guest driver: a mob seated
         // first leaves the vehicle driverless (`seated_passengers` is in
