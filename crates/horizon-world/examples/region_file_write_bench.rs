@@ -112,6 +112,16 @@ fn main() -> io::Result<()> {
         }
     }
 
+    // One region file holds 1024 chunk slots (`r.0.0.mca`): a larger count
+    // would put positions outside it and fail mid-run, after the fresh
+    // run directory below was created.
+    if chunks == 0 || chunks > 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--chunks must be between 1 and 1024",
+        ));
+    }
+
     let parent = dir.unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&parent)?;
     // An exclusively created per-run directory, even inside a supplied
