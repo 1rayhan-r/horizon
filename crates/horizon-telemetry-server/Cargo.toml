@@ -30,6 +30,11 @@ horizon-telemetry = { path = "../horizon-telemetry" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+# Same vendored mimalloc as the game workspace (see the root Cargo.toml): `horizon-threads`'
+# heap-owner report uses the vendored `mi_thread_id` export, which the registry build lacks.
+[patch.crates-io]
+libmimalloc-sys = { path = "../../third_party/libmimalloc-sys" }
+
 [profile.release]
 strip = true
 lto = "thin"

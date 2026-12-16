@@ -39,6 +39,11 @@ zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
+# Same vendored mimalloc as the game workspace (see the root Cargo.toml): `horizon-threads`'
+# heap-owner report uses the vendored `mi_thread_id` export, which the registry build lacks.
+[patch.crates-io]
+libmimalloc-sys = { path = "../../third_party/libmimalloc-sys" }
+
 [profile.release]
 strip = true
 lto = "thin"

@@ -879,7 +879,10 @@ mod tests {
         }
         {
             let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
-            assert_eq!(write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(), None);
+            assert_eq!(
+                write(component::ATTRIBUTE_MODIFIERS, &pinned).unwrap(),
+                None
+            );
         }
     }
 
