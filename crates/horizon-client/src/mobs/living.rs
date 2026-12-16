@@ -463,6 +463,9 @@ impl Mob {
         if matches!(&*self.kind.id, "minecraft:player" | "minecraft:mannequin") {
             return self.extra.avatar_pose.into();
         }
+        if super::villager::loaded_sleeping(self) {
+            return mod_api::Pose::Sleeping;
+        }
         mod_api::Pose::from_id(i32::from(self.extra.pose))
     }
     /// `dims` without the sleeping box: a sleeping villager's

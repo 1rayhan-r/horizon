@@ -171,10 +171,20 @@ pub fn start_sleeping(m: &mut Mob, p: [i32; 3], w: &MobWorld, events: &mut Vec<M
     );
     true
 }
+/// `LivingEntity.isSleeping` for a mob whose sleep is only its loaded
+/// `sleeping_pos` (`extra.sleeping_pos`): every species but a villager,
+/// wandering trader or mannequin, whose pose their own state carries.
+pub fn loaded_sleeping(m: &Mob) -> bool {
+    !matches!(
+        m.species(),
+        Species::Villager | Species::WanderingTrader | Species::Mannequin
+    ) && m.extra.sleeping_pos.is_some()
+}
 /// `LivingEntity.baseTick`: first-tick `setPosToBed` for a loaded sleeper.
 /// Reuse normal sleep positioning without its motion, memory or bed events.
 pub(super) fn refresh_sleeping_position(m: &mut Mob, w: &MobWorld) {
-    if let Some(position) = sleeping_pos(m).and_then(|p| w.sleeping_position(p)) {
+    let bed = sleeping_pos(m).or_else(|| m.extra.sleeping_pos.filter(|_| loaded_sleeping(m)));
+    if let Some(position) = bed.and_then(|p| w.sleeping_position(p)) {
         super::living::teleports::set_pos_with(m, position, w.section_writer.clone());
     }
 }

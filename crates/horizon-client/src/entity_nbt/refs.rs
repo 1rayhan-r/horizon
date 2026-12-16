@@ -223,6 +223,7 @@ mod tests {
             r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[3,64,-7]}"#,
         );
         assert_eq!(listed_pig.extra.sleeping_pos, Some([3, 64, -7]));
+        assert_eq!(listed_pig.pose(), mod_api::Pose::Sleeping);
 
         let mannequin = load_as(
             r#"{id:"minecraft:mannequin",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f,pose:"sleeping",sleeping_pos:[I;3,64,-7]}"#,

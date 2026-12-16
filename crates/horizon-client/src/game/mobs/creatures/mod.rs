@@ -1023,6 +1023,10 @@ impl Game<'_> {
         // `transformed` lookup then finds nothing) leaves the original
         // mob with its player credit restored, as it was before the move.
         let saved_credit = self.last_hurt_by_player.get(&from.id).copied();
+        // Kept with the credit: `transfer_conversion_identity` also moves
+        // the scoreboard team off the original, which a cancelled join
+        // below must put back on it.
+        let saved_team = self.conversion_team(from.id);
         self.transfer_conversion_identity(from.id, mob.id);
         if matches!(from.species(), Species::Zombie | Species::Husk) {
             let at = [from.position.x, from.position.y, from.position.z];
@@ -1060,6 +1064,12 @@ impl Game<'_> {
             if let Some(credit) = saved_credit {
                 self.last_hurt_by_player.remove(&id);
                 self.last_hurt_by_player.insert(from.id, credit);
+            }
+            // Its team goes back too: off the absent replacement, onto
+            // the original it was transferred from.
+            if let Some(team) = &saved_team {
+                self.leave_conversion_team(id, team);
+                self.join_conversion_team(from.id, team);
             }
             return None;
         };

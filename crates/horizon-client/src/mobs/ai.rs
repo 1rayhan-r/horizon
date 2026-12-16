@@ -1186,6 +1186,15 @@ pub fn tick_until_consumption(
         super::villager::stop_sleeping(m, w, events);
         super::villager_brain::woken(m, w.game_time);
     }
+    // A loaded sleeper of another species: the same bed check wakes it,
+    // clearing the position it loaded with instead of saving it forever.
+    if super::villager::loaded_sleeping(m)
+        && !m.extra
+            .sleeping_pos
+            .is_some_and(|p| w.block_name(p[0], p[1], p[2]).ends_with("_bed"))
+    {
+        m.extra.sleeping_pos = None;
+    }
     // Fox.aiStep consumes before its super.aiStep, so the hook and its RNG
     // precede goals, travel and block effects at the resumed position.
     if m.species() == Species::Fox
@@ -6268,6 +6277,71 @@ mod bed_wake_tests {
                     .any(|e| matches!(e, MobEvent::BedOccupied { .. })),
                 "refresh must not re-run startSleeping side effects"
             );
+        });
+        assert!(ran, "prepared Mob/bed world must actually run");
+    }
+
+    /// `LivingEntity.readAdditionalSaveData` for a mob with no villager
+    /// sleep state: a loaded `sleeping_pos` puts it in the sleeping pose
+    /// in its bed on the first tick, and a bed that is not there wakes
+    /// it and clears the position instead of saving it forever.
+    #[test]
+    #[ignore = "daily"]
+    fn a_loaded_generic_sleeping_pos_applies_live() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for x in 0..12 {
+                for z in 0..12 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            let mut bed = registry
+                .state(registry.default_state("minecraft:red_bed").unwrap())
+                .unwrap()
+                .clone();
+            bed.properties.insert("facing".into(), "north".into());
+            bed.properties.insert("occupied".into(), "false".into());
+            for (part, z) in [("head", 0), ("foot", 1)] {
+                bed.properties.insert("part".into(), part.into());
+                world.set(0, 64, z, registry.id(&bed).unwrap()).unwrap();
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let types = [(
+                "minecraft:pig".to_owned(),
+                std::sync::Arc::new(types.types["minecraft:pig"].clone()),
+            )]
+            .into_iter()
+            .collect();
+            let input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",Pos:[5.5d,64.0,5.5d],Health:10f,NoAI:1b,NoGravity:1b,PersistenceRequired:1b,sleeping_pos:[I;0,64,0],Motion:[0d,0d,0d]}"#).unwrap().0;
+            let mut loaded =
+                crate::entity_nbt::mob_from_nbt(&input, &types, 236, Some(w.registry)).unwrap();
+            assert_eq!(
+                loaded.position,
+                Vec3::new(5.5, 64.0, 5.5),
+                "loading alone must not perform the first-tick correction"
+            );
+            assert!(super::super::villager::loaded_sleeping(&loaded));
+            assert_eq!(loaded.pose(), mod_api::Pose::Sleeping);
+            let gone_input = horizon_core::nbt::parse_snbt(r#"{id:"minecraft:pig",Pos:[5.5d,64.0,5.5d],Health:10f,NoAI:1b,NoGravity:1b,PersistenceRequired:1b,sleeping_pos:[I;5,64,5],Motion:[0d,0d,0d]}"#).unwrap().0;
+            let mut gone =
+                crate::entity_nbt::mob_from_nbt(&gone_input, &types, 237, Some(w.registry))
+                    .unwrap();
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(loaded.tick(w, &mut fixture.level(), &mut events));
+            assert_eq!(loaded.position, Vec3::new(0.5, 64.6875, 0.5));
+            assert_eq!(loaded.extra.sleeping_pos, Some([0, 64, 0]));
+            assert_eq!(loaded.pose(), mod_api::Pose::Sleeping);
+            assert!(gone.tick(w, &mut fixture.level(), &mut Vec::new()));
+            assert_eq!(gone.position, Vec3::new(5.5, 64.0, 5.5));
+            assert_eq!(gone.extra.sleeping_pos, None);
+            assert_eq!(gone.pose(), mod_api::Pose::Standing);
         });
         assert!(ran, "prepared Mob/bed world must actually run");
     }
