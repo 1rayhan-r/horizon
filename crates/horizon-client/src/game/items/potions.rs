@@ -2027,6 +2027,9 @@ impl Game<'_> {
             let skip: &[Who] = if t.left_owner { &[] } else { &ridden };
             t.previous = t.position;
             self.thrown_potion_motion(t);
+            // The forward, drag-scaled motion before any deflection below
+            // reverses it: the departure check at a breeze hit judges it.
+            let forward = t.velocity;
             let next = Vec3::new(
                 t.position.x + t.velocity.x,
                 t.position.y + t.velocity.y,
@@ -2114,10 +2117,11 @@ impl Game<'_> {
                 return false;
             }
             if deflect_stop {
-                // `Projectile.tick` after the deflection's setPos: departure
-                // is judged from the hit position with the reversed motion.
+                // `Projectile.tick`'s `checkLeftOwner` runs before
+                // `hitTargetOrDeflectSelf` deflects, so departure at the hit
+                // position is judged with the forward motion.
                 if !t.left_owner {
-                    t.left_owner = thrown_left_owner(&boxes, t.position, t.velocity);
+                    t.left_owner = thrown_left_owner(&boxes, t.position, forward);
                 }
                 return t.age < 1200 && t.position.y >= self.world.below_world_y();
             }
@@ -3764,6 +3768,20 @@ mod tests {
         let beside_mount = Vec3::new(1.9, 0.0, 0.0);
         assert!(thrown_left_owner(&[body(0.0)], beside_mount, up));
         assert!(!thrown_left_owner(&[body(0.0), mount], beside_mount, up));
+        // At a breeze hit the check still uses the forward motion: thrown -x
+        // at a point just clear of the tree box ahead (+x), the forward sweep
+        // has left it, the reversed sweep back toward it has not.
+        let hit_point = Vec3::new(0.0, 1.0, 0.0);
+        assert!(thrown_left_owner(
+            &[body(1.5)],
+            hit_point,
+            Vec3::new(-0.6, 0.0, 0.0)
+        ));
+        assert!(!thrown_left_owner(
+            &[body(1.5)],
+            hit_point,
+            Vec3::new(0.3, 0.0, 0.0)
+        ));
         // No thrower (a dispenser's potion): it has left them already.
         assert!(thrown_left_owner(&[], eye, up));
     }
