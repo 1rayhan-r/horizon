@@ -5756,8 +5756,14 @@ impl Game<'_> {
         }
         // `AbstractArrow.getWeaponStack`: the bow or crossbow an arrow was
         // shot from, a thrown trident's own stack. A projectile with no
-        // weapon stack (a fireball, a spit) has no attacker loop.
+        // weapon stack (a fireball, a spit) has no attacker loop. A generic
+        // trident on a mob is the exception: its caller runs the trident
+        // item's own loop (`item_post_attack`, with ownerless/gone-owner
+        // and burst handling this loop lacks), so running it here too
+        // would apply the weapon loop twice; on a player victim that
+        // caller loop returns without running, so it runs here instead.
         let weapon = match p.kind {
+            ProjectileKind::Trident { .. } if matches!(who, Who::Mob(_)) => None,
             ProjectileKind::Trident { .. } => p.arrow.as_ref().map(|a| a.pickup_item.clone()),
             _ => p
                 .arrow
