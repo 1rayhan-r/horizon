@@ -153,6 +153,66 @@ fn a_falling_mobs_mace_smash_carries_density_and_stops_its_fall() {
     );
 }
 
+/// The smash reads the fall the blow was struck at, not the fall at event
+/// delivery: the zombie falls 2 blocks and hits, then lands during this
+/// tick's travel, resetting its fall to 0 before the game reads the blow.
+/// The tiers (8) and Density II's bonus (2) still ride on the base damage,
+/// as `MaceItem.getAttackDamageBonus` computed them at the hit.
+#[test]
+#[ignore = "daily"]
+fn a_mace_smash_uses_the_fall_the_blow_was_struck_at() {
+    let mut resources = None;
+    let mut g = crate::game::game_tests::tests::server_game(&mut resources);
+    g.options.dedicated = Some(Vec::new());
+    g.world = World::new(g.res.facts().air, 1);
+    let zombie = g.res.mob_types().get("minecraft:zombie").unwrap().clone();
+    let mut attacker = Mob::new(41, zombie, Vec3::new(2.5, 64.0, 0.5), 0.0);
+    attacker
+        .extra
+        .set_main_hand(Some(Arc::from("minecraft:mace")));
+    gear::set(
+        &mut attacker,
+        gear::MAIN,
+        vec![(Arc::from("minecraft:density"), 2)],
+    );
+    attacker.fall_distance = 2.0;
+    attacker.velocity = Vec3::new(0.0, -0.5, 0.0);
+    let base = gear::attack_damage(&attacker, Some(g.res.items()));
+    let cow = g.res.mob_types().get("minecraft:cow").unwrap().clone();
+    let mut victim = Mob::new(42, cow, Vec3::new(2.5, 64.0, 1.5), 0.0);
+    victim.health = 100.0;
+    horizon_client::mobs::finalize::set_base(
+        &mut victim,
+        horizon_client::mobs::finalize::Attr::Armor,
+        0.0,
+    );
+    g.mobs.push(attacker);
+    g.mobs.push(victim);
+    let mut mobs = std::mem::take(&mut g.mobs);
+    let mut test_level = horizon_client::health::TestLevel::new(0);
+    let mut level = test_level.level();
+    let mut events = Vec::new();
+    {
+        let w = g.mob_world_base(&[]);
+        let mut cx = Cx {
+            w: &w,
+            level: &mut level,
+            events: &mut events,
+        };
+        do_hurt_target(&mut mobs[0], Who::Mob(42), &mut cx);
+    }
+    // The landing this tick's travel brings resets the fall before the
+    // events are delivered.
+    mobs[0].fall_distance = 0.0;
+    g.mobs = mobs;
+    g.handle_mob_events(events).unwrap();
+    assert_eq!(
+        g.mobs[1].health,
+        100.0 - base - 8.0 - 2.0,
+        "smash tiers plus Density from the blow-time fall"
+    );
+}
+
 /// One falling zombie's mace blow at a player inside the hurt cooldown,
 /// where `hurtServer` refuses it; `prev` is the impulse context standing
 /// before the blow. Returns the zombie afterwards.

@@ -380,13 +380,20 @@ impl Game<'_> {
     /// for a smash, `minecraft:mob_attack` otherwise). `victim` is the
     /// target's kind id (`"this"` of the effects' contexts); `victim_id`
     /// its entity id when known, for a mod's custom damage effect. A mob
-    /// gone, or holding nothing, keeps the base amount.
+    /// gone, or holding nothing, keeps the base amount. `motion` is the
+    /// attacker's fall state when the blow was struck, as the attack event
+    /// recorded it: the smash bonus, the damage type and the effects'
+    /// `direct_motion` read that, not the fall at delivery, which this
+    /// tick's travel has since grown (no landing) or reset (a landing);
+    /// `None` (a path with no recorded blow) reads the attacker's current
+    /// fall.
     pub(in crate::game) fn mob_weapon_damage(
         &mut self,
         attacker: u32,
         victim: &str,
         victim_id: Option<u32>,
         base: f32,
+        motion: Option<(f64, bool)>,
     ) -> (f32, String) {
         use horizon_client::mobs::finalize as f;
         let Some(m) = self.mobs.iter().find(|m| m.id == attacker) else {
@@ -396,8 +403,14 @@ impl Game<'_> {
             return (base, "minecraft:mob_attack".into());
         };
         let kind = m.kind.id.clone();
-        let motion = (m.fall_distance, m.extra.fall_flying);
+        let motion = motion.unwrap_or((m.fall_distance, m.extra.fall_flying));
         let damage_type = self.stack_melee_damage_type(Some(&held), motion, false);
+        // `Enchantment.damageContext`: ORIGIN is the victim's position, on
+        // this context itself, so the smash bonus below (run on a copy of
+        // it) carries it too, as the player path's `smash_damage_bonus`
+        // does — `evaluate_weapon_damage`'s own origin fill would only
+        // reach its copy.
+        let origin = victim_id.and_then(|v| self.entity_origin(v));
         let ctx = EffectContext {
             this: Some(victim),
             attacker: Some(&kind),
@@ -405,6 +418,7 @@ impl Game<'_> {
             is_direct: true,
             damage_type: Some(&damage_type),
             direct_motion: Some(motion),
+            origin,
             ..Default::default()
         };
         let actors = victim_id.map(|v| (attacker, v));
@@ -436,6 +450,7 @@ impl Game<'_> {
         source: Damage,
         target: u32,
         amount: f32,
+        motion: Option<(f64, bool)>,
     ) -> (f32, Damage) {
         let attacker = match source.attacker {
             Some(Who::Mob(id)) => Some(id),
@@ -448,7 +463,8 @@ impl Game<'_> {
             .map(|m| m.kind.id.clone());
         match (attacker, victim) {
             (Some(id), Some(victim)) => {
-                let (amount, kind) = self.mob_weapon_damage(id, &victim, Some(target), amount);
+                let (amount, kind) =
+                    self.mob_weapon_damage(id, &victim, Some(target), amount, motion);
                 let kind = Self::damage_kind(&self.health_resources.damage, &kind);
                 (amount, Damage { kind, ..source })
             }
@@ -2314,6 +2330,7 @@ mod tests {
                     MobEvent::AttackMob {
                         target,
                         amount: 1.0,
+                        motion: None,
                         source: Damage {
                             kind: DamageKind::Spear,
                             attacker: Some(Who::Mob(901)),

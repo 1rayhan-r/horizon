@@ -1531,6 +1531,7 @@ mod guest_hit_tests {
                     ticks: 140,
                     amplifier: 0,
                     attacker: None,
+                    motion: None,
                 },
                 MobEvent::Sting {
                     target: Who::Player,

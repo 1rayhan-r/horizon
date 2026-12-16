@@ -2188,8 +2188,11 @@ pub enum MobEvent {
     /// the amount is the pre-enchantment base damage and the game runs
     /// `EnchantmentHelper.modifyDamage` and the weapon's attack bonus over
     /// it before the hit. `None` paths (a hoglin's throw, a nautilus dash)
-    /// already carry their final amount.
-    AttackPlayer(f32, [f64; 3], Option<u32>),
+    /// already carry their final amount. The last field is the attacker's
+    /// `(fall_distance, fall_flying)` when the blow was struck, before this
+    /// tick's travel may grow or reset the fall; `None` falls back to the
+    /// attacker's state when the game reads the blow.
+    AttackPlayer(f32, [f64; 3], Option<u32>, Option<(f64, bool)>),
     /// `Bee.doHurtTarget`: a sting that lands leaves its stinger and poisons.
     Sting {
         target: Who,
@@ -2209,6 +2212,9 @@ pub enum MobEvent {
         /// As [`MobEvent::AttackPlayer`]'s: `Some` runs the weapon's damage
         /// effects over the base amount in the game.
         attacker: Option<u32>,
+        /// As [`MobEvent::AttackPlayer`]'s last field: the attacker's fall
+        /// state when the blow was struck.
+        motion: Option<(f64, bool)>,
     },
     /// Damage of a given type to the player (guardian lasers, thorns, a
     /// ravager's roar, a goat's ram).
@@ -2318,6 +2324,9 @@ pub enum MobEvent {
         amount: f32,
         source: Damage,
         weapon: bool,
+        /// As [`MobEvent::AttackPlayer`]'s last field: the attacker's fall
+        /// state when the blow was struck.
+        motion: Option<(f64, bool)>,
     },
     /// A melee hit on another mob whose effect rides the hit:
     /// `CaveSpider`, `Husk` and `WitherSkeleton.doHurtTarget` add it inside
@@ -2332,6 +2341,8 @@ pub enum MobEvent {
         amplifier: i32,
         /// As [`MobEvent::AttackMob`]'s `weapon`.
         weapon: bool,
+        /// As [`MobEvent::AttackMob`]'s `motion`.
+        motion: Option<(f64, bool)>,
     },
     /// `ItemStack.hurtEnemy` of a mob's mace smash (`MaceItem.hurtEnemy`),
     /// inside `Mob.doHurtTarget`'s `if (wasHurt)`: only if the attack event

@@ -2891,13 +2891,13 @@ impl Game<'_> {
                 // (`entity_motion_events`, `tick_mob_sculk_events`). Birds
                 // above use their movement's flyDist/nextFlap threshold.
                 MobEvent::GameEvent { .. } => {}
-                MobEvent::AttackPlayer(amount, from, attacker) => {
+                MobEvent::AttackPlayer(amount, from, attacker, motion) => {
                     // `Mob.doHurtTarget`: the held weapon's damage effects
                     // and attack bonus run over the base amount first.
                     let (amount, kind) = match attacker {
                         Some(id) => {
                             let victim = self.player.as_ref().map(|p| p.entity_id as u32);
-                            self.mob_weapon_damage(id, "minecraft:player", victim, amount)
+                            self.mob_weapon_damage(id, "minecraft:player", victim, amount, motion)
                         }
                         None => (amount, "minecraft:mob_attack".to_owned()),
                     };
@@ -2919,11 +2919,12 @@ impl Game<'_> {
                     ticks,
                     amplifier,
                     attacker,
+                    motion,
                 } => {
                     let (amount, kind) = match attacker {
                         Some(id) => {
                             let victim = self.player.as_ref().map(|p| p.entity_id as u32);
-                            self.mob_weapon_damage(id, "minecraft:player", victim, amount)
+                            self.mob_weapon_damage(id, "minecraft:player", victim, amount, motion)
                         }
                         None => (amount, "minecraft:mob_attack".to_owned()),
                     };
@@ -3207,11 +3208,12 @@ impl Game<'_> {
                     amount,
                     source,
                     weapon,
+                    motion,
                 } => {
                     // `Mob.doHurtTarget`: the held weapon's damage effects
                     // and attack bonus run over the base amount first.
                     let (amount, source) = if weapon {
-                        self.mob_weapon_damage_for_mob(source, target, amount)
+                        self.mob_weapon_damage_for_mob(source, target, amount, motion)
                     } else {
                         (amount, source)
                     };
@@ -3251,12 +3253,13 @@ impl Game<'_> {
                     ticks,
                     amplifier,
                     weapon,
+                    motion,
                 } => {
                     // CaveSpider, Husk and WitherSkeleton.doHurtTarget: the
                     // effect sits inside the branch where the hit landed, and
                     // `LivingEntity.addEffect` takes a mob as well as a player.
                     let (amount, source) = if weapon {
-                        self.mob_weapon_damage_for_mob(source, target, amount)
+                        self.mob_weapon_damage_for_mob(source, target, amount, motion)
                     } else {
                         (amount, source)
                     };

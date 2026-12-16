@@ -361,6 +361,7 @@ fn stab_attack(
                     amount: damage,
                     source,
                     weapon: false,
+                    motion: None,
                 });
                 // `EnchantmentHelper.doPostAttackEffects` of the attacker
                 // weapon (Fire Aspect, Bane of Arthropods): the game runs

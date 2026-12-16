@@ -100,6 +100,11 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         super::creaking::on_attack(m, cx.events);
     }
     let amount = super::gear::attack_damage(m, cx.w.items);
+    // The fall state the blow is struck at: the game's weapon-effects pass
+    // runs at event delivery, after this tick's travel may have grown the
+    // fall or a landing reset it, so the attack events carry it recorded
+    // here, as `MaceHurtEnemyIfHit`'s `fall` does below.
+    let motion = (m.fall_distance, m.extra.fall_flying);
     let from = [m.position.x, m.position.y, m.position.z];
     let source = Damage::mob(m.id, from).with_species(m.species());
     let first_event = cx.events.len();
@@ -168,8 +173,9 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 ticks,
                 amplifier,
                 attacker: Some(m.id),
+                motion: Some(motion),
             },
-            None => MobEvent::AttackPlayer(amount, from, Some(m.id)),
+            None => MobEvent::AttackPlayer(amount, from, Some(m.id), Some(motion)),
         })),
         Who::Mob(id) => cx.events.push(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackMobWithEffect {
@@ -180,12 +186,14 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 ticks,
                 amplifier,
                 weapon: true,
+                motion: Some(motion),
             },
             None => MobEvent::AttackMob {
                 target: id,
                 amount,
                 source,
                 weapon: true,
+                motion: Some(motion),
             },
         }),
     }

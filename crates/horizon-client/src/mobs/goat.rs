@@ -609,6 +609,7 @@ fn ram_tick(m: &mut Mob, cx: &mut Cx) {
                 target: id,
                 amount,
                 weapon: false,
+                motion: None,
                 // The same `noAggroMobAttack`: a ram angers no mob.
                 source: Damage {
                     kind: DamageKind::MobAttackNoAggro,
