@@ -1182,13 +1182,15 @@ pub fn tick_until_consumption(
         super::villager::stop_sleeping(m, w, events);
         super::villager_brain::woken(m, w.game_time);
     }
-    // The same bed check for a mob asleep on its loaded sleeping_pos. A
-    // fox's `isSleeping` is its own flag, so its check never reads the
-    // loaded position (its first tick above still does, as vanilla's
-    // `baseTick` reads `getSleepingPos` directly).
+    // The same bed check for a mob asleep on its loaded sleeping_pos.
+    // `LivingEntity.hurtServer` also wakes such a sleeper when it is hurt,
+    // with its bed still standing (`stopSleeping`). A fox's `isSleeping`
+    // is its own flag, so its check never reads the loaded position (its
+    // first tick above still does, as vanilla's `baseTick` reads
+    // `getSleepingPos` directly).
     if m.species() != Species::Fox
         && let Some(p) = super::sync::loaded_sleeping_pos(m)
-        && !w.block_name(p[0], p[1], p[2]).ends_with("_bed")
+        && (m.hurt_time > 0 || !w.block_name(p[0], p[1], p[2]).ends_with("_bed"))
     {
         super::villager::stop_generic_sleeping(m, w, events);
     }
@@ -6378,6 +6380,48 @@ mod bed_wake_tests {
                     .iter()
                     .any(|e| matches!(e, MobEvent::BedOccupied { .. })),
                 "the first-tick refresh runs no startSleeping side effects"
+            );
+        });
+        assert!(ran, "prepared Mob/bed world must actually run");
+    }
+
+    /// `LivingEntity.hurtServer`: a generic mob asleep on its loaded
+    /// `sleeping_pos` wakes when hurt, even with its bed still standing:
+    /// it stands beside the bed, the head gives up its occupant, and the
+    /// position and `SLEEPING` pose are cleared.
+    #[test]
+    #[ignore = "daily"]
+    fn a_generic_loaded_sleeper_wakes_when_hurt_with_its_bed_standing() {
+        let ran = crate::mobs::world::with_built_test_world(&[], build_bed, |w, types| {
+            let mut loaded = loaded_cow(types, w);
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            assert!(loaded.tick(w, &mut fixture.level(), &mut events));
+            assert_eq!(loaded.extra.sleeping_pos, Some([0, 64, 0]));
+            assert!(super::super::sync::generic_sleeping(&loaded));
+            loaded.hurt_time = 10;
+            events.clear();
+            assert!(loaded.tick(w, &mut fixture.level(), &mut events));
+            assert_eq!(
+                loaded.extra.sleeping_pos, None,
+                "being hurt clears the loaded sleeping position"
+            );
+            assert!(!super::super::sync::generic_sleeping(&loaded));
+            assert_eq!(loaded.pose(), mod_api::Pose::Standing);
+            assert_ne!(
+                loaded.position,
+                Vec3::new(0.5, 64.6875, 0.5),
+                "waking stands beside the bed, out of it"
+            );
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    MobEvent::BedOccupied {
+                        pos: [0, 64, 0],
+                        occupied: false
+                    }
+                )),
+                "the bed head gives up its occupant: {events:?}"
             );
         });
         assert!(ran, "prepared Mob/bed world must actually run");
