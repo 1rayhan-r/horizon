@@ -57,12 +57,16 @@ pub struct Release {
     /// signature are there, while `tag` is the version it installs as (`nightly-2026-10-28-0c02067`).
     /// None for a release.
     pub nightly: Option<String>,
+    /// The Minecraft version the build plays, as the signed list names it (`dist::Tag::minecraft`);
+    /// None when the list doesn't say. The Versions page groups builds by it.
+    pub minecraft: Option<String>,
 }
 
 pub mod api_fallback;
 mod look_settings;
 mod play_log;
 mod play_step_log;
+mod process_output;
 mod release_assets;
 mod release_notes;
 pub use play_step_log::{format_play_duration, play_step, PlayStepFailure, PlayStepTimer};
@@ -772,6 +776,7 @@ pub(crate) fn parse_releases(
             }),
             prerelease: false,
             nightly: None,
+            minecraft: t.minecraft.clone(),
         })
         .collect();
     // Stable: tags that compare equal keep the list's order.
@@ -923,7 +928,11 @@ impl Links {
                         || url.is_empty()
                         || crate::browser::details::https(url).is_some()
                     {
-                        *slot = url.to_string();
+                        *slot = if key == "official_server" {
+                            url.to_string()
+                        } else {
+                            migrated_link(url)
+                        };
                     }
                 }
             }
@@ -941,6 +950,17 @@ impl Links {
             }
         }
         links
+    }
+}
+
+/// Moves a link off the pre-GitHub host: the signed list still carries the docs
+/// address in its old form ([`GITLAB_REPO_PREFIX`]), and until it is republished
+/// every launcher reading it would open the old host. Other projects' addresses
+/// on that host are untouched.
+fn migrated_link(url: &str) -> String {
+    match url.strip_prefix(horizon_addresses::GITLAB_REPO_PREFIX) {
+        Some(rest) => format!("{}{rest}", horizon_addresses::GITHUB_REPO_PREFIX),
+        None => url.to_string(),
     }
 }
 
@@ -1307,6 +1327,13 @@ fn pinned_file(
 /// Downloads one build the operation's list offers (or a snapshot named by its tag, signed for
 /// it by the current release keys), checks it and unpacks it; `progress` gets the fraction done.
 pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
+    crate::launcher_log::info("Install: resolving the game build");
+    let result = install_release(release, progress);
+    crate::launcher_log::outcome("Install game build", result.is_ok());
+    result
+}
+
+fn install_release(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
     let tag = release.tag.as_str();
     let settings = Settings::load();
     let assets = game_assets_for(
@@ -3264,6 +3291,13 @@ fn tail_of(file: &Path, lines: usize) -> Result<String, String> {
     Ok(all[all.len().saturating_sub(lines)..].join("\n") + "\n")
 }
 
+/// `logs --launcher`: the local launcher log only, never included in a game bug report.
+pub fn read_launcher_log(lines: usize) -> Result<(PathBuf, String), String> {
+    let path = crate::launcher_log::path();
+    let text = tail_of(&path, lines.max(1))?;
+    Ok((path, text))
+}
+
 /// `logs`: the end of the game's latest.log, or with `crash` its newest crash report. The path
 /// read comes first.
 pub fn read_logs(lines: usize, crash: bool) -> Result<(PathBuf, String), String> {
@@ -4538,7 +4572,7 @@ fn replace_bundle(new: &Path, app: &Path) -> Result<(), String> {
 }
 
 /// Retired macOS launchers are removed only once their executable is no longer in use.
-/// Run for every entry point (GUI, CLI and MCP), before a command can return or exec.
+/// The GUI runs this on a worker after its first frame; CLI and MCP run it before their command.
 pub fn cleanup_launcher_updates() {
     #[cfg(target_os = "macos")]
     if let Some(app) = app_bundle(exe_path()) {
@@ -5115,7 +5149,6 @@ pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String>
     let direct = job == Job::Client && crate::refusals::runs_horizon_directly(&cmd);
     let mut child = play_log::spawn(&mut cmd)?;
     let stdin = child.stdin.take();
-    let mut readers = Vec::new();
     let out = child
         .stdout
         .take()
@@ -5124,46 +5157,14 @@ pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String>
         .stderr
         .take()
         .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    for stream in [out, err].into_iter().flatten() {
-        let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            for line in crate::process::output_lines(stream) {
-                let _ = tx.send(Msg::Line(job, line));
-            }
-        }));
-    }
+    let streams: Vec<Box<dyn Read + Send>> = [out, err].into_iter().flatten().collect();
     let child = Arc::new(Mutex::new(child));
-    let waited = child.clone();
     let leases_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let refused = leases_refused.clone();
-    std::thread::spawn(move || {
-        for r in readers {
-            let _ = r.join();
-        }
-        let status = loop {
-            if let Some(s) = waited
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .try_wait()
-                .transpose()
-            {
-                break s;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
-        let result = match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => {
-                let exit = crate::refusals::exit_error(direct, s);
-                // Ordered before the send: the window reads it when the exit arrives.
-                refused.store(exit.leases_refused, std::sync::atomic::Ordering::SeqCst);
-                Err(exit.text)
-            }
-            Err(e) => Err(e.to_string()),
-        };
-        drop(runtime);
-        let _ = tx.send(Msg::Exit(job, result));
-    });
+    process_output::monitor_process(
+        child.clone(),
+        streams,
+        process_output::MonitorConfig::new(job, direct, leases_refused.clone(), Some(runtime), tx),
+    );
     Ok(Running {
         child,
         stdin,
@@ -5233,6 +5234,10 @@ mod tests {
                         size: a["size"].as_u64().unwrap_or(0),
                     })
                     .collect(),
+                minecraft: r["minecraft"]
+                    .as_str()
+                    .or_else(|| r["minecraft_version"].as_str())
+                    .map(str::to_owned),
             })
             .collect();
         horizon_release_sign::dist::Releases {
@@ -5360,6 +5365,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 size: 7,
             }],
+            minecraft: None,
         };
         let bases = [crate::dist::tests::serve(vec![(
             "nightly-2026-12-06-11cd443/SHA256SUMS".into(),
@@ -7299,6 +7305,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         assert!(launcher_update(&[r(own_tag())]).is_none());
         assert_eq!(launcher_version(&own_tag()), Some(VERSION));
@@ -7319,6 +7326,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: Some("nightly".into()),
+            minecraft: None,
         };
         let installed = [
             "v0.2.81".to_owned(),
@@ -7379,6 +7387,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         let mut list = vec![
             r("launcher-v0.16.0"),
@@ -7737,6 +7746,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         let releases = [r("v2026.10.13"), r("v2026.10.12")];
         assert_eq!(
@@ -8172,6 +8182,7 @@ pub fn {f}("
             asset: Some(("u".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         assert!(
             launcher_update_from(std::slice::from_ref(&release), "launcher@0.2.80-rc.1").is_some()
@@ -8240,6 +8251,30 @@ pub fn {f}("
                 docs: String::new(),
                 ..defaults.clone()
             }
+        );
+        // The signed list still carries the pre-GitHub docs address; it moves to the
+        // GitHub spelling (any other project's address on the old host is untouched).
+        let stale = format!(
+            "{}{}",
+            horizon_addresses::GITLAB_REPO_PREFIX,
+            "blob/main/docs/modding/src/introduction.md"
+        );
+        assert_eq!(
+            Links::parse(&format!(r#"{{"docs":"{stale}"}}"#)).docs,
+            format!(
+                "{}{}",
+                horizon_addresses::GITHUB_REPO_PREFIX,
+                "blob/main/docs/modding/src/introduction.md"
+            )
+        );
+        let other = format!(
+            "{}blob/main/README.md",
+            horizon_addresses::GITLAB_REPO_PREFIX
+                .replace("horizon-rust/horizon", "someone-else/project")
+        );
+        assert_eq!(
+            Links::parse(&format!(r#"{{"docs":"{other}"}}"#)).docs,
+            other
         );
         // The file on main says the same thing as the defaults.
         assert_eq!(Links::parse(include_str!("../links.json")), defaults);
@@ -9203,6 +9238,7 @@ pub fn {f}("
                 asset: Some(("fixture".into(), 1)),
                 prerelease: false,
                 nightly: None,
+                minecraft: None,
             };
             install_tag_with(
                 tag,

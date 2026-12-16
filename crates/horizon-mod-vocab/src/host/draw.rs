@@ -92,11 +92,19 @@ pub trait DrawContext {
     fn fill_gradient(&mut self, rect: [f32; 4], top: u32, bottom: u32) {
         unimplemented!("DrawContext::fill_gradient")
     }
+    /// Untextured triangles in GUI pixels, each corner carrying its own straight-alpha ARGB
+    /// colour (`0xAARRGGBB`), which blends across the triangle. Either winding draws, under
+    /// the current translation and clip ([`push_clip`](Self::push_clip)). If any corner is
+    /// non-finite before or after translation, the whole call draws nothing.
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        unimplemented!("DrawContext::triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
-    /// `name` (vanilla's `gui/...`, or a content mod's GUI texture
-    /// `mymod:gui/...`), drawn stretched into `dst` (`[x, y, w, h]` in GUI
-    /// pixels), every texel multiplied by `tint` (`0xAARRGGBB`, a fluid's colour)
-    /// when there is one. False when there is no such sprite.
+    /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
+    /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
+    /// drawn stretched into `dst` (`[x, y, w, h]` in GUI pixels), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`, a fluid's colour) when there is one.
+    /// False when there is no such sprite.
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         unimplemented!("DrawContext::sprite")
     }
@@ -545,6 +553,22 @@ pub trait BlockEntityDrawContext {
     fn block(&mut self, block: BlockKey, properties: &[(&str, &str)]) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_block")
     }
+    /// Draws the mod block entity `entity` (its type and saved fields) of a
+    /// block in state `state` under `draw`'s pose, as it is drawn in the world:
+    /// the block's part draws a copy of it with `block_entity_submit`, from the
+    /// block's lower north-west corner, with this frame's clocks and light. A
+    /// block that is not in the world shows what its block entity draws: a
+    /// carried block, a block in a mob's hands, a block that moves. The block's
+    /// model is not drawn: draw it with [`block`](Self::block). The copy's
+    /// `keep` does nothing, and its `spin` parts are turned to this frame. The
+    /// part sees this frame's block position and no world around it, as a
+    /// scene's block (`Scene`) does, so `block_entity_render_bounding_box` is
+    /// not asked for the copy. False, with nothing drawn, for an unknown
+    /// state, a block entity no part drew, and a call from inside such a draw
+    /// (one level only).
+    fn block_entity(&mut self, state: BlockState, entity: &SceneBlockEntity) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_block_entity")
+    }
     /// Draws `stack` under `draw`'s pose as an item is drawn in the world
     /// (`ItemModelResolver.updateForTopItem` and `ItemStackRenderState.submit`), centred on the
     /// pose's origin, in its model's `display` transform: `Fixed` as a
@@ -673,15 +697,20 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
-    /// under `draw`'s pose), as a tank's contents: `minecraft:water` or `minecraft:lava` with no
-    /// components. Each face tiles the fluid's animated still sprite (`block/water_still`), one
-    /// tile per block, cut at whole-block lines and keeping each part's place in its tile, with
-    /// no inset of the box. The tint is the stack's, not the biome's water colour, unless
-    /// `options.argb` replaces it. Sky light stays as `draw.light`; block light rises to the
-    /// fluid's own (15 for lava). No face is shaded by direction. Faces are sorted far to
-    /// near, alpha blended, culled from behind and write depth, drawn with the block entities
-    /// before the level's translucent terrain. A stack of 0 draws nothing and is `Ok` without
-    /// checking `bounds`; a refusal draws nothing.
+    /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any
+    /// fluid with a declared look (`data/<mod>/horizon/fluid/<name>.json`). Components on `stack`
+    /// are ignored. Each face tiles the fluid's animated still sprite (`block/water_still`) — or a
+    /// flat colour when the look names no sprite — one tile per block, cut at whole-block lines and
+    /// keeping each part's place in its tile, with no inset of the box. The tint is the fluid's own
+    /// (plain water `0xFF3F76E4`, lava white, or the look's tint defaulting to `0xFF9A9A9A`), never
+    /// the biome's water colour, unless `options.argb` replaces it. Sky light stays as `draw.light`;
+    /// block light rises to the fluid type's `light_level` (15 for lava). No face is shaded by
+    /// direction. Faces are sorted far to near, alpha blended, culled from behind and write depth,
+    /// drawn with the block entities before the level's translucent terrain. Returns
+    /// [`FluidBoxError::UnsupportedFluid`] for `minecraft:empty` or an unresolved fluid, and
+    /// [`FluidBoxError::MissingSprite`] for a fluid with no look or a sprite the loaded resources
+    /// lack. A stack of 0 draws nothing and is `Ok` without checking `bounds`; a refusal draws
+    /// nothing.
     fn fluid_box(
         &mut self,
         stack: &FluidStack,
@@ -743,6 +772,19 @@ pub trait WorldDrawContext {
     fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::world_draw_text")
     }
+    /// Submit a retained, pre-laid-out line of text ([`PreparedWorldTextRef`]) atomically at
+    /// `placement`, facing the camera as [`text`](Self::text) does without re-running font
+    /// layout, bidi shaping, or glyph lookup. Its glyph and background quads count against the
+    /// same per-view capacity as [`quads`](Self::quads). Retired, foreign, or
+    /// resource-invalidated handles return [`PreparedWorldTextError::Stale`].
+    fn prepared_text(
+        &mut self,
+        text: PreparedWorldTextRef,
+        placement: &WorldTextPlacement,
+    ) -> Result<(), PreparedWorldTextError> {
+        let _ = (text, placement);
+        unimplemented!("WorldDrawContext::prepared_text")
+    }
     /// Submit world quads drawn by the mod pipeline `pipeline`, atomically: its shader gets each
     /// quad's texture coordinate and colour, and its blend and depth modes apply. The quads
     /// count against the same per-view capacity as [`quads`](Self::quads), and within a stage
@@ -754,6 +796,21 @@ pub trait WorldDrawContext {
         quads: &[PipelineQuad],
     ) -> Result<(), PipelineDrawError> {
         unimplemented!("WorldDrawContext::pipeline_quads")
+    }
+    /// Write `bytes` into `pipeline`'s buffer at place `buffer` among those it registered with
+    /// [`RenderPipeline::reads_buffer`](crate::RenderPipeline::reads_buffer) (the first is 0),
+    /// from byte `offset`. The rest of the buffer keeps what it held, frame to frame, so write
+    /// only what changed. Every write of a frame lands before its first draw, in the order
+    /// written; a view writes at most the buffer's size into it. `offset` and the length are
+    /// multiples of 4. On `Err`, nothing of this call is written.
+    fn write_pipeline_buffer(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        buffer: u32,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), PipelineDrawError> {
+        unimplemented!("WorldDrawContext::write_pipeline_buffer")
     }
     /// Queued counts and fixed capacities, shared by both depth modes and all listeners.
     /// Capacity is allocated during setup, never grown during submission.

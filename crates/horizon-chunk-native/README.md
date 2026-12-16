@@ -55,3 +55,97 @@ entity and POI keys. A listing is not a durable snapshot: it can include a recor
 batch has not synced yet, or miss one being written. `SavedOldWorld` caches the old-chunk
 bits it builds from a listing; no save path adds old records at absent positions today,
 so a future import into a live folder has to invalidate that cache.
+
+## Converting a world (experimental)
+
+Run this on a copy of a closed 26.3 world (if the world has an older `DataVersion` or legacy
+root/`DIM-1`/`DIM1` layout, open the copy in Horizon once to upgrade and migrate it first):
+
+```sh
+horizon-client --resources /path/to/prepared/26.3 convert /path/to/world-copy --into native
+horizon-client --resources /path/to/prepared/26.3 convert /path/to/world-copy --into anvil
+```
+
+Pass `--game-dir DIR` or `--dev-mod PATH` if the world uses mods, or run
+`horizon-server [--dir DIR] convert --into native|anvil` for a stopped managed server. `--verify`
+is accepted and always active.
+
+The world converter (`convert::convert_world`) holds the world's `session.lock` for the entire
+run and writes `.chunk-convert-world` before modifying anything. While `.chunk-convert-world`
+exists, Horizon's client, integrated server, dedicated server and offline world tools refuse to
+open the world and ask you to re-run the conversion.
+
+- **Anvil -> native:** writes `.chunk-convert-world`, backs up `level.dat` to
+  `level.dat.anvil.backup`, writes `level.horizon.dat`, removes `level.dat_old` (so vanilla's
+  recovery cannot restore it), atomically replaces `level.dat` with the native guard placeholder,
+  converts every dimension under `dimensions/` with `convert_dimension`, then removes
+  `.chunk-convert-world`. Vanilla and older Horizon refuse the world from the moment the
+  placeholder is in place, before any dimension changes.
+- **Native -> Anvil:** writes `.chunk-convert-world`, converts every dimension back to Anvil,
+  backs up `level.horizon.dat` to `level.horizon.dat.backup`, atomically restores `level.dat`
+  from `level.horizon.dat`, removes `level.horizon.dat`, then removes `.chunk-convert-world`.
+  Vanilla and older Horizon refuse the world until every dimension is Anvil.
+
+Existing backups (`level.dat.anvil.backup`, `level.horizon.dat.backup`, and per-dimension
+`chunks.anvil.backup` / `chunks.horizon.backup`) are kept and never overwritten. Before starting
+another conversion in a direction you have already used, move that direction's metadata backup
+and each dimension's matching `chunks.*.backup` directory outside the world. The converter
+refuses to start if a backup path it needs is occupied and tells you which path to move. Do not
+move backups when resuming an interrupted conversion; re-run the same command to finish it.
+
+The world converter expects only files inside `region`, `entities`, `poi` and native
+store directories, including those inside a conversion backup. It stops before switching
+formats if a nested folder could hide another dimension. Inspect the reported path
+on the world copy before retrying.
+
+## Converting a dimension
+
+Use the example on a detached dimension copied from a closed world:
+
+```sh
+cargo run --release -p horizon-chunk-native --example convert_dimension -- \
+  --resources /path/to/prepared/26.3 --dimension /path/to/dimension-copy --into native --shape overworld
+```
+
+Use `--into anvil` to export back. The example infers the shape from an installed vanilla dimension's
+ID. For detached copies or custom IDs, pass `--shape overworld|nether|end` if a vanilla shape fits;
+otherwise use `convert::convert_dimension` with the correct `BackendContext`.
+This changes neither world metadata nor the dimension's location. Converting a dimension in
+place inside an existing world leaves its storage incompatible with that world's metadata, in
+either direction. Do not copy the result back into the original world or edit the metadata by
+hand. Use the [whole-world converter](#converting-a-world-experimental) to convert a playable
+world. For a legacy world with storage at the world root, `DIM-1/` or `DIM1/`, open the
+world copy in Horizon once to migrate its layout before using either converter.
+If the dimension is inside a world, keep the world's `session.lock` in the copy so the
+converter can hold it without writing outside the dimension. Symlinks below the world root are not
+supported. If an archive omitted the lock, create an empty
+`session.lock` in the closed copy's world root first.
+
+The converter opens native input without repairing it. If the store needs recovery,
+open a separate writable copy in Horizon, close it cleanly and convert that copy.
+The converter compares the reopened staging output against Horizon's vanilla NBT export,
+including a check for missing or extra positions. It applies SaveDir's record fixes before
+comparison, including to older proto chunks, which stay NBT. It does not compare raw Anvil
+bytes, timestamps, or the original heightmap cache; the export recomputes heightmaps. Light is
+recomputable and Horizon relights chunks when needed. A damaged Anvil header, unreadable record,
+malformed legacy biome array, or full chunk with unknown palette entries or invalid packed
+sections stops the conversion. Normal load/save changes, such as block entity order and removal
+of the obsolete full-chunk `CarvingMask`, are allowed. Anvil exports must also match after being
+loaded as a game save.
+Use `--keep-staging` to retain unfinished output for inspection.
+Empty region files are not records and remain in the backup. The native codec checks all
+three registry hashes on native full records; NBT-only stores have no numeric IDs to remap.
+
+The verified stage becomes a journal before any source move. The converter or the native
+factory finishes that journal on reopen: it syncs the backup moves, installs the output,
+then removes the journal. Staging without a journal is ignored. Keep vanilla and older
+Horizon builds closed until a converter retry or a journal-aware Horizon open finishes;
+those builds do not replay the journal. The old directories stay under `chunks.anvil.backup`
+or `chunks.horizon.backup`. A conversion never overwrites an existing backup.
+
+A whole-world conversion verifies the output for every dimension before publishing its world
+journal or changing `level.dat`. If a Native conversion is interrupted before replacing Anvil's
+`level.dat` with the guard, a retry uses the current readable Anvil metadata while no dimension
+has switched. The original Anvil metadata backup is kept. If an Anvil export has already
+restored a readable `level.dat` and all dimensions are Anvil, a retry leaves that file in place
+and finishes cleanup.

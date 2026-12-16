@@ -393,7 +393,6 @@ impl Game<'_> {
                     Ok(true)
                 }
                 Stage::Generation => {
-                    self.install_poi_claim_snapshot();
                     if save.started.elapsed() > Duration::from_secs(30) {
                         return Err("chunk generation did not finish before saving".into());
                     }
@@ -420,16 +419,18 @@ impl Game<'_> {
                     Ok(false)
                 }
                 Stage::Chunks(keys) => {
-                    self.install_poi_claim_snapshot();
+                    let poi_claims = self.poi_claim_snapshot();
                     let started = Instant::now();
                     for _ in 0..SNAPSHOTS_PER_FRAME {
                         let Some(&key) = keys.front() else { break };
                         let chunks = self.with_entities(self.world.chunks.get(&key));
                         self.native_full_chunk_snapshots(&chunks);
-                        self.save.save_later(
+                        self.save.save_later_with_poi_claims(
                             &chunks,
                             self.pack.assets.registry,
                             world_biomes!(self),
+                            None,
+                            Some(poi_claims.clone()),
                         )?;
                         self.world.modified.remove(&key);
                         keys.pop_front();
@@ -680,23 +681,30 @@ impl Game<'_> {
 impl Game<'_> {
     /// Save the level in place: its changed chunks, its entities and its raids.
     pub(super) fn save_level(&mut self, wait: bool) -> Result<()> {
-        self.save_level_pass(wait, wait)
+        self.save_level_pass(wait, wait, true)
     }
 
     /// Queue the level's snapshots for the writer and drain its generation, without waiting for
     /// the disk: what an idle close needs before it drops the level.
     pub(super) fn save_level_queued(&mut self) -> Result<()> {
-        self.save_level_pass(true, false)
+        self.save_level_pass_inner(true, false, true, true, true)
+    }
+
+    /// Snapshot the tickets the living villagers in this game currently hold so a
+    /// queued POI write records each block's live `free_tickets` (`PoiSection.pack`)
+    /// without mutating a shared global slot across concurrent regions.
+    pub(crate) fn poi_claim_snapshot(
+        &self,
+    ) -> std::sync::Arc<std::collections::HashMap<[i32; 3], i32>> {
+        std::sync::Arc::new(crate::mobs::villager_brain::taken_poi_tickets(&self.mobs))
     }
 
     /// Publish the tickets the living villagers hold, so the POI records a
     /// chunk save queues write each record's live `free_tickets`
-    /// (`PoiSection.pack`) instead of its type's max. Called before every
-    /// chunk save queues its records, eager saves included.
+    /// (`PoiSection.pack`) instead of its type's max.
+    #[allow(dead_code)]
     pub(crate) fn install_poi_claim_snapshot(&self) {
-        self.save.install_poi_claim_snapshot(std::sync::Arc::new(
-            crate::mobs::villager_brain::taken_poi_tickets(&self.mobs),
-        ));
+        self.save.install_poi_claim_snapshot(self.poi_claim_snapshot());
     }
 
     /// With `drain`, the generation and the saves in flight are waited for, and their proto
@@ -708,37 +716,61 @@ impl Game<'_> {
     /// With resident regions, none is brought home: each saves its own part on its own thread
     /// (region_saves.rs), and this writes what this game holds. A region's game writes its
     /// chunks and entities only; the level's own files are the server's.
-    pub(super) fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+    pub(super) fn save_level_pass(
+        &mut self,
+        drain: bool,
+        durable: bool,
+        publish_provenance: bool,
+    ) -> Result<()> {
+        self.save_level_pass_inner(drain, durable, publish_provenance, true, false)
+    }
+
+    pub(super) fn save_level_pass_inner(
+        &mut self,
+        drain: bool,
+        durable: bool,
+        publish_provenance: bool,
+        notify_regions: bool,
+        terminal_shutdown: bool,
+    ) -> Result<()> {
         let region = self.regions.worker;
-        if region || self.regions_hold_levels() {
-            self.regions.entities_before_save = Some(self.live_entity_ids().len());
-            if !region {
-                self.ask_regions_to_save(durable);
-            }
-        } else {
-            self.regions.entities_before_save = self.entities_with_residents();
+        if !self.region_write_allowed() {
+            return Err(super::region_saves::RegionAbandoned.into());
+        }
+        // Check save admission before advancing any save round or touching state.
+        self.admit_level_save()?;
+        if terminal_shutdown {
+            // Only on real shutdown / level close / `stop_region`: force-adopt every queued,
+            // held, and waiting parcel for this dimension so no crossed entity is left stranded
+            // outside disk. Non-shutdown `save-all` / `drain` must NOT bypass round gating or
+            // write live limbo entities to unheld chunks.
+            self.adopt_parcels_for_terminal_write();
+        }
+        if !region && !self.regions_hold_levels() {
             self.land_residents();
         }
-        self.admit_level_save()?;
+        self.regions.entities_before_save = None;
         if !region {
             self.save_border();
             self.save_chunk_tickets()?;
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        // Fresh chunks this writes through `save_finished` save their POI
-        // records too, so the snapshot is installed before the loop as well
-        // as before the modified chunks below.
-        self.install_poi_claim_snapshot();
         loop {
             match self
                 .streaming
                 .prepare_save(&mut self.world, drain, deadline)
             {
                 horizon_client::streaming::SaveStep::Full(chunk) => {
+                    if !self.region_write_allowed() {
+                        return Err(super::region_saves::RegionAbandoned.into());
+                    }
                     self.native_late_full_chunk_snapshot(&chunk);
                     self.streaming.save_finished(chunk);
                 }
                 horizon_client::streaming::SaveStep::Protos(protos) => {
+                    if !self.region_write_allowed() {
+                        return Err(super::region_saves::RegionAbandoned.into());
+                    }
                     self.native_proto_snapshots(&protos);
                     self.streaming.finish_save(protos, drain);
                     break;
@@ -753,30 +785,65 @@ impl Game<'_> {
         if !region {
             self.save.save_attachments(&self.world.attachments)?;
         }
+        if !self.region_write_allowed() {
+            return Err(super::region_saves::RegionAbandoned.into());
+        }
         for key in &keys {
             self.world.modified.remove(key);
         }
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
-        self.install_poi_claim_snapshot();
-        self.save
-            .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
+        let poi_claims = self.poi_claim_snapshot();
+        if !self.region_write_allowed() {
+            return Err(super::region_saves::RegionAbandoned.into());
+        }
+        let fence = self.regions.abandoned.as_deref();
+        self.save.save_later_with_poi_claims(
+            &chunks,
+            self.pack.assets.registry,
+            world_biomes!(self),
+            fence,
+            Some(poi_claims),
+        )?;
         // Prepare entities while the chunk writer runs, then use one barrier.
         if !drain {
             self.world.modified.autosaved(&keys, Instant::now());
         }
-        self.save_entities(false)?;
+        let mut limbo_error = None;
+        if let Err(error) = self.save_entities_with(false, terminal_shutdown) {
+            if error.is::<super::persist::LimboEntityReadError>() {
+                limbo_error = Some(error);
+            } else {
+                return Err(error);
+            }
+        }
         if !region {
             self.save_raids();
         }
         if durable || census.is_some() {
+            if !self.region_write_allowed() {
+                return Err(super::region_saves::RegionAbandoned.into());
+            }
             self.save.flush()?;
         }
         if let Some(census) = census {
-            self.publish_provenance_census(Pass::Save, &census);
+            if publish_provenance {
+                self.publish_provenance_census(Pass::Save, &census);
+            } else {
+                self.pending_provenance_saves.extend(census);
+            }
         }
         if !region && mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());
+        }
+        // Only after the server's own write succeeds, advance the save round and notify resident
+        // regions (waiting boundedly when `durable` is set).
+        if notify_regions && !region && self.has_active_resident_regions() {
+            self.ask_regions_to_save(durable);
+            self.dispatch_region_save_ask(durable);
+        }
+        if let Some(error) = limbo_error {
+            return Err(error);
         }
         Ok(())
     }
