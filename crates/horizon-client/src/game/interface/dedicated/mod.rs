@@ -967,8 +967,8 @@ fn parse_exploits(
     }
 }
 
-/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles for vanilla item-duplication
-/// exploits. All default to `true` (1:1 vanilla 26.3 parity) without the file or section, and
+/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles to patch vanilla item-duplication
+/// exploits. All default to `false` (1:1 vanilla 26.3 parity) without the file or section, and
 /// (with an error logged) when the section is invalid.
 fn load_exploits() -> horizon_server_files::exploits::Exploits {
     use horizon_server_files::exploits::Exploits;
@@ -981,10 +981,10 @@ fn load_exploits() -> horizon_server_files::exploits::Exploits {
                 log(
                     "INFO",
                     &format!(
-                        "Exploit toggles active (server.toml [exploits]): allow_rail_duplication={}, allow_carpet_duplication={}, allow_gravity_block_duplication={}",
-                        exploits.allow_rail_duplication,
-                        exploits.allow_carpet_duplication,
-                        exploits.allow_gravity_block_duplication,
+                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}",
+                        exploits.disable_rail_duplication,
+                        exploits.disable_carpet_duplication,
+                        exploits.disable_gravity_block_duplication,
                     ),
                 );
             }
@@ -1242,9 +1242,16 @@ thread_local! {
 
 /// Runs `f` and returns the lines it logged.
 pub(in crate::game) fn capture_log(f: impl FnOnce()) -> Vec<String> {
-    CAPTURE.set(Some(Vec::new()));
-    f();
-    CAPTURE.take().unwrap_or_default()
+    // A capture inside another (a mod's console command during a control request) keeps its
+    // own lines and leaves the outer one as it was.
+    let outer = CAPTURE.replace(Some(Vec::new()));
+    // A panic in `f` that a caller catches must not leave this capture installed.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let lines = CAPTURE.replace(outer).unwrap_or_default();
+    if let Err(payload) = ran {
+        std::panic::resume_unwind(payload);
+    }
+    lines
 }
 
 /// Main.main up to the server start: arguments, server.properties (stored
@@ -1784,7 +1791,7 @@ fn append(to: &mut Tag, sibling: Tag) {
 }
 
 /// What the server loop keeps between ticks.
-struct ServerState {
+pub(in crate::game) struct ServerState {
     lists: Arc<Mutex<Lists>>,
     console: mpsc::Receiver<String>,
     empty_ticks: i32,
@@ -2755,8 +2762,12 @@ impl Game<'_> {
                 self.kick_idle(idle_timeout);
             }
             // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
-            self.clock.record(tick_start.elapsed());
-            super::health::record_tick(tick_start.elapsed());
+            let took = tick_start.elapsed();
+            self.clock.record(took);
+            super::health::record_tick(took);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.anticheat_record_tick_duration(took);
+            }
             let whole = stretch.span("tick");
             if let Some(detail) = tick_detail.as_mut() {
                 horizon_client::server_perf::spans::complete_tick(
@@ -2944,30 +2955,51 @@ impl Game<'_> {
             Some(target.to_owned())
         } else {
             self.lan
-                .as_ref()?
-                .hub
-                .guests
-                .iter()
-                .find(|g| g.participates_online() && g.name.eq_ignore_ascii_case(target))
-                .map(|g| g.address.ip().to_string())
+                .as_ref()
+                .and_then(|h| {
+                    h.hub
+                        .guests
+                        .iter()
+                        .find(|g| g.participates_online() && g.name.eq_ignore_ascii_case(target))
+                        .map(|g| g.address.ip().to_string())
+                })
+                .or_else(|| {
+                    self.away_status_players()
+                        .find(|p| p.name.eq_ignore_ascii_case(target))
+                        .map(|p| p.address.ip().to_string())
+                })
         }
     }
 
-    /// Network players `BanIpCommands` and the management service disconnect for an address.
-    pub(super) fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+    /// Online players matching `ip` (canonical address), here and in resident worker regions.
+    pub(super) fn ip_ban_player_names(&self, ip: &str) -> Vec<(u128, String)> {
         // By the canonical address, as the login check finds a ban: a client on
         // `::ffff:192.0.2.1` is on `192.0.2.1`.
         let Ok(ip) = ip.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) else {
             return Vec::new();
         };
-        self.lan.as_ref().map_or_else(Vec::new, |h| {
+        let mut out: Vec<(u128, String)> = self.lan.as_ref().map_or_else(Vec::new, |h| {
             h.hub
                 .guests
                 .iter()
                 .filter(|g| g.participates_online() && g.address.ip().to_canonical() == ip)
-                .map(|g| g.uuid)
+                .map(|g| (g.uuid, g.name.clone()))
                 .collect()
-        })
+        });
+        for p in self.away_status_players() {
+            if p.address.ip().to_canonical() == ip && !out.iter().any(|(uuid, _)| *uuid == p.uuid) {
+                out.push((p.uuid, p.name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Network players `BanIpCommands` and the management service disconnect for an address.
+    pub(super) fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+        self.ip_ban_player_names(ip)
+            .into_iter()
+            .map(|(uuid, _)| uuid)
+            .collect()
     }
 
     /// ServerGamePacketListenerImpl.tick: players idle longer than the
@@ -3158,6 +3190,50 @@ impl Game<'_> {
         !canceled
     }
 
+    /// Console `/ban-ip <target> [reason]`: resolves local or worker-region players, updates the shared
+    /// IP ban list, notifies worker regions (`server_lists_changed`), reports affected players, and kicks them.
+    pub(in crate::game) fn console_ban_ip(&mut self, lists: &Arc<Mutex<Lists>>, rest: &[&str]) {
+        if rest.is_empty() {
+            return;
+        }
+        let lit = |s: &str| Text::literal(s.to_owned());
+        let target = rest[0];
+        let ip = self.ban_ip_target(target);
+        let Some(ip) = ip else {
+            self.console_reply(Text::translate("commands.banip.invalid", &[]));
+            return;
+        };
+        let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
+        let added = lists.lock().unwrap().ban_ip(&ip, reason.clone());
+        if !added {
+            self.console_reply(Text::translate("commands.banip.failed", &[]));
+            return;
+        }
+        // Notify resident worker regions so they reconcile the updated IP ban list.
+        self.server_lists_changed();
+        self.console_reply(Text::translate(
+            "commands.banip.success",
+            &[
+                lit(&ip),
+                reason.as_deref().map_or_else(
+                    || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
+                    lit,
+                ),
+            ],
+        ));
+        let banned = self.ip_ban_player_names(&ip);
+        let names: Vec<Text> = banned
+            .iter()
+            .map(|(uuid, name)| self.player_text(name, *uuid))
+            .collect();
+        if let Some(info) = ban_ip_info(&names) {
+            self.console_reply(info);
+        }
+        for (uuid, _) in banned {
+            self.kick_uuid(uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
+        }
+    }
+
     /// `DedicatedServer.handleConsoleInputs` and `DedicatedServer.runCommand`: one console or RCON line,
     /// run as the server (permission level 4) through `Commands.performPrefixedCommand`. Horizon's own
     /// console commands and the few vanilla ones not moved to the dispatcher yet are here; everything
@@ -3165,13 +3241,33 @@ impl Game<'_> {
     /// included, goes to the game's dispatcher, where `GameProfileArgument` and `EntityArgument`
     /// read selectors and Brigadier refuses what is left over (`command.unknown.argument`).
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
+        let lists = state.lists.clone();
+        self.console_builtin(Some(state), &lists, line, true);
+    }
+
+    /// The console's line as `console_command` runs it, with only the lists a mod can reach.
+    /// With `dispatch` off, a line no dedicated-only command takes is not run and the answer is
+    /// false (a mod's `Commands::run_console_command` hands it to the game's dispatcher itself);
+    /// without `state` the commands that need the tick loop's own state (`horizon-report`,
+    /// `horizon-trace`) answer that they cannot run. True when the line was taken.
+    /// This is `DedicatedServer.handleConsoleInputs` for one line.
+    pub(in crate::game) fn console_builtin(
+        &mut self,
+        state: Option<&mut ServerState>,
+        lists: &Arc<Mutex<Lists>>,
+        line: &str,
+        dispatch: bool,
+    ) -> bool {
         let line = line.strip_prefix('/').unwrap_or(line);
-        if !self.console_line_allowed(line) {
-            return;
+        // Only typed console and RCON input is heard (`ServerCommandEvent`); a mod's own
+        // `run_console_command` is not, as Paper's `dispatchCommand` is not.
+        if dispatch && !self.console_line_allowed(line) {
+            // A mod refused the line: it counts as taken, so nothing else runs it.
+            return true;
         }
         let mut words = line.split_whitespace();
         let Some(command) = words.next() else {
-            return;
+            return false;
         };
         let rest: Vec<&str> = words.collect();
         // A vanilla root a mod took over (`replace_vanilla_commands`) skips the console's own
@@ -3188,7 +3284,7 @@ impl Game<'_> {
                 Ok(()) => log("INFO", "digest-sync done"),
                 Err(e) => log("WARN", &format!("digest-sync: {e}")),
             }
-            return;
+            return true;
         }
         #[cfg(feature = "state-digest")]
         if command == "rng-tape-load" {
@@ -3201,13 +3297,20 @@ impl Game<'_> {
         match command {
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.
             "restart" => {
-                let mut lists = state.lists.lock().unwrap();
+                let mut lists = lists.lock().unwrap();
                 let reply = request_restart(supervised(), &mut lists.stop);
                 drop(lists);
                 self.console_reply(reply);
             }
             // Horizon's own, on the console only: a performance report (report.rs).
             "horizon-report" | "horizon-trace" => {
+                let Some(state) = state else {
+                    log(
+                        "INFO",
+                        "horizon-report and horizon-trace run from the console only",
+                    );
+                    return true;
+                };
                 let trace = command == "horizon-trace";
                 let parsed = if trace {
                     report::parse_trace(&rest)
@@ -3267,58 +3370,15 @@ impl Game<'_> {
                 }
             }
             "ban-ip" if !rest.is_empty() => {
-                let target = rest[0];
-                let ip = self.ban_ip_target(target);
-                let Some(ip) = ip else {
-                    self.console_reply(Text::translate("commands.banip.invalid", &[]));
-                    return;
-                };
-                let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
-                let added = state.lists.lock().unwrap().ban_ip(&ip, reason.clone());
-                if !added {
-                    self.console_reply(Text::translate("commands.banip.failed", &[]));
-                    return;
-                }
-                self.console_reply(Text::translate(
-                    "commands.banip.success",
-                    &[
-                        lit(&ip),
-                        reason.as_deref().map_or_else(
-                            || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
-                            lit,
-                        ),
-                    ],
-                ));
-                let banned: Vec<(u128, String)> = self
-                    .lan
-                    .as_ref()
-                    .map(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .filter(|g| g.address.ip().to_string() == ip)
-                            .map(|g| (g.uuid, g.name.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let names: Vec<Text> = banned
-                    .iter()
-                    .map(|(uuid, name)| self.player_text(name, *uuid))
-                    .collect();
-                if let Some(info) = ban_ip_info(&names) {
-                    self.console_reply(info);
-                }
-                for (uuid, _) in banned {
-                    self.kick_uuid(uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
-                }
+                self.console_ban_ip(lists, &rest);
             }
             "pardon-ip" if !rest.is_empty() => {
                 let ip = rest[0].to_owned();
                 if ip.parse::<std::net::IpAddr>().is_err() {
                     self.console_reply(Text::translate("commands.pardonip.invalid", &[]));
-                    return;
+                    return true;
                 }
-                let removed = state.lists.lock().unwrap().ip_bans.remove(&ip);
+                let removed = lists.lock().unwrap().ip_bans.remove(&ip);
                 let key = if removed {
                     "commands.pardonip.success"
                 } else {
@@ -3335,7 +3395,7 @@ impl Game<'_> {
                         for text in replies {
                             self.console_reply(text);
                         }
-                        return;
+                        return true;
                     }
                 };
                 // An RCON client's `say` is `[Rcon] message`, and its reply stays empty: the line is
@@ -3350,8 +3410,10 @@ impl Game<'_> {
                     h.hub.say(name, &message);
                 }
             }
+            _ if !dispatch => return false,
             _ => self.console_run_line(line),
         }
+        true
     }
 
     /// A console line the dedicated-only commands above did not take: the game's dispatcher, captured for the
@@ -3363,6 +3425,16 @@ impl Game<'_> {
         // looked up by the same first word `console_command` read.
         let ok = self.perform_native_console_command(line.trim())
             || self.as_console_in_overworld(|g| g.run_command(line));
+        // A line of a secret root (`Command::secret_input`) the dispatcher refuses before it reaches
+        // the mods (a tab for a space) fails with the typed text in its answer: logged as the mods'
+        // own failure is, without it.
+        if !ok
+            && self.native_commands.secret(line)
+            && let Some(captured) = self.chat_capture.as_mut()
+        {
+            captured.clear();
+            captured.push(Text::literal(super::native_server::SECRET_INPUT_FAILED));
+        }
         let lines = self.chat_capture.take().unwrap_or_default();
         let scattered = self.take_scattered();
         let routed = std::mem::take(&mut self.regions.routed_away);
@@ -3391,6 +3463,46 @@ impl Game<'_> {
         if let Some(h) = self.lan.as_mut() {
             h.hub.sync_all_effects();
         }
+    }
+
+    /// `Commands::run_console_command`'s first half: `line` (no slash) as the dedicated console
+    /// runs a command only it knows (`restart`, `horizon-report`, `say`, a single-name `kick`...),
+    /// with the lines it answered, as plain text. None when `line` is not one of those, or no
+    /// dedicated server is open: the game's dispatcher is then the caller's to ask. The
+    /// operators are not told of what it did (`broadcast-console-to-ops` is not the mod's).
+    pub(in crate::game) fn console_builtin_for_mod(&mut self, line: &str) -> Option<Vec<String>> {
+        // The caller removed one leading slash; a second one is no console command, and
+        // `console_builtin` would remove it too.
+        if line.starts_with('/') {
+            return None;
+        }
+        let lists = self.server_lists.clone()?;
+        let outer = self.console_broadcast.replace(false);
+        // A mod's line runs as the console's even inside an RCON line's handler.
+        let outer_rcon = std::mem::replace(&mut self.rcon_source, false);
+        // A captured mod command may have feedback pending in the chat capture: the built-in
+        // runs with its own, and the outer one is put back after it, a panic included.
+        let outer_chat = self.chat_capture.take();
+        let mut taken = false;
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_log(|| taken = self.console_builtin(None, &lists, line, false))
+        }));
+        self.console_broadcast = outer;
+        self.rcon_source = outer_rcon;
+        self.chat_capture = outer_chat;
+        let lines = match ran {
+            Ok(lines) => lines,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        taken.then(|| {
+            lines
+                .into_iter()
+                .map(|l| {
+                    l.strip_prefix("System chat: ")
+                        .map_or(l.clone(), str::to_owned)
+                })
+                .collect()
+        })
     }
 
     /// The message of a console `say` line as `SayCommand` takes it: the line is parsed as the
@@ -4418,6 +4530,19 @@ mod tests {
         );
     }
 
+    /// A capture inside another keeps its own lines and leaves the outer one as it was.
+    #[test]
+    fn a_nested_log_capture_leaves_the_outer_one_unchanged() {
+        let mut inner = Vec::new();
+        let outer = capture_log(|| {
+            log("INFO", "outer before");
+            inner = capture_log(|| log("INFO", "inner"));
+            log("INFO", "outer after");
+        });
+        assert_eq!(inner, ["inner"]);
+        assert_eq!(outer, ["outer before", "outer after"]);
+    }
+
     /// A console line runs in the overworld even after a server tick left the nether in place.
     #[test]
     fn console_commands_run_in_the_overworld() {
@@ -4525,26 +4650,26 @@ mod tests {
         use horizon_server_files::exploits::Exploits;
         assert_eq!(parse_exploits(""), Ok(Exploits::default()));
         assert_eq!(
-            parse_exploits("[exploits]\nallow_rail_duplication = false\n"),
+            parse_exploits("[exploits]\ndisable_rail_duplication = true\n"),
             Ok(Exploits {
-                allow_rail_duplication: false,
-                allow_carpet_duplication: true,
-                allow_gravity_block_duplication: true,
+                disable_rail_duplication: true,
+                disable_carpet_duplication: false,
+                disable_gravity_block_duplication: false,
             })
         );
         assert_eq!(
             parse_exploits(
-                "[exploits]\nallow_rail_duplication = false\nallow_carpet_duplication = false\nallow_gravity_block_duplication = false\n"
+                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\n"
             ),
             Ok(Exploits {
-                allow_rail_duplication: false,
-                allow_carpet_duplication: false,
-                allow_gravity_block_duplication: false,
+                disable_rail_duplication: true,
+                disable_carpet_duplication: true,
+                disable_gravity_block_duplication: true,
             })
         );
         for bad in [
-            "[exploits]\nallow_rail_duplication = \"no\"\n",
-            "[exploits]\nallow_unknown_duplication = false\n",
+            "[exploits]\ndisable_rail_duplication = \"no\"\n",
+            "[exploits]\ndisable_unknown_duplication = true\n",
         ] {
             assert!(parse_exploits(bad).is_err(), "expected error for:\n{bad}");
         }

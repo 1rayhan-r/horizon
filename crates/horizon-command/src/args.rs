@@ -1892,14 +1892,11 @@ impl ArgType {
                 if reader.can_read() && reader.peek() == '^' {
                     return Ok(Arg::Coords(parse_local_xz(reader)?));
                 }
-                let center = match self {
-                    ArgType::Vec2 { center } => Some(*center),
-                    _ => None,
-                };
-                let one = |reader: &mut Reader| match center {
-                    None => parse_coord_int(reader),
-                    // Vec2Argument.vec2(): integers are centred on the block unless the argument says not.
-                    Some(center) => parse_coord_double(reader, center),
+                let one = |reader: &mut Reader| match self {
+                    ArgType::ColumnPos => parse_coord_int(reader),
+                    // Vec2Argument.vec2() centres integers on the block; vec2(false) does not.
+                    ArgType::Vec2 { center } => parse_coord_double(reader, *center),
+                    _ => unreachable!(),
                 };
                 let x = one(reader)?;
                 if !reader.can_read() || reader.peek() != ' ' {

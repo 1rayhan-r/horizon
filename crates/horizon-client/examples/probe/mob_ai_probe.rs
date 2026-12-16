@@ -1691,6 +1691,7 @@ pub fn main() -> horizon_client::Result<()> {
                     test_level.random(),
                     &mut host,
                     &mut heart_events,
+                    creaking_heart::creaking_active(&w),
                 );
                 added.append(&mut host.added);
             }
