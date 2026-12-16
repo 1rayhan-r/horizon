@@ -3424,6 +3424,9 @@ impl Game<'_> {
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
             self.guest_entity_collisions(&mut colliders);
             let spawn = self.world_spawn_position();
+            // Pull shared cross-region hides before `tick_level`'s `sync_hidden`, so local
+            // viewers' `sees_hidden` sets are refreshed before player-list packets go out.
+            self.sync_shared_player_visibility();
             let events = {
                 let clock_rate = self.network_clock_rate();
                 let Some(host) = self.lan.as_mut() else {
@@ -3497,6 +3500,7 @@ impl Game<'_> {
                 }
                 events
             };
+            self.flush_dirty_node_sight();
             self.wake_woken_guests();
             let Some(host) = self.lan.take() else {
                 return;
