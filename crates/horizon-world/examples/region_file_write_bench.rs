@@ -86,12 +86,22 @@ fn main() -> io::Result<()> {
                 chunks = 128;
                 rounds = 3;
             }
-            "--chunks" => chunks = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "--chunks needs a number")
-            })?,
-            "--rounds" => rounds = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "--rounds needs a number")
-            })?,
+            "--chunks" => {
+                chunks = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "--chunks needs a number")
+                    })?;
+            }
+            "--rounds" => {
+                rounds = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "--rounds needs a number")
+                    })?;
+            }
             other if other.starts_with("--") => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

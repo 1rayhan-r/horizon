@@ -799,11 +799,8 @@ impl RegionFile {
                 }
                 let mut bufs = [IoSlice::new(&[][..]); 3];
                 for (i, slice) in bufs.iter_mut().enumerate().skip(part) {
-                    *slice = IoSlice::new(if i == part {
-                        &parts[i][skipped..]
-                    } else {
-                        parts[i]
-                    });
+                    let part_slice = if i == part { &parts[i][skipped..] } else { parts[i] };
+                    *slice = IoSlice::new(part_slice);
                 }
                 match self.file.write_vectored(&bufs) {
                     Ok(0) => {
