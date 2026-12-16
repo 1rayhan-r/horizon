@@ -133,6 +133,30 @@ pub struct SentEffect {
     pub tick_count: i32,
 }
 
+/// The scope of a sent boss bar: global (`/bossbar`) or tied to a level
+/// (Ender Dragon, Wither, Raid) by dimension id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentBossBarScope {
+    Global,
+    Level(String),
+}
+
+/// A boss bar as last sent to a viewer in `ClientboundBossEventPacket`, so a
+/// change becomes one packet and a vanished bar emits `BossAction::Remove`.
+#[derive(Clone, Debug)]
+pub struct SentBossBar {
+    pub id: u128,
+    pub name: horizon_core::nbt::Tag,
+    pub progress: f32,
+    /// `BossBarColor` and `BossBarOverlay` ordinals.
+    pub color: i32,
+    pub overlay: i32,
+    pub darken: bool,
+    pub music: bool,
+    pub fog: bool,
+    pub scope: SentBossBarScope,
+}
+
 /// ServerGamePacketListenerImpl.CLIENT_LOADED_TIMEOUT_TIME.
 pub const CLIENT_LOADED_TIMEOUT: u8 = 60;
 /// Ticks after a join or a respawn that a client on its loading screen hovers without floating
@@ -204,6 +228,9 @@ pub struct GuestMove {
     pub from: [f64; 3],
     pub to: [f64; 3],
     pub on_ground: bool,
+    /// The packet's `horizontalCollision` claim (flags bit 1), for the server
+    /// body's `setOnGroundWithMovement`.
+    pub horizontal_collision: bool,
     pub rests_on_ground: bool,
     pub boundary: Option<MoveBoundary>,
 }
@@ -288,6 +315,13 @@ pub struct Guest {
     /// The properties a native mod set (`player_set_profile_property`): overrides by name over the login
     /// ones in what is published (the player list, the profile lookups), never in `properties` itself.
     pub profile_overrides: Vec<horizon_protocol::packets::login::Property>,
+    /// The name other clients' player list gives the player (`player_set_profile_name`), in place
+    /// of `name`; nothing else reads it.
+    pub profile_name: Option<String>,
+    /// The entity the player's camera was last set to (`player_set_camera_entity`), by UUID: None for their own.
+    /// The camera is only ever sent as a packet, so a client that lost the entity (it was shown again as another
+    /// type) is sent the camera again once it has the entity back.
+    pub camera_target: Option<u128>,
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
@@ -355,6 +389,12 @@ pub struct Guest {
     /// Pending ClientboundPlayerPositionPacket id; movement is ignored until
     /// the client accepts it (ServerGamePacketListenerImpl.awaitingPositionFromClient).
     pub awaiting_teleport: Option<(i32, [f64; 3])>,
+    /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
+    /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
+    /// packet order (`handleUseItemOn`).
+    pub use_on_waits: VecDeque<bool>,
+    /// The answer for the `UseItemOn` being handled now, taken from `use_on_waits` (None for a use no packet made).
+    pub use_on_waiting: Option<bool>,
     /// The teleport awaited keeps the player's motion (`Hub::teleport_keeping_motion`).
     pub awaiting_keeps_motion: bool,
     /// Through a portal, until `LanHub::land` gives the client its position:
@@ -519,9 +559,10 @@ pub struct Guest {
     /// The 36 inventory slots (hotbar first), armor (head..feet) and off hand.
     pub inventory: Vec<Option<ItemStack>>,
     pub armor: [Option<ItemStack>; 4],
-    /// Armor as of this player's last `collectEquipmentChanges` look; swapped
-    /// with `armor` so each player compares against their own snapshot.
-    pub location_armor: [Option<ItemStack>; 4],
+    /// Equipment as of this player's last `collectEquipmentChanges` look;
+    /// swapped with `armor` so each player compares against their own
+    /// snapshot. In `EquipmentSlot` order.
+    pub location_equipment: [Option<ItemStack>; 8],
     pub offhand: Option<ItemStack>,
     /// `EquipmentSlot.BODY` and `SADDLE`, kept and saved like `Game::equipment`.
     pub equipment: horizon_items::equipment::Equipment,
@@ -564,6 +605,10 @@ pub struct Guest {
     /// the duration and `effects.tick_count` at the time, so a duration that
     /// only counted down is not sent again (`ServerPlayer.onEffectUpdated`).
     pub sent_effects: Vec<SentEffect>,
+    /// What the client was last told of each boss bar (`ClientboundBossEventPacket`),
+    /// keyed by bar UUID. Lives on the guest so region handoffs, splits, merges,
+    /// landings, portals, and teleports carry exact client HUD state.
+    pub sent_boss_bars: std::collections::HashMap<u128, SentBossBar>,
     /// The living vehicle whose effects the client was told (`ServerPlayer.startRiding`,
     /// `LivingEntity.sendEffectToPassengers`), and each effect as last seen there
     /// (`Hub::sync_vehicle_effects`).
@@ -929,6 +974,8 @@ impl Guest {
             name: j.name,
             properties: j.properties,
             profile_overrides: Vec::new(),
+            profile_name: None,
+            camera_target: None,
             entity_id,
             sender: j.sender,
             latency: j.latency,
@@ -965,6 +1012,8 @@ impl Guest {
             spawn: None,
             respawn_elsewhere: None,
             awaiting_teleport: None,
+            use_on_waits: VecDeque::new(),
+            use_on_waiting: None,
             awaiting_keeps_motion: false,
             landing: false,
             tp_held: false,
@@ -1029,7 +1078,7 @@ impl Guest {
             logs_kept: None,
             inventory: vec![None; 36],
             armor: [None, None, None, None],
-            location_armor: [None, None, None, None],
+            location_equipment: Default::default(),
             offhand: None,
             equipment: Default::default(),
             equipment_cache: Default::default(),
@@ -1055,6 +1104,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
+            sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
             menu_state: 0,
@@ -1284,6 +1334,16 @@ impl Guest {
     /// The body remains paired while alive, or until its twentieth death tick.
     pub fn body_present(&self) -> bool {
         self.health > 0.0 || self.death_time < 20
+    }
+    /// Whether this player's body blocks placing blocks (`EntityGetter.isUnobstructed`):
+    /// placed, loaded, participating in simulation, not a spectator, and not yet removed
+    /// (a dead player stays in the level until `LivingEntity.tickDeath` removes it at tick 20).
+    pub fn blocks_building(&self) -> bool {
+        self.participates_in_player_simulation()
+            && self.placed
+            && self.loaded
+            && self.body_present()
+            && !self.spectator()
     }
     /// `LivingEntity.tickDeath` for a dead player: true once its body is
     /// removed, 20 ticks after it died (`remove(KILLED)`, whose

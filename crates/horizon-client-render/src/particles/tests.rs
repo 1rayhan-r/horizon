@@ -1,48 +1,8 @@
 use super::*;
 
-fn with_empty_particle_level(test: impl FnOnce(&ParticleLevel<'_>)) {
-    use {
-        horizon_core::nbt::Tag,
-        horizon_world::{
-            DATA_VERSION,
-            collision::CachedCollisionRegistry,
-            registry::{BlockRegistry, BlockStateId},
-        },
-    };
-    let states = || Tag::List(vec![Tag::String("minecraft:air".into())]);
-    let registry = BlockRegistry::from_nbt(&Tag::compound([
-        ("DataVersion", Tag::Int(DATA_VERSION)),
-        ("states", states()),
-        ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
-    ]))
-    .unwrap();
-    let cached = CachedCollisionRegistry::from_nbt(
-        &Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
-            ("states", states()),
-            ("shapes", Tag::List(vec![])),
-            ("cached_shapes", Tag::IntArray(vec![-1])),
-        ]),
-        &registry,
-    )
-    .unwrap();
-    let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
-    let facts = BlockFacts {
-        states: vec![],
-        air: BlockStateId(0),
-        woods: HashMap::new(),
-        sign_texts: HashMap::new(),
-        experience: Default::default(),
-    };
-    let world = World::new(BlockStateId(0), 0);
-    test(&ParticleLevel {
-        world: &world,
-        facts: &facts,
-        collision: &collision,
-        player: None,
-        cached_chunk: std::cell::Cell::new(None),
-    });
-}
+#[path = "../../fixtures/empty_particle_level.rs"]
+mod empty_particle_level;
+use empty_particle_level::with_empty_particle_level;
 
 #[test]
 fn special_particles_wait_for_admission_without_ticking_or_counting() {
@@ -228,6 +188,34 @@ fn guardian_lifetime_starts_only_after_particle_admission() {
             0,
             "Particle.tick removes at age++ >= lifetime"
         );
+    });
+}
+
+/// `ElderGuardianParticle$Provider.createParticle`: the particle type itself
+/// (a packet's or `/particle`'s `minecraft:elder_guardian`) queues the same
+/// 30-tick apparition as the curse game event, and its `overrideLimiter`
+/// (`ParticleTypes.register(name, true)`) spawns it from any distance.
+#[test]
+fn an_elder_guardian_particle_spawns_the_apparition_from_any_distance() {
+    with_empty_particle_level(|level| {
+        let mut engine = ParticleEngine::new(
+            &ResourceSource::indexed(Default::default()),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let options = ParticleOptions::simple(ParticleType::ElderGuardian);
+        engine.add(&options, [1000.0; 3], [0.0; 3]);
+        assert_eq!(
+            engine.made().get("elder_guardian"),
+            Some(&1),
+            "the apparition counts as made"
+        );
+        assert_eq!(engine.group_count(), 0, "queued, not yet admitted");
+        engine.tick(level);
+        assert_eq!(engine.elder_guardians(), [30]);
+        assert_eq!(engine.len(), 0, "no sprite quad is made for it");
+        engine.tick(level);
+        assert_eq!(engine.elder_guardians(), [29]);
     });
 }
 

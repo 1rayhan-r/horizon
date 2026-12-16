@@ -147,6 +147,16 @@ impl CheckedStage {
         })
     }
 
+    /// Whether the entity stage reads the shared atlas's LabPBR maps (`entity_normal_map`,
+    /// `entity_specular_map`): its pack sets `[entity] entity_maps` (`stages::ENTITY_MAPS`), so
+    /// the frame's group binds them.
+    pub fn entity_maps(&self) -> bool {
+        self.module
+            .global_variables
+            .iter()
+            .any(|(_, g)| g.name.as_deref() == Some("horizon_entity_normals"))
+    }
+
     /// Whether `EntityInput` has `entity_material` (`inputs::ENTITY_MATERIAL`): its pack's files
     /// name it (`stages::names_entity_material`), so the renderer's constructor passes it.
     pub fn entity_material(&self) -> bool {
@@ -524,12 +534,17 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size, the sun's tilt and the moon's orbit follow need no
-    // `override`: the frame has the size, the directions and the moon.
+    // The options the shadow map's size and entities, the sun's tilt and the moon's orbit follow
+    // need no `override`: the frame has the size, the directions and the moon, and the engine
+    // draws the entities or not.
     let sizes: Vec<&String> = m
         .shadow
         .iter()
-        .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .flat_map(|s| {
+            (s.resolution_option.iter())
+                .chain(&s.distance_option)
+                .chain(&s.entities_option)
+        })
         .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
         .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
         .collect();

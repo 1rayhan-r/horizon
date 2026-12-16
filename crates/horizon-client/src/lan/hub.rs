@@ -44,6 +44,7 @@ mod activity;
 pub mod advancements;
 mod block_changes;
 pub mod chat;
+mod disguise;
 pub mod word_list;
 pub use word_list::SharedChatGuard;
 mod fake_kicks;
@@ -418,9 +419,16 @@ pub struct Hub {
     /// only players of at least that permission level see them, in the
     /// player list, the world and their joining and leaving.
     pub hidden: crate::fast_hash::FxHashMap<u128, u8>,
+    /// Players `player_hide_node` hid, by UUID, and the node that lets a viewer see them. Kept in
+    /// sync across hubs through `SharedNames::node_hidden`.
+    pub node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// Players `refresh_player` hid from everyone: the level a mod hid them
     /// at before (`hidden`), and the tick it began.
     refreshing: Vec<(u128, u64)>,
+    /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
+    disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
+    /// Entities whose disguise changed: their clients are sent them again.
+    disguise_dirty: Vec<(u128, u64)>,
     /// Scratch buffers reused by `sync_hidden` to avoid O(N² * |tab_hidden|) scans and per-call allocations.
     tab_hidden_scratch: crate::fast_hash::FxHashSet<u128>,
     hidden_candidates_scratch: Vec<usize>,
@@ -430,7 +438,9 @@ pub struct Hub {
     /// game replaces it on each reload.
     pub loop_context: Arc<LoopContext>,
     pub encoder: ChunkEncoder,
-    pub(in crate::lan) terrain: Option<Box<super::terrain_view::Views>>,
+    /// Per-hub resident terrain encoder cache and worker pool; definitions and per-player
+    /// assignments live in `self.lan.shared.terrain` so every region hub shares them.
+    pub(in crate::lan) terrain_resident: Option<Box<super::terrain_view::Resident>>,
     pub guests: super::guest_list::GuestList,
     pub(super) sync: Arc<SyncData>,
     /// The active world session rule definitions.
@@ -511,6 +521,9 @@ pub struct Hub {
     pub overworld_partial: f32,
     /// The End clock instance's partial tick, told for the other clocks.
     pub end_partial: f32,
+    /// Every world clock's `(total_ticks, partial_tick, effective_rate)` by registry
+    /// name, filled by `sync_hub_clocks` for full-sync `SetTime` packets.
+    pub clocks: std::collections::BTreeMap<String, (i64, f32, f32)>,
     /// Bumped by every `/time` command mutation (`ServerClockManager.modifyClock`):
     /// the next publication for an audience tells that audience the full clock
     /// state at once, even when the change is inside `sync_world`'s jump threshold
@@ -564,14 +577,20 @@ pub struct Hub {
     /// taken in (`sync_shared_names`).
     hub_number: u64,
     names_seen: u64,
+    /// Whether `sync_shared_names` pulled a `node_hidden` change whose local viewer `sees_hidden`
+    /// sets still need `Game::refresh_node_sight`.
+    node_sight_dirty: bool,
     /// Chat lines said by players of this hub that players away in resident regions have to be sent too: the
     /// server's thread carries them there ([`RegionChat`]). Only filled while regions are resident.
     pub region_chat_out: Vec<chat::RegionChat>,
     /// The sleep counts (players not in spectator mode, in bed, asleep 100 ticks) the resident regions reported
-    /// last, summed: the server's night skip counts them with its own players. In a region's hub: its own report.
-    pub away_sleep: (i64, i64, i64),
-    /// The night was skipped: the region wakes its players on its next tick.
-    pub wake_request: bool,
+    /// last, summed per dimension: the server's night skip counts them with its own players in that dimension.
+    /// In a region's hub: its own report under its dimension.
+    pub away_sleep: std::collections::HashMap<String, (i64, i64, i64)>,
+    /// Dimensions whose night was skipped: each resident region in that dimension wakes its players on its next tick.
+    pub wake_request: std::collections::HashSet<String>,
+    /// Highest night-skip wake epoch this region hub has received from the server thread.
+    pub wake_epoch: u64,
     /// Network events a landing gave back: the next poll handles them first.
     replay: Vec<(NetEvent, crate::net::ingress::ReceiveLease<NetEvent>)>,
     /// Each level's tracked entities, by dimension.
@@ -1072,6 +1091,9 @@ impl Hub {
         // The item ledger is the server's, shared: a region books its clicks and turns in it and
         // mints from its counter, exactly as the server hub does (main's antidupe host).
         self.provenance.clone_from(&from.provenance);
+        // Terrain view definitions and per-player assignments live in `lan.shared.terrain`, which
+        // every region shell already shares via `Lan::detached`; each hub keeps its own
+        // `terrain_resident` encoder cache.
         // The region's players are checked on its thread, with the server's settings, flag log and kicks.
         if self.anticheat.is_some() != from.anticheat.is_some() {
             self.anticheat = from.anticheat.as_ref().map(|a| Box::new(a.for_region()));
@@ -1249,6 +1271,7 @@ impl Hub {
             level_clock: None,
             overworld_partial: 0.0,
             end_partial: 0.0,
+            clocks: Default::default(),
             clock_revision: 0,
             clock_revision_told: 0,
             ticking: (20.0, false),
@@ -1267,13 +1290,15 @@ impl Hub {
             item_ids: Default::default(),
             entity_types: Default::default(),
             away: Default::default(),
-            away_sleep: (0, 0, 0),
-            wake_request: false,
+            away_sleep: std::collections::HashMap::new(),
+            wake_request: std::collections::HashSet::new(),
+            wake_epoch: 0,
             away_duplicates: Vec::new(),
             away_inbox: Arc::default(),
             region_shell: false,
             hub_number,
             names_seen: 0,
+            node_sight_dirty: false,
             region_chat_out: Vec::new(),
             replay: Vec::new(),
             entities: Default::default(),
@@ -1288,7 +1313,7 @@ impl Hub {
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
             chunk_watches: ChunkWatchLog::default(),
-            terrain: None,
+            terrain_resident: None,
             packet_drain: None,
             deferred_payloads: Default::default(),
             pending_kicks: Vec::new(),
@@ -1308,7 +1333,10 @@ impl Hub {
             mods_loaded: false,
             pong_listened: false,
             hidden: Default::default(),
+            node_hidden: std::collections::HashMap::new(),
             refreshing: Vec::new(),
+            disguises: Default::default(),
+            disguise_dirty: Vec::new(),
             tab_hidden_scratch: Default::default(),
             hidden_candidates_scratch: Vec::new(),
             teams: Vec::new(),
@@ -1407,17 +1435,44 @@ impl Hub {
             e.sender.send(body.to_vec());
         }
     }
-    /// The roster entries of the players in other hubs, as list entries for a newcomer (those it may see).
-    fn roster_infos(&self, permission: u8, except_uuid: u128) -> Vec<play::PlayerInfo> {
+    /// The names of the players in other hubs that `viewer` may see, for command completion: the server's players
+    /// are all of them, not only those this hub holds.
+    pub fn roster_player_names(&self, viewer: &Guest) -> Vec<String> {
         self.lan
             .shared
             .roster_others(|c| self.guest(c).is_some())
             .into_iter()
-            .filter(|e| e.uuid != except_uuid && self.sees(permission, e.uuid))
-            .map(|e| {
+            .filter(|e| self.sees_from(viewer, e.uuid))
+            .filter_map(|e| e.info.name)
+            .collect()
+    }
+    /// The players in other hubs: the receivers of a line that this hub's players said, which `chat_recipient`
+    /// is asked about as it is for this hub's own.
+    pub fn roster_other_uuids(&self) -> Vec<u128> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .map(|e| e.uuid)
+            .collect()
+    }
+    /// The roster entries of the players in other hubs, as list entries for a newcomer (those it
+    /// may see). Players hidden from the newcomer are appended to `hidden` so `tab_hidden` tracks
+    /// them until they become visible (e.g. once `sees_hidden` is granted or they unvanish).
+    fn roster_infos(&self, viewer: &Guest, hidden: &mut Vec<u128>) -> Vec<play::PlayerInfo> {
+        self.lan
+            .shared
+            .roster_others(|c| self.guest(c).is_some())
+            .into_iter()
+            .filter(|e| e.uuid != viewer.uuid)
+            .filter_map(|e| {
+                if !self.sees_from(viewer, e.uuid) {
+                    hidden.push(e.uuid);
+                    return None;
+                }
                 let mut info = e.info;
                 info.latency = Some(e.latency.load(Ordering::Relaxed));
-                info
+                Some(info)
             })
             .collect()
     }
@@ -1489,13 +1544,21 @@ impl Hub {
         self.lan.shared.roster_set(super::RosterEntry {
             conn: g.conn,
             uuid: g.uuid,
+            name: g.name.clone(),
             entity_id: g.entity_id as u32,
             sender: g.sender.clone(),
             info: self.player_info(g.uuid, &g.name, g.game_mode, 0),
             latency: g.latency.clone(),
             permission: g.permission,
+            chat_visibility: g.info.chat_visibility,
             scoreboard: None,
-            place: None,
+            place: Some(super::RosterPlace {
+                dimension: g.dimension,
+                position: g.position,
+                rotation: [g.yaw, g.pitch],
+                health: g.health,
+                game_mode: g.game_mode,
+            }),
         });
     }
     /// [`Self::broadcast`] to the held players as well, which keep a picture of
@@ -1864,6 +1927,33 @@ impl Hub {
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
+    /// A system message for the placed guests `to` picks and remote-region players `remote` picks.
+    pub fn system_message_to_guests(
+        &self,
+        content: Tag,
+        to: impl FnMut(&Guest) -> bool,
+        remote: impl FnMut(&super::RosterEntry) -> bool,
+    ) {
+        self.send_system(content, to, remote);
+    }
+    /// A system message about `actor` (advancements, deaths): when `actor` is hidden via
+    /// `player_hide` / `player_hide_node`, delivery is scoped to `actor` and viewers who can see
+    /// `actor` (`sees_from` locally, `sees` across regions) in addition to `hears`. When `actor`
+    /// is not hidden, identical to [`Self::system_message_to`].
+    pub fn system_message_about(&self, actor: u128, content: Tag, hears: impl Fn(&str) -> bool) {
+        if self.hidden.contains_key(&actor) {
+            self.system_message_to_guests(
+                content,
+                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |e| {
+                    (e.uuid == actor || self.sees(e.permission, actor))
+                        && e.info.name.as_deref().is_some_and(&hears)
+                },
+            );
+        } else {
+            self.system_message_to(content, hears);
+        }
+    }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
         self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
@@ -1875,8 +1965,8 @@ impl Hub {
     fn send_system(
         &self,
         content: Tag,
-        to: impl Fn(&Guest) -> bool,
-        remote: impl Fn(&super::RosterEntry) -> bool,
+        mut to: impl FnMut(&Guest) -> bool,
+        mut remote: impl FnMut(&super::RosterEntry) -> bool,
     ) {
         let body = super::Body::shared(
             C::SystemChat(play::SystemChat {
@@ -1905,8 +1995,43 @@ impl Hub {
             overlay: true,
         }));
     }
+    /// Reported sleep counts from resident regions in `dim`.
+    pub fn away_sleep_for(&self, dim: &str) -> (i64, i64, i64) {
+        self.away_sleep.get(dim).copied().unwrap_or((0, 0, 0))
+    }
+    /// Sets reported sleep counts from resident regions in `dim`.
+    pub fn set_away_sleep(&mut self, dim: &str, counts: (i64, i64, i64)) {
+        if counts == (0, 0, 0) {
+            self.away_sleep.remove(dim);
+        } else {
+            self.away_sleep.insert(dim.to_owned(), counts);
+        }
+    }
+    /// Subtracts a region's reported sleep counts from `dim`'s total when that region ends or lands.
+    pub fn take_away_sleep(&mut self, dim: &str, delta: (i64, i64, i64)) {
+        let current = self.away_sleep_for(dim);
+        let next = (
+            (current.0 - delta.0).max(0),
+            (current.1 - delta.1).max(0),
+            (current.2 - delta.2).max(0),
+        );
+        self.set_away_sleep(dim, next);
+    }
+    /// Records a night-skip wake request for `dim`.
+    pub fn request_wake(&mut self, dim: &str) {
+        self.wake_request.insert(dim.to_owned());
+    }
+    /// Whether `dim` has a pending night-skip wake request.
+    pub fn has_wake_request(&self, dim: &str) -> bool {
+        self.wake_request.contains(dim)
+    }
+    /// Consumes a pending night-skip wake request for `dim`.
+    pub fn take_wake_request(&mut self, dim: &str) -> bool {
+        self.wake_request.remove(dim)
+    }
     /// [`Self::overlay_message`] to the players of the level in place only
-    /// (`ServerLevel.announceSleepStatus`'s `this.players`).
+    /// (`ServerLevel.announceSleepStatus`'s `this.players`), including players
+    /// in resident regions of the same dimension.
     pub fn overlay_message_here(&self, content: Tag) {
         let packet = C::SystemChat(play::SystemChat {
             content,
@@ -1916,6 +2041,15 @@ impl Hub {
             &packet,
             self.guests.simulation_iter().filter(|g| self.here(g)),
         );
+        let body = packet.encode();
+        for e in self.lan.shared.roster_others(|c| self.guest(c).is_some()) {
+            if e.place
+                .as_ref()
+                .is_some_and(|p| p.dimension == self.config.dimension.as_str())
+            {
+                e.sender.send(body.clone());
+            }
+        }
     }
     /// A chat message from the host (a disguised chat: the host has no connection to sign with).
     pub fn chat(&self, sender: &str, text: &str) {
@@ -1928,16 +2062,36 @@ impl Hub {
             },
         }));
     }
+    /// Every online player visible to `viewer` (this hub's placed players and the other hubs'
+    /// players from the shared roster). When `viewer` is `None` (a privileged source such as the
+    /// server console), every online player is returned.
+    pub fn visible_online_players(&self, viewer: Option<&Guest>) -> Vec<(u128, String)> {
+        let mut players: Vec<(u128, String)> = self
+            .online_players()
+            .filter(|g| viewer.is_none_or(|v| g.uuid == v.uuid || self.sees_from(v, g.uuid)))
+            .map(|g| (g.uuid, g.name.clone()))
+            .collect();
+        for far in self.far_players() {
+            if viewer.is_none_or(|v| far.uuid == v.uuid || self.sees_from(v, far.uuid))
+                && !players.iter().any(|(uuid, _)| *uuid == far.uuid)
+            {
+                players.push((far.uuid, far.name));
+            }
+        }
+        players
+    }
     /// ListPlayersCommand's reply: the players in join order (the host of a
     /// LAN world first), as display names (Player.getDisplayName, with the
     /// team's colour and affixes) or names with ids, joined by
     /// gray commas (ComponentUtils.formatList).
     pub fn list_reply(&self, uuids: bool) -> Tag {
-        let players: Vec<(u128, &str)> = self
-            .online_players()
-            .map(|g| (g.uuid, g.name.as_str()))
-            .collect();
-        let format = |(uuid, name): (u128, &str)| {
+        self.list_reply_for(None, uuids)
+    }
+    /// [`Self::list_reply`] scoped to `viewer` when given (hiding vanished players the viewer
+    /// cannot see), and including players held by other hubs when regions are enabled.
+    pub fn list_reply_for(&self, viewer: Option<&Guest>, uuids: bool) -> Tag {
+        let players = self.visible_online_players(viewer);
+        let format = |(uuid, name): &(u128, String)| {
             if uuids {
                 Tag::compound([
                     ("translate", string("commands.list.nameAndId")),
@@ -1945,17 +2099,17 @@ impl Hub {
                         "with",
                         Tag::List(vec![
                             string(name),
-                            string(&horizon_protocol::crypto::uuid_string(uuid)),
+                            string(&horizon_protocol::crypto::uuid_string(*uuid)),
                         ]),
                     ),
                 ])
             } else {
-                self.player_display_name(uuid, name)
+                self.player_display_name(*uuid, name)
             }
         };
         let names = match players.len() {
             0 => string(""),
-            1 => format(players[0]),
+            1 => format(&players[0]),
             _ => {
                 let mut extra = Vec::new();
                 for (k, p) in players.iter().enumerate() {
@@ -1965,7 +2119,7 @@ impl Hub {
                             ("color", string("gray")),
                         ]));
                     }
-                    extra.push(format(*p));
+                    extra.push(format(p));
                 }
                 Tag::compound([("text", string("")), ("extra", Tag::List(extra))])
             }
@@ -1984,20 +2138,10 @@ impl Hub {
     }
 
     /// SayCommand from a source without a player: a disguised chat of type
-    /// say_command named after the source.
+    /// say_command named after the source, reaching both local guests and
+    /// players held by other regions via the shared roster.
     pub fn say(&self, source: &str, text: &str) {
-        let chat_type = self
-            .sync
-            .id("minecraft:chat_type", "minecraft:say_command")
-            .unwrap_or(self.chat_type);
-        self.broadcast(&C::DisguisedChat(play::DisguisedChat {
-            message: literal(text),
-            chat_type: play::ChatTypeBound {
-                chat_type: play::ChatTypeHolder::Registry(chat_type),
-                name: literal(source),
-                target: None,
-            },
-        }));
+        self.broadcast_source_chat("say_command", literal(source), literal(text), None, &[]);
     }
     /// Disconnect a guest with a reason (ServerGamePacketListenerImpl.disconnect), once
     /// ([`Guest::begin_disconnect`]): a guest already on the way out keeps its first reason.
@@ -2120,7 +2264,15 @@ impl Hub {
     /// viewers the game found it grants (`Tracker::sees_hidden`).
     pub fn sees_from(&self, viewer: &Guest, uuid: u128) -> bool {
         self.sees(viewer.permission, uuid)
-            || (viewer.tracker.sees_hidden(uuid) && !self.is_refreshing(uuid))
+            || (self.node_hidden.contains_key(&uuid)
+                && viewer.tracker.sees_hidden(uuid)
+                && !self.is_refreshing(uuid))
+    }
+
+    /// Whether `viewer` can see `target` as a live entity (neither hidden by vanish level/node
+    /// without a grant nor hidden per-viewer via `entity_set_visible_to`).
+    pub fn viewer_sees_guest(&self, viewer: &Guest, target: &Guest) -> bool {
+        self.sees_from(viewer, target.uuid) && !viewer.tracker.entity_hidden(target.uuid)
     }
 
     /// Whether the player `uuid` is being sent again (`refresh_player`), out of everyone's sight.
@@ -2285,7 +2437,7 @@ impl Hub {
             }
             for &uuid in &far {
                 let viewer = &self.guests[i];
-                let hide = !self.sees(viewer.permission, uuid);
+                let hide = !self.sees_from(viewer, uuid);
                 if hide == viewer.tab_hidden.contains(&uuid) {
                     continue;
                 }
@@ -2316,7 +2468,11 @@ impl Hub {
         let guest = self.guests.find_by_uuid(uuid, |g| g.participates_online());
         play::PlayerInfo {
             uuid,
-            name: Some(name.to_owned()),
+            name: Some(
+                guest
+                    .and_then(|g| g.profile_name.clone())
+                    .unwrap_or_else(|| name.to_owned()),
+            ),
             properties: guest
                 .map(|g| {
                     listed_properties(
@@ -2460,6 +2616,7 @@ impl Hub {
         g.send(&C::SetHeldSlot(play::SetHeldSlot {
             slot: g.selected as i32,
         }));
+        crate::data_maps_net::reload_connection(&g.sender, g.brand == "horizon");
         // PlayerList.placeNewPlayer: ClientboundUpdateRecipesPacket.
         g.send(&raw(ids::UPDATE_RECIPES, self.sync.recipes.clone()));
         // OnDatapackSyncEvent.sendRecipes: the recipes the native mods asked
@@ -2513,7 +2670,6 @@ impl Hub {
         let mut entries = Vec::new();
         // Players a native mod hid from the newcomer stay out of its list,
         // and a hidden newcomer out of theirs.
-        let permission = self.guests[i].permission;
         let mut hidden = Vec::new();
         for o in self
             .guests
@@ -2531,7 +2687,7 @@ impl Hub {
                 o.latency.load(Ordering::Relaxed),
             ));
         }
-        entries.extend(self.roster_infos(permission, uuid));
+        entries.extend(self.roster_infos(&self.guests[i], &mut hidden));
         self.guests.update(i, |g| g.tab_hidden.extend(hidden));
         self.send_player_list(i, entries);
         let newcomer = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
@@ -2544,6 +2700,7 @@ impl Hub {
             self.guests[i].sender.send(newcomer);
         } else {
             let level = self.hidden.get(&uuid).copied();
+            let node_hidden = self.node_hidden.contains_key(&uuid);
             if level.is_none() {
                 self.send_to_roster_others(&newcomer);
             }
@@ -2553,7 +2710,9 @@ impl Hub {
             // adds a player only with its list entry).
             self.guests.update_all(|g| {
                 if (g.placed || g.held) && g.participates_online() {
-                    if level.is_some_and(|l| g.permission < l && !g.tracker.sees_hidden(uuid)) {
+                    if level.is_some_and(|l| {
+                        g.permission < l && !(node_hidden && g.tracker.sees_hidden(uuid))
+                    }) {
                         g.tab_hidden.insert(uuid);
                     } else {
                         g.sender.send(newcomer.clone());
@@ -2668,6 +2827,8 @@ impl Hub {
         if !self.guests[i].held || self.guests[i].placed {
             return;
         }
+        let guest = &self.guests[i];
+        crate::data_maps_net::reload_connection(&guest.sender, guest.brand == "horizon");
         let (name, uuid, mode, conn) = {
             let g = &self.guests[i];
             (g.name.clone(), g.uuid, g.game_mode, g.conn)
@@ -2704,9 +2865,12 @@ impl Hub {
         })
         .encode();
         let level = self.hidden.get(&uuid).copied();
+        let node_hidden = self.node_hidden.contains_key(&uuid);
         self.guests.update_all(|g| {
             if g.participates_online() && (g.placed || g.held) {
-                if level.is_some_and(|l| g.permission < l && !g.tracker.sees_hidden(uuid)) {
+                if level.is_some_and(|l| {
+                    g.permission < l && !(node_hidden && g.tracker.sees_hidden(uuid))
+                }) {
                     g.tab_hidden.insert(uuid);
                 } else {
                     g.sender.send(newcomer.clone());
@@ -2909,9 +3073,14 @@ impl Hub {
     /// half of [`Hub::resend_commands`].
     pub fn refresh_permissions(&mut self) {
         for i in 0..self.guests.len() {
-            {
-                let value = self.default_permission(self.guests[i].uuid);
-                self.guests.update(i, |guest| guest.permission = value);
+            let value = self.default_permission(self.guests[i].uuid);
+            let changed = self.guests.update(i, |guest| {
+                let changed = guest.permission != value;
+                guest.permission = value;
+                changed
+            });
+            if changed && self.guests[i].placed && self.guests[i].participates_online() {
+                self.publish_guest(&self.guests[i]);
             }
         }
     }
@@ -3222,7 +3391,19 @@ impl Hub {
             .clock_ids
             .iter()
             .map(|&id| {
-                if id == overworld {
+                if let Some(&(total_ticks, partial_tick, clock_rate)) = self
+                    .sync
+                    .dynamic
+                    .name("minecraft:world_clock", id)
+                    .and_then(|name| self.clocks.get(name))
+                {
+                    play::ClockState {
+                        clock: id,
+                        total_ticks,
+                        partial_tick,
+                        rate: clock_rate,
+                    }
+                } else if id == overworld {
                     play::ClockState {
                         clock: id,
                         total_ticks: self.overworld_day.unwrap_or(world.day_time),
@@ -3357,17 +3538,26 @@ impl Hub {
             self.handle_net_event(event, credit, ctx, &mut events, &mut credits);
         }
         // keepConnectionAlive's timeout: close a kicked client still unread a second later.
+        // The singleplayer owner answers no keep-alives, so it reads its kick reason instead.
         if self.ticks.is_multiple_of(20) {
             for g in &self.guests {
-                if g.participates_online() && !g.left_reason.is_empty() && g.sender.timed_out() {
+                if g.participates_online()
+                    && !g.left_reason.is_empty()
+                    && self.singleplayer_owner != Some(g.uuid)
+                    && g.sender.timed_out()
+                {
                     g.sender.close();
                 }
             }
             let silent: Vec<u32> = self
                 .guests
                 .iter()
+                // keepConnectionAlive never times out the singleplayer owner (`!isSingleplayerOwner()`).
                 .filter(|g| {
-                    g.participates_online() && g.left_reason.is_empty() && g.sender.timed_out()
+                    g.participates_online()
+                        && g.left_reason.is_empty()
+                        && self.singleplayer_owner != Some(g.uuid)
+                        && g.sender.timed_out()
                 })
                 .map(|g| g.conn)
                 .collect();
@@ -3620,7 +3810,7 @@ impl Hub {
             }
         }
         crate::spans::time("lan_containers", || self.sync_containers(ctx.world));
-        self.sync_shared_names();
+        self.node_sight_dirty |= self.sync_shared_names();
         self.sync_hidden();
         crate::spans::time("lan_track_entities", || self.track_entities(ctx));
         crate::spans::time("lan_player_state", || {
@@ -3756,9 +3946,7 @@ impl Hub {
 
     pub(super) fn remove_guest(&mut self, i: usize, reason: &str) -> Guest {
         let mut g = self.guests.remove(i);
-        if let Some(terrain) = self.terrain.as_mut() {
-            terrain.players.remove(&g.conn);
-        }
+        self.lan.shared.terrain.remove_player(g.conn);
         super::chunk_watch::unwatch_all(&mut self.chunk_watches, &mut g);
         if let Some(m) = g
             .menu
@@ -4183,12 +4371,13 @@ impl Hub {
         }
         let watching = self.chunk_watches.recording();
         let mut batches = Vec::new();
+        let terrain_active = self.terrain_active();
         for i in 0..self.guests.len() {
             if self.watches(&self.guests[i]) {
-                let moved = self.terrain.is_some()
-                    && self.guests[i].center != Some(self.guests[i].view_chunk());
+                let moved =
+                    terrain_active && self.guests[i].center != Some(self.guests[i].view_chunk());
                 self.update_view(i, watching);
-                if moved || self.terrain.is_some() && self.ticks <= self.guests[i].placed_at + 1 {
+                if moved || terrain_active && self.ticks <= self.guests[i].placed_at + 1 {
                     self.warm_first_terrain(i, world, streaming);
                 }
                 if let Some(batch) = self.next_batch(i, world, streaming) {
@@ -4387,15 +4576,12 @@ impl Hub {
         let (cx, cz) = self.guests[i].view_chunk();
         let r = self.guests[i].view_distance;
         let reach = self.reach(&self.guests[i]);
-        if self.guests[i].center != Some((cx, cz))
-            && let Some(reveals) = self
-                .terrain
-                .as_mut()
-                .and_then(|v| v.players.get_mut(&self.guests[i].conn))
-                .and_then(|levels| levels.get_mut(&self.config.dimension))
-                .map(|selection| &mut selection.reveals)
-        {
-            reveals.retain(|&(x, _, z)| tracked(cx, cz, reach, x >> 4, z >> 4));
+        if self.guests[i].center != Some((cx, cz)) {
+            self.lan.shared.terrain.retain_reveals(
+                self.guests[i].conn,
+                &self.config.dimension,
+                |&(x, _, z)| tracked(cx, cz, reach, x >> 4, z >> 4),
+            );
         }
         self.guests.update(i, |g| {
             if g.center == Some((cx, cz)) {
@@ -4506,13 +4692,14 @@ impl Hub {
             protos: &protos,
             include_far: self.far.is_some(),
         };
-        let mut terrain = self.terrain.as_mut();
+        let mut resident = rules
+            .is_some()
+            .then(|| self.terrain_resident.get_or_insert_with(Default::default));
         let mut terrain_ready = |c: &Chunk| {
             rules.as_ref().is_none_or(|rules| {
-                terrain
+                resident
                     .as_deref_mut()
                     .unwrap()
-                    .resident
                     .get(&encode, rules, (c.x, c.z))
                     .is_some()
             })
@@ -5133,6 +5320,15 @@ impl Hub {
         }
     }
 
+    /// Drops the chunk encoder caches, per-hub terrain encoder cache, and tracked entity state
+    /// held by a recycled region shell without touching shared terrain view definitions or player
+    /// assignments.
+    pub fn reset_region_shell(&mut self) {
+        self.encoder.forget_cache();
+        self.clear_terrain_cache();
+        self.entities.clear();
+    }
+
     pub(in crate::lan) fn track_entities(&mut self, ctx: &mut TickCtx) {
         if let Some(level) = self.entities.get_mut(&self.config.dimension) {
             level.unpark();
@@ -5194,8 +5390,20 @@ impl Hub {
             shoulder_meta(state, g.shoulders);
         }
         self.entity_placed_scratch = placed;
-        let mut entities: Vec<&EntityState> =
-            states[..state_len].iter().chain(ctx.entities).collect();
+        // `entity_set_disguise`: the clients are told the entities as the type a mod chose.
+        let disguised = self.disguised_states(states[..state_len].iter().chain(ctx.entities));
+        let mut entities: Vec<&EntityState> = if disguised.is_empty() {
+            states[..state_len].iter().chain(ctx.entities).collect()
+        } else {
+            let by_id: crate::fast_hash::FxHashMap<i32, &EntityState> =
+                disguised.iter().map(|d| (d.id, d)).collect();
+            states[..state_len]
+                .iter()
+                .chain(ctx.entities)
+                .map(|e| by_id.get(&e.id).copied().unwrap_or(e))
+                .collect()
+        };
+        let disguise_dirty = std::mem::take(&mut self.disguise_dirty);
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
             .entities
@@ -5221,6 +5429,13 @@ impl Hub {
         let recording = self.recording();
         let mut gone = std::mem::take(&mut self.entity_gone);
         gone.resize_with(outs.len(), Vec::new);
+        // Who has their camera on which entity: the viewers' ends of a repair are matched against it.
+        let camera_watch: Vec<(i32, u128)> = self
+            .guests
+            .iter()
+            .filter(|g| here(g))
+            .filter_map(|g| Some((g.entity_id, g.camera_target?)))
+            .collect();
         let mut viewers = self.guests.tracking_viewers_and_views(
             here,
             outs.iter_mut()
@@ -5230,10 +5445,32 @@ impl Hub {
             (dimension, &mut views),
         );
         level.range_percent = Some(self.entity_range_percent);
+        let mut lost_cameras = Vec::new();
+        if !disguise_dirty.is_empty() {
+            let uuids: Vec<u128> = disguise_dirty.iter().map(|d| d.0).collect();
+            lost_cameras = level.repair(&uuids, &mut viewers);
+            lost_cameras.retain(|lost| camera_watch.contains(lost));
+            // An entity of another dimension keeps its mark until that dimension's pass.
+            self.disguise_dirty
+                .extend(disguise::not_in(&disguise_dirty, &entities, self.ticks));
+        }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {
             entity_type(types, sync, kind)
         });
+        // A client that lost the entity its camera was on (it was shown as another type) is put back on it once
+        // it has the entity again.
+        for (viewer, uuid) in lost_cameras {
+            if let Some(v) = viewers.iter_mut().find(|v| v.entity_id == viewer)
+                && let Some(camera_id) = v.tracker.id_of(uuid)
+            {
+                v.out.push(
+                    play::Clientbound::SetCamera(play::SetCamera { camera_id })
+                        .encode()
+                        .into(),
+                );
+            }
+        }
         drop(viewers);
         for (g, out) in self.guests.iter().filter(|g| here(g)).zip(outs.iter_mut()) {
             self.hold_sound_removals(g.conn, out);
@@ -5669,12 +5906,11 @@ impl Hub {
             .grant_tick(state.progress, grant, task.now_millis)
     }
 
-    /// Apply a completion's rewards after the hook, using the live progress.
+    /// Apply rewards for the grant that completed the advancement, after its hook returns.
     pub fn reward_native_tick(
         &mut self,
         task: &TickGrants,
         grant: &super::advancements::CriterionGrant,
-        was_done: bool,
         owners: &mut AdvancementOwners<'_>,
     ) {
         let Some(i) = self.advancement_task_guest(task) else {
@@ -5683,13 +5919,12 @@ impl Hub {
         let Some(state) = owners.state(&mut self.guests, i) else {
             return;
         };
-        if let Some(add) = task.sync.advancements.reward_tick(
-            &task.sync,
-            state.progress,
-            state.book,
-            grant,
-            was_done,
-        ) {
+        // The caller admits only the completing grant that survived its listeners.
+        if let Some(add) =
+            task.sync
+                .advancements
+                .reward_tick(&task.sync, state.progress, state.book, grant)
+        {
             self.guests[i].send(&raw(ids::RECIPE_BOOK_ADD, add));
         }
     }
@@ -5831,6 +6066,8 @@ impl Hub {
                 g.known_moves = g.received_moves;
                 // ServerPlayer.tick: tickClientLoadTimeout.
                 g.load_timeout = g.load_timeout.saturating_sub(1);
+                // The game has handled last tick's events: what it left (a use it dropped) is not this tick's.
+                g.use_on_waits.clear();
             });
         }
         // An action the game runs after this pass has a move queued behind it: the
@@ -5906,6 +6143,24 @@ impl Hub {
                 | S::SpectatorAction(_)
                 | S::PlayerCommand(_)
                     if !self.guests[i].client_loaded() => {}
+                // While landing on a server trip (matching `move_player`), block
+                // gameplay actions, but preserve sprint-state reports (1 = START_SPRINTING,
+                // 2 = STOP_SPRINTING) and acknowledge discarded predicted block/item
+                // interactions so client predictions do not stay unresolved.
+                S::PlayerAction(p) if self.guests[i].landing => {
+                    if matches!(p.action, 0..=3) {
+                        self.ack(conn, p.sequence);
+                    }
+                }
+                S::UseItemOn(p) if self.guests[i].landing => {
+                    self.ack(conn, p.sequence);
+                }
+                S::UseItem(p) if self.guests[i].landing => {
+                    self.ack(conn, p.sequence);
+                }
+                S::Attack(_) | S::Interact(_) | S::SpectatorAction(_) if self.guests[i].landing => {
+                }
+                S::PlayerCommand(p) if self.guests[i].landing && !matches!(p.action, 1 | 2) => {}
                 // handleAcceptTeleportPacket.
                 S::AcceptTeleportation(p) => {
                     let recording = self.recording();
@@ -5991,12 +6246,18 @@ impl Hub {
                 }
                 // PlayerChunkSender.onChunkBatchReceivedByClient.
                 S::ChunkBatchReceived(p) => {
+                    const MAX_CHUNKS_PER_TICK: f32 = 64.0;
                     self.guests.update(i, |g| {
                         g.unacknowledged = g.unacknowledged.saturating_sub(1);
-                        g.chunks_per_tick = if p.chunks_per_tick.is_nan() {
+                        // Worker decoding can put a batch's start and finish on different
+                        // frames. Keep the in-process owner at the usual cap so waiting
+                        // for a frame cannot throttle delivery to one column per tick.
+                        g.chunks_per_tick = if g.address == super::conn::MEMORY_ADDRESS {
+                            MAX_CHUNKS_PER_TICK
+                        } else if p.chunks_per_tick.is_nan() {
                             0.01
                         } else {
-                            p.chunks_per_tick.clamp(0.01, 64.0)
+                            p.chunks_per_tick.clamp(0.01, MAX_CHUNKS_PER_TICK)
                         };
                         if g.unacknowledged == 0 {
                             g.batch_quota = 1.0;
@@ -6107,9 +6368,10 @@ impl Hub {
                     }
                 }
                 S::ClientInformation(info) => {
-                    let (was_hat, hat) = self.guests.update(i, |g| {
+                    let (was_hat, hat, chat_vis_changed) = self.guests.update(i, |g| {
                         // PlayerModelPart.HAT (bit 6): the tab list shows the hat layer.
                         let was_hat = g.info.model_customisation & 0x40 != 0;
+                        let was_chat_vis = g.info.chat_visibility;
                         // max(2).min(view), not clamp: a live management value
                         // below 2 would cross the bounds and panic (horizon-rust/horizon#8118).
                         g.view_distance = i32::from(info.view_distance)
@@ -6123,10 +6385,17 @@ impl Hub {
                         }
                         g.center = None;
                         let hat = g.info.model_customisation & 0x40 != 0;
+                        let chat_vis_changed = g.info.chat_visibility != was_chat_vis;
                         // The status sample lists the player only if they allow it.
                         self.lan.shared.set_listed(g.uuid, g.info.allows_listing);
-                        (was_hat, hat)
+                        (was_hat, hat, chat_vis_changed)
                     });
+                    if chat_vis_changed
+                        && self.guests[i].placed
+                        && self.guests[i].participates_online()
+                    {
+                        self.publish_guest(&self.guests[i]);
+                    }
                     // ServerGamePacketListenerImpl.handleClientInformation: UPDATE_HAT to everyone.
                     if hat != was_hat {
                         self.broadcast_tab(&C::PlayerInfoUpdate(play::PlayerInfoUpdate {
@@ -6273,6 +6542,8 @@ impl Hub {
                 // placer's client plays (BlockItem.place's playSound(player, ...)).
                 S::UseItemOn(p) => {
                     self.block_used(i, p.pos, p.face);
+                    let waiting = self.guests[i].awaiting_teleport.is_some();
+                    self.guests.update(i, |g| g.use_on_waits.push_back(waiting));
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItemOn(p))));
                     *held = self.move_queued(i);
                 }
@@ -6767,6 +7038,154 @@ impl Hub {
         self.refreshing.push((uuid, self.ticks));
     }
 
+    /// Sends the placed player their own list entry again (`PlayerInfoRemove`, then an add with the
+    /// profile as it is now), so their client takes their own skin from the new properties. False
+    /// when no placed, online guest has `uuid`.
+    pub fn resend_own_profile(&mut self, uuid: u128) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        let g = &self.guests[i];
+        let add = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            actions: Self::INFO_ACTIONS,
+            entries: vec![self.player_info(
+                uuid,
+                &g.name,
+                g.game_mode,
+                g.latency.load(Ordering::Relaxed),
+            )],
+        });
+        let remove = C::PlayerInfoRemove(play::PlayerInfoRemove { uuids: vec![uuid] });
+        self.guests.update(i, |g| {
+            g.send(&remove);
+            g.send(&add);
+        });
+        true
+    }
+
+    /// SkinsRestorer's refresh of the player's own view (Paper: a respawn into the same level, then the
+    /// position, abilities, inventory and health again), so the client builds its own player again with the
+    /// skin of the list entry sent just before (`resend_own_profile`) instead of only after a death. The
+    /// level, chunks and entity stay: `KEEP_ALL_DATA`, as a level change sends it. False for a player who
+    /// is not placed and online.
+    pub fn resend_own_respawn(&mut self, uuid: u128, sea_level: i32) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        // A player still joining (their client has not reported its level loaded) builds its own player
+        // from the list entry sent just before: a Respawn now would drop the chunks it is loading and leave
+        // it at "Loading terrain" for good.
+        if !self.guests[i].client_loaded() {
+            return true;
+        }
+        // The guest's own level, not the one the hub follows now: they may be in the Nether while the
+        // Overworld is being ticked.
+        let level = self.guests[i].dimension.as_str().to_owned();
+        let info = self.spawn_info_in(i, &level, 0, sea_level);
+        // The client closes its container in `handleRespawn`, as `respawn` and `change_level` close theirs.
+        self.close_container_for(i);
+        self.guests.update(i, |g| {
+            // The client drops its chunk cache on a Respawn: what it was sent is sent again
+            // (`PlayerList.respawn` makes a new ServerPlayer with a new chunk sender).
+            super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
+            g.sent_chunks.clear();
+            g.far_sent_chunks.clear();
+            g.chunk_queue.clear();
+            g.far_queue.clear();
+            // `Tracker::clear` sends nothing, and a same-level respawn keeps the client's entities: they are
+            // removed first (as `respawn_with` does), so one that vanishes before the next tracking pass is
+            // not left standing on the client.
+            for id in g.tracker.ids() {
+                g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
+            }
+            g.tracker.clear();
+            // The client drops every world it viewed on a Respawn that is no travel into one of them
+            // (`enter_respawn_level`): the server forgets them too, and opens again what the areas ask.
+            g.viewed.forget_views();
+            g.center = None;
+            g.center_sent = None;
+            g.send(&C::Respawn(play::Respawn {
+                spawn: info,
+                keep: 3,
+            }));
+            let (cx, cz) = g.chunk();
+            g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x: cx,
+                z: cz,
+            }));
+            g.center_sent = Some((cx, cz));
+        });
+        self.resend_teleport(i, None);
+        self.guests[i].send(&C::GameEvent(play::GameEvent {
+            event: game_event::LEVEL_CHUNKS_LOAD_START,
+            param: 0.0,
+        }));
+        let g = &self.guests[i];
+        g.send(&g.abilities_packet());
+        self.send_inventory(i);
+        let g = &self.guests[i];
+        g.send(&C::SetHeldSlot(play::SetHeldSlot {
+            slot: g.selected as i32,
+        }));
+        self.send_active_effects(i);
+        self.guests.update(i, |g| {
+            // The client's new player starts from the defaults: health, experience and the rest follow.
+            g.sent_health = None;
+            g.sent_xp = None;
+            g.sent_score = 0;
+            g.sent_air = (300, 0.0);
+            g.sent_frozen = 0;
+            g.sent_shoulders = [None; 2];
+            g.sent_stuck = (0, 0);
+            // `PlayerList.respawn` sends the post effects: the new client player starts without them.
+            let list = g.post_effects.clone();
+            g.post_effects_dirty = false;
+            g.send(&C::PostEffects(play::PostEffects { effects: list }));
+        });
+        // The remove and the Respawn dropped the client's player and level attachments: they are queued again, as
+        // `send_level_info` does for the other respawn paths.
+        if self.sync_attachments {
+            let uuid = self.guests[i].uuid;
+            queue_snapshots(
+                &mut self.attachment_snapshots,
+                uuid,
+                [Holder::Level, Holder::Player(uuid)],
+            );
+        }
+        // `PlayerList.respawn` ends with `sendPlayerPermissionLevel`: the new client player has no operator level
+        // yet (the command tree follows from the caller, which asks the permission nodes).
+        self.send_level_event(i);
+        true
+    }
+
+    /// The level the placed, online guest `uuid` is in (`Guest::dimension`), which may not be the one
+    /// the hub follows now.
+    pub fn guest_level(&self, uuid: u128) -> Option<String> {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid && g.placed && g.participates_online())
+            .map(|g| g.dimension.as_str().to_owned())
+    }
+
+    /// The permission level of the player `uuid`: the one a connected guest's record holds (also
+    /// before they are placed), else what the server would give them now. A connectionless fake player
+    /// of a mod holds level 0 whatever its UUID's operator level is, so it does not answer: a real login
+    /// of that UUID gets the default.
+    pub fn permission_of(&self, uuid: u128) -> u8 {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid && g.participates_online())
+            .map_or_else(|| self.default_permission(uuid), |g| g.permission)
+    }
+
     /// The level `tracker_hidden` gives a player being sent again (`refresh_player`): out of every
     /// viewer's world, a viewer a permission node grants included.
     pub const REFRESH_HIDDEN: u8 = u8::MAX;
@@ -6863,12 +7282,7 @@ impl Hub {
     pub fn far_player_named(&self, name: &str) -> Option<super::FarPlayer> {
         self.lan.shared.roster_far(
             |c| self.guest(c).is_some(),
-            |e| {
-                e.info
-                    .name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            },
+            |e| e.name.eq_ignore_ascii_case(name),
         )
     }
 
@@ -6879,39 +7293,123 @@ impl Hub {
 
     /// Hides `uuid` from the players below `level` (None: shows them again), for every hub of the server: this
     /// hub's lists follow at its tick (`sync_hidden`), the others' at theirs (`sync_shared_names`).
+    /// Replaces any permission-node hide on `uuid` across every hub.
     pub fn set_hidden(&mut self, uuid: u128, level: Option<u8>) {
-        self.lan
-            .shared
-            .change_names(self.hub_number, uuid, |n| match level {
+        self.lan.shared.change_names(self.hub_number, uuid, |n| {
+            n.node_hidden.remove(&uuid);
+            match level {
                 Some(l) => {
                     n.hidden.insert(uuid, l);
                 }
                 None => {
                     n.hidden.remove(&uuid);
                 }
-            });
+            }
+        });
+        self.node_hidden.remove(&uuid);
         match level {
             Some(level) => self.hidden.insert(uuid, level),
             None => self.hidden.remove(&uuid),
         };
     }
 
-    /// Takes in the nicknames, Tab list names and hides another hub of the server set since this one last looked
-    /// (`Shared::names_since`), and tells this hub's players: a new name in their lists at once, a hide or a show
-    /// by `sync_hidden`. A load of an atomic while nothing changed, so with regions off it costs nothing.
-    fn sync_shared_names(&mut self) {
+    /// Hides `uuid` behind a permission node (`Some(node)` at [`Self::NODE_HIDDEN`]) or clears a
+    /// node hide (`None`, leaving any plain level hide from [`Self::set_hidden`] intact), for
+    /// every hub of the server.
+    pub fn set_node_hidden(&mut self, uuid: u128, node: Option<mod_api::PermissionNode>) -> bool {
+        match node {
+            Some(node) => {
+                let shared_node = node.clone();
+                self.lan.shared.change_names(self.hub_number, uuid, |n| {
+                    n.hidden.insert(uuid, Self::NODE_HIDDEN);
+                    n.node_hidden.insert(uuid, shared_node);
+                });
+                self.hidden.insert(uuid, Self::NODE_HIDDEN);
+                self.node_hidden.insert(uuid, node);
+                true
+            }
+            None => {
+                // Pull any node hide another hub set earlier in this tick before checking.
+                self.node_sight_dirty |= self.sync_shared_names();
+                // Only a node hide is cleared: a level a mod set with `player_hide` is its own.
+                if self.node_hidden.remove(&uuid).is_some() {
+                    if self.hidden.get(&uuid) == Some(&Self::NODE_HIDDEN) {
+                        self.hidden.remove(&uuid);
+                    }
+                    self.lan.shared.change_names(self.hub_number, uuid, |n| {
+                        if n.node_hidden.remove(&uuid).is_some()
+                            && n.hidden.get(&uuid) == Some(&Self::NODE_HIDDEN)
+                        {
+                            n.hidden.remove(&uuid);
+                        }
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Whether a shared `node_hidden` change was synced since the last
+    /// [`Self::take_node_sight_dirty`].
+    pub fn node_sight_dirty(&self) -> bool {
+        self.node_sight_dirty
+    }
+
+    /// Returns and clears whether a shared `node_hidden` change requires refreshing local viewers'
+    /// `sees_hidden` sets (`Game::refresh_node_sight`).
+    pub fn take_node_sight_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.node_sight_dirty, false)
+    }
+
+    /// Clears every node hide kept on this hub (when the server closes its permission service).
+    pub fn clear_node_hidden(&mut self) {
+        self.node_sight_dirty |= self.sync_shared_names();
+        let uuids: Vec<u128> = self.node_hidden.keys().copied().collect();
+        for uuid in uuids {
+            if self.node_hidden.remove(&uuid).is_some() {
+                self.node_sight_dirty = true;
+                if self.hidden.get(&uuid) == Some(&Self::NODE_HIDDEN) {
+                    self.hidden.remove(&uuid);
+                }
+                self.lan.shared.change_names(self.hub_number, uuid, |n| {
+                    if n.node_hidden.remove(&uuid).is_some()
+                        && n.hidden.get(&uuid) == Some(&Self::NODE_HIDDEN)
+                    {
+                        n.hidden.remove(&uuid);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Takes in the nicknames, Tab list names, hides and node hides another hub of the server set
+    /// since this one last looked (`Shared::names_since`), and tells this hub's players: a new
+    /// name in their lists at once, a hide or a show by `sync_hidden`. Returns whether
+    /// `node_hidden` changed (so the game refreshes local viewers' `sees_hidden` sets before
+    /// `sync_hidden` sends player-list updates). A load of an atomic while nothing changed, so
+    /// with regions off it costs nothing.
+    pub fn sync_shared_names(&mut self) -> bool {
         let shared = Arc::clone(&self.lan.shared);
         if shared.names_revision() == self.names_seen {
-            return;
+            return false;
         }
         let local: Vec<u128> = self
             .nicknames
             .keys()
             .chain(self.list_names.keys())
             .chain(self.hidden.keys())
+            .chain(self.node_hidden.keys())
             .copied()
             .collect();
-        type Entry = (u128, Option<String>, Option<crate::text::Text>, Option<u8>);
+        type Entry = (
+            u128,
+            Option<String>,
+            Option<crate::text::Text>,
+            Option<u8>,
+            Option<mod_api::PermissionNode>,
+        );
         let (changed, now): (Vec<Entry>, u64) =
             shared.names_since(self.hub_number, self.names_seen, |names, since| {
                 let mut players: Vec<u128> = match since {
@@ -6922,6 +7420,7 @@ impl Hub {
                         .keys()
                         .chain(names.list_names.keys())
                         .chain(names.hidden.keys())
+                        .chain(names.node_hidden.keys())
                         .copied()
                         .chain(local)
                         .collect(),
@@ -6936,12 +7435,14 @@ impl Hub {
                             names.nicknames.get(&u).cloned(),
                             names.list_names.get(&u).cloned(),
                             names.hidden.get(&u).copied(),
+                            names.node_hidden.get(&u).cloned(),
                         )
                     })
                     .collect()
             });
         self.names_seen = now;
-        for (uuid, nickname, list_name, hidden) in changed {
+        let mut node_hidden_changed = false;
+        for (uuid, nickname, list_name, hidden, node_hidden) in changed {
             let shown = (self.nicknames.get(&uuid), self.list_names.get(&uuid))
                 != (nickname.as_ref(), list_name.as_ref());
             match nickname {
@@ -6956,10 +7457,25 @@ impl Hub {
                 Some(l) => self.hidden.insert(uuid, l),
                 None => self.hidden.remove(&uuid),
             };
+            if self.node_hidden.get(&uuid) != node_hidden.as_ref() {
+                node_hidden_changed = true;
+                match node_hidden {
+                    Some(node) => {
+                        self.node_hidden.insert(uuid, node);
+                    }
+                    None => {
+                        self.node_hidden.remove(&uuid);
+                    }
+                }
+            }
             if shown && let Some(name) = self.online_name(uuid) {
                 self.send_display_name(uuid, &name);
             }
         }
+        if node_hidden_changed {
+            self.node_sight_dirty = true;
+        }
+        node_hidden_changed
     }
 
     /// The player's Tab list name as it is now, to this hub's players who list them.
@@ -6978,7 +7494,7 @@ impl Hub {
                 g.participates_online()
                     && (g.placed || g.held)
                     && (g.uuid == uuid
-                        || (self.sees(g.permission, uuid) && !g.tab_hidden.contains(&uuid)))
+                        || (self.sees_from(g, uuid) && !g.tab_hidden.contains(&uuid)))
             }),
         );
     }
@@ -7210,9 +7726,11 @@ impl Hub {
             g.collision_exclusions.clear();
             g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
             // restartClientLoadTimerAfterRespawn: the client loads a whole new level before it
-            // reports it loaded.
+            // reports it loaded. A previous landing hold does not survive respawn.
             g.load_timeout = super::guest::CLIENT_LOADED_TIMEOUT;
             g.loading = true;
+            g.landing = false;
+            g.tp_held = false;
             // The new player hovers over nothing until its chunks come (a respawn out of the End
             // is no death, which would have ended the floating).
             g.client_is_floating = false;
@@ -7468,6 +7986,10 @@ impl Hub {
                 g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
             });
         } else {
+            self.guests.update(i, |g| {
+                g.landing = false;
+                g.tp_held = false;
+            });
             self.resend_teleport(i, None);
         }
         let g = &self.guests[i];
@@ -7790,7 +8312,7 @@ pub(crate) fn stonecutter_table(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// `AgeableMob.DATA_BABY_ID` in an entity state's meta (absent: grown up).
 fn entity_is_baby(e: &EntityState) -> bool {
@@ -7849,14 +8371,20 @@ fn solid_entity_supports_feet(e: &EntityState, at: [f64; 3], player_width: f32) 
     let (half, top_lo, top_hi) = match e.kind.as_str() {
         "minecraft:happy_ghast" => {
             // `HappyGhast.canBeCollidedWith`: a baby happy ghast (a ghastling)
-            // is never collidable, so lenient floating's wider reach must not
-            // spare a player standing where an adult's top would be.
-            if entity_is_baby(e) {
+            // or a dead one is never collidable, so lenient floating's wider
+            // reach must not spare a player standing where an adult's top
+            // would be.
+            if entity_is_baby(e) || !living_entity_alive(e) {
                 return false;
             }
             (2.0, 4.0, 4.0)
         }
         "minecraft:shulker" => {
+            // `Shulker.canBeCollidedWith` is `isAlive()`: a dead shulker is
+            // never collidable, even under lenient floating's wider reach.
+            if !living_entity_alive(e) {
+                return false;
+            }
             // A peeking shulker extends up to +0.5 blocks.
             (0.5, 1.0, 1.5)
         }
@@ -8004,10 +8532,35 @@ mod solid_entity_floating_tests {
             vec![(16, 0, Value::Bool(true))],
         );
         assert!(!solid_entity_supports_feet(&baby, [10.0, 104.0, 20.0], 0.6));
+        // A dead happy ghast is never collidable either
+        // (`HappyGhast.canBeCollidedWith`: `!isBaby() && isAlive()`), even at
+        // the adult's top under lenient floating's reach.
+        let dead_ghast = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!solid_entity_supports_feet(
+            &dead_ghast,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
 
         let shulker = state("minecraft:shulker", [0.0, 80.0, 0.0], vec![]);
         assert!(solid_entity_supports_feet(&shulker, [0.0, 81.0, 0.0], 0.6));
         assert!(solid_entity_supports_feet(&shulker, [0.0, 81.5, 0.0], 0.6));
+        // A dead shulker is never collidable (`Shulker.canBeCollidedWith`
+        // is `isAlive()`), even at its top under lenient floating's reach.
+        let dead_shulker = state(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!solid_entity_supports_feet(
+            &dead_shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
         assert!(!solid_entity_supports_feet(&shulker, [0.0, 83.0, 0.0], 0.6));
 
         let boat = state("minecraft:oak_boat", [5.0, 70.0, 5.0], vec![]);
@@ -8211,17 +8764,11 @@ mod guest_lookup_and_sync_hidden_tests {
         )
     }
 
-    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
-    /// and a test clock (2).
-    fn hub_with_clock_ids() -> Hub {
+    fn hub_with_named_clocks(names: &[&str]) -> Hub {
         let mut sync = data::SyncData::empty();
         sync.dynamic.registries.insert(
             "minecraft:world_clock".to_string(),
-            vec![
-                ("minecraft:overworld".to_string(), None),
-                ("minecraft:the_end".to_string(), None),
-                ("minecraft:test_clock".to_string(), None),
-            ],
+            names.iter().map(|&name| (name.to_string(), None)).collect(),
         );
         let sync = Arc::new(sync);
         let net = NetConfig {
@@ -8262,6 +8809,16 @@ mod guest_lookup_and_sync_hidden_tests {
         )
     }
 
+    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
+    /// and a test clock (2).
+    fn hub_with_clock_ids() -> Hub {
+        hub_with_named_clocks(&[
+            "minecraft:overworld",
+            "minecraft:the_end",
+            "minecraft:test_clock",
+        ])
+    }
+
     /// `ServerClockInstance.packNetworkState`: the full sync packet carries each
     /// clock instance's partial tick (and rate), not a 0 partial.
     #[test]
@@ -8282,6 +8839,81 @@ mod guest_lookup_and_sync_hidden_tests {
         assert_eq!(by_id[&0], (0.37, 1.0), "the overworld clock");
         assert_eq!(by_id[&1], (0.61, 1.0), "the end clock");
         assert_eq!(by_id[&2], (0.53, 2.0), "the level clock");
+    }
+
+    /// `time_packet` / `time_packet_for` builds the LAN join full-sync `SetTime`
+    /// packet (sent in `send_level_info` and on clock mutations). Every registered
+    /// world clock must carry its own `(total_ticks, partial_tick, rate)` rather than
+    /// falling back to End values when neither Overworld nor the active level clock.
+    #[test]
+    fn lan_join_full_sync_time_packet_carries_every_clocks_total_partial_and_fractional_rate() {
+        let mut hub = hub_with_named_clocks(&[
+            "minecraft:overworld",
+            "minecraft:the_end",
+            "minecraft:test_clock",
+            "custom:lunar",
+        ]);
+        hub.overworld_day = Some(1000);
+        hub.overworld_partial = 0.37;
+        hub.end_partial = 0.61;
+        hub.level_clock = Some(("minecraft:test_clock".to_string(), 1.25, 0.25));
+        hub.clocks
+            .insert("minecraft:overworld".to_string(), (1000, 0.37, 1.0));
+        hub.clocks
+            .insert("minecraft:the_end".to_string(), (500, 0.61, 0.75));
+        hub.clocks
+            .insert("minecraft:test_clock".to_string(), (2400, 0.25, 1.25));
+        hub.clocks
+            .insert("custom:lunar".to_string(), (777, 0.53, 2.5));
+
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 2400;
+        world.end_clock = 500;
+        world.game_time = 9000;
+
+        let triples = |packet: C| -> std::collections::HashMap<i32, (i64, f32, f32)> {
+            let C::SetTime(set_time) = packet else {
+                panic!("a SetTime packet");
+            };
+            assert_eq!(set_time.game_time, 9000);
+            set_time
+                .clocks
+                .into_iter()
+                .map(|c| (c.clock, (c.total_ticks, c.partial_tick, c.rate)))
+                .collect()
+        };
+
+        let by_id = triples(hub.time_packet(&world, 1.0));
+        assert_eq!(by_id[&0], (1000, 0.37, 1.0), "overworld clock");
+        assert_eq!(
+            by_id[&1],
+            (500, 0.61, 0.75),
+            "end clock with fractional rate"
+        );
+        assert_eq!(by_id[&2], (2400, 0.25, 1.25), "active level clock");
+        assert_eq!(
+            by_id[&3],
+            (777, 0.53, 2.5),
+            "non-active custom clock keeps its own total, partial, and fractional rate"
+        );
+
+        // Per-player `time_override` still adjusts only the visible level clock.
+        let relative = triples(hub.time_packet_for(&world, 1.0, Some((100, true))));
+        assert_eq!(
+            relative[&2],
+            (2500, 0.25, 1.25),
+            "relative override on visible clock"
+        );
+        assert_eq!(relative[&3], (777, 0.53, 2.5), "custom clock untouched");
+
+        let fixed = triples(hub.time_packet_for(&world, 1.0, Some((6000, false))));
+        assert_eq!(
+            fixed[&2],
+            (6000, 0.25, 0.0),
+            "fixed override freezes visible clock"
+        );
+        assert_eq!(fixed[&1], (500, 0.61, 0.75), "end clock untouched");
+        assert_eq!(fixed[&3], (777, 0.53, 2.5), "custom clock untouched");
     }
 
     /// `modifyClock`: a partial reset whose total moved within the tick's

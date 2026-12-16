@@ -183,6 +183,9 @@ pub struct Refused {
 pub struct Capabilities {
     /// It draws a shadow map from the engine's shadow lists ([`ShadowView`]).
     pub shadow: bool,
+    /// Entities cast into that shadow map (`[shadow] entities_option`): they then draw no
+    /// round shadow of vanilla's.
+    pub entity_shadow: bool,
     /// It reads the water mirror, which needs the frame's `water_plane`.
     pub reflection: bool,
     /// It takes the near solid quads of the visibility walk's sections for a displaced grid.
@@ -450,6 +453,8 @@ pub struct EntityLayers<'a> {
     pub retained: &'a wgpu::RenderPipeline,
     /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
     pub colour: &'a wgpu::RenderPipeline,
+    /// The first-person hand's colour-only pipeline, and the overlay format it was built in.
+    pub hand: (&'a wgpu::RenderPipeline, wgpu::TextureFormat),
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
@@ -470,6 +475,16 @@ impl EntityLayers<'_> {
             surface: None,
             ..self
         }
+    }
+
+    /// These layers for the first-person hand over the finished frame in `overlay`'s format,
+    /// where its pipeline was built in that format.
+    pub fn hand(self, overlay: wgpu::TextureFormat) -> Option<Self> {
+        (self.hand.1 == overlay).then_some(Self {
+            entities: self.hand.0,
+            surface: None,
+            ..self
+        })
     }
 }
 

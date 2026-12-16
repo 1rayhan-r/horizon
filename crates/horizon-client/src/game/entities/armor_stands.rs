@@ -355,6 +355,9 @@ struct StandTickPass {
     expired: Vec<u32>,
     /// Stands whose travel moved them this pass, by id.
     moved: Vec<u32>,
+    /// `EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS` membership for armor stands,
+    /// asked once per pass.
+    powder_snow_walkable: bool,
 }
 impl Game<'_> {
     /// OptiFine CIT: the winning armour or elytra rule (`kind`) of the worn `stack`. No lookup
@@ -712,16 +715,19 @@ impl Game<'_> {
         // `entity_data` merged over the stand; `ArmorStandItem.useOn` then snaps it
         // to the placement yaw with pitch 0.
         let own = horizon_client::entity_nbt::armor_stand_to_nbt(&stand, [0; 4], None);
-        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity_by(
             stack,
+            world_items!(self).get(&stack.item),
             "minecraft:armor_stand",
             &own,
+            false,
         );
         if let Some(mut loaded) = horizon_client::entity_nbt::armor_stand_from_nbt(&raw, stand.id) {
             loaded.first_tick = stand.first_tick;
             loaded.yaw = stand.yaw;
             loaded.previous_yaw = stand.previous_yaw;
             loaded.pitch = 0.0;
+            loaded.previous_pitch = 0.0;
             loaded.previous = loaded.position;
             stand = loaded;
         }
@@ -767,8 +773,8 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, a) in self.armor_stands.iter().enumerate() {
-            // Minecraft.pick never hits the camera entity it looks from.
-            if a.marker || self.remote_camera_id() == Some(a.id) {
+            // Minecraft.pick never hits the camera entity or its vehicle chain.
+            if a.marker || self.same_camera_vehicle_chain(a.id) {
                 continue;
             }
             let b = a.bounds();
@@ -1013,6 +1019,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_armor_stand(i)
+    }
+
+    pub(super) fn strike_armor_stand(&mut self, i: usize) -> bool {
         // Quarantine keeps a held stack on the stand, which a second punch would break.
         let mut worn = self.armor_stands[i].equipment.iter().flatten();
         if worn.any(|stack| self.quarantine_holds(stack)) {
@@ -1278,12 +1288,19 @@ impl Game<'_> {
         &mut self,
         mut take: impl FnMut(&ArmorStand) -> bool,
     ) -> Result<Vec<u32>> {
+        self.native_armor_stand_sizes();
         // `LivingEntity.getDefaultGravity` reads the gravity attribute: a
         // stand whose saved gravity no map holds yet builds its map before
         // any stand falls, so its first tick already reads it.
         self.build_stand_gravity_maps();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
+        // `EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS`: a datapack can add the
+        // stand's type, and tag reloads apply to stands already placed.
+        let powder_snow_walkable = self
+            .entity_type_tags()
+            .get("minecraft:powder_snow_walkable_mobs")
+            .is_some_and(|members| members.contains("minecraft:armor_stand"));
         let mut pass = StandTickPass {
             obstacles: None,
             nearby: Vec::new(),
@@ -1291,6 +1308,7 @@ impl Game<'_> {
             dead: Vec::new(),
             expired: Vec::new(),
             moved: Vec::new(),
+            powder_snow_walkable,
         };
         for i in 0..self.armor_stands.len() {
             if !take(&self.armor_stands[i]) {
@@ -1375,6 +1393,12 @@ impl Game<'_> {
         pass: &mut StandTickPass,
         ticking: &impl Fn(i32, i32) -> bool,
     ) -> Result<()> {
+        // Written only if it changes: a `&mut` is a touch (sync_dirty), and
+        // assigning before the skip paths below would rebuild every resting
+        // stand's network state each tick.
+        if self.armor_stands[i].powder_snow_walkable != pass.powder_snow_walkable {
+            self.armor_stands[i].powder_snow_walkable = pass.powder_snow_walkable;
+        }
         let at = self.armor_stands[i].position;
         if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
             // Written only if it changes: a `&mut` is a touch, and a stand out of range that
@@ -1407,6 +1431,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
+                || a.effects.iter().any(|e| e.duration > 0)
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1420,6 +1445,18 @@ impl Game<'_> {
                 }
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
+                }
+                // `LivingEntity.tickEffects`: durations count down (an
+                // infinite -1 never expires) and spent effects drop out.
+                if a.effects.iter().any(|e| e.duration > 0) {
+                    for e in &mut a.effects {
+                        if e.duration > 0 {
+                            e.duration -= 1;
+                        }
+                    }
+                    a.effects.retain(|e| e.duration != 0);
+                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
+                    a.hidden_effects.retain(|h| live.contains(h));
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1459,6 +1496,7 @@ impl Game<'_> {
                     let a = &mut self.armor_stands[i];
                     a.previous = a.position;
                     a.previous_yaw = a.yaw;
+                    a.previous_pitch = a.pitch;
                     a.speed_instance = true;
                 }
             }
@@ -1472,6 +1510,7 @@ impl Game<'_> {
         let a = &mut self.armor_stands[i];
         a.previous = a.position;
         a.previous_yaw = a.yaw;
+        a.previous_pitch = a.pitch;
         // aiStep's freezing step (removeFrost) makes the speed instance.
         a.speed_instance = true;
         // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
@@ -1598,11 +1637,16 @@ impl Game<'_> {
         self.armor_stands[i].stick_in_blocks(&self.world, self.res.facts());
         let a = &self.armor_stands[i];
         if !a.marker && !a.no_gravity {
+            // `Entity.getKnownMovement`: the move this tick made. The
+            // stand's velocity is zeroed by the stuck move powder snow
+            // sets, so it would gate the snowflake away while the stand
+            // still travels sideways.
+            let known = a.position.subtract(a.previous);
             self.entity_powder_snow_particles(
                 a.previous,
                 a.position,
                 a.bounds(),
-                a.velocity,
+                known,
                 true,
             );
         }
@@ -1782,7 +1826,7 @@ impl Game<'_> {
                     .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
             {
                 for &pos in &snow {
-                    self.powder_snow_melt(pos);
+                    self.powder_snow_melt_nonplayer(pos);
                 }
             }
             let a = &mut self.armor_stands[i];
@@ -2533,6 +2577,8 @@ impl Game<'_> {
         // WingsLayer: ArmorStandRenderer adds it after the armour layers. A stand
         // never crouches or glides, so its wings rest folded.
         self.wings_geometry(
+            None,
+            1.0,
             a.equipment[4].as_ref().map(|s| &*s.item),
             a.equipment[4].as_ref(),
             None,
@@ -4008,6 +4054,18 @@ mod stand_stuck_tests {
     use horizon_client::motion::PlayerMotion;
     use horizon_core::{geometry::Vec3, position::BlockPos};
 
+    /// One particle-engine tick: queued spawns go live (`particlesToAdd`).
+    fn tick_particles(game: &mut crate::game::Game<'_>) {
+        let level = horizon_client::particles::ParticleLevel {
+            world: &game.world,
+            facts: game.res.facts(),
+            collision: game.collision,
+            player: None,
+            cached_chunk: std::cell::Cell::new(None),
+        };
+        game.particles.tick(&level);
+    }
+
     /// A game with a stone floor at y 189, commands on, and a stand summoned at `y` over
     /// (4.5, 4.5) after `setup`.
     fn stand_game<'a>(
@@ -4062,6 +4120,66 @@ mod stand_stuck_tests {
             }
         }
         panic!("the stand never reached the snow");
+    }
+
+    /// `PowderSnowBlock.entityInside` for a stand: a burning stand melts the
+    /// snow it is in even outside the world border, because vanilla's
+    /// `Entity.mayInteract` is unconditional and `ServerLevel` restricts only
+    /// players (`ServerPlayer.mayInteract`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_stand_melts_powder_snow_outside_the_border() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "setblock 4 190 4 powder_snow", 190.0);
+        game.border.set_center([1000.0, 1000.0]);
+        game.border.set_size(100.0);
+        game.armor_stands[0].fire_ticks = 100;
+        game.tick_armor_stands().unwrap();
+        let state = game.world.block(4, 190, 4);
+        assert_eq!(
+            &*game.res.facts().get(state).name,
+            "minecraft:air",
+            "the burning stand melts the snow outside the border"
+        );
+        assert!(
+            game.armor_stands[0].fire_ticks <= 0,
+            "the snow puts the stand out"
+        );
+    }
+
+    /// `PowderSnowBlock.entityInside`'s snowflake for a stand: the gate is
+    /// `getKnownMovement`, the move this tick made, not the velocity the
+    /// stuck move zeroes, so a stand travelling sideways through powder snow
+    /// throws snowflakes tick after tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_moving_through_powder_snow_throws_snowflakes() {
+        let mut resources = None;
+        let mut game = stand_game(&mut resources, "fill 0 190 0 15 196 15 powder_snow", 193.0);
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        // `ClientLevel.addParticle` drops flakes past 32 blocks of the camera.
+        game.particles.camera = [4.5, 193.0, 4.5];
+        // Spawned particles queue in the engine until its next tick.
+        tick_particles(&mut game);
+        // One tick to establish the stuck state before the baseline: a new
+        // stand starts unstuck, so its first move keeps its horizontal
+        // velocity and a velocity-gated snowflake could satisfy the count
+        // below even if every stuck tick emitted nothing.
+        game.armor_stands[0].velocity.x = 0.3;
+        game.tick_armor_stands().unwrap();
+        tick_particles(&mut game);
+        let before = game.particles.len();
+        for _ in 0..40 {
+            game.armor_stands[0].velocity.x = 0.3;
+            game.tick_armor_stands().unwrap();
+        }
+        tick_particles(&mut game);
+        assert!(
+            game.particles.len() > before,
+            "a sideways stand in powder snow throws snowflakes: {} -> {}",
+            before,
+            game.particles.len()
+        );
     }
 
     /// `Entity.applyEffectsFromBlocks` sweeps the whole move: a stand falling 4 blocks in one

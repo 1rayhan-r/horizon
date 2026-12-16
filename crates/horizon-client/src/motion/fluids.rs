@@ -22,6 +22,8 @@ pub const LAVA: FluidTagId = FluidTagId(1);
 /// Per-state fluid facts the player's immersion and fall-reset rays read.
 pub struct FluidResources {
     states: FluidStateTable,
+    /// `LavaCauldronBlock` is a block contact, not a fluid state.
+    pub(crate) lava_cauldron: Option<BlockStateId>,
     /// `isFaceSturdy(FULL)` per `Direction` (bit = ordinal).
     sturdy: Vec<u8>,
     /// `#minecraft:blocks_fluid_flow` membership.
@@ -46,6 +48,7 @@ impl FluidResources {
     ) -> Result<Self> {
         Ok(Self {
             states: FluidStateTable::new(registry)?,
+            lava_cauldron: registry.default_state("minecraft:lava_cauldron"),
             sturdy: facts.states.iter().map(|s| s.sturdy_full).collect(),
             blocks_flow: facts
                 .states
@@ -224,6 +227,28 @@ fn bubble_columns_touching(
         f64::from(1.0e-5f32),
     ));
     let (lo, hi) = (b.min_position(), b.max_position());
+    // Most boxes are in sections without a bubble column: their palettes say
+    // so without reading a cell (a missing chunk reads as air there too).
+    let cells = (
+        [
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+        ],
+        [
+            hi.x.ceil() as i32 - 1,
+            hi.y.ceil() as i32 - 1,
+            hi.z.ceil() as i32 - 1,
+        ],
+    );
+    if (0..3)
+        .all(|i| cells.0[i] <= cells.1[i] && i64::from(cells.1[i]) - i64::from(cells.0[i]) <= 64)
+        && !world.may_hold(cells.0, cells.1, |s| {
+            &*facts.get(s).name == "minecraft:bubble_column"
+        })
+    {
+        return;
+    }
     for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
         for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
             for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
@@ -693,8 +718,8 @@ impl FluidFlowWorld for MotionWorld<'_, '_, '_> {
         Ok(self.resources.fluids.sturdy(s, d))
     }
 }
-/// `Entity.doWaterSplashEffect` for the player: the world random draws the
-/// pitch and particle offsets.
+/// `Entity.doWaterSplashEffect` draws the pitch and particle offsets from the
+/// player. Only the sound's playback seed comes from the client level.
 impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     type Entity = ();
@@ -711,10 +736,10 @@ impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
         Ok(high_speed)
     }
     fn random_float(&mut self) -> Result<f32> {
-        Ok(self.scene.random.next_float())
+        Ok(self.player.random.next_float())
     }
     fn random_double(&mut self) -> Result<f64> {
-        Ok(self.scene.random.next_double())
+        Ok(self.player.random.next_double())
     }
     fn play_sound(&mut self, high_speed: bool, volume: f32, pitch: f32) -> Result<()> {
         self.player.events.push(MotionEvent::Splash {

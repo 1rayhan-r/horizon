@@ -51,6 +51,8 @@ fn install_observer() {
         render_needs: observe_needs,
         world_drawn_hooked: || true,
         hand_drawn_hooked: || false,
+        world_clouds: |_| {},
+        world_clouds_hooked: || false,
     });
 }
 
@@ -533,7 +535,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],

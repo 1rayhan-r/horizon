@@ -379,6 +379,21 @@ impl LivingAttributes {
         self.map.get().map(|map| &**map)
     }
 
+    /// Whether an instance of `name` exists without building the map: a
+    /// loaded saved entry for it, or one in the built map.
+    pub fn has_instance(&self, name: &str) -> bool {
+        if self
+            .saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|e| text(e.get("id")).as_deref() == Some(name))
+        {
+            return true;
+        }
+        self.built()
+            .is_some_and(|map| map.instances().any(|(_, key, _)| key.name() == name))
+    }
+
     fn build(&self, catalog: &Arc<Catalog>, entity: &str, seed: Vec<Tag>) -> Result<Live> {
         let mut live = new_live(catalog, entity)?;
         apply_saved(&mut live, Some(&Tag::List(seed)))?;
@@ -595,7 +610,8 @@ impl LivingAttributes {
     /// holds loses the old item's modifiers; then the changed slots, in the
     /// same order, take the new item's (`ItemStack.forEachModifier`: its
     /// `attribute_modifiers`, then its enchantments' `minecraft:attributes`
-    /// effects from `enchantments`). Nothing is allocated when no slot changed.
+    /// effects from `enchantments`), unless the new stack is broken. Nothing
+    /// is allocated when no slot changed.
     pub fn collect_equipment_changes(
         &mut self,
         catalog: &Arc<Catalog>,
@@ -642,6 +658,12 @@ impl LivingAttributes {
             let Some(new) = &worn[slot] else {
                 continue;
             };
+            // `collectEquipmentChanges` applies a stack's modifiers only
+            // while it is not broken (`ItemStack.isBroken`).
+            let max_damage = items.stack_max_damage(new);
+            if max_damage > 0 && new.damage >= max_damage {
+                continue;
+            }
             if crate::item_attributes::attribute_modifiers(new, items).is_empty()
                 && enchantments.modifier_rows(new).is_empty()
             {

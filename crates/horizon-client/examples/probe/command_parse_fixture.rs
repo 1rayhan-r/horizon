@@ -40,12 +40,13 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::Double { .. } => "brigadier:double".into(),
         ArgType::Word | ArgType::Str | ArgType::Greedy => "brigadier:string".into(),
         // A mod's registered type never appears in vanilla's tree; it goes over the wire as the
-        // Brigadier string it degrades to.
+        // vanilla parser it degrades to.
         ArgType::Custom(custom) => match custom.kind() {
             CustomArgumentKind::Word
             | CustomArgumentKind::Greedy
             | CustomArgumentKind::Token
             | CustomArgumentKind::Quotable => "brigadier:string".into(),
+            CustomArgumentKind::Id => "minecraft:resource_location".into(),
         },
         ArgType::Entity { .. } => "minecraft:entity".into(),
         ArgType::BlockPos => "minecraft:block_pos".into(),
@@ -96,7 +97,7 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::FloatRange => "minecraft:float_range".into(),
         ArgType::NbtPath => "minecraft:nbt_path".into(),
         ArgType::NbtTag => "minecraft:nbt_tag".into(),
-        ArgType::Vec2 => "minecraft:vec2".into(),
+        ArgType::Vec2 { .. } => "minecraft:vec2".into(),
         ArgType::ColumnPos => "minecraft:column_pos".into(),
         ArgType::Particle => "minecraft:particle".into(),
         ArgType::Enum(words) => format!("enum:{}", words.join("|")),

@@ -2,7 +2,7 @@
 
 use super::{api_values::TryIntoApi, native_guest_turn_tests::with_guests};
 use horizon_core::nbt::parse_snbt;
-use mod_api::{Host, ItemStack, PlayerDataRefusal, prelude::*};
+use mod_api::{Host, Identifier, ItemStack, PlayerDataRefusal, prelude::*};
 
 fn api_item(game: &super::Game<'_>, snbt: &str) -> Option<ItemStack> {
     let host: &dyn Host = game;
@@ -171,5 +171,133 @@ fn a_dead_player_is_given_nothing() {
         assert_eq!(b.give_stack(game, rock), Err(PlayerDataRefusal::Dead));
         assert_eq!(b.inventory_slots(game), Some(Vec::new()));
         assert_eq!(game.dropped.len(), before);
+    });
+}
+
+/// `item_to_snbt` writes the compound `item_from_snbt` reads back to the same stack, and
+/// refuses air.
+#[test]
+#[ignore = "daily"]
+fn item_to_snbt_reads_back_through_item_from_snbt() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        let stone = host
+            .item_key(&Identifier::parse("minecraft:stone").unwrap())
+            .unwrap();
+        let stack = ItemStack::new(stone, 64).unwrap();
+        let snbt = host.item_to_snbt(&stack).expect("stone writes");
+        // A compound's keys come out in the tag's own order: check the entries, not their order.
+        assert!(snbt.contains(r#"id:"minecraft:stone""#) && snbt.contains("count:64"));
+        assert_eq!(host.item_from_snbt(&snbt), Some(stack));
+        let air = host
+            .item_key(&Identifier::parse("minecraft:air").unwrap())
+            .unwrap();
+        assert!(
+            host.item_to_snbt(&ItemStack::new(air, 1).unwrap())
+                .is_none()
+        );
+    });
+}
+
+/// `item_ids` lists every item the registry holds, once each, and finds the vanilla ones.
+#[test]
+#[ignore = "daily"]
+fn item_ids_lists_every_registered_item() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        let ids = host.item_ids();
+        assert_eq!(ids.len(), game.item_keys().len());
+        let stone = Identifier::parse("minecraft:stone").unwrap();
+        assert!(ids.contains(&stone));
+        assert!(host.item_key(&stone).is_some());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_json_roundtrips_plain_component_and_empty_stacks() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        assert_eq!(host.item_to_json(None).unwrap(), "{}");
+        assert_eq!(host.item_from_json("{}").unwrap(), None);
+
+        let plain = host
+            .item_from_json(r#"{"id":"stone","count":16}"#)
+            .unwrap()
+            .unwrap();
+        let plain_json: serde_json::Value =
+            serde_json::from_str(&host.item_to_json(Some(&plain)).unwrap()).unwrap();
+        assert_eq!(
+            plain_json,
+            serde_json::json!({"id": "minecraft:stone", "count": 16})
+        );
+
+        let sword_json = serde_json::json!({
+            "id": "minecraft:diamond_sword",
+            "count": 1,
+            "components": {
+                "minecraft:damage": 5,
+                "minecraft:enchantments": {
+                    "minecraft:sharpness": 3
+                },
+                "minecraft:custom_name": {
+                    "text": "Blade",
+                    "italic": false
+                },
+                "minecraft:minimum_attack_charge": 0.5,
+                "!minecraft:max_damage": {}
+            }
+        });
+        let sword = host
+            .item_from_json(&sword_json.to_string())
+            .unwrap()
+            .unwrap();
+        let encoded: serde_json::Value =
+            serde_json::from_str(&host.item_to_json(Some(&sword)).unwrap()).unwrap();
+        assert_eq!(encoded, sword_json);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_json_decode_errors_name_the_failing_field() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        assert!(matches!(
+            host.item_from_json("{"),
+            Err(mod_api::ItemJsonError::InvalidJson { .. })
+        ));
+        assert_eq!(
+            host.item_from_json(r#"{"count":1}"#).unwrap_err().field(),
+            Some("id")
+        );
+        assert_eq!(
+            host.item_from_json(r#"{"id":"nomod:missing"}"#)
+                .unwrap_err()
+                .field(),
+            Some("id")
+        );
+        assert_eq!(
+            host.item_from_json(r#"{"id":"minecraft:stone","count":100}"#)
+                .unwrap_err()
+                .field(),
+            Some("count")
+        );
+        assert_eq!(
+            host.item_from_json(
+                r#"{"id":"minecraft:stone","components":{"minecraft:damage":true}}"#
+            )
+            .unwrap_err()
+            .field(),
+            Some("components.minecraft:damage")
+        );
+        assert_eq!(
+            host.item_from_json(
+                r#"{"id":"minecraft:stone","components":{"!minecraft:damage":true}}"#
+            )
+            .unwrap_err()
+            .field(),
+            Some("components.!minecraft:damage")
+        );
     });
 }
