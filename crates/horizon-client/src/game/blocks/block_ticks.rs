@@ -20,6 +20,12 @@ impl Game<'_> {
         scratch: &mut TickScratch,
     ) -> Result<Option<usize>> {
         let mut laps = horizon_client::spans::laps();
+        // An aliased level's ticks are kept at their stored positions. The alias is given at level
+        // open; this only catches a world whose alias was swapped since (a test's).
+        if !self.block_ticks.alias().same(self.world.chunks.alias()) {
+            self.block_ticks
+                .set_alias(self.world.chunks.alias().clone());
+        }
         // ServerChunkCache.tick: the tickets that time out.
         let world = &self.world;
         self.tickets
@@ -448,8 +454,9 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
-            // Its inhabited time was saved with it (`attach_save_data`) and loads back with it
-            // (`register_chunk_ticks`); vanilla's lives in the chunk and goes with it too.
+            // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
+            // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
+            // `ChunkAccess.inhabitedTime` field lifetime.
             self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);

@@ -39,7 +39,10 @@ impl Game<'_> {
             let reference = match m.ai.last_hurt_by {
                 Some(Who::Mob(attacker))
                     if since <= 100
-                        && self.mobs.iter().any(|a| a.id == attacker && a.alive()) =>
+                        && (self.mobs.iter().any(|a| a.id == attacker && a.alive())
+                            // An armor stand attacker is a LivingEntity too
+                            // (recorded as Who::Mob at the damage source).
+                            || self.armor_stands.iter().any(|a| a.id == attacker)) =>
                 {
                     self.persist.uuid_of(attacker)
                 }
@@ -129,6 +132,38 @@ impl Game<'_> {
                     horizon_client::lan::playerdata::ints_uuid(uuid),
                 ),
             );
+        }
+    }
+    /// Remove a departing entity's UUID from `persist.uuids` and switch any
+    /// `last_hurt_by` memory pointing at its old entity id to that UUID so
+    /// kill credit and last-attacker queries follow it across dimensions.
+    pub(in crate::game) fn preserve_hurt_by_uuid_on_departure(&mut self, id: u32) {
+        let Some(uuid) = self.persist.uuids.remove(&id) else {
+            return;
+        };
+        let who = Who::Mob(id);
+        let rewrite = |mob: &mut Mob| {
+            if mob.ai.last_hurt_by == Some(who) {
+                mob.ai.last_hurt_by = None;
+                mob.ai.last_hurt_by_ref = Some(uuid);
+            }
+        };
+        for mob in &mut self.mobs {
+            rewrite(mob);
+        }
+        for entry in self.persist.off_level.values_mut() {
+            if let super::OffLevel::Mob(mob) = entry {
+                rewrite(mob);
+            }
+        }
+        for parked in self.levels.parked.values_mut() {
+            for mob in &mut parked.mobs {
+                rewrite(mob);
+            }
+        }
+        self.combat.remember_last_hurt_by_uuid(id, uuid);
+        for combat in self.guest_combat.values_mut() {
+            combat.remember_last_hurt_by_uuid(id, uuid);
         }
     }
     /// `NeutralMob.readPersistentAngerSaveData`: `setTarget(getLivingEntity(angry_at))`.
