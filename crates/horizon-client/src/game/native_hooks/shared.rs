@@ -465,11 +465,16 @@ impl Game<'_> {
             let to = screen_view_with_id(&none, id);
             self.decide_screen(&from, &to, true)
         };
+        let accepted = matches!(decision, ScreenDecision::Open);
         if let ScreenDecision::Keep = decision {
             return;
         }
         if let Some(title) = self.title.as_mut() {
-            title.mode = mode;
+            if accepted {
+                title.apply_accepted_mode(mode);
+            } else {
+                title.mode = mode;
+            }
             title.clear_removed_children();
         }
         self.build_screen();
@@ -1355,11 +1360,19 @@ impl Game<'_> {
         &mut self,
         packet: &horizon_protocol::packets::play::Clientbound,
     ) {
-        if !mod_api::__private::listened(mod_api::HookId::ClientPacket) {
+        let heard = mod_api::__private::listened(mod_api::HookId::ClientPacket);
+        let body = mod_api::__private::listened(mod_api::HookId::ClientPacketBody);
+        if !heard && !body {
             return;
         }
         let view = client_packet_view(packet);
-        self.native_client_packet(&view);
+        if heard {
+            self.native_client_packet(&view);
+        }
+        if body {
+            let mut bytes = body_after_id(&packet.encode());
+            self.native_client_packet_body(&view, &mut bytes);
+        }
     }
     /// Whether a mod cancelled `packet` on its way to the server (`client_packet_send`).
     /// Builds the packet's view only when a mod listens.
@@ -1367,11 +1380,20 @@ impl Game<'_> {
         &self,
         packet: &horizon_protocol::packets::play::Serverbound,
     ) -> bool {
-        if !mod_api::__private::listened(mod_api::HookId::ClientPacketSend) {
+        let heard = mod_api::__private::listened(mod_api::HookId::ClientPacketSend);
+        let body = mod_api::__private::listened(mod_api::HookId::ClientPacketSendBody);
+        if !heard && !body {
             return false;
         }
+        let view = serverbound_packet_view(packet);
         let mut canceled = false;
-        self.native_client_packet_send(&serverbound_packet_view(packet), &mut canceled);
+        if heard {
+            self.native_client_packet_send(&view, &mut canceled);
+        }
+        if body && !canceled {
+            let mut bytes = body_after_id(&packet.encode());
+            self.native_client_packet_send_body(&view, &mut bytes);
+        }
         canceled
     }
     /// The living entity an effect decision names: `Some(id)` a mob's
@@ -3023,6 +3045,9 @@ impl Game<'_> {
     }
     /// `entity_tame` for the pet at `index`, just tamed by its owner.
     pub(super) fn pet_tamed(&mut self, index: usize) {
+        if !mod_api::__private::listened(mod_api::HookId::EntityTame) {
+            return;
+        }
         let m = &self.mobs[index];
         let (entity, kind) = (m.id, mob_kind(m));
         let owner = m
@@ -3126,6 +3151,11 @@ impl Game<'_> {
         self.join_spawn_tags(from);
         // A mod can keep a mob out; it is then taken out and not told of.
         self.native_joins_flush(false, 0);
+        // One branch for the whole batch, before any kind string is built: with no
+        // `mob_spawned` listener the dispatch would only build nothing and return.
+        if !mod_api::__private::listened(mod_api::HookId::MobSpawned) {
+            return;
+        }
         for i in from..self.mobs.len() {
             let m = &self.mobs[i];
             let (kind, pos) = (mob_kind(m), [m.position.x, m.position.y, m.position.z]);
@@ -3134,8 +3164,15 @@ impl Game<'_> {
     }
     /// The acting player's blow killed mob `index`.
     pub(super) fn native_kill_event(&mut self, index: usize) {
-        let (entity, kind) = (self.mobs[index].id, mob_kind(&self.mobs[index]));
+        // Resolve the acting player first, listener or not: for the host this
+        // lazily creates `level.player_uuid`, which the kill's caller reads
+        // next (e.g. thorns' `remember_mob_player_credit`, a no-op while the
+        // UUID is still `None`). Only the kind string and dispatch are skipped.
         let player = self.native_acting_id();
+        if !mod_api::__private::listened(mod_api::HookId::MobKilled) {
+            return;
+        }
+        let (entity, kind) = (self.mobs[index].id, mob_kind(&self.mobs[index]));
         self.native_mob_killed(player, entity, &kind);
     }
     /// The acting player's hit landed on mob `index`, holding `stack`.
@@ -3284,6 +3321,13 @@ impl Game<'_> {
                 self.native_block_entity_fluids(&state.name, &mut fluids);
                 fluids.map(|mut f| {
                     f.tanks.truncate(16);
+                    super::machines::native_fluids::check_filters(
+                        &mut f,
+                        self.native_tag_items(),
+                        |problem| {
+                            log::warn!("mod block {} fluid filters: {problem}", state.name);
+                        },
+                    );
                     // Clamped, not dropped: the face and fill lists name
                     // tanks by number, which must not shift.
                     for c in &mut f.tanks {
@@ -4115,6 +4159,14 @@ pub(in crate::game) fn refocus_regrabs(held: bool, screen: Screen, mod_grab: boo
     held && (screen == Screen::Playing || (screen == Screen::Mod && mod_grab))
 }
 
+/// A play packet's bytes after its VarInt id, as `client_packet_body` and
+/// `client_packet_send_body` offer them: its encoding, read back and stripped.
+pub(in crate::game) fn body_after_id(encoded: &[u8]) -> Vec<u8> {
+    let mut reader = horizon_protocol::buf::Reader::new(encoded);
+    let _ = reader.varint();
+    reader.rest().to_vec()
+}
+
 fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
     use horizon_protocol::packets::play::Clientbound;
     use mod_api::Identifier;
@@ -4253,6 +4305,14 @@ mod tests {
             super::mod_menu("ruby:large_menu"),
             Some(("ruby:large_menu", 257))
         );
+    }
+
+    #[test]
+    fn body_after_id_strips_the_varint_id() {
+        assert_eq!(super::body_after_id(&[5, 1, 2, 3]), [1, 2, 3]);
+        // A two-byte VarInt id, as a high packet id encodes.
+        assert_eq!(super::body_after_id(&[0x80, 0x01, 9]), [9]);
+        assert_eq!(super::body_after_id(&[7]), Vec::<u8>::new());
     }
 
     #[test]

@@ -101,10 +101,11 @@ impl Game<'_> {
                 [p.position.x, p.position.y, p.position.z],
                 p.ground.on_ground,
                 f64::from(p.dimensions.width) / 2.0,
+                self.own_entity_id() as u32,
             );
         }
-        for (at, on_ground) in self.lan_guest_feet() {
-            standing_feet(&mut scratch.standing, at, on_ground, 0.3);
+        for (at, on_ground, id) in self.lan_guest_feet() {
+            standing_feet(&mut scratch.standing, at, on_ground, 0.3, id);
         }
         {
             use entity::{Entity as _, entity_lists_of, for_each_entity};
@@ -125,6 +126,7 @@ impl Game<'_> {
                         [at.x, at.y, at.z],
                         e.on_ground(),
                         (b.max_position().x - b.min_position().x) / 2.0,
+                        e.id(),
                     );
                 }
             });
@@ -143,6 +145,7 @@ impl Game<'_> {
                         [at.x, at.y, at.z],
                         t.on_ground,
                         (b.max_position().x - b.min_position().x) / 2.0,
+                        t.id,
                     );
                 }
             }
@@ -150,7 +153,7 @@ impl Game<'_> {
         for c in &self.carts {
             let at = c.position;
             if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
-                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
+                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49, c.id);
             }
         }
         let first_contact_drop = self.next_entity + 1;
@@ -249,8 +252,8 @@ impl Game<'_> {
                     break;
                 }
             }
-            for (pos, on_ground, feet_y) in scratch.standing.drain(..) {
-                b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
+            for (pos, on_ground, feet_y, entity) in scratch.standing.drain(..) {
+                b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y, entity);
             }
         });
         self.process_level_events()?;
@@ -436,10 +439,14 @@ impl Game<'_> {
         if !self.tick_chunks.synchronize(&self.world.chunks) {
             return;
         }
-        // Move only the added keys out so registration can borrow all of Game.
+        // Move only the added/returned keys out so registration can borrow all of Game.
         let added = self.tick_chunks.take_added();
+        let returned = self.tick_chunks.take_returned();
         for &key in &added {
             self.register_chunk_ticks(key);
+        }
+        for &key in &returned {
+            self.register_returned_chunk_ticks(key);
         }
         for &key in self.tick_chunks.removed() {
             self.random_tick_sections.remove(&key);
@@ -454,11 +461,13 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
-            // Its inhabited time was saved with it (`attach_save_data`) and loads back with it
-            // (`register_chunk_ticks`); vanilla's lives in the chunk and goes with it too.
+            // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
+            // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
+            // `ChunkAccess.inhabitedTime` field lifetime.
             self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);
+        self.tick_chunks.recycle_returned(returned);
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
@@ -620,21 +629,22 @@ impl Game<'_> {
 
 /// The blocks the feet layer of an entity centred at `at` and `w` wide is
 /// inside, with whether it stands on the ground and how high its feet are:
-/// what `BigDripleafBlock.canEntityTilt` reads. Vanilla's `checkInsideBlocks`
+/// what `BigDripleafBlock.canEntityTilt` reads, and its id `entity`. Vanilla's `checkInsideBlocks`
 /// sweeps the whole deflated box, but `canEntityTilt` needs the feet above the
 /// leaf's 0.6875 and a box starts at its feet, so only a leaf in the feet
 /// layer can pass it.
 pub(in crate::game) fn standing_feet(
-    out: &mut Vec<(BlockPos, bool, f64)>,
+    out: &mut Vec<(BlockPos, bool, f64, u32)>,
     at: [f64; 3],
     on_ground: bool,
     w: f64,
+    entity: u32,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
     let y = (at[1] + epsilon).floor_i32();
     for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
         for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
-            out.push((BlockPos::new(x, y, z), on_ground, at[1]));
+            out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
         }
     }
 }

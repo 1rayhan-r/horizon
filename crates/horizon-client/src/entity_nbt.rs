@@ -992,6 +992,37 @@ pub fn mob_to_nbt(
         "current_impulse_context_reset_grace_time".into(),
         Tag::Int(m.impulse_grace_time),
     );
+    // `LivingEntity.addAdditionalSaveData`:
+    // `storeNullable(current_explosion_impact_pos, …)` writes no key for a
+    // null impact point, so a stale loaded copy goes too.
+    match m.impulse_impact_pos {
+        Some(pos) => {
+            map.insert(
+                "current_explosion_impact_pos".into(),
+                crate::save::doubles(&[pos.x, pos.y, pos.z]),
+            );
+        }
+        None => {
+            map.remove(&"current_explosion_impact_pos".into());
+        }
+    }
+    // `LivingEntity.addAdditionalSaveData`: `lastHurtByPlayer` and its memory
+    // time, only while the reference stands; otherwise neither key (a stale
+    // loaded copy included). The mob reference beside it is the game layer's
+    // save-time projection (`put_last_hurt_by_mob`).
+    match m.ai.last_hurt_by_player_ref {
+        Some(uuid) => {
+            map.insert("last_hurt_by_player".into(), Tag::IntArray(uuid.to_vec()));
+            map.insert(
+                "last_hurt_by_player_memory_time".into(),
+                Tag::Int(m.ai.last_hurt_by_player),
+            );
+        }
+        None => {
+            map.remove(&"last_hurt_by_player".into());
+            map.remove(&"last_hurt_by_player_memory_time".into());
+        }
+    }
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
@@ -1049,13 +1080,15 @@ pub fn mob_to_nbt(
     if species == crate::mobs::Species::Chicken {
         map.insert("EggLayTime".into(), Tag::Int(m.extra.egg_time));
     }
-    let sounds = crate::mobs::finalize::sound_variants(species);
-    if !sounds.is_empty() {
-        let sound = m.extra.sound_variant.and_then(|i| sounds.get(i as usize));
-        let sound = sound.copied().unwrap_or("classic");
+    if !crate::mobs::finalize::sound_variants(species).is_empty() {
+        let sound = m
+            .extra
+            .sound_variant
+            .and_then(|i| crate::mobs::finalize::sound_name(species, i));
+        let sound = sound.unwrap_or("classic");
         map.insert(
             "sound_variant".into(),
-            string(&format!("minecraft:{sound}")),
+            string(&crate::mobs::pack_variants::qualified(sound)),
         );
     }
     match id {
@@ -2275,8 +2308,12 @@ fn mob_from_nbt_at(
     }
     mob_death::read(&mut m, tag);
     m.ai.ai_paused = ai_pause::read(tag);
-    m.impulse_grace_time =
-        number(tag.get("current_impulse_context_reset_grace_time")).unwrap_or(0) as i32;
+    // `LivingEntity.readAdditionalSaveData`: the grace time
+    // (`getIntOr(…, 0)`) and the impact point (`read(…).orElse(null)`), as
+    // `save::saved_impulse` reads them for a player.
+    let impulse = crate::save::saved_impulse(Some(tag));
+    m.impulse_grace_time = impulse.reset_grace_time;
+    m.impulse_impact_pos = impulse.impact_position;
     // Mob.readAdditionalSaveData overrides what the constructor set (copper
     // golems and elder guardians start persistent).
     m.persistent = flag(tag, "PersistenceRequired");
@@ -2528,20 +2565,25 @@ fn mob_from_nbt_at(
             };
         }
     }
+    // `VariantUtils.readVariant(...).ifPresent(setVariant)`: a name the world's
+    // registry lacks leaves the variant as it was.
     if crate::mobs::finalize::saves_variant_name(m.species())
         && let Some(v) = text(tag.get("variant"))
+        && let Some(i) = crate::mobs::finalize::world_variant_index(m.species(), &v)
     {
-        m.extra.variant = crate::mobs::finalize::variant_index(m.species(), &v);
+        m.extra.variant = i;
     }
     if m.species() == crate::mobs::Species::Chicken
         && let Some(t) = number(tag.get("EggLayTime"))
     {
         m.extra.egg_time = t as i32;
     }
-    if let Some(v) = text(tag.get("sound_variant")) {
-        let v = v.trim_start_matches("minecraft:");
-        let sounds = crate::mobs::finalize::sound_variants(m.species());
-        m.extra.sound_variant = sounds.iter().position(|n| *n == v).map(|i| i as u8);
+    // As the variant above: a name the world's registry lacks leaves the
+    // sound variant as it was, instead of clearing it.
+    if let Some(v) = text(tag.get("sound_variant"))
+        && let Some(i) = crate::mobs::finalize::world_sound_index(m.species(), &v)
+    {
+        m.extra.sound_variant = Some(i);
     }
     match m.species() {
         crate::mobs::Species::Fox => {
@@ -3663,8 +3705,12 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
 /// `LlamaSpit` and `ShulkerBullet` as `/summon` or a chunk loads them, with
 /// `ShulkerBullet.readAdditionalSaveData`'s `Dir`, `Steps` and per-axis target
 /// deltas: `Projectile`'s `Owner`, `LeftOwner`, `NoGravity` and the motion.
-/// `target` is the entity the caller resolved from `Target`; a bullet loaded
-/// without one falls (`ShulkerBullet.tick`).
+/// `target` is the entity the caller resolved from `Target` at load; the
+/// bullet also keeps the `Target` UUID itself (`target_uuid`), until its
+/// first tick: the game layer resolves it then, and a lookup that answers
+/// nothing drops it for good (vanilla latches `finalTarget` null), while a
+/// save before that tick writes it back. A bullet with neither falls
+/// (`ShulkerBullet.tick`).
 pub fn spit_or_bullet_from_nbt(
     tag: &Tag,
     player: Option<[i32; 4]>,
@@ -3699,6 +3745,11 @@ pub fn spit_or_bullet_from_nbt(
     p.velocity = motion(tag);
     [p.yaw, p.pitch] = rotation(tag);
     p.owner_uuid = owner;
+    // `EntityReference.read`: the `Target` UUID is kept even while the entity
+    // it names is not in the level; `target` above is only its first answer.
+    if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+        p.target_uuid = bullet_target(tag);
+    }
     // `Projectile.readAdditionalSaveData`'s can_break.
     p.can_break = tag
         .get("can_break")
@@ -3736,8 +3787,10 @@ pub fn spit_or_bullet_to_nbt(
     put_projectile(&mut tag, p, owner);
     put_projectile_entity_fields(&mut tag, p);
     // `ShulkerBullet.addAdditionalSaveData`: the target it homes on (written
-    // only while it has one), the step it is on (omitted while it has not
-    // chosen one), the steps left and the per-axis target deltas.
+    // while it has one — the retained `Target` UUID even while that entity is
+    // away, which the caller's resolved `target` only stands in for), the step
+    // it is on (omitted while it has not chosen one), the steps left and the
+    // per-axis target deltas.
     if let ProjectileKind::ShulkerBullet {
         dir, steps, delta, ..
     } = &p.kind
@@ -3746,7 +3799,7 @@ pub fn spit_or_bullet_to_nbt(
             map.remove(&"Target".into());
             map.remove(&"Dir".into());
         }
-        if let Some(target) = target {
+        if let Some(target) = p.target_uuid.or(target) {
             put(&mut tag, "Target", uuid_tag(target));
         }
         if let Some(dir) = dir {
@@ -5035,7 +5088,10 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         _ => (None, None),
     };
     if let Some(name) = variant.and_then(|id| text(components.other(id))) {
-        m.extra.variant = crate::mobs::finalize::variant_index(species, &name);
+        // As the network path (`remote_mob_data`): an entry this process has
+        // not added yet (a server's pack variant on a spawn egg's component)
+        // takes its index instead of falling back to the default.
+        m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
     }
     // Cat and Wolf.applyImplicitComponent also read the collar colour.
     if matches!(
@@ -5049,11 +5105,9 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         m.extra.color = id as u8;
     }
     if let Some(name) = sound.and_then(|id| text(components.other(id)))
-        && let Some(i) = crate::mobs::finalize::sound_variants(species)
-            .iter()
-            .position(|v| *v == name.trim_start_matches("minecraft:"))
+        && let Some(i) = crate::mobs::finalize::add_sound_index(species, &name)
     {
-        m.extra.sound_variant = Some(i as u8);
+        m.extra.sound_variant = Some(i);
     }
     // MushroomCow.applyImplicitComponents: `Variant.DEFAULT` is red, as the
     // save's `Type` reads it.
