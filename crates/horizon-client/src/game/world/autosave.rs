@@ -58,7 +58,12 @@ impl Game<'_> {
         let result = self.player_autosaves.writes_finished();
         if self.pending_autosave_notification && !matches!(result, Ok(false)) {
             self.pending_autosave_notification = false;
-            if matches!(result, Ok(true)) && self.check_player_saves().is_ok() {
+            // A storage failure latched while this batch was queued (the
+            // asynchronous chunk flush) must not be announced as saved.
+            if matches!(result, Ok(true))
+                && self.save.check_storage().is_ok()
+                && self.check_player_saves().is_ok()
+            {
                 self.notify_game_saved(false);
             }
         }
@@ -122,7 +127,16 @@ impl Game<'_> {
         self.sync_level();
         // Finish the previous batch before replacing the owner file or starting
         // a retry. Check outstanding failures after the newer snapshots land.
-        if let Err(error) = self.finish_player_autosaves(true) {
+        // Take any deferred notification first: announcing the previous save
+        // here would interleave its "saved" between this save's "saving" and
+        // "saved". This save announces itself (or defers its own), so a drained
+        // batch's notification is superseded; only an unfinished one restores it.
+        let deferred_notification = self.pending_autosave_notification;
+        self.pending_autosave_notification = false;
+        let previous = self.finish_player_autosaves(true);
+        self.pending_autosave_notification =
+            deferred_notification && matches!(previous, Ok(false));
+        if let Err(error) = previous {
             log::warn!("Horizon: previous player save failed: {error}");
         }
         // A stop's player phase saved the owner before the world, or could not
@@ -291,7 +305,11 @@ impl Game<'_> {
         self.save_game_metadata()?;
         // A limbo-read failure fails this save below, after metadata and
         // players, so it must not fire the deferred "saved" notification.
-        self.pending_autosave_notification = !wait && limbo_error.is_none();
+        // Take the flag so `finish_player_autosaves` cannot notify: below, the
+        // notification fires only after `check_storage` and the limbo check
+        // pass. An unfinished batch restores it for the tick poll.
+        let notify_when_saved = !wait && limbo_error.is_none();
+        self.pending_autosave_notification = false;
         let players = self.finish_player_autosaves(wait);
         if wait {
             let players_finished = players?;
@@ -317,8 +335,8 @@ impl Game<'_> {
                 sink.flush(horizon_core::provenance::Flush::Save);
             }
         } else if matches!(players, Ok(true)) {
-            // `finish_player_autosaves` already fired the deferred success
-            // notification; publish the held census and flush its seals.
+            // Publish the held census and flush its seals, then announce:
+            // after `check_storage` and the limbo check above, never before.
             let pending = std::mem::take(&mut self.pending_provenance_saves);
             self.publish_provenance_census(
                 horizon_core::provenance::Pass::Save,
@@ -328,13 +346,19 @@ impl Game<'_> {
             if let Some(error) = limbo_error {
                 return Err(error);
             }
+            if notify_when_saved && self.check_player_saves().is_ok() {
+                self.notify_game_saved(false);
+            }
             if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
                 sink.flush(horizon_core::provenance::Flush::Save);
             }
-        } else if matches!(players, Ok(false))
-            && let Some(error) = limbo_error
-        {
-            return Err(error);
+        } else if matches!(players, Ok(false)) {
+            // Still queued: leave the deferred notification for the tick poll
+            // that completes the batch, unless this save failed on a limbo read.
+            self.pending_autosave_notification = notify_when_saved;
+            if let Some(error) = limbo_error {
+                return Err(error);
+            }
         }
         Ok(())
     }
