@@ -1010,6 +1010,15 @@ impl Game<'_> {
     pub(in crate::game) fn native_shader_params(&self, partial: f32, params: &mut [[f32; 4]; 8]) {
         self.fire_shader_params(partial, params);
     }
+    /// Mod-owned post chains for this world frame, independent of shader pack selection.
+    pub(in crate::game) fn native_mod_post_effects(
+        &self,
+        partial: f32,
+        distortion_scale: f32,
+        effects: &mut Vec<mod_api::Answered<mod_api::ModPostEffect>>,
+    ) {
+        self.fire_mod_post_effects(partial, distortion_scale, effects);
+    }
     /// The minimap a native mod shows: set `minimap` when it is none yet.
     pub(in crate::game) fn native_minimap(&self, minimap: &mut Option<mod_api::Minimap>) {
         self.fire_minimap(minimap);
@@ -4007,6 +4016,9 @@ impl Game<'_> {
         pos: [f64; 3],
         natural: bool,
     ) {
+        if !mod_api::__private::listened(mod_api::HookId::MobSpawned) {
+            return;
+        }
         self.fire_mob_spawned(dimension, kind, pos, natural);
     }
     /// An entity leaves the server level `dimension` (NeoForge's
@@ -4763,7 +4775,10 @@ impl Game<'_> {
         }
         let start = batch.vertices.len();
         self.draw_item_model(batch, stack, at[0], at[1]);
-        self.draw_item_decorations(batch, stack, at[0], at[1], Some(String::new()));
+        // Inside `item_icon_draw` the stock decorations still follow at the normal place.
+        if !super::item_icon_draw::in_icon_hook() {
+            self.draw_item_decorations(batch, stack, at[0], at[1], Some(String::new()));
+        }
         batch.scale_since(start, at[0], at[1], size / 16.0, size / 16.0);
         true
     }

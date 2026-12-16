@@ -31,6 +31,9 @@ pub(in crate::game) mod section_steps;
 #[path = "../../creatures/spawn_egg_mob_tests.rs"]
 mod spawn_egg_mob_tests;
 #[cfg(test)]
+#[path = "../../creatures/spawn_eggs_tests.rs"]
+mod spawn_eggs_tests;
+#[cfg(test)]
 #[path = "../../creatures/spawn_egg_tests.rs"]
 mod spawn_egg_tests;
 #[cfg(test)]
@@ -472,6 +475,8 @@ pub(super) type Skinned = Option<((usize, usize, u32), Option<(glam::Vec3, glam:
 /// (`FishingHook.onHitBlock` calls `Projectile.onHitBlock` too).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProjectileHitter {
+    /// Its entity id.
+    pub(super) id: u32,
     /// `Projectile.getOwner`.
     pub(super) owner: Option<Who>,
     /// On a server, the guest (by connection) who owns it.
@@ -485,6 +490,7 @@ pub(super) struct ProjectileHitter {
 impl ProjectileHitter {
     pub(super) fn of(p: &Projectile) -> Self {
         Self {
+            id: p.id,
             owner: p.owner,
             guest: p.guest,
             arrow: p.arrow.is_some(),
@@ -1495,6 +1501,11 @@ impl Game<'_> {
         // `EntityEvent.Size` for the sizes that changed outside the mob ticks (spawns,
         // commands, a player's interaction), before the ticks move by them.
         self.native_mob_sizes();
+        // Resolve saved attacker UUIDs and restore saved player credit
+        // before anything reads them — a loaded mob already dead at the
+        // start of this pass takes its killer from the credit map in
+        // `mob_died` below.
+        self.resolve_last_hurt_by_refs();
         // LivingEntity.die runs when the killing blow lands: mobs killed
         // since the last tick (by the player, explosions...) die first.
         let killed: Vec<Mob> = self
@@ -1509,8 +1520,7 @@ impl Game<'_> {
         }
         // Their victims have been looted and mourned: no charged creeper is
         // waiting any more.
-        // Resolve saved attacker UUIDs before the mobs run baseTick.
-        self.resolve_last_hurt_by_refs();
+        // Resolve saved anger UUIDs before the mobs run baseTick.
         self.resolve_angry_at_refs();
         self.combat.charged_exploders.clear();
         self.combat.exploded.clear();
@@ -1875,6 +1885,34 @@ impl Game<'_> {
             self.wake_villager(m.id);
             // The body may be gone already.
             self.set_bed_occupied(bed, false);
+        }
+        // `LivingEntity.die` calls `stopUsingItem` before anything is dropped:
+        // the synced use ends, with its interact-finish vibration.
+        let using_off_hand = self
+            .mobs
+            .iter()
+            .find(|body| body.id == m.id)
+            .filter(|body| horizon_client::mobs::spear_use::is_using_item(body))
+            .map(|body| body.extra.using_off_hand);
+        if let Some(off_hand) = using_off_hand {
+            // The use ends before the finish vibration (vanilla clears the
+            // using flag first): a listener the vibration runs synchronously
+            // must find no active use to release a second time.
+            let stack = self.mob_hand_stack(m.id, off_hand);
+            if let Some(body) = self.mobs.iter_mut().find(|body| body.id == m.id) {
+                horizon_client::mobs::spear_use::stop_using_item(body);
+            }
+            if let Some(stack) = stack {
+                self.mob_use_vibration(m.id, &stack, "minecraft:item_interact_finish");
+            }
+        }
+        // `LivingEntity.die`: a named entity's death reaches the server log.
+        if !m.removed && (m.custom_name.is_some() || m.custom_name_text.is_some()) {
+            let message = self.mob_death_message(m, killer).plain();
+            ::log::info!(
+                "{}",
+                crate::game::combat::named_death_line(m, &self.level.name, &message)
+            );
         }
         // LivingEntity.die leaves `lastHurtByPlayer` intact while the body
         // stays in the world; it expires with the memory timer or body removal.
@@ -2402,6 +2440,7 @@ impl Game<'_> {
             return;
         };
         m.ai.last_hurt_by_player = if owner.is_some() { 100 } else { 0 };
+        m.ai.last_hurt_by_player_ref = owner;
         match owner {
             Some(uuid) => self.last_hurt_by_player.insert(
                 victim,
@@ -2413,6 +2452,13 @@ impl Game<'_> {
     /// Remember the acting player for a mob's `lastHurtByPlayer`.
     pub(super) fn remember_mob_player_credit(&mut self, victim: u32) {
         if let Some(uuid) = self.player_uuid_of(self.lan_acting) {
+            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == victim) {
+                // `setLastHurtByPlayer(player, 100)`: the reference and its
+                // memory time are set as one pair, not left to whichever
+                // hurt resolve happened to run before this credit.
+                m.ai.last_hurt_by_player_ref = Some(uuid);
+                m.ai.last_hurt_by_player = 100;
+            }
             self.last_hurt_by_player.insert(
                 victim,
                 super::combat::PlayerCredit(horizon_client::lan::playerdata::ints_uuid(uuid)),
@@ -2519,6 +2565,20 @@ impl Game<'_> {
                 Some(Who::Mob(id)) => Some(self.uuid_for(id)),
                 None => None,
             };
+        }
+        // `ShulkerBullet`'s target reference: `EntityReference.of(target)`,
+        // the UUID its save keeps until a tick fails to resolve it (resolved
+        // in `tick_projectiles_now`, where a miss latches it away). A loaded
+        // bullet already carries the UUID it was saved with.
+        if p.target_uuid.is_none()
+            && let ProjectileKind::ShulkerBullet {
+                target: Some(who), ..
+            } = &p.kind
+        {
+            p.target_uuid = Some(match who {
+                Who::Player => self.acting_player_uuid(),
+                Who::Mob(id) => self.uuid_for(*id),
+            });
         }
         let player = (p.owner == Some(Who::Player))
             .then(|| horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()));
@@ -2651,6 +2711,8 @@ impl Game<'_> {
             let actor = frame.actor;
             let broke = &mut frame.broke;
             match e {
+                // The mob ticks' routing takes it out; one left over does nothing.
+                MobEvent::SeePlayer { .. } => {}
                 MobEvent::ForPlayer { conn, event } => {
                     let mut event = *event;
                     // An alert carries its player itself rather than running as a guest.
@@ -5101,8 +5163,49 @@ impl Game<'_> {
         // `EntityTickList.forEach`: a projectile that joined during this
         // tick's entity pass (a mob's shot) first ticks on the next one; a
         // player's or a dispenser's, which join before the pass, tick now.
-        let through = self.ticked_entities_through;
-        let (mut round, has_each) = self.native_projectile_pre_batch(&ticking, through);
+        let (mut round, has_each) = self.native_projectile_pre_batch(&ticking);
+        // `ShulkerBullet.tick`: the bullet resolves its `EntityReference`
+        // (`Target`) at the top of its tick, and a lookup that answers
+        // nothing latches — `finalTarget` stays null for good, the bullet
+        // falls, and its save writes no `Target`. Only a bullet that ticks
+        // this pass resolves (past the joined-after-the-cutoff and
+        // no-ticking-ticket skips the loop below makes): one that has not
+        // ticked yet keeps its UUID, so a bullet saved before its first
+        // tick — loaded with its target away, say — still saves its
+        // `Target`, and only bullets carrying a retained UUID take part (a
+        // summoned or remote one keeps the `Who` it was spawned with).
+        // Runs after the native pre-batch, so the indices below still
+        // match the list as the pre-batch left it (it can mutate it).
+        let mut bullet_targets: Vec<(usize, Option<Who>)> = Vec::new();
+        for (i, p) in self.creatures.projectiles.iter().enumerate() {
+            let Some(uuid) = p.target_uuid else {
+                continue;
+            };
+            if !matches!(p.kind, ProjectileKind::ShulkerBullet { .. })
+                || self.entity_joined_this_pass(p.id)
+                || !ticking(p.position.x.floor() as i32, p.position.z.floor() as i32)
+            {
+                continue;
+            }
+            bullet_targets.push((i, self.bullet_target_who(uuid)));
+        }
+        if !bullet_targets.is_empty() {
+            let mut bullet_targets = bullet_targets.into_iter().peekable();
+            let mut i = 0;
+            self.creatures.projectiles.for_each_mut(|p| {
+                if bullet_targets.peek().is_some_and(|(at, _)| *at == i)
+                    && let Some((_, who)) = bullet_targets.next()
+                    && let ProjectileKind::ShulkerBullet { target, .. } = &mut p.kind
+                {
+                    *target = who;
+                    if who.is_none() {
+                        // Latched: the reference is gone, as vanilla's is.
+                        p.target_uuid = None;
+                    }
+                }
+                i += 1;
+            });
+        }
         let mut projectiles = self.creatures.projectiles.lift();
         let mut proj_ids: Vec<u32> = if has_each {
             projectiles.iter().map(|p| p.id).collect()
@@ -5145,7 +5248,7 @@ impl Game<'_> {
             redirectable_projectile_indices(&projectiles, &redirectable_types);
         let mut i = 0;
         while i < projectiles.len() {
-            if projectiles[i].id > through {
+            if self.entity_joined_this_pass(projectiles[i].id) {
                 i += 1;
                 continue;
             }
@@ -5203,7 +5306,9 @@ impl Game<'_> {
                     i = if proj_changed {
                         projectiles
                             .iter()
-                            .position(|p| p.id <= through && p.join > current_join)
+                            .position(|p| {
+                                !self.entity_joined_this_pass(p.id) && p.join > current_join
+                            })
                             .unwrap_or(projectiles.len())
                     } else {
                         i + 1
@@ -5214,7 +5319,9 @@ impl Game<'_> {
                     let Some(new_i) = projectiles.iter().position(|p| p.id == current_id) else {
                         i = projectiles
                             .iter()
-                            .position(|p| p.id <= through && p.join > current_join)
+                            .position(|p| {
+                                !self.entity_joined_this_pass(p.id) && p.join > current_join
+                            })
                             .unwrap_or(projectiles.len());
                         continue;
                     };
@@ -5496,7 +5603,7 @@ impl Game<'_> {
                 i = if proj_changed {
                     projectiles
                         .iter()
-                        .position(|p| p.id <= through && p.join > current_join)
+                        .position(|p| !self.entity_joined_this_pass(p.id) && p.join > current_join)
                         .unwrap_or(projectiles.len())
                 } else {
                     i + 1
@@ -8620,8 +8727,9 @@ impl Game<'_> {
     }
     /// `Mob.checkAndHandleImportantInteractions` with a spawn egg of mob
     /// `index`'s own kind (`SpawnEggItem.spawnOffspringFromSpawnEgg`): a baby
-    /// at the mob's feet, taking the parent's variant as `getBreedOffspring`
-    /// does, and one egg used. False (PASS) when the mob has no baby form.
+    /// at the mob's feet, with the variant, colour, tameness and owner that
+    /// `getBreedOffspring` gives it, and one egg used. False (PASS) when the
+    /// mob has no baby form.
     fn spawn_egg_offspring(&mut self, index: usize) -> bool {
         let Some(stack) = self.held().cloned() else {
             return false;
@@ -8643,6 +8751,7 @@ impl Game<'_> {
         );
         let (species, variant, color) =
             (parent.species(), parent.extra.variant, parent.extra.color);
+        let (tame, owner) = (parent.extra.tame, parent.extra.owner);
         // `MushroomCow.getBreedOffspring(level, this)`: the egg's mate is the
         // parent itself, so the colour always rolls `nextInt(1024) == 0` to
         // flip, and every other roll spends the coin flip that can only pick
@@ -8660,8 +8769,6 @@ impl Game<'_> {
         };
         let target = self.mob_entity(&self.mobs[index]);
         let parent_id = self.mobs[index].id;
-        // `Zombie.onOffspringSpawnedFromEgg` rolls from the parent's random.
-        let mut parent_random = self.mobs[index].random.clone();
         let special = self.local_difficulty(at).special();
         // SpawnEggItem.spawnOffspringFromSpawnEgg: `type.create(level, SPAWN_ITEM_USE)`
         // creates the baby without finalizeSpawn, and `snapTo(pos, 0, 0)` faces
@@ -8676,12 +8783,58 @@ impl Game<'_> {
         if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
             horizon_client::mobs::finalize::spawn_egg_offspring(child, species, variant, color);
         }
+        // `getBreedOffspring(level, this)`: the parent is its own partner, so
+        // the coat coin is its own first draw (the coat is the same either
+        // way, but vanilla takes the draw).
+        if horizon_client::mobs::draws_parent_variant(species)
+            && let Some(parent) = self.mobs.iter_mut().find(|m| m.id == parent_id)
+        {
+            let _ = parent.random.next_boolean();
+        }
+        // `Wolf`/`Cat.getBreedOffspring`: a tame parent's baby is tame and
+        // belongs to the same player, before the collar colour mixes.
+        if tame
+            && matches!(species, Species::Wolf | Species::Cat)
+            && let Some(child) = self.mobs.iter_mut().find(|m| m.id == id)
+        {
+            child.extra.owner = owner;
+            if species == Species::Wolf {
+                horizon_client::mobs::tame::set_tame(child, true);
+            } else {
+                child.extra.tame = true;
+            }
+        }
+        // `DyeColor.getMixedColor(level, c, c)` for a lamb's wool or a tame
+        // wolf's or cat's collar: a colour mixed with itself, but the level's
+        // random still answers the recipe miss.
+        if species == Species::Sheep || (tame && matches!(species, Species::Wolf | Species::Cat)) {
+            let mixed = dye_mix(
+                &self.loop_context,
+                world_recipes!(self),
+                &mut self.world.random,
+                color,
+                color,
+            );
+            if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
+                child.extra.color = mixed;
+            }
+        }
+        // `Wolf.getBreedOffspring`'s last draw, a voice for any pup.
+        if species == Species::Wolf {
+            let voice = self.bred_wolf_voice(parent_id);
+            if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
+                child.extra.sound_variant = voice;
+            }
+        }
         // SpawnEggItem.spawnOffspringFromSpawnEgg: applyComponentsFromItemStack
         // (the egg's name, custom data and variants), no entity data.
         if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
             horizon_client::entity_nbt::apply_item_components(child, &stack);
         }
         self.apply_spawn_egg_entity_data(id, &stack, false);
+        // `Zombie.onOffspringSpawnedFromEgg` rolls from the parent's random,
+        // copied after the breed draws above so the write-back keeps them.
+        let mut parent_random = self.mobs[index].random.clone();
         if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
             horizon_client::mobs::finalize::zombie_egg_pick_up_loot(
                 child,
@@ -8752,6 +8905,8 @@ impl Game<'_> {
             self.use_failed = true;
             return Ok(true);
         };
+        // `SpawnEggItem.use` (a fluid source) asks `Player.mayUseItemAt` after
+        // `canSpawn`, and answers FAIL instead.
         if fluid
             && !self.may_build()
             && !self.can_place_on_in_adventure([
@@ -8820,10 +8975,14 @@ impl Game<'_> {
             horizon_client::entity_nbt::apply_item_components(m, stack);
         }
         self.apply_spawn_egg_entity_data(id, stack, true);
+        // `EntityType.spawn`: the mob is in the level, so it calls out
+        // (`Mob.playAmbientSound`), before the egg is used up and the place
+        // is announced.
+        self.mob_ambient(id)?;
+        self.consume_held();
         self.post_block_game_event("minecraft:entity_place", p, Some(Who::Player), None);
         self.award_stat("used", &stack.item, 1);
         self.swing_arm();
-        self.consume_held();
         Ok(true)
     }
     /// `MobBucketItem.spawn`: the bucket's components, then
@@ -11669,6 +11828,13 @@ mod living_drops_tests {
                         &mut golem,
                         Some(ItemStack::new("minecraft:diamond", 1)),
                     );
+                    // `TransportItemsBetweenContainers.pickUpItems`:
+                    // `setGuaranteedDrop(MAINHAND)`, so the held stack is preserved.
+                    horizon_client::mobs::finalize::set_drop_chance(
+                        &mut golem,
+                        horizon_items::equipment::MAINHAND,
+                        2.0,
+                    );
                     golem.health = 0.0;
                     golem
                 };
@@ -12444,9 +12610,7 @@ mod loaded_mob_arrow_permission_tests {
                 let x = 7;
                 let z = 1 + 4 * ((n - 11) % 3);
                 assert!(game.run_command(&format!("setblock {x} 199 {z} end_stone")));
-                assert!(game.run_command(&format!(
-                    "setblock {x} 200 {z} chorus_flower[age=0]"
-                )));
+                assert!(game.run_command(&format!("setblock {x} 200 {z} chorus_flower[age=0]")));
                 let field = predicate.map_or(String::new(), |p| {
                     format!(",can_break:{{blocks:\"minecraft:{p}\"}}")
                 });

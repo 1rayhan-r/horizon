@@ -74,8 +74,10 @@ pub use neutral_anger::{
 };
 mod hit_attempt;
 mod knockback;
+pub mod level_players;
 pub mod nav;
 pub mod nether;
+pub mod pack_variants;
 pub mod panda;
 pub mod parrot;
 pub mod part_goals;
@@ -85,6 +87,7 @@ mod path_bench_tests;
 pub mod phantom;
 pub mod piglin;
 pub mod player_selection;
+pub use level_players::PlayerKey;
 pub mod polar_bear;
 pub mod rabbit;
 pub mod raider;
@@ -1357,6 +1360,9 @@ pub struct Extra {
     pub swing_stab: bool,
     pub flag: bool,
     pub flag2: bool,
+    /// `Guardian.clientSideTouchedGround`: set out of water while falling
+    /// onto ground that can be stood on; the next tick moving up flopped.
+    pub guardian_touched_ground: bool,
     /// `Bat.DATA_ID_FLAGS`: only bit zero is resting; save and sync the entire byte.
     pub bat_flags: i8,
     /// `AbstractHorse`'s `Bred` save flag: nothing sets it at runtime (no
@@ -1725,6 +1731,10 @@ pub struct Mob {
     /// `LivingEntity.currentImpulseContextResetGraceTime`: ticks left to keep
     /// the impulse context after a wind charge or mace impulse.
     pub impulse_grace_time: i32,
+    /// `LivingEntity.currentImpulseImpactPos`: the point fall damage is
+    /// measured from while the impulse context stands (`storeNullable`
+    /// `current_explosion_impact_pos`, absent when null).
+    pub impulse_impact_pos: Option<Vec3>,
     pub age: u32,
     pub limb_position: f32,
     pub limb_speed: f32,
@@ -1946,6 +1956,13 @@ pub enum MobEvent {
     ForPlayer {
         conn: Option<u32>,
         event: Box<MobEvent>,
+    },
+    /// A goal or sensor made another player of the level the tick's player
+    /// (`MobWorld::see_player`): the player events after it act on that
+    /// player (`None` the server's own, `Some` a guest connection). Routing
+    /// removes it.
+    SeePlayer {
+        conn: Option<u32>,
     },
     /// Squid.handleEntityEvent(19), resetting the remote tentacle cycle.
     SquidCycle {
@@ -4195,6 +4212,7 @@ impl Mob {
             invulnerable_time: 0,
             death_time: 0,
             impulse_grace_time: 0,
+            impulse_impact_pos: None,
             age: 0,
             limb_position: 0.0,
             limb_speed: 0.0,
@@ -4966,7 +4984,9 @@ impl Mob {
             && self.invulnerable == 0
             && self.invulnerable_time == 0
             && self.ai.last_hurt_by_player == 0
+            && self.ai.last_hurt_by_player_ref.is_none()
             && self.impulse_grace_time == 0
+            && self.impulse_impact_pos.is_none()
             && !self.ai.swinging
             && self.velocity == Vec3::ZERO
             && self.position == self.previous

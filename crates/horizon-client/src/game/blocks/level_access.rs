@@ -36,11 +36,11 @@ impl LevelAccess for GameLevel<'_> {
     fn redstone_experiments(&self) -> bool {
         self.redstone_experiments
     }
-    fn allow_rail_duplication(&self) -> bool {
-        self.exploits.allow_rail_duplication
+    fn disable_rail_duplication(&self) -> bool {
+        self.exploits.disable_rail_duplication
     }
-    fn allow_carpet_duplication(&self) -> bool {
-        self.exploits.allow_carpet_duplication
+    fn disable_carpet_duplication(&self) -> bool {
+        self.exploits.disable_carpet_duplication
     }
     fn place_sound_type(
         &self,
@@ -243,6 +243,15 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn allow_block_burn(&self, pos: BlockPos) -> bool {
         self.block_burn_allowed(pos)
+    }
+    fn allow_big_dripleaf_tilt(
+        &self,
+        pos: BlockPos,
+        state: BlockStateId,
+        tilt: &'static str,
+        entity: u32,
+    ) -> bool {
+        self.big_dripleaf_tilt_allowed(pos, state, tilt, entity)
     }
     fn allow_leaves_decay(&self, pos: BlockPos) -> bool {
         let mut cancel = false;
@@ -923,6 +932,36 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn increased_fire_burnout(&self, pos: BlockPos) -> bool {
         self.biome_burns_out_fire(pos)
+    }
+    /// `CREAKING_ACTIVE` at `pos` through the level dimension's gameplay
+    /// environment (dimension, biome and timeline layers), each timeline on
+    /// the clock it names, from the level's own clock totals.
+    fn creaking_active(&self, pos: BlockPos) -> Option<bool> {
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|c| &self.biomes.get(c.biome(pos.x, pos.y, pos.z)).attributes);
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
+        match self.environment.value_at(
+            "gameplay/creaking_active",
+            &clock,
+            (
+                if self.raining { 1.0 } else { 0.0 },
+                if self.thundering { 1.0 } else { 0.0 },
+            ),
+            noise,
+            None,
+        ) {
+            Some(horizon_world::environment_attributes::Value::Bool(active)) => Some(active),
+            _ => None,
+        }
     }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)

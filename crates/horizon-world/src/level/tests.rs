@@ -77,6 +77,10 @@ pub(crate) struct TestLevel {
     pub lava_ignites: HashMap<BlockStateId, bool>,
     /// Positions where `allow_block_burn` refuses, as a `block_burn` listener would.
     pub unburnable: HashSet<BlockPos>,
+    /// Entities `allow_big_dripleaf_tilt` refuses, as a `big_dripleaf_tilt` listener would, and
+    /// every ask: position, tilt and entity.
+    pub light_feet: HashSet<u32>,
+    pub tilt_asks: std::cell::RefCell<Vec<(BlockPos, &'static str, u32)>>,
     /// Every `on_caught_fire`: position, old state, face and the level events before it.
     pub caught_fire: Vec<(BlockPos, BlockStateId, Direction, usize)>,
     /// What `before_smoke_source` answers for a state.
@@ -102,12 +106,17 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: horizon_core::geometry::border::BorderGeometry,
+    /// Entity boxes `count_entities` reports, as the game level's trigger boxes.
+    pub entity_boxes: Vec<Aabb>,
     /// `Level.getGameRules`.
     pub rules: GameRules,
-    /// `server.toml` `[exploits] allow_rail_duplication`.
-    pub allow_rail_duplication: bool,
-    /// `server.toml` `[exploits] allow_carpet_duplication`.
-    pub allow_carpet_duplication: bool,
+    /// What `creaking_active` samples at every position; None reads the
+    /// built-in day timeline's window.
+    pub creaking_active: Option<bool>,
+    /// `server.toml` `[exploits] disable_rail_duplication`.
+    pub disable_rail_duplication: bool,
+    /// `server.toml` `[exploits] disable_carpet_duplication`.
+    pub disable_carpet_duplication: bool,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -145,6 +154,8 @@ impl TestLevel {
             fire_sources: HashMap::new(),
             lava_ignites: HashMap::new(),
             unburnable: HashSet::new(),
+            light_feet: HashSet::new(),
+            tilt_asks: Default::default(),
             caught_fire: Vec::new(),
             smoke_sources: HashMap::new(),
             openers: HashMap::new(),
@@ -161,9 +172,11 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            entity_boxes: Vec::new(),
             rules: GameRules::default(),
-            allow_rail_duplication: true,
-            allow_carpet_duplication: true,
+            creaking_active: None,
+            disable_rail_duplication: false,
+            disable_carpet_duplication: false,
         }
     }
 }
@@ -172,11 +185,11 @@ impl LevelAccess for TestLevel {
     fn game_rules(&self) -> GameRules {
         self.rules
     }
-    fn allow_rail_duplication(&self) -> bool {
-        self.allow_rail_duplication
+    fn disable_rail_duplication(&self) -> bool {
+        self.disable_rail_duplication
     }
-    fn allow_carpet_duplication(&self) -> bool {
-        self.allow_carpet_duplication
+    fn disable_carpet_duplication(&self) -> bool {
+        self.disable_carpet_duplication
     }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.cake_asks.set(self.cake_asks.get() + 1);
@@ -284,6 +297,12 @@ impl LevelAccess for TestLevel {
     fn is_client_side(&self) -> bool {
         self.client_side
     }
+    fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+        self.entity_boxes
+            .iter()
+            .filter(|b| area.intersects(**b))
+            .count()
+    }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.blocks.get(&pos).copied().unwrap_or(self.air)
     }
@@ -304,6 +323,9 @@ impl LevelAccess for TestLevel {
     }
     fn day_time(&self) -> i64 {
         self.day_time
+    }
+    fn creaking_active(&self, _pos: BlockPos) -> Option<bool> {
+        self.creaking_active
     }
     fn block_light(&self, pos: BlockPos) -> i32 {
         self.block_light.get(&pos).copied().unwrap_or(0)
@@ -368,6 +390,16 @@ impl LevelAccess for TestLevel {
     }
     fn allow_block_burn(&self, pos: BlockPos) -> bool {
         !self.unburnable.contains(&pos)
+    }
+    fn allow_big_dripleaf_tilt(
+        &self,
+        pos: BlockPos,
+        _: BlockStateId,
+        tilt: &'static str,
+        entity: u32,
+    ) -> bool {
+        self.tilt_asks.borrow_mut().push((pos, tilt, entity));
+        !self.light_feet.contains(&entity)
     }
     fn on_caught_fire(
         &mut self,
@@ -3805,6 +3837,41 @@ fn creaking_heart_follows_its_logs_and_the_night() {
 
 #[test]
 #[ignore = "daily"]
+fn creaking_heart_wakes_on_the_sampled_attribute_not_the_day_window() {
+    let mut w = world!();
+    let heart_at = BlockPos::new(0, 10, 0);
+    let uprooted = w.id(
+        "creaking_heart",
+        &[("axis", "y"), ("creaking_heart_state", "uprooted")],
+    );
+    let log = w.id("pale_oak_log", &[("axis", "y")]);
+    let (below, above) = (BlockPos::new(0, 9, 0), BlockPos::new(0, 11, 0));
+    w.put(below, log);
+    // Daytime, outside the built-in night window (dormant there): the sampled
+    // attribute is on, so the heart wakes.
+    w.level.day_time = 1000;
+    w.level.creaking_active = Some(true);
+    w.put(heart_at, uprooted);
+    w.set(above, log);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(w.prop(heart_at, "creaking_heart_state"), "awake");
+    // Night, inside the built-in window (awake there): the sampled attribute
+    // is off, so a fresh heart goes dormant.
+    w.level.day_time = 14000;
+    w.level.creaking_active = Some(false);
+    w.put(heart_at, uprooted);
+    w.put(above, w.b().air());
+    w.set(above, log);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(w.prop(heart_at, "creaking_heart_state"), "dormant");
+}
+
+#[test]
+#[ignore = "daily"]
 fn composter_fill_event_has_no_excluded_player() {
     let mut w = world!();
     let pos = BlockPos::new(0, 1, 0);
@@ -3901,7 +3968,7 @@ fn big_dripleaf_tilts_under_an_entity_standing_on_it() {
     w.put(pos, leaf);
     let stand = |w: &mut World, on_ground: bool, feet: f64| {
         w.f.behaviours
-            .entity_on_big_dripleaf(&mut w.level, &mut w.ticks, pos, on_ground, feet);
+            .entity_on_big_dripleaf(&mut w.level, &mut w.ticks, pos, on_ground, feet, 7);
     };
     // canEntityTilt: in the air, or with its feet at or under 0.6875, nothing.
     stand(&mut w, false, 1.9375);
@@ -3931,6 +3998,57 @@ fn big_dripleaf_tilts_under_an_entity_standing_on_it() {
     w.put(BlockPos::new(1, 1, 0), power);
     stand(&mut w, true, 1.9375);
     assert_eq!(w.prop(pos, "tilt"), "none");
+}
+
+/// `allow_big_dripleaf_tilt` is asked only once vanilla's own checks passed, and a refusal
+/// leaves the leaf flat: no block change, no sound, no game event and no scheduled tick.
+#[test]
+#[ignore = "daily"]
+fn a_level_can_keep_a_big_dripleaf_flat() {
+    let mut w = world!();
+    w.floor(0, 2, "clay");
+    let pos = BlockPos::new(0, 1, 0);
+    let leaf = w.id("big_dripleaf", &[("facing", "north")]);
+    w.put(pos, leaf);
+    let stand = |w: &mut World, on_ground: bool, feet: f64, entity: u32| {
+        w.f.behaviours.entity_on_big_dripleaf(
+            &mut w.level,
+            &mut w.ticks,
+            pos,
+            on_ground,
+            feet,
+            entity,
+        );
+    };
+    let shoot = |w: &mut World, projectile: u32| {
+        w.f.behaviours
+            .big_dripleaf_projectile_hit(&mut w.level, &mut w.ticks, pos, projectile)
+    };
+    w.level.light_feet.extend([7, 8]);
+    stand(&mut w, false, 1.9375, 7);
+    stand(&mut w, true, 1.6875, 7);
+    assert!(
+        w.level.tilt_asks.borrow().is_empty(),
+        "vanilla says no first"
+    );
+    w.level.events.clear();
+    stand(&mut w, true, 1.9375, 7);
+    assert!(shoot(&mut w, 8), "still a hit on a leaf");
+    assert_eq!(
+        *w.level.tilt_asks.borrow(),
+        [(pos, "unstable", 7), (pos, "full", 8)]
+    );
+    assert!(w.level.events.is_empty(), "{:?}", w.level.events);
+    for _ in 0..120 {
+        w.tick();
+        assert_eq!(w.get(pos), leaf, "no tick was scheduled");
+    }
+    // Another entity on the same leaf is asked for itself.
+    stand(&mut w, true, 1.9375, 9);
+    assert_eq!(w.prop(pos, "tilt"), "unstable");
+    w.put(pos, leaf);
+    assert!(shoot(&mut w, 10));
+    assert_eq!(w.prop(pos, "tilt"), "full");
 }
 
 #[test]
@@ -5686,10 +5804,10 @@ fn a_shulker_lid_updates_the_shapes_and_redstone_of_its_neighbours() {
 }
 #[test]
 #[ignore = "daily"]
-fn piston_rail_duper_respects_allow_rail_duplication() {
-    for allow_dupe in [true, false] {
+fn piston_rail_duper_respects_disable_rail_duplication() {
+    for disable_dupe in [false, true] {
         let mut w = world!();
-        w.level.allow_rail_duplication = allow_dupe;
+        w.level.disable_rail_duplication = disable_dupe;
         w.floor(0, 10, "stone");
         let base = BlockPos::new(0, 5, 0);
         let piston = w.id("sticky_piston", &[("facing", "east")]);
@@ -5726,17 +5844,17 @@ fn piston_rail_duper_respects_allow_rail_duplication() {
                 matches!(e, LevelEvent::DropResources { state, .. } if w.b().block(*state) == rail_block)
             })
             .count();
-        if allow_dupe {
+        if !disable_dupe {
             assert_eq!(
                 (placed, dropped),
                 (1, 1),
-                "vanilla rail duplication stays intact when allow_rail_duplication = true"
+                "vanilla rail duplication stays intact when disable_rail_duplication = false"
             );
         } else {
             assert_eq!(
                 placed + dropped,
                 1,
-                "total rails must be conserved when allow_rail_duplication = false (placed={placed}, dropped={dropped})"
+                "total rails must be conserved when disable_rail_duplication = true (placed={placed}, dropped={dropped})"
             );
             assert_eq!(placed, 0);
             assert_eq!(dropped, 1);
@@ -5745,7 +5863,7 @@ fn piston_rail_duper_respects_allow_rail_duplication() {
 
     // Normal rail movement on a slime block (no mid-push breakage) stays unaffected when disabled.
     let mut w = world!();
-    w.level.allow_rail_duplication = false;
+    w.level.disable_rail_duplication = true;
     w.floor(0, 10, "stone");
     let piston = w.id("sticky_piston", &[("facing", "east")]);
     let slime = w.id("slime_block", &[]);
@@ -5773,10 +5891,10 @@ fn piston_rail_duper_respects_allow_rail_duplication() {
 
 #[test]
 #[ignore = "daily"]
-fn piston_carpet_duper_respects_allow_carpet_duplication() {
-    for allow_dupe in [true, false] {
+fn piston_carpet_duper_respects_disable_carpet_duplication() {
+    for disable_dupe in [false, true] {
         let mut w = world!();
-        w.level.allow_carpet_duplication = allow_dupe;
+        w.level.disable_carpet_duplication = disable_dupe;
         w.floor(0, 10, "stone");
         let slime = w.id("slime_block", &[]);
         let air = w.b().air();
@@ -5822,17 +5940,17 @@ fn piston_carpet_duper_respects_allow_carpet_duplication() {
                 matches!(e, LevelEvent::DropResources { state, .. } if w.b().block(*state) == carpet_block)
             })
             .count();
-        if allow_dupe {
+        if !disable_dupe {
             assert_eq!(
                 (placed, dropped),
                 (3, 3),
-                "vanilla carpet duplication stays intact when allow_carpet_duplication = true"
+                "vanilla carpet duplication stays intact when disable_carpet_duplication = false"
             );
         } else {
             assert_eq!(
                 placed + dropped,
                 3,
-                "total carpets must be conserved when allow_carpet_duplication = false (placed={placed}, dropped={dropped})"
+                "total carpets must be conserved when disable_carpet_duplication = true (placed={placed}, dropped={dropped})"
             );
             assert_eq!(placed, 0);
             assert_eq!(dropped, 3);
@@ -5841,7 +5959,7 @@ fn piston_carpet_duper_respects_allow_carpet_duplication() {
 
     // Normal carpet movement on a slime block (no mid-push breakage) stays unaffected when disabled.
     let mut w = world!();
-    w.level.allow_carpet_duplication = false;
+    w.level.disable_carpet_duplication = true;
     w.floor(0, 10, "stone");
     let piston = w.id("sticky_piston", &[("facing", "east")]);
     let slime = w.id("slime_block", &[]);
@@ -5872,8 +5990,8 @@ fn piston_carpet_duper_respects_allow_carpet_duplication() {
 fn tnt_duper_works_with_rail_and_carpet_duplication_disabled() {
     let f = fixture();
     let mut w = World::new(f);
-    w.level.allow_rail_duplication = false;
-    w.level.allow_carpet_duplication = false;
+    w.level.disable_rail_duplication = true;
+    w.level.disable_carpet_duplication = true;
     let base = BlockPos::new(0, 2, 0);
     let piston = w.id("sticky_piston", &[("facing", "east")]);
     let slime = w.id("slime_block", &[]);
