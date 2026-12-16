@@ -1460,7 +1460,7 @@ fn dragon_node_column(i: usize) -> (i32, i32) {
     )
 }
 impl Game<'_> {
-    fn fight_path(&self) -> std::path::PathBuf {
+    pub(super) fn fight_path(&self) -> std::path::PathBuf {
         horizon_client::save::dimension_dir(&self.world_root, "minecraft:the_end").join(FIGHT_FILE)
     }
     /// The saved fight, or `createDefault` with the gateways shuffled by the seed.
@@ -1552,7 +1552,11 @@ impl Game<'_> {
         })
     }
     pub(super) fn save_fight(&mut self) {
-        if !self.fight.loaded || !self.fight.dirty || self.fight.elsewhere {
+        if !self.fight.loaded
+            || !self.fight.dirty
+            || self.fight.elsewhere
+            || !self.region_write_allowed()
+        {
             return;
         }
         // A crystal found where an older file put one is saved by its UUID.
@@ -1602,7 +1606,13 @@ impl Game<'_> {
             ("data", Tag::compound(data)),
             ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         ]);
-        if horizon_client::save::write_dat(&self.fight_path(), tag).is_ok() {
+        let path = self.fight_path();
+        let ok = if self.shares_level_data() {
+            self.write_shared_fight(&path, tag)
+        } else {
+            self.region_write_allowed() && horizon_client::save::write_dat(&path, tag).is_ok()
+        };
+        if ok {
             self.fight.dirty = false;
         }
     }
@@ -3032,17 +3042,16 @@ impl Game<'_> {
             }
             Phase::Dying { target, time } => {
                 // `DragonDeathPhase.doClientTick` on the integrated dragon's
-                // client copy: an explosion puff every 10 ticks through the
-                // whole dying flight, tested on the old time before the
-                // server tick's increment. The remote copy draws the same
-                // puff in `remote_dragon_phase_tick`.
+                // client copy: `time++ % 10` (the `dup_x1` bytecode leaves
+                // the old time for the test), so an explosion puff on the
+                // first dying tick and every ten after, through the whole
+                // dying flight. The remote copy draws the same puff in
+                // `remote_dragon_phase_tick`.
                 if *time % 10 == 0 {
-                    let r = &mut self.dragon.as_mut().expect("dragon").client_random;
-                    let o = [
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                        f64::from((r.next_float() - 0.5) * 4.0),
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                    ];
+                    let o = {
+                        let d = self.dragon.as_mut().expect("dragon");
+                        dying_puff_offset(&mut d.client_random)
+                    };
                     self.particles.add(
                         &ParticleOptions::simple(ParticleType::ExplosionEmitter),
                         [pos.x + o[0], pos.y + 2.0 + o[1], pos.z + o[2]],
@@ -3962,6 +3971,18 @@ impl Game<'_> {
         self.boss_overlay.should_play_music()
     }
 }
+
+/// `DragonDeathPhase.doClientTick`'s puff offset from the dragon: three of
+/// its draws widened from the float rolls, `(nextFloat() - 0.5) * 8`,
+/// `* 4` and `* 8`.
+fn dying_puff_offset(random: &mut LegacyRandom) -> [f64; 3] {
+    [
+        f64::from((random.next_float() - 0.5) * 8.0),
+        f64::from((random.next_float() - 0.5) * 4.0),
+        f64::from((random.next_float() - 0.5) * 8.0),
+    ]
+}
+
 /// `DragonLandingPhase.doClientTick` and `DragonSittingFlamingPhase.doClientTick`:
 /// the dragon-breath particles one tick of `doClientTick` spawns at the head, as
 /// (position, velocity) pairs. `look` is `EnderDragon.getHeadLookVector(1)`
@@ -5525,13 +5546,10 @@ impl Game<'_> {
         let mut growl = None;
         match &mut d.phase {
             Phase::Dying { time, .. } => {
+                // `DragonDeathPhase.doClientTick`: `time++ % 10` (old time
+                // tested), so a puff on the first dying tick and every ten.
                 if *time % 10 == 0 {
-                    let r = &mut d.random;
-                    let o = [
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                        f64::from((r.next_float() - 0.5) * 4.0),
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                    ];
+                    let o = dying_puff_offset(&mut d.random);
                     emitter = Some([at[0] + o[0], at[1] + 2.0 + o[1], at[2] + o[2]]);
                 }
                 *time += 1;

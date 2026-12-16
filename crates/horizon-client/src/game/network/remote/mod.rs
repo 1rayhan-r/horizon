@@ -857,7 +857,7 @@ pub(super) struct Remote {
     /// The local player's profile UUID (always in the level).
     pub(in crate::game) profile: u128,
     /// The local player's profile name: its score holder and team member.
-    pub(super) profile_name: String,
+    pub(in crate::game) profile_name: String,
     /// `MultiPlayerGameMode.destroyBlockPos`, `.destroyProgress` and the face last sent: the block
     /// the break targets, which outlives the break itself.
     destroying: Option<([i32; 3], u8, f32)>,
@@ -1478,14 +1478,14 @@ impl Game<'_> {
     }
     fn remote_player_eating(
         &mut self,
-        item: &str,
+        stack: &ItemStack,
         ticks: u32,
         at: [f64; 3],
         eye: f64,
         pitch: f32,
         yaw: f32,
     ) {
-        self.remote_player_eating_body(item, ticks, at, eye, pitch, yaw)
+        self.remote_player_eating_body(stack, ticks, at, eye, pitch, yaw)
     }
     pub(in crate::game) fn send_export_view_position(&mut self) {
         if !self.replay.playing()
