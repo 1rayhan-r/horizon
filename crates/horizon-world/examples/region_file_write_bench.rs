@@ -87,20 +87,14 @@ fn main() -> io::Result<()> {
                 rounds = 3;
             }
             "--chunks" => {
-                chunks = args
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "--chunks needs a number")
-                    })?;
+                chunks = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--chunks needs a number")
+                })?;
             }
             "--rounds" => {
-                rounds = args
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "--rounds needs a number")
-                    })?;
+                rounds = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--rounds needs a number")
+                })?;
             }
             other if other.starts_with("--") => {
                 return Err(io::Error::new(
@@ -192,7 +186,9 @@ fn main() -> io::Result<()> {
             || back.timestamp != record.timestamp
             || back.compressed != record.compressed
         {
-            return Err(io::Error::other("reloaded chunk differs from written record"));
+            return Err(io::Error::other(
+                "reloaded chunk differs from written record",
+            ));
         }
     }
     drop(reopened);
