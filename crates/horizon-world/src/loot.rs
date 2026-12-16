@@ -4584,6 +4584,7 @@ mod level_fact_condition_tests {
                 kind: "minecraft:mob_attack".to_owned(),
                 source: Some(attacker),
                 direct: None,
+                is_direct: Some(false),
             }),
             ..EntityLootParams::default()
         };
