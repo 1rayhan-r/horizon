@@ -735,15 +735,21 @@ impl Mob {
         if let Some(v) = self.ai.seen_cache.iter().find(|(k, _)| *k == who) {
             return v.1;
         }
-        let Some(t) = w.target_info(who).filter(|_| !super::ravager::blind(self)) else {
-            return false;
+        // Vanilla caches both outcomes for the tick (seen/unseen sets,
+        // cleared by Sensing.tick, mirrored by the seen_cache clear in the
+        // mob tick): an absent target and a blind ravager cache false here
+        // too, instead of re-resolving the target on every call.
+        let v = match w.target_info(who).filter(|_| !super::ravager::blind(self)) {
+            Some(t) => {
+                let eye = Vec3::new(self.position.x, self.eye_y(), self.position.z);
+                w.line_of_sight_for(
+                    Some(self.position.y),
+                    eye,
+                    Vec3::new(t.position.x, t.eye_y, t.position.z),
+                )
+            }
+            None => false,
         };
-        let eye = Vec3::new(self.position.x, self.eye_y(), self.position.z);
-        let v = w.line_of_sight_for(
-            Some(self.position.y),
-            eye,
-            Vec3::new(t.position.x, t.eye_y, t.position.z),
-        );
         self.ai.seen_cache.push((who, v));
         v
     }
@@ -830,6 +836,19 @@ impl Mob {
     /// player is kept as an owner but is not one.
     pub fn is_tamable(&self) -> bool {
         self.is_tamable_animal() || super::equine::is_equine(self.species())
+    }
+    /// Whether this mob sits, by its own vanilla test: `Panda.isSitting`,
+    /// `Camel.isCamelSitting` (camel and camel husk), `Fox.isSitting`, and
+    /// `TamableAnimal.isInSittingPose` (wolf, cat, parrot, nautilus, zombie
+    /// nautilus). `None` for species with no sitting test of their own.
+    pub fn sitting(&self) -> Option<bool> {
+        match self.species() {
+            Species::Fox => Some(super::fox::flag(self, super::fox::SITTING)),
+            Species::Panda => Some(super::panda::is_sitting(self)),
+            Species::Camel | Species::CamelHusk => Some(super::camel::sitting(self)),
+            _ if self.is_tamable_animal() => Some(self.extra.sitting_pose),
+            _ => None,
+        }
     }
     /// `IronGolem.isPlayerCreated`: a golem a player built, which
     /// `IronGolem.canAttack` never lets attack a player.
@@ -956,8 +975,8 @@ impl Mob {
         if self.spares_players(w) {
             return false;
         }
-        // TargetingConditions.isCombat: never an ally.
-        if p.creative || p.allies.contains(&self.id) {
+        // TargetingConditions.isCombat: never an ally or a hidden player.
+        if p.creative || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, true)
@@ -982,7 +1001,7 @@ impl Mob {
         if self.spares_players(w) {
             return false;
         }
-        if p.creative || p.allies.contains(&self.id) {
+        if p.creative || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, false)
@@ -1015,7 +1034,7 @@ impl Mob {
         let Some(p) = w.selected_player() else {
             return false;
         };
-        if !p.alive || p.spectator {
+        if !p.alive || p.spectator || p.hidden {
             return false;
         }
         // LivingEntity.getVisibilityPercent
@@ -1184,6 +1203,8 @@ pub struct LookAtPlayer {
     /// InteractGoal: LOOK and MOVE.
     pub interact: bool,
     look_at: Option<Who>,
+    /// The player `look_at`'s `Who::Player` is, among the level's.
+    look_player: Option<super::PlayerKey>,
     look_time: i32,
 }
 impl LookAtPlayer {
@@ -1196,6 +1217,7 @@ impl LookAtPlayer {
             only: &[],
             interact: false,
             look_at: None,
+            look_player: None,
             look_time: 0,
         }
     }
@@ -1227,8 +1249,9 @@ impl LookAtPlayer {
     /// The goal's look target, alive, with its position and eye height.
     fn look_target(&self, w: &MobWorld) -> Option<(Vec3, f64)> {
         match self.look_at? {
-            Who::Player => w
-                .selected_player()
+            Who::Player => self
+                .look_player
+                .and_then(|key| w.player_view(key))
                 .filter(|p| p.alive)
                 .map(|p| (p.position, p.eye[1])),
             Who::Mob(id) => w
@@ -1257,8 +1280,14 @@ impl Goal for LookAtPlayer {
         self.look_at = None;
         let range = f64::from(self.range);
         if !self.mobs {
-            // `EntitySelector.notRiding(mob)`: never the player riding it.
-            if !super::riders::player_rides(m, cx.w) && m.can_see_player(cx.w, range) {
+            // `getNearestPlayer(lookAtContext, mob, x, eyeY, z)`: of every player
+            // of the level, the nearest one it sees (`forNonCombat`, creative
+            // players too), never one riding it (`EntitySelector.notRiding`).
+            let from = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+            self.look_player = cx.w.nearest_player(m, from, |m, w| {
+                !super::riders::player_rides(m, w) && m.can_see_player(w, range)
+            });
+            if self.look_player.is_some() {
                 self.look_at = Some(Who::Player);
             }
             return self.look_at.is_some();
@@ -1267,14 +1296,19 @@ impl Goal for LookAtPlayer {
         let area = m.bounds().inflate(Vec3::new(range, 3.0, range));
         let (id, only) = (m.id, self.only);
         let at = Vec3::new(m.position.x, m.eye_y(), m.position.z);
-        let candidates: Vec<(u32, Vec3)> =
-            cx.w.others_near(area)
-                .filter(|s| s.id != id && s.alive && s.bounds.intersects(area))
-                .filter(|s| only.is_empty() || only.contains(&s.species))
-                .map(|s| (s.id, s.position))
-                .collect();
+        // The same walk in the same order, without collecting the candidates
+        // first: `sees` only reads the world (and this mob's seen cache), so
+        // picking the best as they come meets them exactly as the list did.
         let mut best: Option<(u32, f64)> = None;
-        for (cid, pos) in candidates {
+        for s in cx.w.others_near(area) {
+            if s.id == id
+                || !s.alive
+                || !s.bounds.intersects(area)
+                || (!only.is_empty() && !only.contains(&s.species))
+            {
+                continue;
+            }
+            let (cid, pos) = (s.id, s.position);
             let reach = range.max(2.0);
             if m.distance_sqr(pos) > reach * reach || !m.sees(cx.w, Who::Mob(cid)) {
                 continue;
@@ -1298,6 +1332,7 @@ impl Goal for LookAtPlayer {
     }
     fn stop(&mut self, _: &mut Mob, _: &mut Cx) {
         self.look_at = None;
+        self.look_player = None;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some((pos, eye)) = self.look_target(cx.w) {
@@ -1444,7 +1479,13 @@ impl Goal for MeleeAttack {
         ];
         m.ai.home
             .is_none_or(|(center, radius)| within_home(center, radius, target_block))
-            && !(t.is_player && (t.creative || cx.w.selected_player().is_some_and(|p| p.spectator)))
+            && !(t.is_player
+                && (t.creative
+                    || !t.can_be_seen_as_enemy
+                    || cx
+                        .w
+                        .selected_player()
+                        .is_some_and(|p| p.spectator || p.hidden)))
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         let path = m.ai.pending_path.take();
@@ -1457,7 +1498,7 @@ impl Goal for MeleeAttack {
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(t) = m.target_info(cx.w)
             && t.is_player
-            && t.creative
+            && (t.creative || !t.can_be_seen_as_enemy)
         {
             m.set_ai_target(cx.w, None);
         }
@@ -1775,7 +1816,10 @@ impl Goal for NearestTarget {
         if self.interval > 0 && m.random.next_int_bound(self.interval).unwrap_or(1) != 0 {
             return false;
         }
+        // A player's selector is part of the targeting conditions, tested on
+        // each player below.
         if let Some(f) = self.when
+            && !matches!(self.prey, Prey::Player)
             && !f(m, cx.w)
         {
             return false;
@@ -1787,7 +1831,14 @@ impl Goal for NearestTarget {
         // to TargetGoal.canContinueToUse and canAttack.
         match &self.prey {
             Prey::Player => {
-                if m.can_target_player(cx.w, range, true) {
+                // `getNearestPlayer(targetConditions, mob, x, eyeY, z)`: every
+                // player of the level, each tested with the goal's selector.
+                let from = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+                let when = self.when;
+                if let Some(key) = cx.w.nearest_player_to_select(m, from, |m, w| {
+                    m.can_target_player(w, range, true) && when.is_none_or(|f| f(m, w))
+                }) {
+                    cx.w.see_player(m, key, 0, cx.events);
                     self.found = Some(Who::Player);
                 }
             }
@@ -2130,12 +2181,19 @@ impl AvoidEntity {
         let y = m.position.y;
         let seen_when = self.seen_when;
         let mut hit = None;
-        for s in cx.w.nearby(m.position, max, move |s| {
+        // `nearby_species` reads the species' slots (nearest first) when the
+        // loop keeps them; its grid fallback still applies `pred`, which keeps
+        // the species filter. Candidates come nearest first, so the first one
+        // past `max` ends the search before any further line-of-sight test.
+        for s in cx.w.nearby_species(m.position, max, list, move |s| {
             s.id != id
                 && list.contains(&s.species)
                 && seen_when.is_none_or(|f| f(s))
                 && (s.position.y - y).abs() <= 3.0 + max
         }) {
+            if m.distance_sqr(s.position) > max * max {
+                break;
+            }
             if m.sees(cx.w, Who::Mob(s.id)) {
                 hit = Some((s.id, s.position));
                 break;
@@ -2216,6 +2274,8 @@ pub struct Tempt {
     pub items: Arc<[String]>,
     pub can_scare: bool,
     pub stop_distance: f64,
+    /// `TemptGoal.player`: the player it follows.
+    player: Option<super::PlayerKey>,
     p: [f64; 3],
     rot: [f64; 2],
     calm_down: i32,
@@ -2227,14 +2287,44 @@ impl Tempt {
             items,
             can_scare,
             stop_distance: 2.5,
+            player: None,
             p: [0.0; 3],
             rot: [0.0; 2],
             calm_down: 0,
         }
     }
+    /// `TemptGoal.player`: the player it follows, for a wrapper goal that
+    /// tracks them by identity (`CatTemptGoal.selectedPlayer`).
+    pub fn tempting_player(&self) -> Option<super::PlayerKey> {
+        self.player
+    }
     fn wants(&self, item: &Option<Arc<str>>) -> bool {
         item.as_ref()
             .is_some_and(|i| self.items.iter().any(|t| t.as_str() == &**i))
+    }
+    /// `TEMPT_TARGETING.range(TEMPT_RANGE).selector(shouldFollow)` for the
+    /// tick's player: in play, holding the item, within the range scaled by
+    /// their visibility.
+    fn tempted_by(&self, m: &Mob, w: &MobWorld) -> bool {
+        let Some(p) = w.selected_player() else {
+            return false;
+        };
+        let wants =
+            p.alive && !p.spectator && (self.wants(&p.main_hand) || self.wants(&p.off_hand));
+        // With no visibility hook to answer, a player who is not tempting or
+        // past the widest possible range (visibility clamps to 10, so the
+        // reach is at most 100 blocks) cannot start the goal whatever the
+        // visibility would be: skip computing it. A hook is still asked every
+        // call, exactly as before.
+        if w.mob_hooks.is_none() && !wants {
+            return false;
+        }
+        let dist = m.distance_sqr(p.position);
+        if w.mob_hooks.is_none() && dist > 10_000.0 {
+            return false;
+        }
+        let range = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+        wants && dist <= (10.0 * range).max(2.0).powi(2)
     }
 }
 impl Goal for Tempt {
@@ -2247,19 +2337,15 @@ impl Goal for Tempt {
             self.calm_down -= 1;
             return false;
         }
-        let Some(p) = cx.w.selected_player() else {
-            return false;
-        };
-        let range =
-            cx.w.player_visibility(p, m.id, p.visibility_percent(m.species()));
-        p.alive
-            && !p.spectator
-            && (self.wants(&p.main_hand) || self.wants(&p.off_hand))
-            && m.distance_sqr(p.position) <= (10.0 * range).max(2.0).powi(2)
+        // `getNearestPlayer(targetingConditions, mob)`: of every player of the
+        // level, the nearest one holding the item.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| self.tempted_by(m, w));
+        self.player.is_some()
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if self.can_scare
-            && let Some(p) = cx.w.selected_player()
+            && let Some(p) = self.player.and_then(|key| cx.w.player_view(key))
         {
             if m.distance_sqr(p.position) < 36.0 {
                 let moved = (p.position.x - self.p[0]).powi(2)
@@ -2281,16 +2367,17 @@ impl Goal for Tempt {
         self.can_use(m, cx)
     }
     fn start(&mut self, _: &mut Mob, cx: &mut Cx) {
-        if let Some(p) = cx.w.selected_player() {
+        if let Some(p) = self.player.and_then(|key| cx.w.player_view(key)) {
             self.p = [p.position.x, p.position.y, p.position.z];
         }
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        self.player = None;
         m.nav_stop();
         self.calm_down = reduced(100);
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.selected_player().cloned() else {
+        let Some(p) = self.player.and_then(|key| cx.w.player_view(key)).cloned() else {
             return;
         };
         let (y, x) = (m.kind.max_head_y_rot + 20.0, m.max_head_x_rot());
@@ -3631,6 +3718,79 @@ mod avoid_entity_targeting_tests {
             out = Some((in_range, goal.avoid_target(&mut m, &mut cx).is_some()));
         });
         ran.then_some(out).flatten()
+    }
+
+    /// The species arm reads the species' slots in nearest-first order and
+    /// stops once a candidate is past `max_dist`: a closer non-species mob is
+    /// skipped, the nearest visible wolf is chosen, and a wolf only inside
+    /// the box corner (past max distance) is not chosen.
+    #[test]
+    #[ignore = "daily"]
+    fn a_species_avoid_search_reads_the_species_slots_without_changing_the_decision() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                    );
+                }
+            }
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for x in -12..13 {
+                for z in -12..13 {
+                    world.set(x, 64, z, stone).unwrap();
+                }
+            }
+        };
+        let mut outcomes = None;
+        let ran = with_built_test_world(&[], build, |w, types| {
+            let items = w.items.expect("items");
+            let mut world = w.clone();
+            let kind = |id: &str| Arc::new(types.types[id].clone());
+            let seen = |id: u32, species: &str, at: Vec3| {
+                Mob::new(id, kind(species), at, 0.0).seen(None, items)
+            };
+            let mut m = Mob::new(1, kind("minecraft:rabbit"), Vec3::new(0.5, 65.0, 0.5), 0.0);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut goal = AvoidEntity::new(Avoid::Species(vec![Species::Wolf]), 10.0, 1.0, 1.0);
+            let mut run = |goal: &mut AvoidEntity, world: &MobWorld<'_>| {
+                let mut cx = Cx {
+                    w: world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                (goal.avoid_target(&mut m, &mut cx), goal.found)
+            };
+
+            // A cow is closer than either wolf; the nearest visible wolf wins.
+            let first = vec![
+                seen(2, "minecraft:cow", Vec3::new(0.5, 65.0, 1.5)),
+                seen(3, "minecraft:wolf", Vec3::new(0.5, 65.0, 5.5)),
+                seen(4, "minecraft:wolf", Vec3::new(0.5, 65.0, 9.5)),
+            ];
+            let slots = crate::mobs::species_slots::SpeciesSlots::new(&first);
+            world.others = &first;
+            world.species_slots = Some(&slots);
+            let picked = run(&mut goal, &world);
+
+            // A wolf at the box corner is within the axis range but past the
+            // 10-block Euclidean range: the search stops before testing it.
+            let corner = vec![seen(5, "minecraft:wolf", Vec3::new(8.5, 65.0, 8.5))];
+            let slots = crate::mobs::species_slots::SpeciesSlots::new(&corner);
+            world.others = &corner;
+            world.species_slots = Some(&slots);
+            let too_far = run(&mut goal, &world);
+            outcomes = Some((picked, too_far));
+        });
+        if !ran {
+            return;
+        }
+        let (picked, too_far) = outcomes.unwrap();
+        assert_eq!(picked, (Some(Vec3::new(0.5, 65.0, 5.5)), Some(3)));
+        assert_eq!(too_far, (None, None));
     }
 
     /// `Sensing.hasLineOfSight`: the player is ten blocks away, well inside the

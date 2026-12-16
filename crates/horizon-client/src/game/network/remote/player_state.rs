@@ -45,20 +45,17 @@ impl Game<'_> {
     /// (`shouldEmitParticlesAndSounds`; the sounds come from the server).
     pub(super) fn remote_player_eating_body(
         &mut self,
-        item: &str,
+        stack: &ItemStack,
         ticks: u32,
         at: [f64; 3],
         eye: f64,
         pitch: f32,
         yaw: f32,
     ) {
-        let Some(consumable) = self
-            .res
-            .items()
-            .get(item)
-            .and_then(|i| i.consumable.as_ref())
-            .filter(|c| c.particles)
-        else {
+        // The stack's effective consumable: a component override on the
+        // equipped stack wins over the item default.
+        let info = self.res.items().get(&stack.item);
+        let Some(consumable) = stack.consumable(info).filter(|c| c.particles) else {
             return;
         };
         let duration = consumable.ticks().max(0) as u32;
@@ -66,7 +63,7 @@ impl Game<'_> {
         if !consumable.should_emit(remaining as i32) {
             return;
         }
-        let options = self.item_particle(&ItemStack::new(item, 1));
+        let options = self.item_particle(stack);
         let mut spawned = Vec::new();
         horizon_client::particles::item_use_particles(
             &mut self.world.random,
@@ -228,12 +225,21 @@ impl Game<'_> {
             self.send(packet);
         }
         for (slot, stack) in creative_slots {
-            let item = self.to_network(&stack);
-            self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot,
-                item,
-            }));
+            self.send_creative_slot(slot, stack);
         }
+    }
+    /// `MultiPlayerGameMode.handleCreativeModeItemAdd`: the connection's
+    /// enabled features apply to immediate edits, the tick's diff and drops.
+    pub(super) fn send_creative_slot(&self, slot: i16, stack: Option<ItemStack>) -> bool {
+        let id = stack.as_ref().map_or("minecraft:air", |s| &*s.item);
+        if !self.item_enabled(id) {
+            return false;
+        }
+        let item = self.to_network(&stack);
+        self.send_play(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
+            slot,
+            item,
+        }))
     }
     pub(super) fn creative_stacks_body(&self) -> Vec<Option<ItemStack>> {
         creative_sync_stacks(&self.inventory, &self.offhand, &self.armor)
@@ -259,11 +265,7 @@ impl Game<'_> {
             }
         }
         for (slot, stack) in changed {
-            let item = self.to_network(&stack);
-            self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot,
-                item,
-            }));
+            self.send_creative_slot(slot, stack);
         }
     }
     /// Inventory as the server last described it.
