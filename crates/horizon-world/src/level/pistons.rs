@@ -361,8 +361,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 PushReaction::Immoveable => return false,
                 PushReaction::Popped => return allow_destroyable,
                 // Vanilla's tableswitch returns `direction == connection` here
-                // (offsets 181-192), before the block-entity rule below.
-                PushReaction::Push => return direction == connection,
+                // (offsets 181-192), before the block-entity rule below. The
+                // carries hook is not asked, but its live-payload guard still
+                // refuses a block whose entity cannot be carried without
+                // losing its position-owned data.
+                PushReaction::Push => {
+                    return direction == connection
+                        && self.level.piston_block_entity_carriable(pos, state);
+                }
                 _ => {}
             }
         } else if b.table.bool(state, b.props.extended) {

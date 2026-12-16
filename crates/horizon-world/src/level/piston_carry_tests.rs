@@ -18,6 +18,8 @@ struct CarryLevel {
     inner: TestLevel,
     /// What the block's part answers to `piston_carries_block_entity`.
     carries: fn(BlockPos) -> Option<bool>,
+    /// Whether the entity at a position can be carried without loss.
+    carriable: fn(BlockPos) -> bool,
     entities: HashMap<BlockPos, Contents>,
     carried: HashMap<BlockPos, Contents>,
     /// The diamonds each removal with side effects dropped, and where.
@@ -49,6 +51,9 @@ impl LevelAccess for CarryLevel {
         _state: BlockStateId,
     ) -> Option<bool> {
         (self.carries)(pos)
+    }
+    fn piston_block_entity_carriable(&self, pos: BlockPos, _state: BlockStateId) -> bool {
+        (self.carriable)(pos)
     }
     fn carry_block_entity(&mut self, from: BlockPos, to: BlockPos) {
         let contents = self
@@ -94,6 +99,7 @@ impl World {
             level: CarryLevel {
                 inner: TestLevel::new(&f.behaviours),
                 carries,
+                carriable: |_| true,
                 entities: HashMap::new(),
                 carried: HashMap::new(),
                 dropped: Vec::new(),
@@ -369,6 +375,31 @@ fn a_push_only_block_with_a_block_entity_moves_only_in_line() {
         "the slime block cannot drag it sideways"
     );
     assert_eq!(w.level.entities.get(&side), Some(&CONTENTS));
+}
+
+/// A push-only block pushed in line carries its entity unasked only while
+/// the entity can be carried without loss; a payload that cannot be taken
+/// out live (raw-only, or out for its own tick) stays refused, with its
+/// data at its source, however the carries hook would have answered.
+#[test]
+#[ignore = "daily"]
+fn a_push_only_block_whose_entity_cannot_be_carried_stays_refused() {
+    let mut w = carry_world!(|_| None);
+    w.level.carriable = |pos| pos != BLOCK;
+    let block = w.id("white_glazed_terracotta", &[("facing", "north")]);
+    w.level
+        .set_raw(PISTON, w.id("piston", &[("facing", "east")]));
+    w.level.set_raw(BLOCK, block);
+    w.level.entities.insert(BLOCK, CONTENTS);
+    w.set(POWER, w.id("redstone_block", &[]));
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(w.get(BLOCK), block, "the un-carriable block stays");
+    assert_eq!(w.get(PUSHED), w.f.behaviours.air());
+    assert_eq!(w.level.entities.get(&BLOCK), Some(&CONTENTS));
+    assert!(w.level.carried.is_empty());
+    assert!(w.level.dropped.is_empty());
 }
 
 #[test]
