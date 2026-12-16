@@ -1,17 +1,23 @@
 //! Resumable borrowed mob-tick region; the caller owns final restoration.
 use super::*;
 /// Route each player event to the player selected when it was emitted.
-/// Untagged events retain the previous per-tick guest binding.
+/// Untagged events go to the tick's guest binding, or to the player a goal
+/// switched to (`MobEvent::SeePlayer`) from that marker on.
 fn route_player_events(
     events: &mut Vec<MobEvent>,
     from: usize,
-    seen_guest: Option<u32>,
+    mut seen_guest: Option<u32>,
     guest_ids: &[(u32, u32)],
     guest_events: &mut Vec<(u32, u32, MobEvent)>,
     mob: u32,
 ) {
     let mut k = from;
     while k < events.len() {
+        if let MobEvent::SeePlayer { conn } = events[k] {
+            seen_guest = conn;
+            events.remove(k);
+            continue;
+        }
         let (conn, tagged) = match &events[k] {
             MobEvent::ForPlayer { conn, .. } => (*conn, true),
             _ => (seen_guest, false),
@@ -57,6 +63,29 @@ fn route_player_events(
             guest_events.push((conn, mob, events.remove(k)));
         } else {
             k += 1;
+        }
+    }
+}
+
+/// One pass's local difficulty for `key`, computed and kept on a miss: the
+/// key is the mob's chunk and the biome palette id at its position (the moon
+/// is sampled from that biome), so a later mob in the same chunk but another
+/// biome recomputes, and mobs returning to an earlier chunk and biome hit
+/// the entry kept for them.
+fn pass_difficulty(
+    cache: &mut horizon_client::fast_hash::FxHashMap<
+        (i32, i32, Option<u16>),
+        spawning::LocalDifficulty,
+    >,
+    key: (i32, i32, Option<u16>),
+    compute: impl FnOnce() -> spawning::LocalDifficulty,
+) -> spawning::LocalDifficulty {
+    match cache.get(&key) {
+        Some(&difficulty) => difficulty,
+        None => {
+            let difficulty = compute();
+            cache.insert(key, difficulty);
+            difficulty
         }
     }
 }
@@ -164,6 +193,7 @@ impl Game<'_> {
         let mut index = std::mem::take(&mut self.creatures.tick_index);
         index.clear();
         index.reserve(original_len);
+        let mut difficulty_by_chunk = std::mem::take(&mut self.creatures.tick_difficulty);
         let mut villager_slots = std::mem::take(&mut self.creatures.tick_villager_slots);
         villager_slots.clear();
         let mut village = horizon_client::mobs::village_index::VillageIndex::default();
@@ -190,6 +220,10 @@ impl Game<'_> {
         let mut resume_was_on_fire = false;
         let mut resume_sampled = None;
         let mut resume_guest = None;
+        // The paused mob's selection: whether its player was pinned, and the
+        // player a goal switched it to.
+        let mut resume_pinned = false;
+        let mut resume_selected = None;
         let mut pre_done_for: Option<u32> = None;
         // The template mobs that hear `general_entity_tick` (#20596): no part
         // subscribed resolves nothing, and a vanilla type never hears it.
@@ -213,11 +247,8 @@ impl Game<'_> {
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
                 self.leash_boats.clear();
-                self.leash_boats.extend(
-                    self.boats
-                        .iter()
-                        .map(super::super::boat_leads::boat_state),
-                );
+                self.leash_boats
+                    .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
                 self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
@@ -236,6 +267,54 @@ impl Game<'_> {
                 .with_epoch(self.native_lifecycle.epoch())
                 .with_entity_attachments(&self.entity_attachments);
                 let path_changes = horizon_client::mobs::collision_changes(&base, &path_writes);
+                // Vanilla's goals and sensors scan every player of the level
+                // (`mobs/level_players.rs`): with two players or more, each
+                // mob's tick sees all their views, built once for the pass. A
+                // target-change listener may redirect a mob to any real player
+                // in this level, so it gets them too. The views are immutable
+                // for the pass, so changing selection never invalidates a view
+                // a goal already borrowed.
+                let selection = {
+                    use horizon_client::mobs::player_selection::{PlayerSelection, TickPlayer};
+                    let listened =
+                        mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
+                    let mut players = Vec::new();
+                    if let (Some(view), Some((_, entity_id))) = (&base.player, base.player_identity)
+                    {
+                        players.push(TickPlayer {
+                            entity_id,
+                            connection: None,
+                            view: view.clone(),
+                        });
+                    }
+                    if listened || !guests.is_empty() {
+                        for (conn, view) in guests.iter() {
+                            if let Some((_, entity_id)) = self.guest_identity(*conn) {
+                                players.push(TickPlayer {
+                                    entity_id,
+                                    connection: Some(*conn),
+                                    view: view.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if players.len() >= 2 || listened && !players.is_empty() {
+                        // `lastHurtByPlayer` of the mobs, for the players here.
+                        let credits = player_credit
+                            .iter()
+                            .filter_map(|(&victim, credit)| {
+                                let uuid = horizon_client::lan::playerdata::uuid_ints(credit.0);
+                                players
+                                    .iter()
+                                    .find(|p| p.view.uuid == uuid)
+                                    .map(|p| (victim, p.entity_id))
+                            })
+                            .collect();
+                        PlayerSelection::new(players, None).map(|s| s.with_credits(credits))
+                    } else {
+                        None
+                    }
+                };
                 laps.lap("creature_prepare");
                 // Read once per pass, not once per mob: the subscription sets
                 // cannot change during a pass (mods install at startup), and a
@@ -243,14 +322,12 @@ impl Game<'_> {
                 let despawn_listened = mod_api::__private::listened(mod_api::HookId::MobDespawn);
                 let target_change_listened =
                     mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
-                // One difficulty per chunk and biome: the clock and the
-                // inhabited time do not change while the mobs tick, and the
-                // moon is sampled from the biome at each mob's position
-                // (`moon_brightness_at`), so the biome joins the chunk in
-                // the cache key below.
-                let mut cached_difficulty: Option<
-                    ((i32, i32, Option<u16>), spawning::LocalDifficulty),
-                > = None;
+                // One difficulty per chunk and biome for the whole pass: the
+                // clock and the inhabited time do not change while the mobs
+                // tick, and the moon is sampled from the biome at each mob's
+                // position (`moon_brightness_at`), so the biome joins the
+                // chunk in the cache key below (`pass_difficulty`).
+                difficulty_by_chunk.clear();
                 // The moon brightness of each biome sampled this tick: the
                 // environment sample depends only on the biome, the clocks and
                 // the weather, not on where in a chunk the mob is.
@@ -416,13 +493,18 @@ impl Game<'_> {
                             }
                         }
                     }
+                    // A fresh mob takes its pin from `player_for` below (or
+                    // none, with no guests); only a resumed tick keeps the
+                    // paused one's.
+                    let mut pinned = resuming && resume_pinned;
                     let seen_guest = if resuming {
                         resume_guest
                     } else if guests.is_empty() {
                         None
                     } else {
                         let bound = bindings.get(&m.id).copied();
-                        let conn = super::super::lan_mobs::player_for(
+                        let conn;
+                        (conn, pinned) = super::super::lan_mobs::player_for(
                             m,
                             base.player.as_ref(),
                             &guests,
@@ -558,9 +640,10 @@ impl Game<'_> {
                         .get(&chunk_key)
                         .map(|chunk| chunk.biome(bx, by, bz));
                     let difficulty_key = (chunk_key.0, chunk_key.1, biome);
-                    let difficulty = match cached_difficulty {
-                        Some((key, difficulty)) if key == difficulty_key => difficulty,
-                        _ => {
+                    let difficulty = pass_difficulty(
+                        &mut difficulty_by_chunk,
+                        difficulty_key,
+                        || {
                             let at = [m.position.x, m.position.y, m.position.z];
                             let moon = match biome {
                                 Some(biome) => {
@@ -576,11 +659,9 @@ impl Game<'_> {
                                 }
                                 None => None,
                             };
-                            let difficulty = self.local_difficulty_with_moon(at, moon);
-                            cached_difficulty = Some((difficulty_key, difficulty));
-                            difficulty
-                        }
-                    };
+                            self.local_difficulty_with_moon(at, moon)
+                        },
+                    );
                     // In the tick list but past the simulation distance: `ServerLevel.tick`
                     // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
                     if !resuming && !in_ticking_range {
@@ -632,75 +713,19 @@ impl Game<'_> {
                         None => base.player_identity,
                         Some(conn) => self.guest_identity(conn),
                     };
-                    // A listener can redirect to any real player in this level. Keep
-                    // immutable views for this tick so changing selection never
-                    // invalidates a view a goal already borrowed. No allocation is
-                    // made when nobody listens for target changes — except for a
-                    // tame pet in a level with several players: its owner-defence
-                    // goals resolve the owner and the hurt player by UUID among
-                    // every player (and switch the selection to the victim), which
-                    // the one lent view cannot answer when they are not the
-                    // selected player.
-                    let tame_pet = m.extra.tame
-                        && matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot);
-                    let several_players = || {
-                        let mut count = usize::from(active_identity.is_some());
-                        if seen_guest.is_some() && base.player_identity.is_some() {
-                            count += 1;
-                        }
-                        if count < 2 {
-                            count += guests
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, _)| Some(*index) != lent)
-                                .filter(|(_, (conn, _))| self.guest_identity(*conn).is_some())
-                                .count();
-                        }
-                        count > 1
-                    };
-                    let selection =
-                        if target_change_listened
-                            || (tame_pet && several_players())
+                    // The pass's views of every player, starting with this mob's
+                    // own; a resumed tick keeps the player a goal switched it to.
+                    let tick_selection = match (&selection, active_identity) {
+                        (Some(selection), Some((_, entity_id)))
+                            if selection.reset(entity_id, pinned) =>
                         {
-                            use horizon_client::mobs::player_selection::{
-                                PlayerSelection, TickPlayer,
-                            };
-                            let mut players = Vec::new();
-                            if let (Some(view), Some((_, entity_id))) =
-                                (&active_player, active_identity)
-                            {
-                                players.push(TickPlayer {
-                                    entity_id,
-                                    connection: seen_guest,
-                                    view: view.clone(),
-                                });
+                            if resuming && let Some(id) = resume_selected.take() {
+                                selection.select(id);
                             }
-                            if seen_guest.is_some()
-                                && let (Some(view), Some((_, entity_id))) =
-                                    (&base.player, base.player_identity)
-                            {
-                                players.push(TickPlayer {
-                                    entity_id,
-                                    connection: None,
-                                    view: view.clone(),
-                                });
-                            }
-                            for (index, (conn, view)) in guests.iter().enumerate() {
-                                if Some(index) == lent {
-                                    continue;
-                                }
-                                if let Some((_, entity_id)) = self.guest_identity(*conn) {
-                                    players.push(TickPlayer {
-                                        entity_id,
-                                        connection: Some(*conn),
-                                        view: view.clone(),
-                                    });
-                                }
-                            }
-                            PlayerSelection::new(players, active_identity.map(|(_, id)| id))
-                        } else {
-                            None
-                        };
+                            Some(selection)
+                        }
+                        _ => None,
+                    };
 
                     let mut w = MobWorld {
                         others: &snapshot,
@@ -714,7 +739,7 @@ impl Game<'_> {
                         nearest_player,
                         player: active_player,
                         player_identity: active_identity,
-                        player_selection: selection.as_ref(),
+                        player_selection: tick_selection,
                         teams: std::sync::Arc::clone(&base.teams),
                         section_writer: None,
                         ..base
@@ -730,13 +755,15 @@ impl Game<'_> {
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
                     let pos = mobs[i].position;
                     let sampled = if resuming {
-                        horizon_threads::work::set_chunk(
-                            horizon_core::jmath::floor_i32(pos.x) >> 4,
-                            horizon_core::jmath::floor_i32(pos.z) >> 4,
-                        );
-                        horizon_threads::work::set_entity(horizon_threads::work::entity_id(
-                            &mobs[i].kind.id,
-                        ));
+                        if horizon_threads::work::sampling() {
+                            horizon_threads::work::set_chunk(
+                                horizon_core::jmath::floor_i32(pos.x) >> 4,
+                                horizon_core::jmath::floor_i32(pos.z) >> 4,
+                            );
+                            horizon_threads::work::set_entity(horizon_threads::work::entity_id(
+                                &mobs[i].kind.id,
+                            ));
+                        }
                         resume_sampled.take()
                     } else {
                         super::super::tick_profile::start_mob(&mobs[i].kind, pos)
@@ -812,6 +839,11 @@ impl Game<'_> {
                             resume_was_on_fire = was_on_fire;
                             resume_sampled = sampled;
                             resume_guest = seen_guest;
+                            resume_pinned = pinned;
+                            resume_selected = tick_selection
+                                .filter(|s| s.has_switched())
+                                .and_then(|s| s.selected())
+                                .map(|p| p.entity_id);
                             pause = Some(decision);
                             horizon_threads::work::clear_work();
                             break;
@@ -848,7 +880,7 @@ impl Game<'_> {
                             }
                         }
                     }
-                    if let Some(selection) = &selection
+                    if let Some(selection) = tick_selection
                         && selection.has_switched()
                         && let Some(player) = selection.selected()
                     {
@@ -1147,6 +1179,7 @@ impl Game<'_> {
         self.creatures.tick_keep = keep;
         self.creatures.tick_grid = grid;
         self.creatures.tick_index = index;
+        self.creatures.tick_difficulty = difficulty_by_chunk;
         self.creatures.tick_villager_slots = villager_slots;
         self.creatures.tick_solid_slots = solid_slots;
         self.creatures.tick_species_slots = species_slots;
@@ -1345,6 +1378,54 @@ mod alert_routing_tests {
             })
             .collect();
         assert_eq!(carried, [(9002, Some(12)), (9003, Some(13))]);
+    }
+}
+
+#[cfg(test)]
+mod difficulty_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn difficulty(effective: f32) -> spawning::LocalDifficulty {
+        spawning::LocalDifficulty {
+            base: 2,
+            effective,
+            normal: true,
+            hard: false,
+            id: 2,
+        }
+    }
+
+    /// The thread's scenario, at Normal with no inhabited time and the
+    /// overworld clock at 1512000 (global scale at its 0.25 cap): a full
+    /// moon gives 2.5, a new moon 2.0. Two mobs in one chunk whose biomes
+    /// disagree on the moon must not share the first mob's difficulty, in
+    /// either order, and returning to the first (chunk, biome) must hit.
+    #[test]
+    fn a_chunk_sharing_mobs_recompute_per_biome_and_reuse_on_return() {
+        let computed = Cell::new(0);
+        let mut cache = horizon_client::fast_hash::FxHashMap::default();
+        let at = |cache: &mut _, key, effective| {
+            pass_difficulty(cache, key, || {
+                computed.set(computed.get() + 1);
+                difficulty(effective)
+            })
+        };
+        let full_moon_biome = (0, 0, Some(1));
+        let new_moon_biome = (0, 0, Some(2));
+        assert_eq!(at(&mut cache, full_moon_biome, 2.5).effective, 2.5);
+        assert_eq!(
+            at(&mut cache, new_moon_biome, 2.0).effective,
+            2.0,
+            "the second biome in the chunk recomputes instead of reusing 2.5"
+        );
+        assert_eq!(at(&mut cache, full_moon_biome, 9.0).effective, 2.5);
+        assert_eq!(at(&mut cache, new_moon_biome, 9.0).effective, 2.0);
+        assert_eq!(computed.get(), 2, "only the two misses computed");
+        // A neighbouring chunk, and an unloaded chunk (no biome), miss too.
+        assert_eq!(at(&mut cache, (1, 0, Some(1)), 2.5).effective, 2.5);
+        assert_eq!(at(&mut cache, (0, 0, None), 2.0).effective, 2.0);
+        assert_eq!(computed.get(), 4);
     }
 }
 

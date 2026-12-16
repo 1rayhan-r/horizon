@@ -1241,7 +1241,12 @@ impl GenerationScan {
             let Some(mut changes) = input.world.chunks.deltas_since(self.chunk_revision) else {
                 return false;
             };
-            if !changes.all(|(_, change)| matches!(change, ChunkMembershipDelta::Added(_))) {
+            if !changes.all(|(_, change)| {
+                matches!(
+                    change,
+                    ChunkMembershipDelta::Added(_) | ChunkMembershipDelta::Returned(_)
+                )
+            }) {
                 return false;
             }
             self.chunk_revision = revision;
@@ -1876,6 +1881,26 @@ impl Streaming {
         s.leaf_culling = self.leaf_culling;
         s.mesh = self.mesh;
         s.remote = self.remote;
+        s
+    }
+    /// A lightweight paused placeholder streamer with no generator worker state, proto chunks, or light views:
+    /// used when a region game is parked in the spare pool so its generator workers and proto buffers are freed
+    /// immediately until it is lent again (when [`Streaming::fork`] replaces it).
+    pub fn dormant(&self) -> Streaming {
+        struct DormantTerrain;
+        impl ChunkGenerator for DormantTerrain {
+            type Worker = ();
+            fn worker(&self) {}
+            fn proto(&self, _: &mut (), _: i32, _: i32) -> Proto {
+                Box::new(())
+            }
+            fn finish(&self, _: Proto) -> Chunk {
+                Chunk::empty(0, 0)
+            }
+        }
+        let context = self.shared.context.read().unwrap().clone();
+        let mut s = Streaming::new(Arc::new(DormantTerrain), context, 1);
+        s.paused = true;
         s
     }
     /// Chunks (already finished, in a world) that moved into this streamer's world: what it keeps by column
