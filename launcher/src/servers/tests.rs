@@ -400,7 +400,13 @@ fn a_server_whose_listing_fails_leaves_no_folder_behind() {
     fs::write(version.join(crate::backend::CLIENT), "game").unwrap();
     fs::write(version.join(".installed"), "").unwrap();
     fs::write(prepared.join("horizon-resources.json"), "{}").unwrap();
-    set_up_in(&runtime_root(), &version, "v1", horizon_platform::version::VERSION_ID).unwrap();
+    set_up_in(
+        &runtime_root(),
+        &version,
+        "v1",
+        horizon_platform::version::VERSION_ID,
+    )
+    .unwrap();
     assert!(program().is_some() && game_files_ready());
     // A directory at `servers.json` fails `add()` (while `ports_taken()` tolerates an unreadable
     // list), so `create()` still creates the folder, runs `init` and `settings`, then fails when
