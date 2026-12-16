@@ -88,6 +88,22 @@ impl Game<'_> {
         let hive_full = self
             .hive_state(hit.pos)
             .is_some_and(|(honey, _)| honey == Some(5));
+        // BeehiveBlock.useItemOn bottle branch: it runs on this client too
+        // (`level.playSound(player, BOTTLE_FILL)` and `resetHoneyLevel` are
+        // not server-gated), so predict the fill sound and the emptied hive
+        // through the DryUse consumer. The bottle-to-honey-bottle swap is
+        // the server's packet to confirm, as a cauldron fill's is. Shears
+        // fall through to `client_block_use_answer` below (the shears
+        // branch is server-only in vanilla).
+        if hive_full && held.is_some_and(|s| &*s.item == "minecraft:glass_bottle") {
+            let at = horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]);
+            let changes = self
+                .with_props(state, &[("honey_level", "0")])
+                .map(|empty| vec![(at, empty)])
+                .unwrap_or_default();
+            let sounds = vec![(at, Arc::from("minecraft:item.bottle.fill"), 1.0, 1.0)];
+            return (InteractionResult::Success, (changes, sounds));
+        }
         let held_is_block_item = held
             .and_then(|s| self.items().get(&s.item))
             .is_some_and(|i| i.block.is_some());
@@ -324,9 +340,24 @@ impl Game<'_> {
             let creative = self.creative;
             return self.with_level(|b, level, ticks| {
                 let mut level = DryLevel::new(level);
-                let picked = b.bucket_pickup(&mut level, ticks, pos, creative).is_some();
-                let sounds = std::mem::take(&mut level.sounds);
-                (picked, Some(level.into_changes()), sounds)
+                let picked = b.bucket_pickup(&mut level, ticks, pos, creative);
+                let mut sounds = std::mem::take(&mut level.sounds);
+                // `BucketItem.use`: `player.playSound(getPickupSound)` — the
+                // actor hears this client's copy only (the server leaves the
+                // actor out), powder snow's fill included.
+                if picked == Some("minecraft:powder_snow_bucket") {
+                    sounds.push((
+                        pos,
+                        Arc::from("minecraft:item.bucket.fill_powder_snow"),
+                        1.0,
+                        1.0,
+                    ));
+                }
+                (
+                    picked.is_some(),
+                    Some(level.into_changes()),
+                    sounds,
+                )
             });
         }
         let Some((content, sound, _)) = self.predicted_bucket_contents(stack) else {
@@ -341,7 +372,11 @@ impl Game<'_> {
         let beside = Some(horizon_core::position::BlockPos::new(x, y, z));
         let sneaking = self.remote_shift_down();
         let creative = self.creative;
-        self.with_level(|b, level, ticks| {
+        // A lit campfire at either place the pour can land, before the
+        // water puts it out (`CampfireBlock.placeLiquid`).
+        let douse_target = self.lit_campfire_signal(target);
+        let douse_beside = self.lit_campfire_signal(hit.beside());
+        let (succeeded, changes, sounds, emptied_at) = self.with_level(|b, level, ticks| {
             let mut level = DryLevel::new(level);
             let emptied = b.bucket_empty(
                 &mut level, ticks, pos, beside, content, sound, sneaking, creative,
@@ -358,8 +393,31 @@ impl Game<'_> {
                 emptied.is_some(),
                 client_change.then(|| level.into_changes()),
                 sounds,
+                emptied,
             )
-        })
+        });
+        // `CampfireBlock.douse` draws its twenty puffs on the pouring
+        // player's own client only, as the shovel's are in
+        // `predict_campfire_douse`; where water evaporates the pour hisses
+        // away instead and puts nothing out.
+        if succeeded
+            && content.is_water()
+            && !self.dimension_type().water_evaporates
+            && let Some(at) = emptied_at
+        {
+            let pos = [at.x, at.y, at.z];
+            let signal = if pos == target {
+                douse_target
+            } else if pos == hit.beside() {
+                douse_beside
+            } else {
+                None
+            };
+            if let Some(signal) = signal {
+                self.campfire_douse_puffs(pos, signal);
+            }
+        }
+        (succeeded, changes, sounds)
     }
 
     /// Whether `held`'s `Item.use` needs a target this client sees none of

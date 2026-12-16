@@ -375,6 +375,19 @@ impl World {
             }
         }
     }
+    /// Drop per-column world state (`block_entities`, `block_names`, `inhabited`) for columns
+    /// that have already been unloaded and persisted.
+    pub fn unload_chunk_contents(&mut self, gone_chunks: &[(i32, i32)]) {
+        self.block_entities.unload_chunks(gone_chunks);
+        if !self.block_names.is_empty() {
+            let gone: FxHashSet<(i32, i32)> = gone_chunks.iter().copied().collect();
+            self.block_names
+                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+        }
+        for key in gone_chunks {
+            self.inhabited.remove(key);
+        }
+    }
     /// Queue ordinary NBT; transient transfer state is never decoded from it.
     pub fn queue_entity_nbt(&mut self, key: (i32, i32), tags: Vec<horizon_core::nbt::Tag>) {
         self.loaded_entities
@@ -1136,7 +1149,8 @@ impl World {
         if (lo[1] < bottom || hi[1] > top) && matches(BlockStateId(0)) {
             return true;
         }
-        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
+        let sections = (i64::from(lo[1].max(bottom)) - i64::from(bottom)) >> 4
+            ..=(i64::from(hi[1].min(top)) - i64::from(bottom)) >> 4;
         for cx in lo[0] >> 4..=hi[0] >> 4 {
             for cz in lo[2] >> 4..=hi[2] >> 4 {
                 let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
@@ -1784,6 +1798,9 @@ mod tests {
         // Past the top, and the palette of air below it.
         assert!(!world.may_hold([0, 400, 0], [0, 401, 0], nine));
         assert!(world.may_hold([0, 400, 0], [0, 401, 0], |s| s.0 == 0));
+        // An extreme height must not overflow the section arithmetic.
+        assert!(!world.may_hold([0, i32::MAX, 0], [0, i32::MAX, 0], nine));
+        assert!(world.may_hold([0, i32::MAX, 0], [0, i32::MAX, 0], |s| s.0 == 0));
     }
 }
 

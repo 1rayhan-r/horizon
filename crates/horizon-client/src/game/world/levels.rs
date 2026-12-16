@@ -36,7 +36,7 @@ use horizon_core::geometry::Aabb;
 use horizon_world::level::{LevelEvent, Ticks};
 use mod_api::DimensionKey;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -214,7 +214,7 @@ pub(super) struct Parked {
     closing: bool,
     /// The level's own world border (`ServerLevel.getWorldBorder`), and what its players were
     /// last told of it (`LanHost::border_sent`).
-    border: horizon_client::worldborder::WorldBorder,
+    pub(super) border: horizon_client::worldborder::WorldBorder,
     border_sent: Option<horizon_client::lan::border::Sent>,
     /// The level's own `SleepStatus` counts at its last announcement (`Game::sleep_seen`).
     sleep_seen: (i64, i64),
@@ -352,6 +352,15 @@ impl Game<'_> {
     /// Whether `target` counts as removed in the level in place: a mod removed it, or an open
     /// transaction did and its root commit has not run the removal yet.
     pub(in crate::game) fn target_removed(&self, target: &Target) -> bool {
+        // The selector's candidate walk asks this of every entity in the
+        // level; with nothing removed or removing, every answer is false
+        // and no set is hashed.
+        if self.persist.removals.is_empty()
+            && self.persist.destroying_vehicles.is_empty()
+            && self.no_removal_pending()
+        {
+            return false;
+        }
         self.persist.removals.contains(target)
             || self.persist.destroying_vehicles.contains(target)
             || self.removal_pending(target)
@@ -502,6 +511,26 @@ impl Game<'_> {
         for (dim, parked) in &mut self.levels.parked {
             parked.bind_resident_owners(&journal, dim.key(), true);
         }
+    }
+
+    /// Entity IDs in parked dimensions that may still be referenced by cross-dimension
+    /// maps on `Game` (`died`, `love_cause`, `last_hurt_by_player`, `stand_states`).
+    pub(super) fn parked_live_entity_ids(&self) -> HashSet<u32> {
+        use super::entity::Entity;
+        let mut alive = HashSet::new();
+        for parked in self.levels.parked.values() {
+            alive.extend(parked.mobs.iter().filter(|m| !m.removed).map(|m| m.id));
+            alive.extend(
+                parked
+                    .armor_stands
+                    .iter()
+                    .filter(|a| !a.is_removed())
+                    .map(|a| a.id),
+            );
+            alive.extend(parked.dragon.iter().map(|d| d.id));
+            alive.extend(parked.persist.off_level.keys().copied());
+        }
+        alive
     }
 }
 
@@ -734,10 +763,14 @@ impl Levels {
     pub(super) fn install_mob_map_snapshots(
         &self,
         snapshot: &Arc<horizon_client::neoforge_mob_maps::NeoForgeMobMaps>,
+        registries: Option<&Arc<horizon_client::mobs::finalize::SpawnRegistries>>,
     ) {
         for level in self.parked.values() {
             if let Some(terrain) = &level.locator {
                 terrain.set_mob_maps(snapshot);
+                if let Some(registries) = registries {
+                    terrain.set_spawn_registries(registries);
+                }
             }
         }
     }
@@ -828,7 +861,15 @@ impl Levels {
                 + l.cushions.len()
                 + l.tridents.len()
                 + l.rockets.len()
-                + l.tnts.len(),
+                + l.tnts.len()
+                + l.crystals.len()
+                + l.breath_clouds.len()
+                + l.ominous_spawners.len()
+                + l.others.len()
+                + l.bolts.len()
+                + l.fangs.list.len()
+                + usize::from(l.dragon.as_ref().is_some())
+                + l.knots.len(),
         )
     }
 
@@ -892,6 +933,19 @@ impl Levels {
 }
 
 impl Game<'_> {
+    /// `dim`'s world border (`ServerLevel.getWorldBorder`): the active level, a parked level, or
+    /// the border synced into a region worker from the server.
+    pub(super) fn border_of(&self, dim: Dim) -> &horizon_client::worldborder::WorldBorder {
+        if dim == self.dim {
+            &self.border
+        } else {
+            self.levels
+                .parked_border(dim)
+                .or_else(|| self.regions.dim_borders.get(&dim))
+                .unwrap_or(&self.border)
+        }
+    }
+
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.
@@ -919,6 +973,9 @@ impl Game<'_> {
         self.share_emergency(&streaming);
         if let Some(terrain) = &locator {
             terrain.set_mob_maps(self.mob_map_snapshot());
+            if let Some(registries) = self.spawn_registry_snapshot() {
+                terrain.set_spawn_registries(registries);
+            }
         }
         let mut world = Game::world_for_mods(self.res.facts().air, seed);
         world.attachments = save.load_attachments();
@@ -2313,6 +2370,7 @@ impl Game<'_> {
         }
         let back = self.dim;
         let dims: Vec<Dim> = self.levels.parked.keys().copied().collect();
+        let mut limbo_error = None;
         for dim in dims {
             // A level whose close is queued is saved here like any other, and the close goes
             // with `enter_level`: this path cannot tell whether the level came back into use
@@ -2326,13 +2384,27 @@ impl Game<'_> {
                 notify_regions,
                 terminal_shutdown,
             ) {
+                if error.is::<super::persist::LimboEntityReadError>() {
+                    log::warn!(
+                        "regions: parked level {} had unreadable limbo entity chunks: {error}",
+                        dim.id()
+                    );
+                    if limbo_error.is_none() {
+                        limbo_error = Some(error);
+                    }
+                    continue;
+                }
                 if error.is::<horizon_client::save::StorageFailed>() {
                     self.enter_level(back)?;
                 }
                 return Err(error);
             }
         }
-        self.enter_level(back)
+        self.enter_level(back)?;
+        if let Some(error) = limbo_error {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -2346,10 +2418,12 @@ fn slowest_steps(notes: &[(f32, String)]) -> String {
 }
 
 impl Game<'_> {
-    /// Rebind only an already-owning transfer, before installing it in this level.
-    /// Memory still belongs to the parked source until the caller moves it.
-    pub(super) fn rebind_transferred_entity(
+    /// Rebind an already-bound transferred entity's attachment map into `dim`'s
+    /// attachment index on this game, retiring its previous registration.
+    pub(super) fn rebind_transferred_entity_in(
         &mut self,
+        dim: Dim,
+        epoch: mod_api::WorldEpoch,
         id: u32,
         entity: &mut impl horizon_mod_runtime::attachments::HasAttachmentLifetime,
     ) {
@@ -2357,17 +2431,27 @@ impl Game<'_> {
         if !slot.is_bound() {
             return;
         }
-        let Some(level) = self.level(self.dim.id()) else {
-            return;
-        };
         let Some(map) = self.entity_attachments.get_mut(&id) else {
             return;
         };
         slot.bind(
             map,
-            self.attachment_indexes.entry(self.dim).or_default(),
-            mod_api::AttachmentHolder::Entity(mod_api::EntityRef::new(level.epoch(), id)),
+            self.attachment_indexes.entry(dim).or_default(),
+            mod_api::AttachmentHolder::Entity(mod_api::EntityRef::new(epoch, id)),
         );
+    }
+
+    /// Rebind only an already-owning transfer, before installing it in this level.
+    /// Memory still belongs to the parked source until the caller moves it.
+    pub(super) fn rebind_transferred_entity(
+        &mut self,
+        id: u32,
+        entity: &mut impl horizon_mod_runtime::attachments::HasAttachmentLifetime,
+    ) {
+        let Some(level) = self.level(self.dim.id()) else {
+            return;
+        };
+        self.rebind_transferred_entity_in(self.dim, level.epoch(), id, entity);
     }
 }
 
@@ -2383,6 +2467,62 @@ mod tests {
         levels.clear();
         assert!(levels.heard_open.is_empty());
         assert!(levels.parked.is_empty());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn prune_entity_memory_preserves_parked_dimension_state_and_prunes_dead_ids() {
+        use crate::game::combat::PlayerCredit;
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::geometry::Vec3;
+
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            game.world_root = dir.path().to_path_buf();
+            game.enter_level(Dim::Nether).unwrap();
+            let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            let parked_live_id = 7001;
+            let dead_id = 7002;
+            game.mobs
+                .push(Mob::new(parked_live_id, cow, Vec3::ZERO, 0.0));
+            game.died.insert(parked_live_id);
+            game.love_cause.insert(parked_live_id, None);
+            game.last_hurt_by_player
+                .insert(parked_live_id, PlayerCredit(1));
+            game.died.insert(dead_id);
+            game.love_cause.insert(dead_id, None);
+            game.last_hurt_by_player.insert(dead_id, PlayerCredit(2));
+
+            // Park the Nether and run entity-memory pruning in the Overworld.
+            game.enter_level(Dim::Overworld).unwrap();
+            assert!(game.levels.parked.contains_key(&Dim::Nether));
+            game.prune_entity_memory();
+
+            assert!(
+                game.died.contains(&parked_live_id),
+                "died must keep live entities in parked dimensions"
+            );
+            assert!(
+                game.love_cause.contains_key(&parked_live_id),
+                "love_cause must keep live entities in parked dimensions"
+            );
+            assert!(
+                game.last_hurt_by_player.contains_key(&parked_live_id),
+                "last_hurt_by_player must keep live entities in parked dimensions"
+            );
+            assert!(
+                !game.died.contains(&dead_id),
+                "died must prune dead/absent entity IDs"
+            );
+            assert!(
+                !game.love_cause.contains_key(&dead_id),
+                "love_cause must prune dead/absent entity IDs"
+            );
+            assert!(
+                !game.last_hurt_by_player.contains_key(&dead_id),
+                "last_hurt_by_player must prune dead/absent entity IDs"
+            );
+        });
     }
 
     #[test]
