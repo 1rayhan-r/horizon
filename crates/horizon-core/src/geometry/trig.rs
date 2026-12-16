@@ -40,11 +40,19 @@ pub fn cos(angle: f64) -> f32 {
 /// arithmetic as `sin` and `cos` applied to the shared scaled angle.
 pub fn sin_cos(angle: f64) -> (f32, f32) {
     let table = sine_table();
-    let scaled = angle * SCALE;
-    (
-        table[(scaled as i64 & 65535) as usize],
-        table[((scaled + 16384.0) as i64 & 65535) as usize],
-    )
+    if angle >= 0.0 {
+        let scaled = angle * SCALE;
+        (
+            table[((scaled + 0.5) as i64 & 65535) as usize],
+            table[((scaled + 16384.0 + 0.5) as i64 & 65535) as usize],
+        )
+    } else {
+        let scaled = (-angle) * SCALE;
+        (
+            -table[((scaled + 0.5) as i64 & 65535) as usize],
+            table[((scaled + 16384.0 + 0.5) as i64 & 65535) as usize],
+        )
+    }
 }
 
 /// `Mth.atan2`: vanilla's table-driven arctangent.
