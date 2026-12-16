@@ -366,11 +366,6 @@ mod tests {
             age: 3.5,
             yaw: 0.0,
             pitch: 0.0,
-            position: [0.0, 0.0, 0.0],
-            previous_position: [0.0, 0.0, 0.0],
-            interpolated_position: [0.0, 0.0, 0.0],
-            rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
             living: None,
             values: EntityRenderStateValues::default(),
         };
