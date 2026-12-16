@@ -2548,7 +2548,7 @@ impl ArmorStand {
     pub fn effects_will_tick(&self) -> bool {
         fn chain_will_tick(effect: &crate::effects::EffectInstance) -> bool {
             (effect.duration != -1 && effect.duration != 0 && effect.duration != i32::MIN)
-                || effect.hidden.as_deref().is_some_and(|h| chain_will_tick(h))
+                || effect.hidden.as_deref().is_some_and(chain_will_tick)
         }
         self.effects.iter().any(|e| {
             e.duration != -1
@@ -2556,7 +2556,7 @@ impl ArmorStand {
                     .effect_chains
                     .iter()
                     .find(|h| h.id == e.id)
-                    .is_some_and(|h| chain_will_tick(h))
+                    .is_some_and(chain_will_tick)
         })
     }
     /// `LivingEntity.tickEffects`' counting for a stand: each finite effect
@@ -5946,11 +5946,13 @@ mod stand_effect_tests {
         let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
         assert!(stand.add_effect_with("minecraft:glowing", -1, 0, false, true));
         assert!(!stand.effects_will_tick());
-        stand.effect_chains.push(crate::effects::EffectInstance::new(
-            "minecraft:glowing",
-            100,
-            0,
-        ));
+        stand
+            .effect_chains
+            .push(crate::effects::EffectInstance::new(
+                "minecraft:glowing",
+                100,
+                0,
+            ));
         assert!(stand.effects_will_tick());
         stand.effect_chains[0].duration = 0;
         assert!(!stand.effects_will_tick());
