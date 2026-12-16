@@ -444,6 +444,9 @@ pub struct Ai {
     /// `LivingEntity.lastHurtByPlayerMemoryTime`: ticks left during which
     /// kills count as player kills.
     pub last_hurt_by_player: i32,
+    /// The age until which a goal's or sensor's choice keeps the tick's
+    /// player on this mob (`MobWorld::see_player`, `lan_mobs::player_for`).
+    pub player_hold: i32,
     /// `LivingEntity.lastHurtByPlayer`: the player reference (its UUID), saved
     /// beside the memory time above; `baseTick` drops it once that runs out.
     pub last_hurt_by_player_ref: Option<[i32; 4]>,
@@ -2995,16 +2998,22 @@ pub(super) fn push_entities(
     {
         targets.push((Who::Player, p.position, p.passenger, false, false));
     }
-    let root = root_vehicle(w, m.id, m.extra.mount);
+    // The pusher's root vehicle, walked only for a candidate it could
+    // share: most push queries meet nobody, and the walk reads the
+    // snapshot by id for every link of a ridden stack.
+    let mut root: Option<u32> = None;
     for o in w.others_near(bounds) {
         if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
+            let root = *root.get_or_insert_with(|| root_vehicle(w, m.id, m.extra.mount));
             let same = root_vehicle(w, o.id, o.vehicle) == root;
             targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
         }
     }
     // EntitySelector.pushableBy(this): the teams' collision rules.
-    let own = w.teams.of(Who::Mob(m.id));
-    targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    if !targets.is_empty() {
+        let own = w.teams.of(Who::Mob(m.id));
+        targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    }
     // Cramming: a quarter of the ticks spent with `maxEntityCramming` or more
     // others around that are not riding anything hurts it by 6.
     let limit = w.max_entity_cramming;
@@ -3525,7 +3534,7 @@ fn species_ai_step(
             }
         }
         s if super::equine::is_equine(s) => super::equine::ai_step(m, w, events),
-        Species::Phantom => super::phantom::flap_sound(m, events),
+        Species::Phantom => super::phantom::flap_sound_server(m, events),
         Species::Warden => super::warden::ai_step(m, events),
         Species::Guardian | Species::ElderGuardian => super::guardian::ai_step(m, w, events),
         Species::Vex => super::vex::ai_step(m, w, level),
