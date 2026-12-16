@@ -2534,6 +2534,26 @@ impl ArmorStand {
         }
         changed
     }
+    /// Whether `tick_effects` would change anything this tick: a finite
+    /// effect counts down, a spent one (0, or a loaded negative other than
+    /// -1) drops, and an infinite one still counts its hidden chain down.
+    /// An infinite effect whose hidden chain has nothing left to count
+    /// down is the only fixed point, so a stand carrying just that need
+    /// not be touched (see the counters gate in `tick_one_armor_stand`).
+    pub fn effects_will_tick(&self) -> bool {
+        fn chain_will_tick(effect: &crate::effects::EffectInstance) -> bool {
+            (effect.duration != -1 && effect.duration != 0 && effect.duration != i32::MIN)
+                || effect.hidden.as_deref().is_some_and(|h| chain_will_tick(h))
+        }
+        self.effects.iter().any(|e| {
+            e.duration != -1
+                || self
+                    .effect_chains
+                    .iter()
+                    .find(|h| h.id == e.id)
+                    .is_some_and(|h| chain_will_tick(h))
+        })
+    }
     /// `LivingEntity.tickEffects`' counting for a stand: each finite effect
     /// counts down with its hidden chain, a spent one promotes its hidden
     /// instance or drops. Only the counting runs here; the periodic
@@ -5892,6 +5912,33 @@ mod stand_effect_tests {
             Some(-1),
             "an infinite effect never counts down"
         );
+    }
+    /// The stand tick's counters gate: an infinite effect with no hidden
+    /// chain ticking behind it changes nothing, so the stand stays
+    /// untouched; a finite hidden chain behind an infinite effect, a
+    /// finite effect and a spent effect (which `tick_effects` drops) all
+    /// still wake it.
+    #[test]
+    fn effects_will_tick_only_when_tick_effects_would_change_something() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        assert!(stand.add_effect_with("minecraft:glowing", -1, 0, false, true));
+        assert!(!stand.effects_will_tick());
+        stand.effect_chains.push(crate::effects::EffectInstance::new(
+            "minecraft:glowing",
+            100,
+            0,
+        ));
+        assert!(stand.effects_will_tick());
+        stand.effect_chains[0].duration = 0;
+        assert!(!stand.effects_will_tick());
+
+        let mut finite = ArmorStand::new(2, Vec3::ZERO, 0.0);
+        assert!(finite.add_effect_with("minecraft:speed", 100, 0, false, true));
+        assert!(finite.effects_will_tick());
+
+        let mut spent = ArmorStand::new(3, Vec3::ZERO, 0.0);
+        assert!(spent.add_effect_with("minecraft:speed", 0, 0, false, true));
+        assert!(spent.effects_will_tick());
     }
 }
 #[cfg(test)]

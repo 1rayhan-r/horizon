@@ -1415,7 +1415,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
-                || !a.effects.is_empty()
+                || a.effects_will_tick()
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1432,7 +1432,7 @@ impl Game<'_> {
                 }
                 // `LivingEntity.tickEffects` counts the stand's active
                 // effects down (and drops the spent ones).
-                if !a.effects.is_empty() {
+                if a.effects_will_tick() {
                     a.tick_effects();
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
