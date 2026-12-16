@@ -1189,9 +1189,7 @@ pub fn tick_until_consumption(
     // A loaded sleeper of another species: the same bed check wakes it,
     // clearing the position it loaded with instead of saving it forever.
     if super::villager::loaded_sleeping(m)
-        && !m.extra
-            .sleeping_pos
-            .is_some_and(|p| w.block_name(p[0], p[1], p[2]).ends_with("_bed"))
+        && !m.extra.sleeping_pos.is_some_and(|p| w.block_name(p[0], p[1], p[2]).ends_with("_bed"))
     {
         m.extra.sleeping_pos = None;
     }

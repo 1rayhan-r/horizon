@@ -1,0 +1,1 @@
+horizon-client-lib mobs::ai::bed_wake_tests::a_loaded_generic_sleeping_pos_applies_live lib daily resources

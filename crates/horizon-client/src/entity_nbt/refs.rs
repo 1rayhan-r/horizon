@@ -195,13 +195,8 @@ mod tests {
             tag.get("sleeping_pos"),
             Some(&Tag::IntArray(vec![3, 64, -7]))
         );
-        let back = mob_from_nbt(
-            &tag,
-            &types_as("minecraft:wandering_trader", Species::WanderingTrader),
-            7,
-            None,
-        )
-        .unwrap();
+        let trader_types = types_as("minecraft:wandering_trader", Species::WanderingTrader);
+        let back = mob_from_nbt(&tag, &trader_types, 7, None).unwrap();
         assert!(crate::mobs::villager::sleeping(&back));
         assert_eq!(
             crate::mobs::villager::sleeping_pos(&back),
