@@ -1016,6 +1016,10 @@ impl Game<'_> {
         self.next_entity += 1;
         let mut mob = Mob::new(self.next_entity, t, from.position, from.yaw);
         horizon_client::mobs::conversion::single(&from, &mut mob, params);
+        // Kept so a replacement whose join is cancelled below (the
+        // `transformed` lookup then finds nothing) leaves the original
+        // mob with its player credit restored, as it was before the move.
+        let saved_credit = self.last_hurt_by_player.get(&from.id).copied();
         self.transfer_conversion_identity(from.id, mob.id);
         if matches!(from.species(), Species::Zombie | Species::Husk) {
             let at = [from.position.x, from.position.y, from.position.z];
@@ -1047,7 +1051,15 @@ impl Game<'_> {
         self.seat_mob(id);
         self.copy_conversion_attachments(from.id, id, kind);
         self.native_mobs_joined(self.mobs.len() - 1, false);
-        let transformed = self.mobs.iter().find(|m| m.id == id)?;
+        let Some(transformed) = self.mobs.iter().find(|m| m.id == id) else {
+            // The join was cancelled: the replacement never landed, so
+            // its credit moves back to the original mob it came from.
+            if let Some(credit) = saved_credit {
+                self.last_hurt_by_player.remove(&id);
+                self.last_hurt_by_player.insert(from.id, credit);
+            }
+            return None;
+        };
         let transformed_kind = from_kind.as_ref().map(|_| transformed.kind.id.clone());
         // Only move passengers once the new mob's join has succeeded.
         for rider in self.mobs.iter_mut() {
@@ -6601,7 +6613,9 @@ impl Game<'_> {
                                     && horizon_client::mobs::enderman::dodges(m, &source)
                             });
                         if p.owner == Some(Who::Player) {
-                            self.remember_mob_player_credit(id);
+                            if hurt {
+                                self.remember_mob_player_credit(id);
+                            }
                             if hurt && let Some(m) = self.mobs.iter().find(|m| m.id == id) {
                                 // LivingEntity.hurtServer: PLAYER_HURT_ENTITY.
                                 let victim = self.mob_entity(m);
@@ -10753,11 +10767,11 @@ mod tests {
             let mut expiring = Mob::new(100, pig_type.clone(), Vec3::ZERO, 0.0);
             expiring.no_gravity = true;
             expiring.on_ground = true;
-            expiring.ai.last_hurt_by_player = 5;
             expiring.health = 0.0;
             expiring.last_damage = Some((Damage::fall(), 0));
             game.mobs.push(expiring);
             game.remember_mob_player_credit(100);
+            game.mobs.iter_mut().find(|m| m.id == 100).unwrap().ai.last_hurt_by_player = 5;
 
             let living_expiring = game.living(game.entity(100).unwrap()).unwrap();
             game.tick_creature_entities().unwrap();

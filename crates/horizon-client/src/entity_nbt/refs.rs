@@ -15,8 +15,16 @@ pub(super) fn read_last_hurt_by(m: &mut Mob, tag: &Tag) {
     // `LivingEntity.readAdditionalSaveData`: `lastHurtByPlayer` is likewise a
     // lazy reference, and its memory time defaults to 0 when absent.
     m.ai.last_hurt_by_player_ref = uuid_from_tag(tag.get("last_hurt_by_player"));
-    m.ai.last_hurt_by_player =
-        number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32;
+    // A memory time whose reference the save does not carry (removed by
+    // `/data remove`, or never written) is no hit: keep it and the save
+    // projection would name the level's player for a reference nobody
+    // holds. A live unidentified hit never passes through here - the mob
+    // layer sets the pair's timer itself (`hurt_by::resolve`).
+    m.ai.last_hurt_by_player = if m.ai.last_hurt_by_player_ref.is_some() {
+        number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32
+    } else {
+        0
+    };
 }
 
 /// The entity a stored UUID names, while it is in the level: `player` (the
@@ -145,7 +153,15 @@ mod tests {
             load(r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f}"#);
         assert_eq!(plain.ai.last_hurt_by_player_ref, None);
         assert_eq!(plain.ai.last_hurt_by_player, 0);
-        assert_eq!(plain.impulse_impact_pos, None);
+        // A memory time with no reference in the save (`/data remove` took
+        // the reference) stays removed: no timer for the save projection
+        // to resurrect the level's player from.
+        let orphan = load(
+            r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,last_hurt_by_player_memory_time:42}"#,
+        );
+        assert_eq!(orphan.ai.last_hurt_by_player_ref, None);
+        assert_eq!(orphan.ai.last_hurt_by_player, 0);
+        assert_eq!(orphan.impulse_impact_pos, None);
         assert_eq!(plain.impulse_grace_time, 0);
         let tag = mob_to_nbt(&plain, [5, 0, 0, 1], None, None, |_| None);
         assert_eq!(tag.get("last_hurt_by_player"), None);
@@ -192,6 +208,22 @@ mod tests {
             Some([3, 64, -7])
         );
 
+        // The int-stream codec also accepts a plain list of three ints.
+        let listed = load_as(
+            r#"{id:"minecraft:wandering_trader",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f,sleeping_pos:[3,64,-7]}"#,
+            "minecraft:wandering_trader",
+            Species::WanderingTrader,
+        );
+        assert_eq!(
+            crate::mobs::villager::sleeping_pos(&listed),
+            Some([3, 64, -7]),
+            "list form loads the same bed"
+        );
+        let listed_pig = load(
+            r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[3,64,-7]}"#,
+        );
+        assert_eq!(listed_pig.extra.sleeping_pos, Some([3, 64, -7]));
+
         let mannequin = load_as(
             r#"{id:"minecraft:mannequin",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:20f,pose:"sleeping",sleeping_pos:[I;3,64,-7]}"#,
             "minecraft:mannequin",
@@ -218,6 +250,10 @@ mod tests {
             r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[I;3,64]}"#,
         );
         assert_eq!(malformed.extra.sleeping_pos, None);
+        let malformed_list = load(
+            r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,sleeping_pos:[3,64]}"#,
+        );
+        assert_eq!(malformed_list.extra.sleeping_pos, None);
         let tag = mob_to_nbt(&malformed, [5, 0, 0, 1], Some(&stale), None, |_| None);
         assert_eq!(tag.get("sleeping_pos"), None);
         // Awake: nothing saved, and the seeded stale key goes.

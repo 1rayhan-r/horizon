@@ -516,7 +516,7 @@ impl Game<'_> {
                     );
                 }
                 self.settle_creaking_hurt(id);
-                if p.owner == Some(Who::Player) {
+                if hurt && p.owner == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
                 }
                 if hurt {

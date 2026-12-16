@@ -2343,6 +2343,12 @@ fn mob_from_nbt_at(
     // (`read_villager`); other mobs keep it beside their pose.
     m.extra.sleeping_pos = match tag.get("sleeping_pos") {
         Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+        // `BlockPos.CODEC` is an int-stream codec: a plain list of three
+        // ints is the same position.
+        Some(Tag::List(l)) if l.len() == 3 => match (&l[0], &l[1], &l[2]) {
+            (Tag::Int(x), Tag::Int(y), Tag::Int(z)) => Some([*x, *y, *z]),
+            _ => None,
+        },
         _ => None,
     };
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
