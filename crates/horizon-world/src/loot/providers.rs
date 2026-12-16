@@ -356,18 +356,22 @@ fn int_at<R: RandomSource, H: ProviderHost<R>>(
                 "abs" => field(host, "input")?.checked_abs().ok_or(Fail::Threw)?,
                 "negate" => field(host, "input")?.checked_neg().ok_or(Fail::Threw)?,
                 "conditional" => {
-                    let branch = if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
-                        v.get("on_true")
+                    if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
+                        int_at(host, place, v.get("on_true").ok_or(Fail::Failed)?, d)?
                     } else {
-                        v.get("on_false")
+                        // `on_false` is optional, defaulting to exactly(0).
+                        match v.get("on_false") {
+                            Some(branch) => int_at(host, place, branch, d)?,
+                            None => 0,
+                        }
                     }
-                    .ok_or(Fail::Failed)?;
-                    int_at(host, place, branch, d)?
                 }
-                "number_dispatcher" => {
-                    let selected = dispatcher_branch(host, v).ok_or(Fail::Failed)?;
-                    int_at(host, place, selected, d)?
-                }
+                "number_dispatcher" => match dispatcher_branch(host, v) {
+                    Some(Some(selected)) => int_at(host, place, selected, d)?,
+                    Some(None) => return Err(Fail::Failed),
+                    // `default` is optional, defaulting to exactly(0).
+                    None => 0,
+                },
                 "weighted_list" => {
                     let picked = weighted_pick(host, v).ok_or(Fail::Failed)?;
                     int_at(host, place, picked, d)?
@@ -489,9 +493,14 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                     a / b
                 }
                 "mod" => {
-                    let a = field(host, "left")?;
+                    // Vanilla evaluates `right` first and returns NaN for a
+                    // zero divisor without evaluating `left`.
                     let b = field(host, "right")?;
-                    if b == 0.0 { f32::NAN } else { a % b }
+                    if b == 0.0 {
+                        f32::NAN
+                    } else {
+                        field(host, "left")? % b
+                    }
                 }
                 "pow" => {
                     let base = field(host, "base")?;
@@ -513,18 +522,22 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
                 "sin" => horizon_core::geometry::trig::sin(f64::from(field(host, "input")?)),
                 "cos" => horizon_core::geometry::trig::cos(f64::from(field(host, "input")?)),
                 "conditional" => {
-                    let branch = if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
-                        v.get("on_true")
+                    if host.eval_condition(v.get("condition").ok_or(Fail::Failed)?) {
+                        float_at(host, place, v.get("on_true").ok_or(Fail::Failed)?, d)?
                     } else {
-                        v.get("on_false")
+                        // `on_false` is optional, defaulting to exactly(0.0).
+                        match v.get("on_false") {
+                            Some(branch) => float_at(host, place, branch, d)?,
+                            None => 0.0,
+                        }
                     }
-                    .ok_or(Fail::Failed)?;
-                    float_at(host, place, branch, d)?
                 }
-                "number_dispatcher" => {
-                    let selected = dispatcher_branch(host, v).ok_or(Fail::Failed)?;
-                    float_at(host, place, selected, d)?
-                }
+                "number_dispatcher" => match dispatcher_branch(host, v) {
+                    Some(Some(selected)) => float_at(host, place, selected, d)?,
+                    Some(None) => return Err(Fail::Failed),
+                    // `default` is optional, defaulting to exactly(0.0).
+                    None => 0.0,
+                },
                 "weighted_list" => {
                     let picked = weighted_pick(host, v).ok_or(Fail::Failed)?;
                     float_at(host, place, picked, d)?
@@ -537,20 +550,23 @@ fn float_at<R: RandomSource, H: ProviderHost<R>>(
 }
 
 /// The branch a `number_dispatcher` selects: the first case whose condition
-/// holds, else its `default`. Cases test in order, as vanilla's.
+/// holds, else its `default`. Cases test in order, as vanilla's. The outer
+/// `Option` is `None` only when no case holds and no `default` is present
+/// (the caller then reads the codec's exactly(0) default); a selected case
+/// (or `default`) without a `value` is `Some(None)`.
 fn dispatcher_branch<'v, R: RandomSource, H: ProviderHost<R>>(
     host: &mut H,
     v: &'v Value,
-) -> Option<&'v Value> {
+) -> Option<Option<&'v Value>> {
     for case in v["cases"].as_array().into_iter().flatten() {
         let holds = case
             .get("condition")
             .is_some_and(|c| host.eval_condition(c));
         if holds {
-            return case.get("value");
+            return Some(case.get("value"));
         }
     }
-    v.get("default")
+    v.get("default").map(Some)
 }
 
 /// The entry a `weighted_list` distribution draws. `WeightedList.getRandomOrThrow`
@@ -915,6 +931,10 @@ mod tests {
         fn int_unsafe(&mut self, v: &Value) -> Result<i32, Fail> {
             int_at(self, None, v, 0)
         }
+        /// The safe float read (`getFloat`): thrown or non-finite reads 0.0.
+        fn float(&mut self, v: &Value) -> Option<f32> {
+            eval_float_provider(self, None, v)
+        }
     }
     impl ProviderHost<LegacyRandom> for Stub {
         fn rand(&mut self) -> &mut LegacyRandom {
@@ -1034,6 +1054,39 @@ mod tests {
             "distribution": [
                 {"data": {"type": "minecraft:constant", "value": 6}, "weight": "1"}]});
         assert_eq!(stub.int(&wordy), None);
+    }
+
+    /// A `conditional` with no `on_false` and a `number_dispatcher` with no
+    /// matching case and no `default` read the codec's exactly(0) defaults
+    /// (0.0 for floats) instead of failing the provider.
+    #[test]
+    fn missing_optional_branches_read_zero() {
+        let mut stub = Stub::new();
+        let conditional = json!({"type": "minecraft:conditional", "condition": false,
+            "on_true": {"type": "minecraft:constant", "value": 8}});
+        assert_eq!(stub.int(&conditional), Some(0));
+        assert_eq!(stub.float(&conditional), Some(0.0));
+        let dispatcher = json!({"type": "minecraft:number_dispatcher",
+            "cases": [{"condition": false,
+                "value": {"type": "minecraft:constant", "value": 4}}]});
+        assert_eq!(stub.int(&dispatcher), Some(0));
+        assert_eq!(stub.float(&dispatcher), Some(0.0));
+    }
+
+    /// Float `mod` evaluates `right` first: a zero divisor yields NaN (the
+    /// safe read gives 0.0) without evaluating `left`, so no draw is consumed.
+    #[test]
+    fn float_mod_by_zero_does_not_evaluate_left() {
+        let mut stub = Stub::new();
+        let m = json!({"type": "minecraft:mod",
+            "left": {"type": "minecraft:uniform", "min": 0.0, "max": 100.0},
+            "right": {"type": "minecraft:constant", "value": 0.0}});
+        assert_eq!(stub.float(&m), Some(0.0));
+        let uniform = json!({"type": "minecraft:uniform",
+            "min": {"type": "minecraft:constant", "value": 0},
+            "max": {"type": "minecraft:constant", "value": 1_000_000}});
+        let mut fresh = Stub::new();
+        assert_eq!(stub.int(&uniform), fresh.int(&uniform));
     }
 
     /// Malformed range bounds fail instead of reading as absent, an
