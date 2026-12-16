@@ -160,23 +160,17 @@ pub fn start_mob(
     kind: &Arc<MobType>,
     pos: horizon_core::geometry::Vec3,
 ) -> Option<(Instant, Arc<MobType>)> {
-    // The sampler's context is read only while a session runs: setting it for
-    // every mob of every tick otherwise is pure overhead (`work::sampling`).
-    if horizon_threads::work::sampling() {
-        horizon_threads::work::set_chunk(
-            horizon_core::jmath::floor_i32(pos.x) >> 4,
-            horizon_core::jmath::floor_i32(pos.z) >> 4,
-        );
-        horizon_threads::work::set_entity(horizon_threads::work::entity_id(&kind.id));
-    }
+    horizon_threads::work::set_chunk(
+        horizon_core::jmath::floor_i32(pos.x) >> 4,
+        horizon_core::jmath::floor_i32(pos.z) >> 4,
+    );
+    horizon_threads::work::set_entity(horizon_threads::work::entity_id(&kind.id));
     start().map(|t| (t, Arc::clone(kind)))
 }
 
 /// The mob [`start_mob`] started ended its tick in level `dim`.
 pub fn end_mob(dim: &'static str, sampled: Option<(Instant, Arc<MobType>)>) {
-    if horizon_threads::work::sampling() {
-        horizon_threads::work::clear_work();
-    }
+    horizon_threads::work::clear_work();
     if let Some((started, kind)) = sampled {
         add(dim, &kind, started);
     }
