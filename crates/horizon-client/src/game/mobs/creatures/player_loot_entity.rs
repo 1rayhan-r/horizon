@@ -54,10 +54,21 @@ impl Game<'_> {
             |id| self.cart_loaded_on_fire(id),
             |m| self.raid_at_mob(m),
         )?;
-        // A mob vehicle carries its saved `data` compound, as any mob
-        // capture does (`mob_loot_entity`).
-        if let Some(mob) = mount.and_then(|id| self.mobs.iter().find(|o| o.id == id)) {
-            e.custom_data = Some(self.mob_custom_data(mob));
+        // Any vehicle carries its saved `data` compound (`Entity.get(
+        // CUSTOM_DATA)`): a mob as `mob_loot_entity` fills it, a boat or
+        // cart as `custom_data_of` answers for those targets — empty when
+        // it has none, so an empty-data predicate still matches.
+        if let Some(id) = mount {
+            e.custom_data = Some(horizon_core::nbt::Tag::Compound(
+                self.persist
+                    .raw
+                    .get(&id)
+                    .and_then(|raw| match raw.get("data") {
+                        Some(horizon_core::nbt::Tag::Compound(data)) => Some(data.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            ));
         }
         Some(e)
     }
