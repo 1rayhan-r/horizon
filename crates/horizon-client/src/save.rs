@@ -4404,21 +4404,29 @@ impl SaveDir {
     /// authoritative again. This never clears a native backend's world-wide
     /// write stop, including when a present record has no valid entity list.
     pub fn load_entities(&self, x: i32, z: i32) -> Vec<Tag> {
+        self.try_load_entities(x, z).unwrap_or_default()
+    }
+    /// Like [`Self::load_entities`], returning `Err` when reading the stored entity
+    /// record failed (or a native backend returned an invalid entity list), so callers
+    /// performing a limbo-chunk merge can distinguish a read failure from a genuinely
+    /// absent or empty record. A failed read is remembered in `failed_entity_reads` to
+    /// protect the stored record; a later successful read clears the mark.
+    pub fn try_load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
         let Ok(root) = self.try_read_record("entities", x, z) else {
             self.note_entity_read_failure(x, z);
-            return Vec::new();
+            return Err(format!("failed to read saved entities for chunk ({x}, {z})").into());
         };
         let entities = match root.as_ref().and_then(|root| root.tag.get("Entities")) {
             Some(Tag::List(list)) => list.clone(),
             _ if root.is_some() && self.backend.is_some() => {
                 self.report_read_failure("entities", x, z, &"invalid saved entity list");
                 self.note_entity_read_failure(x, z);
-                return Vec::new();
+                return Err(format!("invalid saved entity list for chunk ({x}, {z})").into());
             }
             _ => Vec::new(),
         };
         self.forget_entity_read_failure(x, z);
-        entities
+        Ok(entities)
     }
     fn note_entity_read_failure(&self, x: i32, z: i32) {
         self.failed_entity_reads
@@ -4518,13 +4526,14 @@ impl SaveDir {
         Err(error)
     }
     fn save_poi(&self, chunks: &[Arc<Chunk>], wait: bool) -> Result<()> {
-        self.save_poi_fenced(chunks, wait, None)
+        self.save_poi_fenced_with_claims(chunks, wait, None, None)
     }
-    fn save_poi_fenced(
+    fn save_poi_fenced_with_claims(
         &self,
         chunks: &[Arc<Chunk>],
         wait: bool,
         fence: Option<&std::sync::atomic::AtomicBool>,
+        poi_taken: Option<Arc<HashMap<[i32; 3], i32>>>,
     ) -> Result<()> {
         let Some(tables) = self.tables.get() else {
             return Ok(());
@@ -4534,11 +4543,12 @@ impl SaveDir {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let taken = self
-            .poi_taken
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let taken = poi_taken.or_else(|| {
+            self.poi_taken
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
         let records = chunks
             .iter()
             .map(|c| {
@@ -4563,7 +4573,7 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
     ) -> Result<usize> {
-        self.save_later_fenced(chunks, registry, biomes, None)
+        self.save_later_with_poi_claims(chunks, registry, biomes, None, None)
     }
     /// `save_later` gated by an optional region-abandonment fence checked atomically right before
     /// registering pending records.
@@ -4573,6 +4583,18 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
         fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<usize> {
+        self.save_later_with_poi_claims(chunks, registry, biomes, fence, None)
+    }
+    /// `save_later_fenced` carrying an explicit per-batch POI claim snapshot so concurrent
+    /// region saves never overwrite each other's villager ticket counts in a shared slot.
+    pub fn save_later_with_poi_claims(
+        &self,
+        chunks: &[Arc<Chunk>],
+        registry: &'static BlockRegistry,
+        biomes: &Arc<Biomes>,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+        poi_taken: Option<Arc<HashMap<[i32; 3], i32>>>,
     ) -> Result<usize> {
         let encoding = self.encoding_for_save_later(chunks, registry, biomes)?;
         let records = chunks
@@ -4586,7 +4608,7 @@ impl SaveDir {
             })
             .collect();
         self.queue_fenced(Folder::Region, records, false, fence)?;
-        self.save_poi_fenced(chunks, false, fence)?;
+        self.save_poi_fenced_with_claims(chunks, false, fence, poi_taken)?;
         Ok(chunks.len())
     }
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
@@ -5344,6 +5366,23 @@ pub(crate) fn back_up_unreadable_player(path: &Path) {
 /// Write a gzip NBT file the way vanilla does (`<name>_new`, keep `_old`).
 pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
     write_dat_as(path, tag, false)
+}
+
+/// Like [`write_dat`], checking `allow_commit` before staging and again immediately before
+/// renaming the staged file into place. Returns `Ok(false)` without replacing `path` when
+/// `allow_commit` rejects the commit, removing any staged temporary file.
+pub fn write_dat_fenced(path: &Path, tag: Tag, allow_commit: impl Fn() -> bool) -> Result<bool> {
+    if !allow_commit() {
+        return Ok(false);
+    }
+    let bytes = encode_dat(tag)?;
+    let temporary = stage_dat_bytes(path, &bytes, false)?;
+    if !allow_commit() {
+        let _ = fs::remove_file(&temporary);
+        return Ok(false);
+    }
+    put_in_place(path, &temporary)?;
+    Ok(true)
 }
 
 /// Validate the NBT that a reload will see before replacing either file.

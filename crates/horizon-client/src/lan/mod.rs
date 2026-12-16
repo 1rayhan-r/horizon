@@ -955,12 +955,17 @@ pub fn base64(data: &[u8]) -> String {
 pub struct RosterEntry {
     pub conn: u32,
     pub uuid: u128,
+    /// The player's server username (`Guest::name`), kept separately from `info.name` which may
+    /// carry a mod's tab-list `profile_name` override.
+    pub name: String,
     /// The player's entity id: ids are the server's, one counter for every hub, so it names the player everywhere.
     pub entity_id: u32,
     pub sender: PlayerSender,
     pub info: play::PlayerInfo,
     pub latency: Arc<std::sync::atomic::AtomicI32>,
     pub permission: u8,
+    /// The player's client chat visibility (`0` = full chat, `1` = system only, `2` = hidden).
+    pub chat_visibility: i32,
     /// The scoreboard as this player's client has it, while the player is in another hub than the one whose tick
     /// sends the scoreboard (None: the player's own hub keeps it).
     pub scoreboard: Option<scoreboard::View>,
@@ -1002,7 +1007,7 @@ impl FarPlayer {
             sender: e.sender.clone(),
             uuid: e.uuid,
             entity_id: e.entity_id,
-            name: e.info.name.clone().unwrap_or_default(),
+            name: e.name.clone(),
             permission: e.permission,
             place: e.place.clone(),
         }
@@ -1018,6 +1023,10 @@ pub struct SharedNames {
     pub nicknames: std::collections::HashMap<u128, String>,
     pub list_names: std::collections::HashMap<u128, crate::text::Text>,
     pub hidden: crate::fast_hash::FxHashMap<u128, u8>,
+    /// Players hidden by a permission node (`player_hide_node`), by UUID, and the node that lets a
+    /// viewer see them. Shared across hubs alongside `hidden` (`Hub::NODE_HIDDEN`) so every region
+    /// evaluates viewer sight and can clear a node hide regardless of where it was set.
+    pub node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// The latest changes, oldest first: revision, the hub that made it, the player.
     journal: std::collections::VecDeque<(u64, u64, u128)>,
 }
@@ -1112,7 +1121,9 @@ impl Shared {
                 let place = e.place.take();
                 *e = entry;
                 e.scoreboard = kept;
-                e.place = place;
+                if e.place.is_none() {
+                    e.place = place;
+                }
             }
             None => roster.push(entry),
         }

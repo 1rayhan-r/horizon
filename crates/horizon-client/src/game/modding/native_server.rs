@@ -1873,10 +1873,16 @@ impl Game<'_> {
         let Some(host) = &mut self.lan else {
             return false;
         };
+        // Pull any cross-region node hide first so replacing it refreshes local sight too.
+        let synced = host.hub.sync_shared_names();
+        let had_node = host.hub.take_node_sight_dirty()
+            | synced
+            | host.hub.node_hidden.contains_key(&uuid);
         // Every hub of the server takes it (with regions on, the other regions at their next tick).
+        // A level replaces any hide by a permission node (`player_hide_node`).
         host.hub.set_hidden(uuid, level);
-        // A level replaces a hide by a permission node (`player_hide_node`).
-        if self.node_hidden.remove(&uuid).is_some() {
+        self.node_hidden.clone_from(&host.hub.node_hidden);
+        if had_node {
             self.refresh_node_sight();
         }
         true
@@ -1931,9 +1937,7 @@ impl Game<'_> {
             return;
         };
         let packet = system_chat(&line);
-        for g in host.hub.guests.iter().filter(|g| g.placed) {
-            host.hub.send_to(g.conn, &packet);
-        }
+        host.hub.broadcast_system_all(&packet);
     }
     /// Posts a line to the dedicated server's event stream (`GET /api/v1/events`)
     /// as an `announce` event, which horizon-server's Discord bridge relays when
@@ -2000,6 +2004,7 @@ impl Game<'_> {
             ..base
         };
         let outer = self.command_source.replace(server);
+        let outer_remote = self.regions.remote_source.take();
         let filter = std::mem::replace(&mut self.native_command_filter, true);
         let outer_capture = capture.then(|| self.chat_capture.replace(Vec::new()));
         // With regions on, a command whose targets another region holds is sent there (region_scatter.rs) and
@@ -2020,6 +2025,7 @@ impl Game<'_> {
             None => Vec::new(),
         };
         self.native_command_filter = filter;
+        self.regions.remote_source = outer_remote;
         self.command_source = outer;
         (
             result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
@@ -2327,7 +2333,9 @@ impl Game<'_> {
     /// see): only while a node gates a mod command path or hides a player. Otherwise the hub
     /// sends the tree where vanilla does.
     pub(super) fn defers_command_tree(&self) -> bool {
-        !self.node_hidden.is_empty()
+        self.lan
+            .as_ref()
+            .is_some_and(|host| !host.hub.node_hidden.is_empty())
             || self
                 .native_commands
                 .registered
@@ -2621,6 +2629,23 @@ impl Game<'_> {
             .flatten()
     }
 
+    /// Online players held by other regions that match `selector` for a native mod command argument.
+    /// Supports exact player name (and nickname), UUID, and unbounded `@a` selectors.
+    fn resolve_native_far_players(
+        &self,
+        selector: &horizon_client::command::args::Selector,
+        players: bool,
+        local_uuids: &[u128],
+    ) -> Vec<PlayerRef> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let Some(epoch) = self.native_lifecycle.epoch() else {
+            return Vec::new();
+        };
+        match_far_players_for_selector(&host.hub, epoch, selector, players, local_uuids)
+    }
+
     /// `EntityArgument.getEntity` / `getEntities` / `getPlayer` / `getPlayers`:
     /// convert validated arguments through the shared source-aware selector resolver.
     fn resolve_native_command(
@@ -2661,47 +2686,56 @@ impl Game<'_> {
                             }
                         })
                         .expect("parsed entity argument has its dispatcher node");
-                    let targets = self.resolve_entity_argument(&selector, players)?;
-                    if single && targets.len() > 1 {
-                        return Err(err(
-                            if players {
-                                "argument.player.toomany"
-                            } else {
-                                "argument.entity.toomany"
-                            },
-                            &[],
-                        ));
-                    }
+                    let local_targets: Vec<_> = self
+                        .select(&selector)
+                        .into_iter()
+                        .filter(|t| !players || t.is_player())
+                        .collect();
                     if players {
+                        let mut selected: Vec<PlayerRef> = local_targets
+                            .into_iter()
+                            .filter_map(|target| self.native_command_player_target(target))
+                            .collect();
+                        let local_uuids: Vec<u128> = selected.iter().map(|p| p.uuid()).collect();
+                        selected.extend(self.resolve_native_far_players(
+                            &selector,
+                            true,
+                            &local_uuids,
+                        ));
+                        if selected.is_empty() {
+                            return Err(err("argument.entity.notfound.player", &[]));
+                        }
+                        if single && selected.len() > 1 {
+                            return Err(err("argument.player.toomany", &[]));
+                        }
                         if single {
-                            Value::Player(
-                                self.native_command_player_target(targets[0])
-                                    .ok_or_else(|| err("argument.entity.notfound.player", &[]))?,
-                            )
+                            Value::Player(selected[0])
                         } else {
-                            let selected = targets
-                                .into_iter()
-                                .map(|target| {
-                                    self.native_command_player_target(target)
-                                        .ok_or_else(|| err("argument.entity.notfound.player", &[]))
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
                             Value::Players(selected)
                         }
-                    } else if single {
-                        Value::Entity(
-                            self.native_command_entity_target(targets[0])
-                                .ok_or_else(|| err("argument.entity.notfound.entity", &[]))?,
-                        )
                     } else {
-                        let selected: Vec<_> = targets
+                        let mut selected: Vec<mod_api::EntityRef> = local_targets
                             .into_iter()
                             .filter_map(|target| self.native_command_entity_target(target))
                             .collect();
                         if selected.is_empty() {
+                            selected.extend(
+                                self.resolve_native_far_players(&selector, false, &[])
+                                    .into_iter()
+                                    .map(|p| p.entity()),
+                            );
+                        }
+                        if selected.is_empty() {
                             return Err(err("argument.entity.notfound.entity", &[]));
                         }
-                        Value::Entities(selected)
+                        if single && selected.len() > 1 {
+                            return Err(err("argument.entity.toomany", &[]));
+                        }
+                        if single {
+                            Value::Entity(selected[0])
+                        } else {
+                            Value::Entities(selected)
+                        }
                     }
                 }
                 Arg::Coords(coordinates) => positional_value(
@@ -7951,6 +7985,111 @@ fn proxy_forwarding_of(config: &horizon_client::lan::NetConfig) -> &'static str 
     }
 }
 
+/// Matches online players held by other regions against `selector` for a native mod command.
+fn match_far_players_for_selector(
+    hub: &horizon_client::lan::hub::Hub,
+    epoch: mod_api::WorldEpoch,
+    selector: &horizon_client::command::args::Selector,
+    players: bool,
+    local_uuids: &[u128],
+) -> Vec<PlayerRef> {
+    let to_ref = |uuid: u128, entity_id: u32| {
+        mod_api::__private::game::player_ref(mod_api::EntityRef::new(epoch, entity_id), uuid)
+    };
+    if let Some(name) = &selector.player_name {
+        if !local_uuids.is_empty() {
+            return Vec::new();
+        }
+        let others = hub.roster_others_list();
+        if let Some(entry) = others.iter().find(|e| {
+            e.name.eq_ignore_ascii_case(name)
+                || e.info
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) {
+            return vec![to_ref(entry.uuid, entry.entity_id)];
+        }
+        let bare = |s: &str| s.strip_prefix('~').unwrap_or(s).to_ascii_lowercase();
+        let wanted = bare(name);
+        if let Some(far) = hub.nicknames.iter().find_map(|(&uuid, nick)| {
+            if bare(nick) == wanted {
+                hub.far_player(uuid)
+            } else {
+                None
+            }
+        }) {
+            return vec![to_ref(far.uuid, far.entity_id)];
+        }
+        return Vec::new();
+    }
+    if let Some(uuid) = selector.uuid {
+        if !local_uuids.is_empty() {
+            return Vec::new();
+        }
+        return hub
+            .far_player(uuid)
+            .map(|far| vec![to_ref(far.uuid, far.entity_id)])
+            .unwrap_or_default();
+    }
+    if !players
+        || selector.kind != 'a'
+        || selector.sort != horizon_client::command::args::Sort::Arbitrary
+        || selector.world_limited()
+        || selector.token.is_some()
+        || selector
+            .types
+            .iter()
+            .any(|(ty, neg)| *neg || ty != "minecraft:player")
+        || !selector.tags.is_empty()
+        || selector.level.is_some()
+        || selector.x_rotation.is_some()
+        || selector.y_rotation.is_some()
+        || !selector.scores.is_empty()
+        || !selector.teams.is_empty()
+        || !selector.nbt.is_empty()
+        || !selector.advancements.is_empty()
+        || !selector.predicates.is_empty()
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for e in hub.roster_others_list() {
+        if local_uuids.contains(&e.uuid) {
+            continue;
+        }
+        if !selector
+            .names
+            .iter()
+            .all(|(want, negate)| (e.name == *want) != *negate)
+        {
+            continue;
+        }
+        if !selector.gamemodes.is_empty() {
+            let Some(mode) = e.place.as_ref().map(|p| match p.game_mode {
+                1 => "creative",
+                2 => "adventure",
+                3 => "spectator",
+                _ => "survival",
+            }) else {
+                continue;
+            };
+            if !selector
+                .gamemodes
+                .iter()
+                .all(|(want, negate)| (mode == want) != *negate)
+            {
+                continue;
+            }
+        }
+        if selector.limit > 0 && local_uuids.len() + out.len() >= selector.limit {
+            break;
+        }
+        out.push(to_ref(e.uuid, e.entity_id));
+    }
+    out
+}
+
 #[cfg(test)]
 mod network_settings_tests {
     use super::*;
@@ -7971,5 +8110,175 @@ mod network_settings_tests {
         config.online = Some(std::sync::Arc::new(OnlineMode::generate(false).unwrap()));
         assert!(online_mode_of(&config));
         assert_eq!(proxy_forwarding_of(&config), "none");
+    }
+
+    #[test]
+    fn far_player_selector_resolves_name_nickname_uuid_and_at_a() {
+        use horizon_client::command::{Reader, Registries, args::Selector, selector};
+        use horizon_client::lan::{
+            Joined, Lan, NetConfig, PlayerSender,
+            chunks::ChunkEncoder,
+            data::SyncData,
+            guest::Guest,
+            hub::{Hub, HubConfig},
+        };
+        use horizon_protocol::packets::configuration::ClientInformation;
+        use horizon_world::native_load_context::{
+            DataLoadOrigin, LoadContext, LoadInputs, LoopSide,
+        };
+        use std::sync::{Arc, atomic::AtomicI32, mpsc};
+
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "FarSelectorTest".into(), 4)
+        };
+        let sync = Arc::new(SyncData::empty());
+        let lan = Lan::start_with(sync.clone(), config).unwrap();
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let hub_config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 10,
+            simulation_distance: 10,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 20,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        };
+        let loop_ctx = Arc::new(
+            LoadContext::new(
+                DataLoadOrigin::ServerDataLoad,
+                Arc::new(LoadInputs::new(Default::default(), std::path::PathBuf::new())),
+                [],
+            )
+            .loop_context(LoopSide::Server, []),
+        );
+        let mut region_a = Hub::new(lan, sync, encoder, hub_config, loop_ctx);
+        let mk_guest = |conn: u32, uuid: u128, name: &str| {
+            let (tx, _rx) = mpsc::channel();
+            let mut g = Guest::new(
+                Joined {
+                    conn,
+                    uuid,
+                    name: name.into(),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(8),
+                    brand: "vanilla".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:25565".parse().unwrap(),
+                    expected: false,
+                },
+                (100 + conn) as i32,
+                [0.5, 64.0, 0.5],
+                8,
+            );
+            g.placed = true;
+            g.loaded = true;
+            g
+        };
+
+        region_a.guests.push(mk_guest(1, 11, "Alice"));
+        region_a.publish_roster();
+
+        let mut region_b = region_a.region_shell();
+        region_b.guests.push(mk_guest(2, 22, "Bob"));
+        region_b.publish_roster();
+        region_a.nicknames.insert(22, "~Bobby".into());
+
+        let epoch = mod_api::WorldEpoch::new(1);
+
+        // Name lookup (case-insensitive) finds Bob in Region B.
+        let by_name = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &Selector {
+                player_name: Some("bob".into()),
+                ..Selector::default()
+            },
+            true,
+            &[],
+        );
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].uuid(), 22);
+        assert_eq!(by_name[0].entity().id(), 102);
+
+        // Nickname lookup finds Bob in Region B.
+        let by_nick = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &Selector {
+                player_name: Some("bobby".into()),
+                ..Selector::default()
+            },
+            true,
+            &[],
+        );
+        assert_eq!(by_nick.len(), 1);
+        assert_eq!(by_nick[0].uuid(), 22);
+
+        // UUID lookup finds Bob in Region B.
+        let by_uuid = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &Selector {
+                uuid: Some(22),
+                ..Selector::default()
+            },
+            true,
+            &[],
+        );
+        assert_eq!(by_uuid.len(), 1);
+        assert_eq!(by_uuid[0].uuid(), 22);
+
+        let reg = Registries::default();
+        let parse_selector = |src: &str| {
+            let mut reader = Reader::new(src);
+            let parsed = selector::parse(&mut reader, &reg, true).unwrap();
+            assert!(!reader.can_read());
+            parsed
+        };
+
+        // Unbounded `@a` (parsed through the real selector parser, which populates
+        // `types: [("minecraft:player", false)]`) includes Bob while skipping local Alice (UUID 11).
+        let at_a = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &parse_selector("@a"),
+            true,
+            &[11],
+        );
+        assert_eq!(at_a.len(), 1);
+        assert_eq!(at_a[0].uuid(), 22);
+
+        // Negated or non-player type filters must not match far players.
+        let negated_player = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &parse_selector("@a[type=!player]"),
+            true,
+            &[11],
+        );
+        assert!(negated_player.is_empty());
+
+        let non_player = match_far_players_for_selector(
+            &region_a,
+            epoch,
+            &parse_selector("@a[type=zombie]"),
+            true,
+            &[11],
+        );
+        assert!(non_player.is_empty());
     }
 }
