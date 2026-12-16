@@ -1398,7 +1398,9 @@ impl Game<'_> {
         {
             return true;
         }
-        // `FallingBlockEntity.isPickable` and `Interaction.isPickable`.
+        // `FallingBlockEntity.isPickable` and `Interaction.isPickable`: the
+        // resident ones in `others`, a remote server's in `interactions`
+        // (`spawn_remote_object`).
         if self.falling.iter().any(|f| f.bounds().contains(eye)) {
             return true;
         }
@@ -1407,6 +1409,10 @@ impl Game<'_> {
             .iter()
             .filter_map(|o| o.interaction.as_ref().map(|s| s.bounds(o.position)))
             .any(|b| b.contains(eye))
+            || self
+                .interactions
+                .values()
+                .any(|i| i.bounds().contains(eye))
         {
             return true;
         }
@@ -1446,6 +1452,7 @@ impl Game<'_> {
                     Some(g.conn) != self.lan_acting
                         && host.hub.here(g)
                         && g.loaded
+                        && g.body_present()
                         && !g.spectator()
                 })
                 .any(|g| g.bounds().contains(eye))
@@ -2208,6 +2215,16 @@ mod tests {
             assert!(game.boat_to_place(&stack).is_none());
             game.remote_knots.clear();
             assert!(game.boat_to_place(&stack).is_some(), "all knots gone");
+            // A remote server's `Interaction` (`interactions`, not
+            // `others[].interaction`) at the eye PASSes too.
+            game.interactions.insert(
+                94,
+                crate::game::interactions::RemoteInteraction::new([8.5, 65.0, 8.5]),
+            );
+            assert!(game.eye_inside_pickable(), "inside a remote interaction");
+            assert!(game.boat_to_place(&stack).is_none());
+            game.interactions.clear();
+            assert!(game.boat_to_place(&stack).is_some(), "interaction gone");
             // A dying dragon's parts stay pickable (`EnderDragonPart` is
             // unconditionally pickable while the parent is present), even
             // though `special_targets` drops them with the dragon's health.
