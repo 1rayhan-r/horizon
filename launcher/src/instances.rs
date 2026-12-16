@@ -206,7 +206,9 @@ pub struct Meta {
     /// its channel's Latest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The channel an older launcher saved (Stable or Nightly): read, never used; there is one channel now.
+    /// The channel an older launcher saved (Stable or Nightly): there is one channel now, so it
+    /// is read only to reconstruct a not-yet-migrated instance's Latest in
+    /// [`absorb_held_selection_in`].
     #[serde(
         default,
         deserialize_with = "saved_channel",
@@ -761,7 +763,8 @@ fn instance_at(
         group: meta.group,
         version: meta.version,
         // One channel: every instance follows the latest release. A saved Stable choice is read
-        // (old files load) and ignored.
+        // (old files load) and ignored here; only the pre-migration absorb below reads it, from
+        // the meta, to reconstruct what Latest played for that instance.
         channel: Channel::Nightly,
         native_profile: meta
             .native_profile
@@ -1175,14 +1178,22 @@ fn absorb_held_selection_in(
     let instances = list_checked_with_store(game_home, &store)?;
     let mut changed = false;
     for instance in instances.into_iter().filter(Instance::follows_horizon) {
-        let old = match instance.channel {
+        // Loaded instances report the one current channel, so a not-yet-migrated Stable
+        // instance's saved channel comes from its meta: it decides what Latest played
+        // for it before this migration.
+        let saved_channel = store
+            .instances
+            .get(&instance.id)
+            .and_then(|meta| meta.channel)
+            .unwrap_or_default();
+        let old = match saved_channel {
             Channel::Stable => {
                 nightly::legacy_stable_latest(installed, old_selection.map(String::as_str))
             }
             Channel::Nightly => None,
         }
         .or_else(|| old_selection.cloned());
-        let latest = nightly::latest_for(instance.channel, installed, newest.as_deref());
+        let latest = nightly::latest_for(saved_channel, installed, newest.as_deref());
         if old != latest {
             store.instances.entry(instance.id).or_default().version = old;
             changed = true;

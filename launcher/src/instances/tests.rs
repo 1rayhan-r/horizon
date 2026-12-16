@@ -709,6 +709,26 @@ fn migration_preserves_held_builds_and_is_safe_to_retry_before_settings_save() {
 }
 
 #[test]
+fn migration_does_not_pin_a_stable_instance_held_on_a_pre_nightly_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let (game, data) = (root.path().join("game"), root.path().join("launcher"));
+    fs::create_dir_all(game.join(OWN).join("stable")).unwrap();
+    edit_in(&game, &data, "stable", |meta| {
+        meta.channel = Some(Channel::Stable)
+    })
+    .unwrap();
+
+    // The old Stable resolver fell back to the newest Nightly here, which is also
+    // Latest now, so the instance stays unpinned instead of being pinned to v0.2.97.
+    let installed = [NOV_22, "v0.2.97"].map(String::from);
+    let mut settings = backend::Settings::parse(r#"{"selected":"v0.2.97","following":null}"#);
+    absorb_held_selection_in(&game, &data, &installed, &mut settings).unwrap();
+    let stable = find_in(&list_in(&game, &data), "stable").unwrap();
+    assert_eq!(stable.version, None);
+    assert_eq!(settings.selected.as_deref(), Some(NOV_22));
+}
+
+#[test]
 fn migration_keeps_a_legacy_follower_on_latest_as_new_builds_arrive() {
     let root = tempfile::tempdir().unwrap();
     let (game, data) = (root.path().join("game"), root.path().join("launcher"));
