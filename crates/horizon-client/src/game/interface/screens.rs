@@ -65,9 +65,9 @@ impl Screen {
             // SocialInteractionsScreen.isPauseScreen.
             | Self::Social
             // No screen over the world, and Horizon's own screens that
-            // draw over it (the emote wheel, a native mod's screen and
-            // Studio) leave it running as they always have.
-            | Self::Playing | Self::EmoteWheel | Self::Mod | Self::Studio
+            // draw over it (a registered overlay screen, a native mod's
+            // screen and Studio) leave it running as they always have.
+            | Self::Playing | Self::Overlay(_) | Self::Mod | Self::Studio
             // WinScreen.isPauseScreen is `!poem`: Game::win_screen_pauses.
             | Self::Win => false,
             // Every other screen, and the game-master block editors
@@ -123,7 +123,7 @@ impl Screen {
             | Self::Mod
             // The HUD editor shows the HUD it moves.
             | Self::HudEditor
-            | Self::Studio | Self::EmoteWheel => false,
+            | Self::Studio | Self::Overlay(_) => false,
             // WinScreen.extractBackground: the poem fills the screen with the End portal, the
             // credits alone blur. Game::menu_blur knows which one rolls.
             Self::Win => false,
@@ -473,7 +473,9 @@ impl Game<'_> {
     }
 
     fn pause_icon_removed(&self, i: usize) -> bool {
-        self.screen_state.removed_children.contains(ICON_CHILD_IDS[i])
+        self.screen_state
+            .removed_children
+            .contains(ICON_CHILD_IDS[i])
     }
 
     fn pause_button_key(&self, key: &'static str) -> &'static str {
@@ -484,6 +486,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let friends = self.friends_shown();
         let reporting = self.player_reporting_active();
         let atlas = &self.gui.atlas;
@@ -517,7 +520,7 @@ impl Game<'_> {
                 continue;
             }
             let is_focused = self.pause_focus == Some(id);
-            let hover = active && (ui::hovered(self.cursor, x, y, bw, 20.0) || is_focused);
+            let hover = active && (ui::hovered(cursor, x, y, bw, 20.0) || is_focused);
             let label = match (id, &additions) {
                 (14, Some((label, _))) => label.clone(),
                 _ => Text::translate(key, &[]),
@@ -551,7 +554,7 @@ impl Game<'_> {
             }
             let active = icon_active(i, friends, reporting);
             let is_focused = self.pause_focus == Some(ICON_IDS[i]);
-            let hovered = ui::hovered(self.cursor, x, y, 20.0, 20.0);
+            let hovered = ui::hovered(cursor, x, y, 20.0, 20.0);
             let hover = active && (hovered || is_focused);
             // The icon has no label: name it for controller focus and the
             // control socket's widget tree.
@@ -573,7 +576,12 @@ impl Game<'_> {
             // messages (their tooltips too), the friends button's own.
             widgets::last_narratable_at(3 + i, |n| {
                 let t = |key: &str| Text::translate(key, &[]).plain();
-                let key = ["", "menu.other_players", "menu.reportBugs", "menu.sendFeedback"][i];
+                let key = [
+                    "",
+                    "menu.other_players",
+                    "menu.reportBugs",
+                    "menu.sendFeedback",
+                ][i];
                 *n = if i == FRIENDS_ICON {
                     widgets::Narratable::named(t("gui.friends.open.narration"), n.rect, active)
                         .hint(t("gui.friends.open.tooltip"))
@@ -606,7 +614,7 @@ impl Game<'_> {
                 .into_iter()
                 .map(|(line, _)| line)
                 .collect();
-            ui::tooltip(batch, atlas, &lines, self.cursor);
+            ui::tooltip(batch, atlas, &lines, cursor);
         }
     }
     pub(super) fn execute_pause_action(&mut self, hit: u8) -> Result<()> {
@@ -673,6 +681,7 @@ impl Game<'_> {
             .chain(added)
     }
     pub(super) fn pause_click(&mut self) -> Result<()> {
+        let cursor = self.cursor.input();
         let (w, h) = {
             let size = self
                 .renderer
@@ -698,7 +707,7 @@ impl Game<'_> {
             .copied()
             .find(|b| {
                 b.5 && !self.pause_button_removed(b.3, b.4)
-                    && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0)
+                    && ui::hovered(cursor, b.0, b.1, b.2, 20.0)
             })
             .map(|b| b.4)
             .or_else(|| {
@@ -707,7 +716,7 @@ impl Game<'_> {
                     .filter(|&i| {
                         !self.pause_icon_removed(i) && icon_active(i, friends_shown, reporting)
                     })
-                    .find(|&i| ui::hovered(self.cursor, icons[i].0, icons[i].1, 20.0, 20.0))
+                    .find(|&i| ui::hovered(cursor, icons[i].0, icons[i].1, 20.0, 20.0))
                     .map(|i| ICON_IDS[i])
             });
         if let Some(id) = hit {
@@ -848,6 +857,7 @@ impl Game<'_> {
     }
     /// DeathScreen: gradient, the title at double size, the cause and score.
     pub(super) fn draw_death_screen(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         // fillGradient(0x60500000 -> 0xA0803030).
@@ -888,7 +898,7 @@ impl Game<'_> {
             confirm.draw_active(
                 batch,
                 atlas,
-                self.cursor,
+                cursor,
                 [&labels[0], &labels[1]],
                 opened.elapsed().as_millis() >= 1000,
             );
@@ -938,7 +948,7 @@ impl Game<'_> {
             .is_none_or(|t| t.elapsed().as_millis() >= 1000);
         for (x, y, key, id) in death_buttons(w, h, self.level.hardcore) {
             let is_focused = self.death_focus == Some(id);
-            let hover = active && (ui::hovered(self.cursor, x, y, 200.0, 20.0) || is_focused);
+            let hover = active && (ui::hovered(cursor, x, y, 200.0, 20.0) || is_focused);
             ui::button(
                 batch,
                 atlas,
@@ -956,15 +966,11 @@ impl Game<'_> {
         // styled cause shows its hover tooltip, and a clickable one asks for
         // the hand.
         if let Some(cause) = &self.ui.death_text
-            && let Some(style) = death_style_at(
-                &|c, style| atlas.font.advance(c, style),
-                cause,
-                w,
-                self.cursor,
-            )
+            && let Some(style) =
+                death_style_at(&|c, style| atlas.font.advance(c, style), cause, w, cursor)
         {
             if let Some(hover) = &style.hover {
-                ui::tooltip(batch, atlas, &[(**hover).clone()], self.cursor);
+                ui::tooltip(batch, atlas, &[(**hover).clone()], cursor);
             }
             if style.click.is_some() {
                 widgets::request_cursor(widgets::Cursor::PointingHand);
@@ -982,6 +988,7 @@ impl Game<'_> {
         Ok(())
     }
     pub(super) fn death_click(&mut self) -> Result<()> {
+        let cursor = self.cursor.input();
         if self
             .ui
             .died_at
@@ -1001,7 +1008,7 @@ impl Game<'_> {
                 &title,
                 &Text::literal(""),
             );
-            if let Some(yes) = confirm.answer_at(self.cursor) {
+            if let Some(yes) = confirm.answer_at(cursor) {
                 self.death_focus = Some(if yes { 0 } else { 1 });
                 self.death_confirm_answer(yes)?;
             }
@@ -1015,12 +1022,8 @@ impl Game<'_> {
             if let Some(text::Style {
                 click: Some(ClickEvent::OpenUrl(url)),
                 ..
-            }) = death_style_at(
-                &|c, style| atlas.font.advance(c, style),
-                cause,
-                mid,
-                self.cursor,
-            ) {
+            }) = death_style_at(&|c, style| atlas.font.advance(c, style), cause, mid, cursor)
+            {
                 self.click_url(url);
                 return Ok(());
             }
@@ -1032,7 +1035,7 @@ impl Game<'_> {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let hit = death_buttons(b.width, b.height, self.level.hardcore)
             .into_iter()
-            .find(|d| ui::hovered(self.cursor, d.0, d.1, 200.0, 20.0))
+            .find(|d| ui::hovered(cursor, d.0, d.1, 200.0, 20.0))
             .map(|d| d.3);
         if let Some(id) = hit {
             self.death_focus = Some(id);
@@ -1227,7 +1230,7 @@ mod tests {
             Screen::GameModeSwitcher,
             Screen::Social,
             Screen::Playing,
-            Screen::EmoteWheel,
+            Screen::Overlay("emote_wheel"),
             Screen::Mod,
             Screen::Studio,
             Screen::Win,

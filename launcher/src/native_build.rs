@@ -36,10 +36,27 @@ impl Launcher {
     /// of the Horizon the instance plays; with `back_up`, the player chose to back up the worlds
     /// saved with mods the build switches off, then build without those mods.
     pub(super) fn build_native_on(&mut self, base: Option<String>, back_up: bool) {
+        let instance = instances::selected();
+        self.build_native_for(instance, base, back_up);
+    }
+
+    /// [`Self::build_native_on`] for `instance` itself, whichever is selected now: the build
+    /// tools' Install resumes the build that failed for it, even if the player selected
+    /// another instance meanwhile. The request is kept (`native_failed_request`), with the
+    /// base it resolves to, so that resume builds what failed.
+    pub(super) fn build_native_for(
+        &mut self,
+        instance: instances::Instance,
+        base: Option<String>,
+        back_up: bool,
+    ) {
         if self.native_step.is_some() {
             return;
         }
-        let instance = instances::selected();
+        // A build starting now owns the card: an Install still running for an earlier
+        // failure must not clear or replace this build's end when it finishes.
+        self.native_tools_install = None;
+        self.native_failed_request = Some((instance.id.clone(), base.clone(), back_up));
         // A mod that cannot be read has no digest to consent to: asking would loop (allow
         // records nothing for it, the next ask names it again). Report it for repair, as a
         // build that reached staging always did, and ask about the rest next time.
@@ -87,6 +104,9 @@ impl Launcher {
             self.native_error = Some(error);
             return;
         };
+        // The base this build resolved to, kept with its instance: a plain build resumed
+        // after installing the tools builds that base, not the one played when it resumes.
+        self.native_failed_request = Some((instance.id.clone(), Some(base.clone()), back_up));
         if let Err(e) = native_mods::installed_mods(&instance.home).and_then(native_mods_to_build) {
             self.native_log_preflight(&e);
             self.native_error = Some(e);
@@ -177,9 +197,9 @@ impl Launcher {
     /// preparation of its own base. Every install/prepare exit re-evaluates this wait.
     pub(super) fn wait_for_prepare(&mut self, waiting: Waiting) {
         let version = self
-            .prepare_tag
-            .as_deref()
-            .filter(|tag| self.preparing && backend::prepared_in(tag) == waiting.needs)
+            .prepare_job
+            .as_ref()
+            .filter(|job| self.preparing && backend::prepared_in(&job.tag) == waiting.needs)
             .map(|_| backend::game_version(&waiting.needs));
         self.native_prepare_first = Some(Pending {
             waiting,
@@ -276,6 +296,21 @@ impl Launcher {
         });
     }
 
+    /// Drop the pending request before an install or the preparation's Exit
+    /// can notice that the files are ready and start the cancelled build.
+    pub(super) fn cancel_dependent_build(&mut self, base: &str) {
+        if self
+            .native_prepare_first
+            .take_if(|pending| pending.waiting.depends_on(base))
+            .is_some()
+        {
+            self.play_after_build = None;
+            self.native_step = None;
+            self.native_progress = None;
+            self.native_done = Some(tr(native_mods::CANCELLED).into());
+        }
+    }
+
     /// The build card's Stop: the build under way, or one waiting for a preparation. A
     /// preparation this build started stops too, as Home's Cancel stops it; one the player
     /// started goes on.
@@ -285,7 +320,7 @@ impl Launcher {
             Some(pending) => {
                 self.native_progress = None;
                 if pending.waiting.started {
-                    horizon_launcher::mojang::CANCEL.store(true, Ordering::Relaxed);
+                    self.cancel_preparation();
                 }
                 self.native_step = None;
                 self.native_done = Some(tr(native_mods::CANCELLED).into());

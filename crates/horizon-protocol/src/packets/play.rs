@@ -23,6 +23,7 @@ use horizon_core::nbt::Tag;
 
 mod advancements;
 mod commands;
+mod debug;
 mod hud;
 mod maps;
 mod merchant;
@@ -32,6 +33,10 @@ pub use advancements::{Advancement, AdvancementDisplay, SeenAdvancements, Update
 pub use commands::{
     ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands, MAX_COMMAND_NODES, NodeSuggestions,
     SUGGESTION_TYPES,
+};
+pub use debug::{
+    DebugBlockValue, DebugChunkValue, DebugEntityValue, DebugEvent, DebugEventPacket, DebugSample,
+    DebugSubscriptionRequest, DebugUpdate, debug_subscription, remote_debug_sample_type,
 };
 pub use hud::{
     BossAction, BossEvent, NumberFormat, ResetScore, SetDisplayObjective, SetObjective,
@@ -1157,6 +1162,11 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     GameRuleValues(GameRuleValues) = GAME_RULE_VALUES,
     HurtAnimation(HurtAnimation) = HURT_ANIMATION,
     DamageEvent(DamageEvent) = DAMAGE_EVENT,
+    DebugBlockValue(DebugBlockValue) = DEBUG_BLOCK_VALUE,
+    DebugChunkValue(DebugChunkValue) = DEBUG_CHUNK_VALUE,
+    DebugEntityValue(DebugEntityValue) = DEBUG_ENTITY_VALUE,
+    DebugEvent(DebugEventPacket) = DEBUG_EVENT,
+    DebugSample(DebugSample) = DEBUG_SAMPLE,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     InitializeBorder(InitializeBorder) = INITIALIZE_BORDER,
     LevelChunkWithLight(LevelChunkWithLight) = LEVEL_CHUNK_WITH_LIGHT,
@@ -1711,6 +1721,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     CookieResponse(CookieResponse) = COOKIE_RESPONSE,
     CustomPayload(CustomPayload) = CUSTOM_PAYLOAD => super::custom_payload::ServerboundPlayPayload,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
+    DebugSubscriptionRequest(DebugSubscriptionRequest) = DEBUG_SUBSCRIPTION_REQUEST,
     EditBook(EditBook) = EDIT_BOOK,
     Interact(Interact) = INTERACT,
     KeepAlive(KeepAlive) = KEEP_ALIVE,

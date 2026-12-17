@@ -97,6 +97,8 @@ pub fn recorder_order() -> u64 {
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
+    // Neighbour scans are independent of raw path-type cache eviction.
+    static_path_type_cache: OnceLock<Box<[path_type_cache::StaticEntry]>>,
     /// The dimension type's fire-source tag, resolved at entry and data reload.
     pub infiniburn: Option<Arc<horizon_world::level::data::BlockSet>>,
     /// The `#horizon:golem_heads` block tag, resolved at entry and data reload.
@@ -397,6 +399,7 @@ impl World {
     pub fn new(air: BlockStateId, seed: i64) -> Self {
         Self {
             path_type_cache: OnceLock::new(),
+            static_path_type_cache: OnceLock::new(),
             infiniburn: None,
             golem_heads: None,
             shape: LevelShape::OVERWORLD,
@@ -780,9 +783,9 @@ impl World {
         self.layout().max_y()
     }
     /// Writes the stored state at a resident position and nothing else: no remesh, relight,
-    /// block log, path or watched write, and no block entity change. A transaction's tentative
-    /// write, which `set` makes real at the root commit or which this takes back on an abort,
-    /// so nothing outside sees it. False outside the resident chunks or the world's height.
+    /// block log, path notification or watched write, and no block entity change. The composed
+    /// path cache follows the stored blocks through tentative writes and rollbacks. False
+    /// outside the resident chunks or the world's height.
     pub fn set_stored(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> bool {
         let (x, z) = self.stored_column(x, z);
         let Some(previous) = self
@@ -795,6 +798,9 @@ impl World {
         else {
             return false;
         };
+        if previous != state.0 {
+            self.invalidate_static_path_types(horizon_core::position::BlockPos::new(x, y, z));
+        }
         // Players move against the stored blocks, so the anticheat's recorder hears it; the
         // commit's `set` then finds the state already there and adds nothing.
         if previous != state.0
@@ -876,6 +882,97 @@ impl World {
     pub fn set(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> crate::Result<()> {
         self.set_with_notification(x, y, z, state, true)
     }
+    /// Marks every resident section that could read a changed block entity at (`x`, `y`, `z`)
+    /// for remeshing. A mesh job snapshots the model data of the 3x3 columns around its own
+    /// column at all heights, so every resident section of those columns remeshes. Nothing
+    /// outside the resident columns or the world's height is marked.
+    pub fn mark_block_dirty(&mut self, x: i32, y: i32, z: i32) {
+        let (x, z) = self.stored_column(x, z);
+        let Some(chunk) = self.chunks.get_chunk(x >> 4, z >> 4) else {
+            return;
+        };
+        if chunk.section_index(y).is_none() {
+            return;
+        }
+        let record_immediate = self.player_edit_depth > 0;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let (cx, cz) = ((x >> 4) + dx, (z >> 4) + dz);
+                let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
+                    continue;
+                };
+                let mask = SectionMask::below(chunk.sections.len());
+                self.dirty_sections.insert_column_mask((cx, cz), mask);
+                if record_immediate {
+                    self.immediate_sections.insert_column_mask((cx, cz), mask);
+                }
+            }
+        }
+    }
+    fn mark_sections_dirty(&mut self, x: i32, y: i32, z: i32, min_y: i32, sections: i32) {
+        // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
+        // the sections it can reach: this section, the one above/below
+        // only on a section face, and a neighbour column only on a chunk
+        // border (the diagonal only where both borders meet).
+        let sy = (y - min_y) >> 4;
+        let local_y = y & 15;
+        let record_immediate = self.player_edit_depth > 0;
+        let mark = |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
+            let mut insert = |section: (i32, i32, i32)| {
+                dirty.insert(section);
+                if record_immediate {
+                    immediate.insert(section);
+                }
+            };
+            insert((bx >> 4, sy, bz >> 4));
+            if local_y == 0 && sy > 0 {
+                insert((bx >> 4, sy - 1, bz >> 4));
+            }
+            if local_y == 15 && sy + 1 < sections {
+                insert((bx >> 4, sy + 1, bz >> 4));
+            }
+        };
+        let (bx, bz) = (x & 15, z & 15);
+        mark(&mut self.dirty_sections, &mut self.immediate_sections, x, z);
+        if bx == 0 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x - 1,
+                z,
+            );
+        } else if bx == 15 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x + 1,
+                z,
+            );
+        }
+        if bz == 0 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x,
+                z - 1,
+            );
+        } else if bz == 15 {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                x,
+                z + 1,
+            );
+        }
+        if (bx == 0 || bx == 15) && (bz == 0 || bz == 15) {
+            mark(
+                &mut self.dirty_sections,
+                &mut self.immediate_sections,
+                if bx == 0 { x - 1 } else { x + 1 },
+                if bz == 0 { z - 1 } else { z + 1 },
+            );
+        }
+    }
     /// Store a state while controlling whether the change enters the client block log.
     pub fn set_with_notification(
         &mut self,
@@ -901,6 +998,8 @@ impl World {
         };
         let (min_y, sections, lit, previous) = write?;
         if previous != state.0 {
+            // The composed walk type reads neighbours even for non-notifying writes.
+            self.invalidate_static_path_types(horizon_core::position::BlockPos::new(x, y, z));
             self.block_entities
                 .state_changed((x, y, z), previous, state.0);
             let watches = |id: u32| self.watched.get(id as usize).copied().unwrap_or(false);
@@ -923,69 +1022,7 @@ impl World {
                 writes.push(((x, y, z), previous, state.0, recorder_order()));
             }
             self.mark_dirty((x >> 4, z >> 4));
-            // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
-            // the sections it can reach: this section, the one above/below
-            // only on a section face, and a neighbour column only on a chunk
-            // border (the diagonal only where both borders meet).
-            let sy = (y - min_y) >> 4;
-            let local_y = y & 15;
-            let record_immediate = self.player_edit_depth > 0;
-            let mark =
-                |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
-                    let mut insert = |section: (i32, i32, i32)| {
-                        dirty.insert(section);
-                        if record_immediate {
-                            immediate.insert(section);
-                        }
-                    };
-                    insert((bx >> 4, sy, bz >> 4));
-                    if local_y == 0 && sy > 0 {
-                        insert((bx >> 4, sy - 1, bz >> 4));
-                    }
-                    if local_y == 15 && sy + 1 < sections {
-                        insert((bx >> 4, sy + 1, bz >> 4));
-                    }
-                };
-            let (bx, bz) = (x & 15, z & 15);
-            mark(&mut self.dirty_sections, &mut self.immediate_sections, x, z);
-            if bx == 0 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x - 1,
-                    z,
-                );
-            } else if bx == 15 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x + 1,
-                    z,
-                );
-            }
-            if bz == 0 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x,
-                    z - 1,
-                );
-            } else if bz == 15 {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    x,
-                    z + 1,
-                );
-            }
-            if (bx == 0 || bx == 15) && (bz == 0 || bz == 15) {
-                mark(
-                    &mut self.dirty_sections,
-                    &mut self.immediate_sections,
-                    if bx == 0 { x - 1 } else { x + 1 },
-                    if bz == 0 { z - 1 } else { z + 1 },
-                );
-            }
+            self.mark_sections_dirty(x, y, z, min_y, sections);
             if lit {
                 self.light_edits.push(((x, y, z), previous, state.0));
             } else {
@@ -1736,6 +1773,26 @@ mod tests {
                 assert_eq!(world.dirty_sections.len(), 8);
             }
         }
+    }
+
+    #[test]
+    fn a_block_entity_change_marks_every_resident_section_of_the_3x3_columns() {
+        let mut world = World::new(BlockStateId(0), 0);
+        for column in [(0, 0), (1, 0), (0, 1), (-1, -1)] {
+            world
+                .chunks
+                .insert(column, Arc::new(Chunk::empty(column.0, column.1)));
+        }
+        world.mark_block_dirty(8, 70, 8);
+        assert_eq!(world.dirty_sections.len(), 4 * SECTIONS);
+        assert!(world.dirty_sections.contains(&(1, 0, 0)));
+        assert!(world.dirty_sections.contains(&(0, SECTIONS as i32 - 1, 1)));
+        assert!(world.dirty_sections.column(1, 1).is_empty());
+        world.dirty_sections.clear();
+        world.mark_block_dirty(8, MIN_Y - 1, 8);
+        assert!(world.dirty_sections.is_empty());
+        world.mark_block_dirty(40, 70, 40);
+        assert!(world.dirty_sections.is_empty());
     }
 
     /// `ChunkAccess.getNoiseBiome` clamps the cell to the level. An End chunk read back from a

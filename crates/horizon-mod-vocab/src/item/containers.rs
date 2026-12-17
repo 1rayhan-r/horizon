@@ -216,6 +216,14 @@ pub struct ModContainer {
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
     pub menu: Option<String>,
+    /// The block-state property `faces` turn with (`facing`, `horizontal_facing`, a mod's own
+    /// direction-valued property), or none for faces fixed to the world. When set, the faces
+    /// are written for the block facing north, the reference blockstate model rotations use,
+    /// and each state reads them turned as its model would be: `east`, `south` and `west` by
+    /// `y` 90, 180 and 270, `up` and `down` by `x` 270 and 90 (vanilla's observer). A property
+    /// the block's states don't all have, or with a value that isn't a direction, keeps the
+    /// declaration with its faces fixed to the world, with a warning.
+    pub facing: Option<String>,
 }
 
 impl ModContainer {
@@ -250,6 +258,14 @@ pub struct ModFluidTanks {
     /// the tank to the fluids it names, so any other fluid answers capacity 0
     /// and inserts nothing. Contents already in the tank stay drainable.
     pub filters: Vec<Vec<String>>,
+    /// The block-state property `faces` turn with (`facing`, `horizontal_facing`, a mod's own
+    /// direction-valued property), or none for faces fixed to the world. When set, the faces
+    /// are written for the block facing north, the reference blockstate model rotations use,
+    /// and each state reads them turned as its model would be: `east`, `south` and `west` by
+    /// `y` 90, 180 and 270, `up` and `down` by `x` 270 and 90 (vanilla's observer). A property
+    /// the block's states don't all have, or with a value that isn't a direction, keeps the
+    /// declaration with its faces fixed to the world, with a warning.
+    pub facing: Option<String>,
 }
 /// The energy buffer of a mod block's block entity (NeoForge's
 /// `SimpleEnergyHandler`): its capacity, the most one insert and one extract
@@ -269,6 +285,15 @@ pub struct ModEnergyBuffer {
     pub insert_faces: [bool; 6],
     /// The faces a drain may leave by.
     pub extract_faces: [bool; 6],
+    /// The block-state property `insert_faces` and `extract_faces` turn with (`facing`,
+    /// `horizontal_facing`, a mod's own direction-valued property), or none for faces fixed
+    /// to the world. When set, they are written for the block facing north, the reference
+    /// blockstate model rotations use, and each state reads them turned as its model would
+    /// be: `east`, `south` and `west` by `y` 90, 180 and 270, `up` and `down` by `x` 270 and
+    /// 90 (vanilla's observer). A property the block's states don't all have, or with a value
+    /// that isn't a direction, keeps the declaration with its faces fixed to the world, with a
+    /// warning.
+    pub facing: Option<String>,
 }
 
 #[cfg(test)]
@@ -423,12 +448,16 @@ mod tests {
     #[test]
     fn can_place_item_part_filters_by_slot_and_item() {
         use crate::{
-            BlockEntityPart, BlockPart, CanPlaceItemEvent, HookId, Hooks, ItemKey, ItemStack,
-            ModEntry, Mods,
+            BlockEntityPart, BlockKey, BlockPart, BlockPos, BlockState, BlockStateRecord,
+            CanPlaceItemEvent, HookId, Hooks, ItemKey, ItemStack, ModEntry, Mods,
         };
         use std::sync::Arc;
 
-        struct SmelterFilter(ItemKey);
+        struct SmelterFilter {
+            ore: ItemKey,
+            fuel: ItemKey,
+            active_block: BlockKey,
+        }
         impl BlockPart for SmelterFilter {
             fn block_subscribed(&self) -> &'static [Option<HookId>] {
                 &[]
@@ -439,8 +468,17 @@ mod tests {
                 &[Some(HookId::CanPlaceItem)]
             }
             fn can_place_item(&self, event: &mut CanPlaceItemEvent<'_>) -> Option<bool> {
+                if event.pos.y < 0 {
+                    return Some(false);
+                }
                 match event.slot {
-                    0 => Some(event.stack.item() == self.0),
+                    0 => {
+                        if event.state.block() == self.active_block && event.state.ordinal() == 1 {
+                            Some(event.stack.item() == self.ore || event.stack.item() == self.fuel)
+                        } else {
+                            Some(event.stack.item() == self.ore)
+                        }
+                    }
                     1 => None,
                     _ => Some(false),
                 }
@@ -456,6 +494,10 @@ mod tests {
 
         let iron_ore = ItemKey(10);
         let dirt = ItemKey(11);
+        let coal = ItemKey(12);
+        let smelter_block = BlockKey(20);
+        let idle_state = BlockState::from(BlockStateRecord::new(smelter_block, 0));
+        let lit_state = BlockState::from(BlockStateRecord::new(smelter_block, 1));
         let mods: Mods = vec![ModEntry::new("testmod", Box::new(TestMod))].into();
         let mut parts = crate::parts::installation::PartsInput::default();
         parts.block_entity_kinds.insert(
@@ -465,7 +507,11 @@ mod tests {
                 mod_index: 0,
                 order: 0,
                 type_name: "SmelterFilter",
-                part: Arc::new(SmelterFilter(iron_ore)),
+                part: Arc::new(SmelterFilter {
+                    ore: iron_ore,
+                    fuel: coal,
+                    active_block: smelter_block,
+                }),
             }],
         );
         crate::testing::with_parts_scope(|| {
@@ -480,11 +526,17 @@ mod tests {
                     ModBlockEntity::new("testmod:other".into(), ModBlockEntityFields::default());
                 let ore_stack = ItemStack::of(iron_ore);
                 let dirt_stack = ItemStack::of(dirt);
+                let coal_stack = ItemStack::of(coal);
 
-                let ask = |entity: &ModBlockEntity, slot: u32, stack: &ItemStack| {
+                let ask = |pos: BlockPos,
+                           state: BlockState,
+                           entity: &ModBlockEntity,
+                           slot: u32,
+                           stack: &ItemStack| {
                     let mut allowed = None;
                     crate::generated::dispatch_can_place_item(
-                        [1, 64, 2],
+                        pos,
+                        state,
                         entity,
                         slot,
                         stack,
@@ -493,11 +545,18 @@ mod tests {
                     allowed
                 };
 
-                assert_eq!(ask(&smelter, 0, &ore_stack), Some(true));
-                assert_eq!(ask(&smelter, 0, &dirt_stack), Some(false));
-                assert_eq!(ask(&smelter, 1, &dirt_stack), None);
-                assert_eq!(ask(&smelter, 2, &ore_stack), Some(false));
-                assert_eq!(ask(&other, 0, &dirt_stack), None);
+                let at = BlockPos::new(1, 64, 2);
+                assert_eq!(ask(at, idle_state, &smelter, 0, &ore_stack), Some(true));
+                assert_eq!(ask(at, idle_state, &smelter, 0, &coal_stack), Some(false));
+                assert_eq!(ask(at, lit_state, &smelter, 0, &coal_stack), Some(true));
+                assert_eq!(ask(at, idle_state, &smelter, 0, &dirt_stack), Some(false));
+                assert_eq!(
+                    ask(BlockPos::new(1, -1, 2), lit_state, &smelter, 0, &ore_stack),
+                    Some(false)
+                );
+                assert_eq!(ask(at, idle_state, &smelter, 1, &dirt_stack), None);
+                assert_eq!(ask(at, idle_state, &smelter, 2, &ore_stack), Some(false));
+                assert_eq!(ask(at, idle_state, &other, 0, &dirt_stack), None);
             });
         });
     }

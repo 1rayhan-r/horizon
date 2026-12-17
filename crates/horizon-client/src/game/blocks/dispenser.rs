@@ -797,7 +797,10 @@ impl Game<'_> {
         // 26.4: a spawn egg's dispense_behavior list is [spawn_mob]; with
         // ENTITY_DATA removed its type is null and the behavior chain fails
         // with the stack unchanged (no drop). A mod's egg is one by its template.
-        if horizon_client::block_entity_item::is_spawn_egg(&stack, world_items!(self).get(&stack.item)) {
+        if horizon_client::block_entity_item::is_spawn_egg(
+            &stack,
+            world_items!(self).get(&stack.item),
+        ) {
             return self.dispense_spawn_egg(pos, facing, stack);
         }
         Ok((self.default_execute(pos, facing, stack), CLICK))
@@ -1481,8 +1484,12 @@ impl Game<'_> {
         self.next_entity += 1;
         let (_, uuid) = horizon_client::mobs::living_random();
         self.persist.uuids.insert(self.next_entity, uuid);
-        let stand =
+        let mut stand =
             horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
+        // EntityType.create / DispenserBlock sets yaw without writing yBodyRot;
+        // body_yaw stays 0.0 until the stand's first tickHeadTurn.
+        stand.body_yaw = 0.0;
+        stand.previous_body_yaw = 0.0;
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.armor_stands.push(stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
@@ -1717,7 +1724,6 @@ impl Game<'_> {
     ) -> Result<Dispensed> {
         let target = offset(pos, facing);
         let target_pos = Self::pos_of(target);
-        let state = self.block_at(target);
         let name = self.dispenser_block_name(target);
         let mut success = false;
         // tryIgniteExplosiveEntities: `canExplode` reads the cached
@@ -1727,17 +1733,15 @@ impl Game<'_> {
         let cube = self.targets_at(target).into_iter().find_map(|t| match t {
             Target::Mob(i) => {
                 let m = &self.mobs[i];
-                (m.species() == Species::SulfurCube
-                    && m.alive()
-                    && !sulfur_cube::primed(m))
-                .then_some(i)
-                .and_then(|i| {
-                    // The cached `explosionData` when equipment changes were
-                    // collected; a body not yet collected has the live one's.
-                    sulfur_cube::adopted_explosion(m)
-                        .or_else(|| sulfur_cube::archetype(m).and_then(|a| a.explosion))
-                        .map(|e| (i, e.0))
-                })
+                (m.species() == Species::SulfurCube && m.alive() && !sulfur_cube::primed(m))
+                    .then_some(i)
+                    .and_then(|i| {
+                        // The cached `explosionData` when equipment changes were
+                        // collected; a body not yet collected has the live one's.
+                        sulfur_cube::adopted_explosion(m)
+                            .or_else(|| sulfur_cube::archetype(m).and_then(|a| a.explosion))
+                            .map(|e| (i, e.0))
+                    })
             }
             _ => None,
         });
@@ -1773,10 +1777,19 @@ impl Game<'_> {
                 None,
             );
             success = true;
-        } else if self.can_light(state, &name) {
-            if let Some(lit) = self.with_props(state, &[("lit", "true")]) {
-                self.level_set([target.0, target.1, target.2], lit)?;
-            }
+        } else if let Some(lit) = self.fire_starter_lit(
+            [target.0, target.1, target.2],
+            step(facing.opposite()),
+            [
+                f64::from(target.0) + 0.5,
+                f64::from(target.1) + 0.5,
+                f64::from(target.2) + 0.5,
+            ],
+            None,
+            horizon_client::first_person::Hand::Main,
+            &stack,
+        ) {
+            self.level_set([target.0, target.1, target.2], lit)?;
             self.post_block_game_event(
                 "minecraft:block_change",
                 [target.0, target.1, target.2],
@@ -2643,10 +2656,7 @@ impl Game<'_> {
             let m = &self.mobs[i];
             // `SulfurCube.equipItem`: a baby or a primed cube declines, and
             // so does one already carrying this item.
-            if m.is_baby()
-                || sulfur_cube::primed(m)
-                || m.extra.body_id() == Some(&*stack.item)
-            {
+            if m.is_baby() || sulfur_cube::primed(m) || m.extra.body_id() == Some(&*stack.item) {
                 continue;
             }
             let (at, height) = (m.position, f64::from(m.height()));
@@ -2944,10 +2954,9 @@ mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let predicate =
-                horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
-                    .unwrap()
-                    .0;
+            let predicate = horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
+                .unwrap()
+                .0;
             let stack_with = |item: &str| {
                 let mut stack = ItemStack::new(item, 1);
                 stack
@@ -3488,10 +3497,10 @@ mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            assert!(game
-                .ui
-                .rules
-                .set("tnt_explodes", horizon_client::gamerules::Value::Bool(false)));
+            assert!(game.ui.rules.set(
+                "tnt_explodes",
+                horizon_client::gamerules::Value::Bool(false)
+            ));
             let kind = game
                 .res
                 .mob_types()
@@ -3517,10 +3526,7 @@ mod tests {
                 .unwrap();
             assert_eq!(event, FAIL, "no priming with the rule off");
             assert_eq!(left.map(|s| s.damage), Some(0), "the steel is unworn");
-            assert!(
-                !sulfur_cube::primed(&game.mobs[0]),
-                "the fuse stays unlit"
-            );
+            assert!(!sulfur_cube::primed(&game.mobs[0]), "the fuse stays unlit");
             // The TNT chain's equip runs before the rule-gated prime.
             game.mobs[0].extra.set_body_stack(None);
             let (left, event) = game.dispense_tnt(
@@ -3530,10 +3536,7 @@ mod tests {
             );
             assert_eq!(event, CLICK, "the cube swallows with the rule off");
             assert_eq!(left.map(|s| s.count), Some(1));
-            assert_eq!(
-                game.mobs[0].extra.body_id(),
-                Some("minecraft:tnt")
-            );
+            assert_eq!(game.mobs[0].extra.body_id(), Some("minecraft:tnt"));
         });
     }
 

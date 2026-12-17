@@ -214,6 +214,9 @@ impl Game<'_> {
         let id = self.menu_key_id(menu);
         let kind =
             horizon_client::containers::mod_menu_type(&id).ok_or(OpenMenuError::NotModMenu)?;
+        if kind.player_equipment {
+            return Err(OpenMenuError::PlayerEquipmentWithoutBlock);
+        }
         if extra.len() > horizon_protocol::menu_extra::MAX_DATA {
             return Err(OpenMenuError::TooLarge);
         }
@@ -233,11 +236,12 @@ impl Game<'_> {
             return Err(OpenMenuError::PlayerUnavailable);
         }
         // The mods may stop the menu, as for a block's.
-        if !self.guest_may_open(conn, &id, pos) {
+        if !self.guest_may_open(conn, &id, pos, false) {
             return Ok(None);
         }
+        let hidden = Self::registered_menu_hidden_slots(&id, kind.slots);
         Ok(self.open_player_window(conn, replace, |host| {
-            host.hub.open_menu_window(
+            let window = host.hub.open_menu_window(
                 conn,
                 &id,
                 Some(kind),
@@ -246,7 +250,11 @@ impl Game<'_> {
                 horizon_client::lan::menu::Slots::Native,
                 vec![None; kind.slots],
                 Some(extra),
-            )
+            );
+            if window.is_some() && !hidden.is_empty() {
+                host.hub.hide_menu_slots(conn, hidden);
+            }
+            window
         }))
     }
     /// The native menu the player has open as window `window`, for its slots;

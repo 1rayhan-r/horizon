@@ -355,6 +355,111 @@ fn removing_native_mod_does_not_remove_a_separate_content_file() {
 }
 
 #[test]
+fn companions_group_under_their_primary_card() {
+    let mut index = sample();
+    {
+        let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+        glow.companion_of = Some("coords_hud".into());
+        glow.downloads = 30;
+    }
+    index
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .downloads = 70;
+    // The primary's kind lists one card, with the group's downloads.
+    let found = search(&index, &Query::new("", Kind::Mod));
+    assert_eq!(
+        found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    assert_eq!(found[0].downloads, 100);
+    // The companion's kind lists none of its own, even showing everything.
+    assert!(search(&index, &Query::new("", Kind::Shader)).is_empty());
+    let mut everything = Query::new("", Kind::Shader);
+    everything.everything = true;
+    assert!(search(&index, &everything).is_empty());
+    // The companion's own words find the primary's card in its kind.
+    assert_eq!(
+        search(&index, &Query::new("glow", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // Each companion is still its own project, looked up by id as before.
+    assert_eq!(
+        companion_projects_in(&index, "coords_hud")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["glow"]
+    );
+    let body = details_body(&index, index.project("coords_hud").unwrap());
+    assert!(body.contains("## Components"), "{body}");
+    assert!(body.contains("Soft Glow (shader) 1.0.0 for 26.3"), "{body}");
+    let body = details_body(&index, index.project("glow").unwrap());
+    assert!(body.starts_with("Part of Coordinates HUD."), "{body}");
+    // A group stays listed while any member supports the game: with the
+    // primary's only version gone, the companion's keeps the card.
+    let mut unavailable = sample();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "coords_hud")
+        .unwrap()
+        .versions
+        .clear();
+    unavailable
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "glow")
+        .unwrap()
+        .companion_of = Some("coords_hud".into());
+    assert_eq!(
+        search(&unavailable, &Query::new("", Kind::Mod))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["coords_hud"]
+    );
+    // A primary whose version for this game is taken down still lists the
+    // group when a companion installs; the card reads as usable.
+    with_game(&["0.2"], || {
+        let mut taken_down = sample();
+        taken_down
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .companion_of = Some("coords_hud".into());
+        let sha = taken_down
+            .projects
+            .iter()
+            .find(|p| p.id == "coords_hud")
+            .unwrap()
+            .versions[0]
+            .file
+            .sha256
+            .clone();
+        taken_down.revoked.push(index::Revoked {
+            id: "coords_hud".into(),
+            sha256: Some(sha),
+            reason: "Test.".into(),
+            date: String::new(),
+        });
+        let found = search(&taken_down, &Query::new("", Kind::Mod));
+        assert_eq!(
+            found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["coords_hud"]
+        );
+        assert!(found[0].support().installable(), "{:?}", found[0].support());
+        assert!(found[0].blocked.is_none(), "{:?}", found[0].blocked);
+    });
+}
+
+#[test]
 fn searches_by_category_and_tag() {
     let mut index = sample();
     let glow = index.projects.iter().position(|p| p.id == "glow").unwrap();
@@ -520,12 +625,21 @@ fn installs_combined_native_content_as_one_hmod() {
     let b = "b".repeat(40);
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
     for (name, text) in [
-        ("Cargo.toml", "[package]\nname='coords_hud'\nversion='0.1.0'\n".into()),
+        (
+            "Cargo.toml",
+            "[package]\nname='coords_hud'\nversion='0.1.0'\n".into(),
+        ),
         ("src/lib.rs", "fn hook() {}".into()),
-        ("horizon-mod.toml", format!("id='coords_hud'\nname='Sound proof'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{GAME}'\nhorizon='{a}'\nmixins='{b}'\n")),
+        (
+            "horizon-mod.toml",
+            format!(
+                "id='coords_hud'\nname='Sound proof'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='{GAME}'\nhorizon='{a}'\nmixins='{b}'\n"
+            ),
+        ),
         ("assets/coords_hud/sounds.json", "{}".into()),
     ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(text.as_bytes()).unwrap();
     }
     zip.finish().unwrap();
@@ -601,10 +715,12 @@ fn installs_checked_turns_on_and_removes() {
 
     installed::remove(&home, "coords_hud").unwrap();
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(installed::Installed::load(&home)
-        .unwrap()
-        .entries
-        .is_empty());
+    assert!(
+        installed::Installed::load(&home)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -635,10 +751,12 @@ fn executable_content_is_refused_without_installing_or_skipping_code() {
     let e = put(&index, &Files::LOCAL, &home).unwrap_err();
     assert_eq!(e, "mod.wasm needs a [wasm] section");
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(installed::Installed::load(&home)
-        .unwrap()
-        .entries
-        .is_empty());
+    assert!(
+        installed::Installed::load(&home)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1087,7 +1205,7 @@ fn refuses_a_changed_file_a_taken_id_and_local_files_from_the_real_registry() {
 
 #[test]
 fn registry_versions_run_when_made_for_this_game() {
-    use super::super::{pick, support, Support};
+    use super::super::{Support, pick, support};
     let v = |game: &str| vec![game.to_owned()];
     let horizon = vec![LOADER.to_owned()];
     assert_eq!(support(Kind::Mod, &v(GAME), &horizon), Support::Works);
@@ -1604,10 +1722,12 @@ fn a_linked_old_native_file_is_left_alone() {
     let e = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap_err();
     assert!(e.contains("Cannot inspect installed"), "{e}");
     assert_eq!(fs::read(&real).unwrap(), before);
-    assert!(fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     let downloads = home.join("mod-browser/downloads");
@@ -1795,9 +1915,11 @@ fn an_index_larger_than_the_cap_is_never_fetched() {
         r.index.size = index::record::MAX_INDEX + 1;
     }
     let never = |_: &str, _: u64| -> Result<Vec<u8>, String> { panic!("fetched") };
-    assert!(index_from(home.path(), &list, &never)
-        .unwrap_err()
-        .contains("larger"));
+    assert!(
+        index_from(home.path(), &list, &never)
+            .unwrap_err()
+            .contains("larger")
+    );
 }
 
 /// A file or an image passes the list's bases only under them, and only for the registry's own downloads and images.
@@ -1870,10 +1992,10 @@ fn files_and_images_may_come_from_the_lists_bases_only() {
     };
     assert!(!names_image(&unlisted, icon));
     assert!(super::super::images::refuse(icon).is_some());
-    assert!(super::super::images::refuse(
-        "https://horizon-rust.github.io/horizon-mods/icons/a.png"
-    )
-    .is_none());
+    assert!(
+        super::super::images::refuse("https://horizon-rust.github.io/horizon-mods/icons/a.png")
+            .is_none()
+    );
     assert!(
         super::super::images::refuse("https://ludovic111.github.io/horizon-mods/icons/a.png")
             .is_some()
@@ -1909,7 +2031,7 @@ fn served_by(
     seq: u64,
     text: &str,
 ) -> Served {
-    use horizon_release_sign::{dist, dist_store, SigningKey};
+    use horizon_release_sign::{SigningKey, dist, dist_store};
     let roles = serde_json::json!({
         "root": {"keys": [root.public_base64()], "threshold": 1},
         "releases": [], "launcher": [], "registry": [registry.public_base64()],
@@ -2008,14 +2130,16 @@ fn without_a_verified_list_nothing_is_read_or_fetched() {
     index::record::store(home.path(), &copy, text.as_bytes()).unwrap();
     fs::write(home.path().join(CACHE), &text).unwrap();
     let objects = Mutex::new(0);
-    assert!(index_in(
-        records.path(),
-        &s.anchor,
-        &built_in(),
-        home.path(),
-        &s.get(&objects)
-    )
-    .is_err());
+    assert!(
+        index_in(
+            records.path(),
+            &s.anchor,
+            &built_in(),
+            home.path(),
+            &s.get(&objects)
+        )
+        .is_err()
+    );
     assert!(kept_in(records.path(), &s.anchor, home.path()).is_err());
     assert_eq!(*objects.lock().unwrap(), 0);
 }
@@ -2046,14 +2170,16 @@ fn a_damaged_registry_record_fails_closed() {
     // The game stops reading the copy too.
     let e = index::record::read(home.path(), None).unwrap_err();
     assert!(e.contains("open the launcher"), "{e}");
-    assert!(index_in(
-        records.path(),
-        &s.anchor,
-        &built_in(),
-        home.path(),
-        &s.get(&objects)
-    )
-    .is_err());
+    assert!(
+        index_in(
+            records.path(),
+            &s.anchor,
+            &built_in(),
+            home.path(),
+            &s.get(&objects)
+        )
+        .is_err()
+    );
     assert_eq!(*objects.lock().unwrap(), 1);
 }
 
@@ -2338,7 +2464,7 @@ fn a_refresh_commits_only_after_the_copy_is_written() {
 
 #[test]
 fn older_registry_packs_remain_selectable_with_a_warning() {
-    use super::super::{pick, Support};
+    use super::super::{Support, pick};
     let index = sample();
     let mut p = index.project("coords_hud").unwrap().clone();
     p.versions[0].game = "26.3".into();
@@ -2352,4 +2478,39 @@ fn older_registry_packs_remain_selectable_with_a_warning() {
             ["26.3"]
         );
     }
+}
+
+#[test]
+fn search_page_reports_total_before_slicing() {
+    let mut index = sample();
+    let base = index.projects[0].clone();
+    index.projects = (0..5)
+        .map(|i| {
+            let mut p = base.clone();
+            p.id = format!("mod_{i}");
+            p.name = format!("Mod {i}");
+            p.downloads = (5 - i) as u64;
+            p
+        })
+        .collect();
+
+    let mut query = Query::new("", Kind::Mod);
+    query.limit = 2;
+
+    let p0 = search_page(&index, &query);
+    assert_eq!(p0.total, Some(5));
+    assert_eq!(p0.projects.len(), 2);
+    assert_eq!(p0.next_offset, Some(2));
+
+    query.offset = 2;
+    let p1 = search_page(&index, &query);
+    assert_eq!(p1.total, Some(5));
+    assert_eq!(p1.projects.len(), 2);
+    assert_eq!(p1.next_offset, Some(4));
+
+    query.offset = 4;
+    let p2 = search_page(&index, &query);
+    assert_eq!(p2.total, Some(5));
+    assert_eq!(p2.projects.len(), 1);
+    assert_eq!(p2.next_offset, None);
 }

@@ -1,11 +1,11 @@
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from tools import parity, parity_differences as differences
+from tests.environment import patched_environment
 
 # The pre-registry lists (tools/parity_hosts.json's known_failing/known_flaky at the base), as independent
 # expected values: the migration must reproduce them entry for entry, reasons verbatim.
@@ -17,7 +17,6 @@ KNOWN_FAILING = {
     "portal_cooldown": "#18133: cooldown test fails; Rust log not in the artifact",
     "save_roundtrip": "#18133: level.dat gains fml and horizon keys",
     "seed_sync": "#18133: summoned armor stand gets a different UUID",
-    "server_resource_pack": "#18133: extra config custom_payload horizon:payloads",
 }
 KNOWN_FLAKY = {
     "world_reopen": "counted 4 minecarts instead of 3 once on a loaded Mac mini runner, then passed at the same head (10-26)",
@@ -40,7 +39,7 @@ def entry(**overrides):
 class RegistryTests(unittest.TestCase):
     def test_the_registry_holds_one_entry_per_migrated_case_with_verbatim_reasons(self):
         entries = differences.load()
-        self.assertEqual(len(entries), 14)
+        self.assertEqual(len(entries), 13)
         self.assertEqual({e["kind"] for e in entries}, {"deliberate", "known-failing", "known-flaky"})
         self.assertEqual(differences.harness_reasons("known-failing", entries=entries), KNOWN_FAILING)
         self.assertEqual(differences.harness_reasons("known-flaky", entries=entries), KNOWN_FLAKY)
@@ -194,7 +193,7 @@ class FlakyStaleTests(unittest.TestCase):
         flaky = parity.known_flaky(parity.host_config())
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
-            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+            with patched_environment({"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print") as shown:
                 passed = parity.report_flaky_passed(results, flaky)
             text = summary.read_text()
@@ -212,7 +211,7 @@ class FlakyStaleTests(unittest.TestCase):
         flaky = parity.known_flaky(parity.host_config())
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
-            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+            with patched_environment({"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print"):
                 passed = parity.report_flaky_passed(results, flaky)
             text = summary.read_text()
@@ -233,7 +232,7 @@ class CliTests(unittest.TestCase):
                 code = differences.main(["--results", str(results)])
         text = out.getvalue()
         self.assertEqual(code, 0)
-        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), 14)
+        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), 13)
         self.assertIn("STALE known-failing-crafter:", text)
         self.assertNotIn("STALE known-failing-datafix:", text)
 

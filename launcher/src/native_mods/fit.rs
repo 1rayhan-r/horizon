@@ -8,7 +8,7 @@
 //!
 //! People read "made for" (a mod's pin) and "fits"; builds by their Nightly names; and items as
 //! what they are ("the hook `player_logged_in`"), never surface ids or hashes.
-use super::{api, prebuilt, sdk_cache, LeftOut, Route, Why};
+use super::{LeftOut, Route, Why, api, prebuilt, sdk_cache};
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::mod_surface;
 use mod_surface::uses::{self, Change, Fit, ItemKind, Misfit, UsesTable};
@@ -156,11 +156,24 @@ pub(super) fn judge_with_game_loader(
     } else if cross_game {
         prebuilt::changes_game(project)
     } else {
-        let native = project.bundle.native();
+        let horizon_platform::mod_package::manifest::Native {
+            game: _,
+            horizon: _,
+            mixins: _,
+            mixin: _,
+            module,
+            bridge,
+            state,
+            r#loop: _,
+            world_control: _,
+            level_reset: _,
+            http: _,
+            microphone: _,
+        } = project.bundle.native();
         [
-            (!native.module.is_empty(), "[[native.module]]"),
-            (!native.bridge.is_empty(), "[[native.bridge]]"),
-            (!native.state.is_empty(), "[[native.state]]"),
+            (!module.is_empty(), "[[native.module]]"),
+            (!bridge.is_empty(), "[[native.bridge]]"),
+            (!state.is_empty(), "[[native.state]]"),
             (prebuilt::uses_raw_internals(project), "internals"),
         ]
         .into_iter()
@@ -402,7 +415,11 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
             "Made for {made_for}. Fits this game too.",
             &[("made_for", &made(made_for))],
         ),
-        Verdict::Exact { made_for, why: "game version", .. } => trf(
+        Verdict::Exact {
+            made_for,
+            why: "game version",
+            ..
+        } => trf(
             "Made for {made_for} only. This mod targets a different Minecraft version.",
             &[("made_for", &made(made_for))],
         ),
@@ -442,7 +459,11 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
             "{mod}'s package was made by an older tool and doesn't say what it uses, so it works on {made_for} only. Its author can rebuild it with the current mod tools.",
             &[("mod", name), ("made_for", &made(made_for))],
         ),
-        Verdict::DoesNotFit { made_for, misfits, age } => {
+        Verdict::DoesNotFit {
+            made_for,
+            misfits,
+            age,
+        } => {
             let made_for = made(made_for);
             let items = changes(misfits);
             let count = misfits.len().to_string();

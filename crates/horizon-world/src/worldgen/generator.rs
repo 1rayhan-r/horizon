@@ -861,6 +861,16 @@ where
         }
         Ok(pipeline)
     }
+    fn with_structure_candidates(
+        mut self,
+        level: Option<&str>,
+        generator: &Value,
+    ) -> Result<Self, GeneratorError> {
+        if let (Some(level), Some(state)) = (level, &mut self.structures) {
+            state.registry.bind_candidate_selectors(level, generator)?;
+        }
+        Ok(self)
+    }
     pub(super) fn with_dimension(mut self, dimension: Option<&str>) -> Self {
         self.dimension = dimension.map(str::to_owned);
         self
@@ -3580,6 +3590,7 @@ impl OverworldGenerator {
                     level,
                     regions.as_deref(),
                 )?
+                .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
                 .with_dimension(dimension)
                 .with_recipe(recipe),
@@ -3596,6 +3607,7 @@ impl OverworldGenerator {
                     level,
                     regions.as_deref(),
                 )?
+                .with_structure_candidates(dimension, generator)?
                 .with_mod_terrain(terrain)?
                 .with_dimension(dimension)
                 .with_recipe(recipe),
@@ -5065,6 +5077,7 @@ mod tests {
             ],
             biome: "minecraft:plains".into(),
             structure_overrides: None,
+            structure_candidates: None,
             features: false,
             lakes: false,
         };
