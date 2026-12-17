@@ -71,7 +71,7 @@ python3 tools/lang_coverage.py --summary --show-keys
 ## Vanilla reference
 
 - Start parity work from `python3 tools/port_ledger.py issue N` (`where Class.method`, `what file:line`), and run `check --base origin/main` before the PR ([.claude/skills/vanilla-parity/SKILL.md](.claude/skills/vanilla-parity/SKILL.md), [docs/port-ledger.md](docs/port-ledger.md)).
-- Decompiled sources: `.local/minecraft/26.3/sources/{client,server}/` (`python3 tools/lab.py decompile`).
+- Decompiled sources: `.local/minecraft/26.4/sources/{client,server}/` (`python3 tools/lab.py decompile`).
 - Bytecode queries: `python3 tools/rea_vanilla.py method net.minecraft.world.level.block.DispenserBlock dispenseFrom` ([docs/parity-workflow.md](docs/parity-workflow.md#reading-vanilla)).
 - Oracle runs are cached by `tools/parity_shim.py`; pass `--fresh` to rerun.
 - Mirror vanilla `Math` with `horizon_core::jmath` and RNG with `horizon_core::random` in vanilla draw order (perf PRs may reorder only where unobservable and documented in PR: [CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).

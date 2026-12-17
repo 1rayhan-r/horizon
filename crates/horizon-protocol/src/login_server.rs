@@ -55,7 +55,7 @@ pub fn key_exchange(
             key_der: &client_key_der,
         },
     );
-    if keys.integrity_digest() != signature {
+    if !keys.verify_integrity_digest(&signature) {
         return Err(crate::Error::new("signature mismatch"));
     }
     Ok(keys)

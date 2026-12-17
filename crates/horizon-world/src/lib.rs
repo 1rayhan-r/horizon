@@ -158,9 +158,9 @@ pub mod worldgen;
 pub const DATA_VERSION: i32 = horizon_core::version::DATA_VERSION;
 
 /// The DataVersion Horizon saves worlds with and upgrades them to.
-pub const WORLD_DATA_VERSION: i32 = 5136;
+pub const WORLD_DATA_VERSION: i32 = DATA_VERSION;
 /// The release [`WORLD_DATA_VERSION`] is, the name a save's `Version` gives it.
-pub const WORLD_VERSION_NAME: &str = "26.4";
+pub const WORLD_VERSION_NAME: &str = horizon_core::version::VANILLA_VERSION;
 
 pub mod item_stack_refs;
 pub mod simple_container;

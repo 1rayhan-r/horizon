@@ -173,9 +173,7 @@ impl SessionKeys {
         }
     }
 
-    /// `SessionKeys.computeIntegrityDigest`: the 32-byte signature in `ServerboundKeyPacket`, and the
-    /// seed of both IV pairs.
-    pub fn integrity_digest(&self) -> [u8; 32] {
+    fn integrity_mac(&self) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.integrity_key)
             .expect("HMAC accepts any key length");
         mac.update(&self.info.protocol.to_be_bytes());
@@ -195,7 +193,18 @@ impl SessionKeys {
         mac.update(self.b_name.as_bytes());
         mac.update(&[SEPARATOR]);
         mac.update(&self.b_key);
-        mac.finalize().into_bytes().into()
+        mac
+    }
+
+    /// `SessionKeys.computeIntegrityDigest`: the 32-byte signature in `ServerboundKeyPacket`, and the
+    /// seed of both IV pairs.
+    pub fn integrity_digest(&self) -> [u8; 32] {
+        self.integrity_mac().finalize().into_bytes().into()
+    }
+
+    /// Constant-time verification of a client's `ServerboundKeyPacket` integrity digest.
+    pub fn verify_integrity_digest(&self, signature: &[u8]) -> bool {
+        self.integrity_mac().verify_slice(signature).is_ok()
     }
 
     /// `SessionKeys.computeKeysAuthenticationDigest`: what an online-mode server sends to the session
@@ -426,5 +435,35 @@ mod tests {
         assert_eq!(base32_hex(&[0]), "00======");
         assert_eq!(base32_hex(&[0xff]), "VS======");
         assert_eq!(base32_hex(&[0xde, 0xad, 0xbe, 0xef]), "RQMRTRO=");
+    }
+
+    #[test]
+    fn verify_integrity_digest_accepts_match_and_rejects_mismatch_or_bad_len() {
+        let server = KeyExchange::from_secret([3; 32]);
+        let client = KeyExchange::from_secret([4; 32]);
+        let shared = server.agree(&client.public_key()).unwrap();
+        let keys = SessionKeys::derive(
+            &shared,
+            SessionInfo {
+                protocol: 778,
+                salt: 42,
+                authentication_requested: true,
+            },
+            Peer {
+                name: "server",
+                key_der: &server.public_key_der(),
+            },
+            Peer {
+                name: "Steve",
+                key_der: &client.public_key_der(),
+            },
+        );
+        let digest = keys.integrity_digest();
+        assert!(keys.verify_integrity_digest(&digest));
+        let mut flipped = digest;
+        flipped[0] ^= 0x01;
+        assert!(!keys.verify_integrity_digest(&flipped));
+        assert!(!keys.verify_integrity_digest(&digest[..31]));
+        assert!(!keys.verify_integrity_digest(&[]));
     }
 }

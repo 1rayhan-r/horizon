@@ -4362,7 +4362,10 @@ impl SaveDir {
                 if dx == 0 && dz == 0 {
                     continue;
                 }
-                let key = (pos.x + dx, pos.z + dz);
+                let (Some(nx), Some(nz)) = (pos.x.checked_add(dx), pos.z.checked_add(dz)) else {
+                    continue;
+                };
+                let key = (nx, nz);
                 let Some(root) = self.far_record(key.0, key.1) else {
                     continue;
                 };
@@ -4379,7 +4382,7 @@ impl SaveDir {
                 }
             }
         }
-        let baked = horizon_world::worldgen::biome_chunk::bake_block_biomes(
+        let Ok(baked) = horizon_world::worldgen::biome_chunk::bake_block_biomes(
             pos,
             layout.min_y(),
             layout.height(),
@@ -4395,15 +4398,18 @@ impl SaveDir {
                     return palette.get(index as usize);
                 }
                 // At the edge of saved terrain extend the last available cell.
-                let x = (x - pos.x * 4).clamp(0, 3);
-                let z = (z - pos.z * 4).clamp(0, 3);
+                let x = x.wrapping_sub(pos.x.wrapping_mul(4)).clamp(0, 3);
+                let z = z.wrapping_sub(pos.z.wrapping_mul(4)).clamp(0, 3);
                 u32::from(chunk.biome(x * 4 + 2, y * 4 + 2, z * 4 + 2))
             },
-        )
-        .expect("a validated column has a valid biome height");
+        ) else {
+            return;
+        };
         for (index, section) in chunk.sections.iter_mut().enumerate() {
-            Arc::make_mut(section).biomes =
-                PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, baked.section(index).unwrap());
+            if let Some(baked_section) = baked.section(index) {
+                Arc::make_mut(section).biomes =
+                    PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, baked_section);
+            }
         }
     }
 
@@ -8010,6 +8016,42 @@ mod durable_batch_tests {
                 let read = read_dat(&dir.join(format!("r{refused_from}-{i}.dat"))).unwrap();
                 assert_eq!(read.get("n"), Some(&Tag::Int(i)), "{refused_from} {i}");
             }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_upgraded_biomes_handles_extreme_chunk_coords_without_overflow() {
+        let dir = std::env::temp_dir().join(format!("horizon-save-extreme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let biomes_dir = dir.join("data/minecraft/worldgen/biome");
+        fs::create_dir_all(&biomes_dir).unwrap();
+        fs::write(
+            biomes_dir.join("plains.json"),
+            r#"{"temperature": 0.8, "downfall": 0.4, "effects": {"water_color": 4159204}}"#,
+        )
+        .unwrap();
+        let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        let biomes = Biomes::load_for_server(
+            &horizon_assets::resource_source::ResourceRoot::directory(dir.clone()),
+        )
+        .unwrap();
+        let tag = Tag::compound([
+            ("status", Tag::String("minecraft:noise_biomes".into())),
+            (
+                "retrogen",
+                Tag::compound([
+                    (
+                        "statuses_to_rerun",
+                        Tag::List(vec![Tag::String("minecraft:biomes".into())]),
+                    ),
+                    ("target_status", Tag::String("minecraft:full".into())),
+                ]),
+            ),
+        ]);
+        for (cx, cz) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX)] {
+            let mut chunk = Chunk::with_layout(cx, cz, crate::chunk::ColumnLayout::default());
+            save.bake_upgraded_biomes(&tag, &mut chunk, &biomes);
         }
         let _ = fs::remove_dir_all(&dir);
     }

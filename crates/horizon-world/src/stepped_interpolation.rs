@@ -232,12 +232,16 @@ impl SteppedInterpolation {
                     }
                     return;
                 }
-                let total: i32 = steps.iter().map(|s| s.1).sum();
-                let mut offset = 0;
+                let total: i64 = steps.iter().map(|s| i64::from(s.1)).sum();
+                let mut offset = 0_i64;
                 let (from_yaw, from_pitch) = (self.target.yaw, self.target.pitch);
                 for (p, ticks) in steps {
-                    offset += ticks;
-                    let a = offset as f32 / total as f32;
+                    offset += i64::from(*ticks);
+                    let a = if total == 0 {
+                        1.0
+                    } else {
+                        offset as f32 / total as f32
+                    };
                     let step = PosRot {
                         position: *p,
                         yaw: rot_lerp(a, from_yaw, yaw),
@@ -340,5 +344,32 @@ mod tests {
                 pitch: 0.0
             })
         );
+    }
+
+    #[test]
+    fn zero_tick_stepped_path_with_rotation_does_not_produce_nan() {
+        let mut h = SteppedInterpolation::new(3);
+        h.interpolate_to(
+            at(0.0),
+            Some(Path::Stepped(vec![([1.0, 0.0, 0.0], 0)], false)),
+            Some((90.0, 15.0)),
+        );
+        let p = h.interpolate().unwrap();
+        assert!(!p.yaw.is_nan() && !p.pitch.is_nan());
+    }
+
+    #[test]
+    fn large_stepped_tick_counts_do_not_overflow() {
+        let mut h = SteppedInterpolation::new(3);
+        h.interpolate_to(
+            at(0.0),
+            Some(Path::Stepped(
+                vec![([1.0, 0.0, 0.0], i32::MAX), ([2.0, 0.0, 0.0], i32::MAX)],
+                false,
+            )),
+            Some((90.0, 0.0)),
+        );
+        let p = h.interpolate().unwrap();
+        assert!(!p.yaw.is_nan() && !p.pitch.is_nan());
     }
 }
