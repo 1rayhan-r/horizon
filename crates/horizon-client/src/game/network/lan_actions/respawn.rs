@@ -20,19 +20,19 @@ impl Game<'_> {
         // player to the region that has them). A respawn point in another level is a trip between levels: the
         // dead player is handed to the server thread's game, which respawns them there at the start of this
         // level's next pass (`Game::deliver_respawn_handoffs`); no region comes home for it.
-        if self.regions.link.is_some()
-            && self.options.dedicated.is_some()
-            && host.hub.guests[i]
-                .respawn_elsewhere
-                .as_ref()
-                .is_some_and(|saved| {
-                    RespawnConfig::from_saved(saved).dim != self.dim
-                        || host.hub.guests[i].dimension != self.dim.id()
-                })
+        let respawn_dim = host.hub.guests[i]
+            .respawn_elsewhere
+            .as_ref()
+            .map_or(crate::game::Dim::Overworld, |saved| {
+                RespawnConfig::from_saved(saved).dim
+            });
+        if (self.regions.worker || self.regions.link.is_some())
+            && (respawn_dim != self.dim || host.hub.guests[i].dimension != self.dim.id())
         {
             let dim = self.dim;
             let position = host.hub.guests[i].position;
-            let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+            self.guest_close_menus_and_tell(conn);
+            let Some(kit) = self.take_player_kit(conn, dim) else {
                 return;
             };
             self.bind_lan_residents();
@@ -329,7 +329,7 @@ impl Game<'_> {
             // TeleportTransition.createDefault: no point of its own, so the
             // world spawn's free column once its chunks have loaded. A resident region's player gets it where
             // they end up holding them, which may be another region (`Game::run_after_arrivals`).
-            if self.regions.link.is_some() {
+            if self.regions.worker || self.regions.link.is_some() {
                 host_after_arrival(self, i, AfterArrival::WorldSpawnTrip);
             } else {
                 self.world_spawn_trip(conn, None);
@@ -819,6 +819,15 @@ impl Game<'_> {
         blow: Option<(String, Option<u32>)>,
     ) {
         const TRIGGER: &str = "minecraft:entity_killed_player";
+        // The integrated owner already fired it in its serving turn
+        // (`record_combat`'s local drain); a LAN guest's fires only here.
+        if self
+            .guest_combat
+            .get(&conn)
+            .is_some_and(|c| c.killed_player_already_fired())
+        {
+            return;
+        }
         let now = self.world.game_time;
         let Some(id) = self
             .guest_combat
@@ -876,7 +885,7 @@ impl Game<'_> {
     /// The dying guest's last blow (`LivingEntity.getLastDamageSource`), its
     /// damage type and causing entity as the combat record held them, as a
     /// damage source: the projectile as the direct entity.
-    pub(super) fn guest_killing_blow(
+    pub(in crate::game) fn guest_killing_blow(
         &self,
         blow: Option<(String, Option<u32>)>,
         at: [f64; 3],
@@ -893,7 +902,7 @@ impl Game<'_> {
 
     /// The entity behind a combat record's id, as `trigger`'s predicates see
     /// it: the player in place, a guest, or a mob.
-    pub(super) fn guest_entity_view(
+    pub(in crate::game) fn guest_entity_view(
         &self,
         id: u32,
         trigger: &str,

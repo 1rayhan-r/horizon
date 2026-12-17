@@ -46,7 +46,7 @@ def main(argv=None):
     classes.mkdir(parents=True, exist_ok=True)
     oracle = lab.ROOT / f'mods/horizon/src/test/java/dev/horizonlab/parity/{ORACLE}.java'
     sources = [Path(__file__), oracle,
-               lab.ROOT / 'crates/horizon-client/src/game.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/items/inventory_add.rs',
                lab.ROOT / 'crates/horizon-client/src/game/items/held_items.rs',
                lab.ROOT / 'crates/horizon-client/src/stations.rs',
                lab.ROOT / 'tools/test_rust_parity.py',

@@ -9,6 +9,10 @@ pub fn main_with(
     built: &'static [mod_api::__private::native::BuiltMod],
     startup: horizon_client::entry::Startup,
 ) {
+    // OptiFine's and Polytone's pack formats (platform, docs/layers.md), before any pack loads:
+    // every client entry point (the game, native mod executables, hot-paths and dimension games)
+    // starts through here.
+    horizon_pack_formats::install();
     horizon_chunk_native::install();
     install_native_profile_spans();
     // Platform instrumentation must precede registration and the first mod guard.
@@ -49,6 +53,9 @@ pub fn main_with(
     };
     mod_render::render::install();
     horizon_antidupe::install();
+    // The chat filter's word list, before the engine seals its lists: every executable that
+    // starts the game goes through here, the game binary and the SDK ones alike.
+    horizon_chat_filter::install();
     crate::mods_button::register();
     horizon_client::entry::start(
         native,

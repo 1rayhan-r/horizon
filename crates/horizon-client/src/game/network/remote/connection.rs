@@ -382,11 +382,13 @@ impl Game<'_> {
             lang,
             registries: Arc::new(Dynamic::default()),
             tags: None,
+            has_item_tags: false,
             data_maps: None,
             initial_data_maps: None,
             data_map_transfer: Default::default(),
             enchantments: None,
             banners: None,
+            painting_variants: None,
             joined: false,
             transferred,
             quick_play: false,
@@ -653,11 +655,13 @@ impl Game<'_> {
                 &builtin,
             )),
             tags: None,
+            has_item_tags: false,
             data_maps: None,
             initial_data_maps: None,
             data_map_transfer: Default::default(),
             enchantments: None,
             banners: None,
+            painting_variants: None,
             joined: false,
             transferred: false,
             quick_play: false,
@@ -996,7 +1000,7 @@ impl Game<'_> {
         }
         // `getCurrentServer().isRealm()`: the connection came from Realms.
         let realm = !single_player && self.last_server.realm;
-        title.mode = match reason {
+        title.apply_mode(match reason {
             // `ClientCommonPacketListenerImpl.createDisconnectScreen`.
             Some(reason) => horizon_client::title::Mode::Multiplayer(
                 horizon_client::multiplayer::Screen::Disconnected {
@@ -1017,7 +1021,7 @@ impl Game<'_> {
             None => horizon_client::title::Mode::Multiplayer(
                 horizon_client::multiplayer::Screen::list(&saves),
             ),
-        };
+        });
         title.disconnected_without_multiplayer();
         self.show_title(title);
         self.capture(false);

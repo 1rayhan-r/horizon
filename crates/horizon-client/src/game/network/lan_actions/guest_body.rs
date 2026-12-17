@@ -150,6 +150,9 @@ impl Game<'_> {
                     rules,
                 );
                 let events = std::mem::take(&mut player.events);
+                // The food tick above runs after this tick's shoulder poll:
+                // its starvation hurt recorded the removal for this drain.
+                game.remove_pending_shoulder_entities();
                 game.record_combat(&events);
             });
             return;
@@ -254,7 +257,11 @@ impl Game<'_> {
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
                 at = at.add_vector(movement);
                 let landed = (|| -> horizon_client::Result<()> {
-                    w.set_on_ground_with_movement(on_ground, false, movement)?;
+                    w.set_on_ground_with_movement(
+                        on_ground,
+                        queued.horizontal_collision,
+                        movement,
+                    )?;
                     let pos = w.legacy_on_position()?;
                     let state = w.block_state(pos)?;
                     w.check_fall_damage(moved[1], on_ground, state, pos)?;
@@ -371,6 +378,10 @@ impl Game<'_> {
             // down, so a wind charge spares the moved-wrongly check and the
             // impulse reset for 40 ticks, not for good.
             player.impulse.tick_grace_time();
+            // The food tick and the travel above run after this tick's
+            // shoulder poll: a starvation or wall hurt recorded the removal
+            // on the body for this drain, the same tick it landed in.
+            game.remove_pending_shoulder_entities();
             // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
             game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,
@@ -467,6 +478,13 @@ impl Game<'_> {
                     }
                 }
             });
+        }
+        // ServerPlayer.onInsideBlock and HoneyBlock's slide criterion, for
+        // the player who moved: the shared drain. The integrated owner's
+        // serving turn already drained them in `record_combat` (exactly
+        // once, in-turn); a LAN guest's drain is here.
+        if !self.conn_is_integrated_owner(conn) {
+            self.as_guest(conn, |game| game.drain_motion_triggers(&events));
         }
         for event in events {
             match event {
@@ -611,22 +629,11 @@ impl Game<'_> {
                     }
                     self.drown_particles(at, [0.0; 3], 8);
                 }
-                // ServerPlayer.onInsideBlock: the enter_block trigger, for the
-                // player who moved.
-                MotionEvent::EnterBlock { state } => {
-                    self.as_guest(conn, |game| game.trigger_enter_block(state));
-                }
-                // HoneyBlock.maybeDoSlideEffects: the sound reaches the
-                // others (Player.playSound excludes the player, whose client
-                // plays it), the entity event 53 everyone around.
-                MotionEvent::HoneySlide {
-                    pos,
-                    sound,
-                    particles,
-                } => {
-                    if self.world.game_time % 20 == 0 {
-                        self.as_guest(conn, |game| game.trigger_honey_slide([pos.x, pos.y, pos.z]));
-                    }
+                // HoneyBlock.maybeDoSlideEffects: the slide criterion fired
+                // with the shared drain above; the sound reaches the others
+                // (Player.playSound excludes the player, whose client plays
+                // it), the entity event 53 everyone around.
+                MotionEvent::HoneySlide { sound, particles, .. } => {
                     let Some((id, at)) = self
                         .lan
                         .as_ref()

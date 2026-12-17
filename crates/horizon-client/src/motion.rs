@@ -170,9 +170,9 @@ mod fluids;
 pub mod ladder;
 pub mod surface;
 pub use fluids::{
-    BubbleColumn, FluidResources, FluidTags, LAVA, PlayerFluids, RiddenBoat, WATER,
-    bubble_column_at, bubble_column_at_fluids, bubble_column_push, bubble_column_push_over,
-    bubble_column_surfaces,
+    BubbleColumn, FluidClip, FluidRayProvider, FluidResources, FluidTags, LAVA, PlayerFluids,
+    RiddenBoat, WATER, bubble_column_at, bubble_column_at_fluids, bubble_column_push,
+    bubble_column_push_over, bubble_column_surfaces, clip_world_with_fluids,
 };
 pub(crate) use surface::ModBlockFactors;
 pub use surface::{
@@ -592,6 +592,11 @@ pub struct PlayerMotion {
     /// `teleported` at the end of a guest's turn.
     pub teleported_delta: [bool; 3],
     pub events: Vec<MotionEvent>,
+    /// A hit reached `Player.removeEntitiesOnShoulder` (hurtServer offset
+    /// 48) inside this body's own tick (a motion hazard or starvation),
+    /// where no Game funnel respawns the parrots: the game drains this at
+    /// its shoulder step the same tick, refused and zeroed hits included.
+    pub shoulder_removal_pending: bool,
     pub attributes: LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>,
     pub impulse: ImpulseContext,
     /// `ServerPlayer.spawnExtraParticlesOnFall`: a mace smash on a grounded

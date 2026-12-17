@@ -50,7 +50,7 @@ fn horizon_extras() -> bool {
     HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// `text` cut into lines of at most `width` characters, at spaces where it has them.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
@@ -1636,7 +1636,6 @@ pub(crate) enum Act {
     ResetModKey(usize, usize),
     /// Setting `.1` of native mod `.0`'s page clicked: a toggle, choice or colour steps on.
     NativeSetting(usize, usize),
-    PageRow(usize, usize),
     /// Browse mods: the page of listing `.0` of `mod_browser`.
     ModProject(usize),
     /// The open project page's Install or Update.
@@ -1929,6 +1928,8 @@ pub struct OptionsUi {
     controller: shell::Shell<crate::controller_ui::ControllerScreen>,
     /// Horizon Extras, on the settings shell.
     pub(crate) extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
+    /// A registered page of its own, on the settings shell.
+    pub(crate) added: shell::Shell<crate::extras_ui::AddedScreen>,
     /// The radial menu's pages, on the settings shell.
     radial: shell::Shell<crate::radial_editor::RadialScreen>,
     /// The list of actions for one of the radial menu's slots.
@@ -2037,6 +2038,7 @@ impl Default for OptionsUi {
             graphics: Default::default(),
             controller: Default::default(),
             extras: Default::default(),
+            added: Default::default(),
             radial: Default::default(),
             radial_pick: Default::default(),
             shader: Default::default(),
@@ -2193,7 +2195,6 @@ fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
     }
     match act {
         Act::Cycle(opt) if !opt.available() => Some(tr("horizon.options.unavailable")),
-        Act::PageRow(page, row) => pages::tooltip(*page, *row),
         Act::ModKey(i, k) => {
             let installed = s.mods.installed.get(*i)?;
             let mapping = installed.native.as_ref()?.mappings.get(*k)?;
@@ -3169,7 +3170,7 @@ impl OptionsUi {
             Page::ModBrowser => self.mod_browser_rows(),
             Page::ModProject => self.mod_project_rows(),
             Page::NativeMod(i) => self.native_rows(s, i),
-            Page::Added(i) => self.added_rows(i),
+            Page::Added(_) => Vec::new(),
             _ => {
                 let _ = s;
                 Vec::new()
@@ -3380,11 +3381,13 @@ impl OptionsUi {
         if self.page() == Page::ControllerRadialName {
             return self.click_radial_name(s, atlas, (x, y), size, drag || right);
         }
+        // Waiting on a controller button: a click cancels the wait, on a registered
+        // page as on a shell one, and the waiting highlight leaves the layout.
+        if !drag && self.selected_pad_action.take().is_some() {
+            self.relayout();
+            return Vec::new();
+        }
         if self.shell().is_some() {
-            // Waiting on a controller button: a click cancels the wait.
-            if !drag && self.selected_pad_action.take().is_some() {
-                return Vec::new();
-            }
             // Waiting on a key: a mouse button binds, as on Key Binds.
             if self.selected_key.is_some() && !drag {
                 let button = if right {
@@ -3648,7 +3651,6 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
-                        Act::PageRow(p, r) => events.extend(self.page_act(*p, *r, self.shift)),
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods
@@ -3773,28 +3775,12 @@ impl OptionsUi {
         if opt == Opt::Preset {
             apply_preset(s);
         }
-        if opt == Opt::HighContrast {
-            // Options.highContrast: the built-in pack follows the option.
-            let on = s.resource_packs.iter().any(|id| id == "high_contrast");
-            if on != s.high_contrast {
-                s.resource_packs.retain(|id| id != "high_contrast");
-                if s.high_contrast {
-                    s.resource_packs.push("high_contrast".into());
-                }
-                // PackSelectionScreen reads the repository each time it
-                // opens: the next one starts from this selection.
-                self.pack_selection = s.resource_packs.clone();
-                self.pack_screen = None;
-                // The built-in pack is compatible: it never belongs on the
-                // incompatible list, in either direction of the switch.
-                let mut incompatible = s.file.list("incompatibleResourcePacks");
-                incompatible.retain(|id| id != "high_contrast");
-                s.file.set(
-                    "incompatibleResourcePacks",
-                    crate::options_file::V::List(incompatible),
-                );
-                events.push(Event::Packs(s.resource_packs.clone()));
-            }
+        if opt == Opt::HighContrast && s.sync_high_contrast_pack() {
+            // PackSelectionScreen reads the repository each time it opens: the
+            // next one starts from this selection.
+            self.pack_selection = s.resource_packs.clone();
+            self.pack_screen = None;
+            events.push(Event::Packs(s.resource_packs.clone()));
         }
         events.push(Event::Changed);
         if opt == Opt::Narrator {
@@ -4730,7 +4716,6 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
-                        Act::PageRow(p, r) => events.extend(self.page_act(p, r, shift)),
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods

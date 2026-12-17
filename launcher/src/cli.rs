@@ -948,6 +948,13 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
+    /// macOS: put the launcher's command line tool on your PATH (a link in ~/.local/bin and
+    /// one line in your shell's startup file), or take it off with --remove
+    CliPath {
+        /// Remove the link and the PATH line, and stop adding them back
+        #[arg(long)]
+        remove: bool,
+    },
     /// Write a bug report to a file you attach to the issue by hand; nothing is sent
     /// (docs/telemetry.md)
     BugReport {
@@ -1571,7 +1578,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             } else {
                 backend::MinecraftFrom::Install
             };
-            let tag = backend::prepared_in(&tag);
+            let (tag, native) = backend::prepare_target(&tag);
             let (preparer, minecraft) =
                 backend::preparer(&tag, &minecraft, from, &|line| eprintln!("{line}"))?;
             backend::sounds(&tag, &minecraft, &|line| println!("{line}"));
@@ -1589,10 +1596,19 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             if !backend::check_prepared(&tag) {
                 return Err(trf(
                     "The preparation of {version} ended, but its files are still not ready, so the game can't start.",
-                    &[("version", &tag)],
+                    &[("version", native.as_deref().unwrap_or(tag.as_str()))],
                 ));
             }
-            println!("{tag} is prepared.");
+            match &native {
+                Some(build) => println!(
+                    "{}",
+                    trf(
+                        "{build} is prepared: it reads the prepared files of {tag}.",
+                        &[("build", build.as_str()), ("tag", tag.as_str())],
+                    )
+                ),
+                None => println!("{tag} is prepared."),
+            }
         }
         Cmd::Play {
             allow_jar_downloads,
@@ -1928,6 +1944,27 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             } else {
                 horizon_launcher::desktop::install(backend::exe_path())?;
                 println!("Horizon is in the applications menu.");
+            }
+        }
+        Cmd::CliPath { remove } => {
+            let mut settings = backend::Settings::load();
+            settings.cli_path = Some(!remove);
+            settings.save()?;
+            if remove {
+                horizon_launcher::cli_path::remove()?;
+                println!("{}", tr("Removed Horizon's command line tool."));
+            } else {
+                let installed = horizon_launcher::cli_path::install(backend::exe_path())?;
+                println!(
+                    "{}",
+                    trf(
+                        "Linked {path}.",
+                        &[("path", &installed.link.display().to_string())]
+                    )
+                );
+                if installed.startup.is_some() {
+                    println!("{}", tr("Open a new Terminal to use it."));
+                }
             }
         }
         Cmd::Worlds { action } => worlds(

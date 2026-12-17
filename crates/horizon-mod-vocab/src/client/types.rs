@@ -16,6 +16,8 @@ pub enum ToastKind {
     System,
     /// A toast without one of the above families, including now-playing music.
     Other,
+    /// A toast a mod added with `ToastsClientHost::add_toast`.
+    Mod,
 }
 
 /// What a key did in an `input_key` event (GLFW's `action`: release 0, press 1, repeat 2).
@@ -369,6 +371,129 @@ pub struct ClientAudioOptions {
     pub master_volume: f32,
 }
 
+/// A client option that [`crate::ClientHost::set_client_option`] can change.
+///
+/// Each variant names one field of the option snapshots above. The value type is
+/// fixed per variant: bool options take [`ClientOptionValue::Bool`], integer
+/// options [`ClientOptionValue::Int`], decimal options [`ClientOptionValue::Float`],
+/// and [`Self::MainHand`] takes [`ClientOptionValue::Text`] (`"left"` or `"right"`).
+// exhaustive: the game matches every option to its options.txt key, so a new variant must fail to compile there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientOption {
+    /// Mouse sensitivity, normally between 0 and 1.
+    Sensitivity,
+    /// Whether horizontal mouse movement is inverted.
+    InvertX,
+    /// Whether vertical mouse movement is inverted.
+    InvertY,
+    /// Multiplier applied to mouse wheel movement.
+    MouseWheelSensitivity,
+    /// Whether scroll input is reduced to discrete steps.
+    DiscreteScroll,
+    /// Whether crouching toggles instead of requiring a held key.
+    ToggleCrouch,
+    /// Whether sprinting toggles instead of requiring a held key.
+    ToggleSprint,
+    /// Whether automatic jumping is enabled.
+    AutoJump,
+    /// Field of view in degrees, 30 to 110.
+    Fov,
+    /// Render distance in chunks.
+    RenderDistance,
+    /// Simulation distance in chunks.
+    SimulationDistance,
+    /// Brightness, 0 to 1.
+    Brightness,
+    /// Frame rate limit; 260 means unlimited.
+    MaxFps,
+    /// Whether vertical sync is on.
+    Vsync,
+    /// Whether the window is fullscreen.
+    Fullscreen,
+    /// Whether the view bobs while walking.
+    ViewBobbing,
+    /// Whether smooth lighting is on.
+    SmoothLighting,
+    /// Particle setting: 0 all, 1 decreased, 2 minimal.
+    Particles,
+    /// Entity distance scale.
+    EntityDistance,
+    /// Biome blend radius.
+    BiomeBlend,
+    /// Requested GUI scale; 0 means automatic.
+    GuiScale,
+    /// Attack indicator: 0 off, 1 crosshair, 2 hotbar.
+    AttackIndicator,
+    /// Which hand is the main one; `"left"` or `"right"`.
+    MainHand,
+    /// Whether the debug screen shows reduced information.
+    ReducedDebugInfo,
+    /// Whether advanced item tooltips are on.
+    AdvancedItemTooltips,
+    /// Whether the high contrast resource pack is on.
+    HighContrast,
+    /// Whether subtitles are shown.
+    ShowSubtitles,
+    /// Multiplier for how long subtitles and toasts stay.
+    NotificationDisplayTime,
+    /// Opacity of the background behind text, 0 to 1.
+    TextBackgroundOpacity,
+    /// Whether the text background opacity option applies only to chat.
+    BackgroundForChatOnly,
+    /// Menu background blur radius.
+    MenuBlur,
+    /// Which chat is shown: 0 all, 1 commands only, 2 hidden.
+    ChatVisibility,
+    /// Whether colours in chat show.
+    ChatColors,
+    /// Whether links in chat are clickable.
+    ChatLinks,
+    /// Raw `chatOpacity` preference, 0 to 1.
+    ChatOpacity,
+    /// Chat scale.
+    ChatScale,
+    /// Chat width, 0 to 1 of its range.
+    ChatWidth,
+    /// Chat height while the chat is open, 0 to 1 of its range.
+    ChatHeightFocused,
+    /// Chat height while the chat is closed, 0 to 1 of its range.
+    ChatHeightUnfocused,
+    /// Chat line spacing.
+    ChatLineSpacing,
+    /// Seconds between player chat messages showing.
+    ChatDelay,
+    /// Master volume, 0 to 1.
+    MasterVolume,
+}
+
+/// The value for one [`ClientOption`].
+// exhaustive: the game matches every value shape, so a new shape must fail to compile there.
+#[derive(Clone, Debug, PartialEq)]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientOptionValue {
+    /// A switch.
+    Bool(bool),
+    /// A whole number, including the numbered choices some options use.
+    Int(i32),
+    /// A decimal number.
+    Float(f64),
+    /// A named choice, such as a main hand.
+    Text(String),
+}
+
+/// Why [`crate::ClientHost::set_client_option`] refused a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientOptionError {
+    /// The value has the wrong type, is outside the option's range, or is not
+    /// one of its choices; the option keeps its previous value.
+    Refused(ClientOption, String),
+    /// The option cannot change while the game is running.
+    RestartOnly(ClientOption),
+}
+
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// Borrowed humanoid inputs at arm-pose extraction, shared by players and mobs.
 /// Poses are in main/off-hand order, before listeners answer; item declarations
@@ -630,83 +755,6 @@ pub enum SoundAttenuation {
     None,
     /// Fades linearly to silence at the sound's range.
     Linear,
-}
-
-/// A sound about to play, for `play_sound` (`SoundInstance`'s own settings:
-/// vanilla's `getIdentifier`, `getSource`, `getVolume`, `getPitch`, `getX/Y/Z`,
-/// `isLooping`, `getDelay`, `getAttenuation` and `isRelative`).
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct SoundPlay {
-    /// The sound event (`minecraft:entity.pig.ambient`).
-    pub identifier: String,
-    /// The mixer group it plays on.
-    pub source: SoundSource,
-    /// Its own volume, before the source's and the master's.
-    pub volume: f32,
-    /// Its pitch, 1.0 unchanged.
-    pub pitch: f32,
-    /// Where it plays, in blocks; meaningless when `relative`.
-    pub position: [f64; 3],
-    /// It restarts when it ends.
-    pub looping: bool,
-    /// Ticks between a looping sound's repeats (`SoundInstance.getDelay`): 0 loops it
-    /// seamlessly, more plays it again that many ticks after it ends.
-    pub delay: i32,
-    /// How it fades with distance.
-    pub attenuation: SoundAttenuation,
-    /// It plays at the listener, wherever they move.
-    pub relative: bool,
-}
-
-impl SoundPlay {
-    /// Sound event `identifier` at the listener, not fading with distance, on the interface
-    /// source at volume and pitch 1 (`SimpleSoundInstance.forUI`).
-    pub fn ui(identifier: &str) -> Self {
-        Self {
-            identifier: identifier.to_owned(),
-            source: SoundSource::Ui,
-            volume: 1.0,
-            pitch: 1.0,
-            position: [0.0; 3],
-            looping: false,
-            delay: 0,
-            attenuation: SoundAttenuation::None,
-            relative: true,
-        }
-    }
-    /// Sound event `identifier` at `position` on `source`, fading with distance, at volume
-    /// and pitch 1 (`SimpleSoundInstance`'s positioned constructor).
-    pub fn at(identifier: &str, source: SoundSource, position: [f64; 3]) -> Self {
-        Self {
-            identifier: identifier.to_owned(),
-            source,
-            volume: 1.0,
-            pitch: 1.0,
-            position,
-            looping: false,
-            delay: 0,
-            attenuation: SoundAttenuation::Linear,
-            relative: false,
-        }
-    }
-    /// The same sound at `volume`.
-    pub fn with_volume(self, volume: f32) -> Self {
-        Self { volume, ..self }
-    }
-    /// The same sound at `pitch`.
-    pub fn with_pitch(self, pitch: f32) -> Self {
-        Self { pitch, ..self }
-    }
-    /// The same sound looping, `delay` ticks between its repeats.
-    pub fn looping(self, delay: i32) -> Self {
-        Self {
-            looping: true,
-            delay,
-            ..self
-        }
-    }
 }
 
 /// A sound a client mod started with `play_local_sound`, to follow and control: `state`, `stop`

@@ -117,6 +117,19 @@ fn the_options_sizing_the_shadow_map_need_no_override() {
         &manifest(""),
         "option \"shadow_size\": no stage declares `override shadow_size: u32`",
     );
+    // The engine draws the entities into the map or not: their option needs no override either.
+    let mut files = sample().files;
+    let text = manifest("resolution_option = \"shadow_size\"\nentities_option = \"mob_shadows\"\n");
+    let text = format!(
+        "{text}[[options]]\nid = \"mob_shadows\"\nname = \"Mob shadows\"\ntype = \"bool\"\n\
+         default = true\n"
+    );
+    files.insert(MANIFEST.into(), text.into_bytes());
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    assert_eq!(
+        report.shadow.unwrap().entities_option.as_deref(),
+        Some("mob_shadows")
+    );
 }
 
 #[test]
@@ -343,6 +356,37 @@ file = "post.wgsl"
 }
 
 #[test]
+fn naming_held_item_exposes_the_field() {
+    let manifest = r#"
+schema = 1
+id = "held_item"
+name = "Held item"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * vec4<f32>(vec2<f32>(frame.held_item), 0.0, 1.0); }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("held_item: vec2<u32>"));
+    assert!(!composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(!composed.contains("held_item: vec2<u32>"));
+}
+
+#[test]
 fn overrides_match_the_options() {
     let post = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
     one(
@@ -495,17 +539,37 @@ fn only_a_material_that_calls_set_surface_needs_its_target() {
     let pack = Pack::from_files(files.clone()).unwrap();
     assert!(!calls(&pack));
     let material = pack.manifest.material.as_ref().unwrap().file.clone();
-    files.insert(
-        material,
-        b"override reflections: bool = true;
-fn material(input: MaterialInput) -> Surface {
-    set_surface(input.normal, 0.5, 7.0);
+    for (statement, expected) in [
+        ("set_surface(input.normal, 0.5, 7.0);", true),
+        ("set_surface (input.normal, 0.5, 7.0);", true),
+        ("set_surface /* note */ (input.normal, 0.5, 7.0);", true),
+        (
+            "set_surface /* outer /* nested */ end */ // args\n(input.normal, 0.5, 7.0);",
+            true,
+        ),
+        (
+            "let flags = Flags(1.0); let value = flags.set_surface;",
+            false,
+        ),
+        ("// set_surface(input.normal, 0.5, 7.0);", false),
+        ("/* set_surface(input.normal, 0.5, 7.0); */", false),
+    ] {
+        let source = format!(
+            "override reflections: bool = true;
+struct Flags {{ set_surface: f32 }}
+fn material(input: MaterialInput) -> Surface {{
+    {statement}
     return Surface(input.albedo);
-}
+}}
 "
-        .to_vec(),
-    );
-    assert!(calls(&Pack::from_files(files).unwrap()));
+        );
+        files.insert(material.clone(), source.into_bytes());
+        assert_eq!(
+            calls(&Pack::from_files(files.clone()).unwrap()),
+            expected,
+            "{statement}"
+        );
+    }
 }
 
 /// The sample with `[displacement]` added to its manifest and `material.wgsl` replaced.

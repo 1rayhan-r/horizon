@@ -474,7 +474,7 @@
   {
     "package": "horizon-client",
     "target": "lib",
-    "test": "game::inventory_add_tests::inventory_add_matches_the_vanilla_oracle",
+    "test": "game::inventory_add::inventory_add_tests::inventory_add_matches_the_vanilla_oracle",
     "path": "crates/horizon-client/src/game.rs",
     "reason": "parity harness: tools/test_inventory_add_parity.py runs it",
     "rationale": "The Rust side of the game-side inventory-add parity harness, run by its own driver: python tools/test_inventory_add_parity.py compiles the vanilla Inventory.add oracle, runs it, then selects this test with --include-ignored and HORIZON_INVENTORY_ADD_ORACLE pointing at the oracle output, and compares placements case by case. The test asserts nothing without that variable, so daily shards have nothing to run here; the driver runs it wherever the harness runs (the parity job, which a maintainer starts on a fork's pull request, and main's own parity run)."
@@ -794,7 +794,7 @@
   {
     "package": "horizon-client-render",
     "target": "lib",
-    "test": "level_loading::styled_loading_overlay_blends_both_logo_halves_on_gpu",
+    "test": "level_loading::styled_loading_overlay_blends_the_logo_fills_on_gpu",
     "path": "crates/horizon-client-render/src/level_loading.rs",
     "reason": "requires a software Vulkan adapter",
     "rationale": "Explicit software Vulkan test in tools/ci/ignored-tests/manual-horizon-client-render.txt; asserts both logo halves and the stock and styled progress bar on the real HUD pipeline."

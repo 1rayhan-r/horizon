@@ -424,6 +424,21 @@ impl Game<'_> {
             None => self.res.stations(),
         }
     }
+    /// The active painting variants and `#minecraft:placeable` tag: the
+    /// connected server's synced table when present, otherwise the world's
+    /// tables, falling back to the prepared vanilla table.
+    pub(super) fn painting_variants(&self) -> &paintings::PaintingVariants {
+        if let Some(v) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.painting_variants.as_ref())
+        {
+            return v;
+        }
+        self.world_tables
+            .as_ref()
+            .map_or(&self.painting_variants, |t| &t.painting_variants)
+    }
 
     /// What the chunk and far-terrain workers mesh with: the pack's context,
     /// over the world's biomes when it has its own.
@@ -680,7 +695,26 @@ impl Game<'_> {
                     .registry_order(),
             ));
         drop(registries);
+        let painting_variants = if shared.is_some() {
+            self.painting_variants.clone()
+        } else {
+            paintings::PaintingVariants::load_with_overlay(root, &overlay)
+        };
         conditions.check_errors()?;
+        // The variant registries are the server's, frozen when it starts: a `/reload` keeps them.
+        let spawn_registries = match self.world_tables.as_ref().filter(|_| reload) {
+            Some(tables) => tables.spawn_registries.clone(),
+            None => Arc::new(
+                horizon_client::mobs::finalize::SpawnRegistries::load_with(
+                    root,
+                    &overlay,
+                    pack_tags
+                        .get("worldgen/structure")
+                        .unwrap_or(&HashMap::new()),
+                )
+                .with_biome_tags(pack_tags.get("worldgen/biome").cloned()),
+            ),
+        };
         Ok((
             Some(Arc::new(WorldTables {
                 conditions,
@@ -695,6 +729,8 @@ impl Game<'_> {
                 reload_sources,
                 data_maps,
                 pack_tags,
+                painting_variants,
+                spawn_registries,
             })),
             health,
             datapack_registries,
@@ -718,10 +754,12 @@ impl Game<'_> {
             .iter()
             .filter_map(|declaration| declaration.key.split_once(':'))
             .collect();
-        // Content files come before the world's enabled packs, lowest priority first.
-        let packs: Vec<_> = std::iter::once(&stack.content)
-            .chain(stack.enabled_packs())
-            .collect();
+        // The content overlay's layers, lowest priority first, as the content
+        // tables read them: the packs below the built-in pack (with the
+        // built-in pack on their shared paths), the passive content, then the
+        // packs above it.
+        let (base, above) = stack.overlay_layers();
+        let packs: Vec<_> = base.into_iter().chain(above).collect();
         let files: Vec<_> = horizon_client::datapack::registry_files(
             &packs,
             &keys,
@@ -773,6 +811,11 @@ impl Game<'_> {
         self.install_block_maps();
         self.install_profession_save_snapshots();
         self.share_mob_maps();
+        if self.options.execution_role.is_logical_server()
+            && let Some(registries) = self.spawn_registry_snapshot()
+        {
+            registries.install_sounds();
+        }
         horizon_client::datapack_net::serve(self.mods.datapack_registries.clone());
         horizon_client::data_maps_net::serve(
             self.world_tables
@@ -807,7 +850,10 @@ impl Game<'_> {
             .iter()
             .filter(|g| g.placed && g.participates_online())
         {
-            horizon_client::data_maps_net::reload_connection(&guest.sender, guest.brand == "horizon");
+            horizon_client::data_maps_net::reload_connection(
+                &guest.sender,
+                guest.brand == "horizon",
+            );
         }
     }
     /// Reload the content tables with the world's packs, as

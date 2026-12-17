@@ -780,24 +780,45 @@ impl Game<'_> {
     ) -> Vec<(Target, f64)> {
         let level = self.experience.level;
         // A selector asks a candidate's type repeatedly; fill the mob id cache once for this
-        // selection so `target_type` does not scan every mob for every candidate.
-        if candidates.len() >= 4 && candidates.iter().any(|t| matches!(t, Target::Mob(_))) {
+        // selection so `target_type` does not scan every mob for every candidate, unless the
+        // cache already names every mob where it stands (the common case when one command
+        // block re-runs its selector every tick).
+        if candidates.len() >= 4
+            && candidates.iter().any(|t| matches!(t, Target::Mob(_)))
+            && !self.mob_index.covers(&self.mobs)
+        {
             self.mob_index.rebuild(&self.mobs);
         }
         let candidates = self.filter_alive_candidates(s, candidates);
-        // EntitySelector tests the type before any predicate. With no scores=
-        // or team= (whose holders may be made as they are read), the rest of
-        // the extra filter is a pure test of each candidate, so the ones of
-        // another type leave first: `@e[type=marker,tag=…]` no longer reads
-        // the tags of every falling block and item in the level.
-        let candidates = if !s.types.is_empty() && s.scores.is_empty() && s.teams.is_empty() {
-            candidates
-                .into_iter()
-                .filter(|&t| self.selector_types_match(s, &self.target_type(t)))
-                .collect()
-        } else {
-            candidates
-        };
+        // Resolve each candidate's type once, for this selection only: the
+        // type test below and the one in the loop used to build the string
+        // twice per candidate. With no `type=` the loop's test is vacuous
+        // and no candidate's type is read at all.
+        let mut types: Vec<std::borrow::Cow<'static, str>> = Vec::new();
+        let mut candidates = candidates;
+        if !s.types.is_empty() {
+            types = candidates
+                .iter()
+                .map(|&t| self.target_type_cow(t))
+                .collect();
+            // EntitySelector tests the type before any predicate. With no scores=
+            // or team= (whose holders may be made as they are read), the rest of
+            // the extra filter is a pure test of each candidate, so the ones of
+            // another type leave first: `@e[type=marker,tag=…]` no longer reads
+            // the tags of every falling block and item in the level.
+            if s.scores.is_empty() && s.teams.is_empty() {
+                let mut kept = Vec::with_capacity(candidates.len());
+                let mut kept_types = Vec::with_capacity(types.len());
+                for (t, ty) in candidates.into_iter().zip(types) {
+                    if self.selector_types_match(s, &ty) {
+                        kept.push(t);
+                        kept_types.push(ty);
+                    }
+                }
+                candidates = kept;
+                types = kept_types;
+            }
+        }
         // Scores, teams, tags, NBT, predicates and advancements are the only options that
         // need the extra filter. A type/distance selector skips its set: every candidate
         // already passes.
@@ -810,20 +831,25 @@ impl Game<'_> {
         let passing = needs_extra.then(|| self.selector_extra_filter(&candidates, s));
         candidates
             .into_iter()
-            .filter_map(|t| {
-                let p = self.target_position(t)?;
-                let ty = self.target_type(t);
-                if !self.selector_types_match(s, &ty) {
+            .enumerate()
+            .filter_map(|(i, t)| {
+                // `types` holds this candidate's type when the selector named any; with
+                // none named the test is vacuous and the "" here is never read. The type
+                // test is pure, so it runs before the position lookup it can spare a
+                // wrong-typed candidate.
+                let ty: &str = types.get(i).map_or("", |ty| ty.as_ref());
+                if !self.selector_types_match(s, ty) {
                     return None;
                 }
                 if !s.include_entities
                     && !t.is_player()
-                    && s.types.iter().all(|(w, n)| *n || w != &ty)
+                    && s.types.iter().all(|(w, n)| *n || w != ty)
                     && s.kind != 'e'
                     && s.kind != 'n'
                 {
                     return None;
                 }
+                let p = self.target_position(t)?;
                 for (name, neg) in &s.names {
                     let n = self.target_plain_name(t);
                     if (n == *name) == *neg {
@@ -861,8 +887,13 @@ impl Game<'_> {
                 {
                     return None;
                 }
-                // x_rotation is the pitch, y_rotation the yaw (getXRot, getYRot).
-                let [yaw, pitch] = self.target_rotation(t);
+                // x_rotation is the pitch, y_rotation the yaw (getXRot, getYRot). A
+                // selector with no rotation filter never reads a rotation.
+                let [yaw, pitch] = if s.x_rotation.is_some() || s.y_rotation.is_some() {
+                    self.target_rotation(t)
+                } else {
+                    [0.0; 2]
+                };
                 if let Some(range) = s.x_rotation
                     && !rotation_in(range, pitch)
                 {
@@ -904,7 +935,8 @@ impl Game<'_> {
         let original = self.level_candidates();
         // Counts preserve every occurrence, including nonwalk fallback targets.
         // The map is never iterated to choose order and is not an order store.
-        let mut remaining = std::collections::HashMap::<Target, usize>::new();
+        let mut remaining = horizon_client::fast_hash::FxHashMap::<Target, usize>::default();
+        remaining.reserve(original.len());
         for target in &original {
             *remaining.entry(*target).or_default() += 1;
         }
@@ -1196,6 +1228,7 @@ impl Game<'_> {
             id if id.starts_with("modprofile.") => self.cmd_modprofile(id),
             "debug" => self.cmd_debug(ctx),
             "jfr" => self.cmd_jfr(ctx),
+            "perf.start" | "perf.stop" => self.cmd_perf(id),
             "version" => self.cmd_version(),
             id if id.starts_with("test.") => self.cmd_test(id, ctx),
             "compute" => self.cmd_compute(ctx),
@@ -4348,14 +4381,81 @@ impl Game<'_> {
         out
     }
     /// ListPlayersCommand: every online player in join order (a single-player
-    /// owner is one of them), with the count and the max.
-    fn cmd_list(&mut self, ctx: &Context) -> R<i32> {
-        let players: Vec<(u128, String)> = self
-            .lan
-            .iter()
-            .flat_map(|h| h.hub.online_players())
-            .map(|g| (g.uuid, g.name.clone()))
-            .collect();
+    /// owner is one of them), including players held by worker regions, with the
+    /// count and the max. Non-privileged player callers do not see vanished
+    /// players they lack permission to see.
+    pub(in crate::game) fn cmd_list(&mut self, ctx: &Context) -> R<i32> {
+        self.sync_shared_player_visibility();
+        let source_is_player = self
+            .command_source
+            .map_or(self.lan_acting.is_some() || self.player.is_some(), |s| {
+                s.origin_player
+            });
+        let players: Vec<(u128, String)> = if source_is_player
+            && let Some(acting) = self.lan_acting
+        {
+            self.lan
+                .as_ref()
+                .and_then(|h| {
+                    h.hub
+                        .guest(acting)
+                        .map(|viewer| h.hub.visible_online_players(Some(viewer)))
+                })
+                .unwrap_or_default()
+        } else if let Some((remote_conn, permission)) = self
+            .regions
+            .remote_source
+            .as_ref()
+            .and_then(|s| s.conn.map(|conn| (conn, s.permission)))
+        {
+            let candidates = self
+                .lan
+                .as_ref()
+                .map(|h| h.hub.visible_online_players(None))
+                .unwrap_or_default();
+            let viewer_uuid = self.lan.as_ref().and_then(|h| {
+                h.hub.guest(remote_conn).map(|g| g.uuid).or_else(|| {
+                    h.hub
+                        .far_players()
+                        .into_iter()
+                        .find(|f| f.conn == remote_conn)
+                        .map(|f| f.uuid)
+                })
+            });
+            let mut visible = Vec::with_capacity(candidates.len());
+            for (uuid, name) in candidates {
+                let can_see = if viewer_uuid == Some(uuid)
+                    || self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|h| h.hub.sees(permission, uuid))
+                {
+                    true
+                } else if let Some(viewer) = viewer_uuid
+                    && let Some(node) = self
+                        .lan
+                        .as_ref()
+                        .and_then(|h| h.hub.node_hidden.get(&uuid).cloned())
+                {
+                    self.kept_node_answer(&node, viewer)
+                        && !self
+                            .lan
+                            .as_ref()
+                            .is_some_and(|h| h.hub.is_refreshing(uuid))
+                } else {
+                    false
+                };
+                if can_see {
+                    visible.push((uuid, name));
+                }
+            }
+            visible
+        } else {
+            self.lan
+                .as_ref()
+                .map(|h| h.hub.visible_online_players(None))
+                .unwrap_or_default()
+        };
         let max = self
             .lan
             .as_ref()
@@ -4576,181 +4676,7 @@ mod enchant_player_tests;
 #[cfg(test)]
 mod fishing_bobber_selector_tests;
 #[cfg(test)]
-mod teleport_pitch_tests {
-    #[test]
-    #[ignore = "daily"]
-    fn teleport_and_rotate_resolve_pitch_at_their_own_boundary() {
-        use super::Target;
-        use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:zombie")
-            .unwrap()
-            .clone();
-        game.mobs.push(horizon_client::mobs::Mob::new(
-            42,
-            kind,
-            horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
-            0.0,
-        ));
-        for (rotation, expected) in [
-            ([40.0, f32::NAN], [40.0, 20.0]),
-            ([f32::INFINITY, 30.0], [10.0, 30.0]),
-            ([40.0, f32::INFINITY], [40.0, 90.0]),
-            ([40.0, f32::NEG_INFINITY], [40.0, -90.0]),
-        ] {
-            game.yaw = 10.0;
-            game.pitch = 20.0;
-            game.teleport_to_in_level(
-                Target::Player,
-                [0.0; 3],
-                Some(rotation),
-                [false; 3],
-                true,
-                false,
-            );
-            assert_eq!([game.yaw, game.pitch], expected);
-            game.mobs[0].yaw = 10.0;
-            game.mobs[0].head_pitch = 20.0;
-            game.teleport_to_in_level(
-                Target::Mob(42),
-                [0.0; 3],
-                Some(rotation),
-                [false; 3],
-                true,
-                false,
-            );
-            assert_eq!([game.mobs[0].yaw, game.mobs[0].head_pitch], expected);
-        }
-        game.build_registries();
-        game.set_allow_commands(true);
-        for (command, expected) in [
-            ("rotate @e[type=minecraft:zombie,limit=1] 0 360", 90.0),
-            ("tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 360", 0.0),
-            ("tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 270", -90.0),
-        ] {
-            assert!(game.run_command(command), "{command}");
-            assert_eq!(game.mobs[0].head_pitch, expected, "{command}");
-        }
-        for (source, target, angle, expected) in [
-            (90.0, 90.0, "~100", 90.0),
-            (-90.0, -90.0, "~-100", -90.0),
-            (0.0, -90.0, "~100", -90.0),
-            (0.0, 90.0, "~-100", 90.0),
-        ] {
-            game.pitch = source;
-            game.mobs[0].head_pitch = target;
-            assert!(game.run_command(&format!(
-                "tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 {angle}"
-            )));
-            assert_eq!(game.mobs[0].head_pitch, expected);
-        }
-        game.yaw = 190.0;
-        game.mobs[0].yaw = 170.0;
-        assert!(game.run_command("tp @e[type=minecraft:zombie,limit=1] 0 0 0 ~ ~"));
-        assert_eq!(game.mobs[0].yaw, 190.0, "relative yaw wraps the delta");
-
-        game.mobs[0].head_pitch = 360.0;
-        assert!(
-            game.run_command(
-                "tp @e[type=minecraft:zombie,limit=1] @e[type=minecraft:zombie,limit=1]"
-            )
-        );
-        assert_eq!(
-            game.mobs[0].head_pitch, 0.0,
-            "destination rotation wraps too"
-        );
-
-        let overflow = "9".repeat(400);
-        for (pitch, expected) in [(overflow.clone(), 90.0), (format!("-{overflow}"), -90.0)] {
-            assert!(game.run_command(&format!(
-                "rotate @e[type=minecraft:zombie,limit=1] 0 {pitch}"
-            )));
-            assert_eq!(game.mobs[0].head_pitch, expected);
-        }
-        for (yaw, pitch, expected) in [
-            ("40", overflow.as_str(), [40.0, 20.0]),
-            (overflow.as_str(), "30", [10.0, 30.0]),
-        ] {
-            game.mobs[0].yaw = 10.0;
-            game.mobs[0].head_pitch = 20.0;
-            assert!(game.run_command(&format!(
-                "tp @e[type=minecraft:zombie,limit=1] 0 0 0 {yaw} {pitch}"
-            )));
-            assert_eq!([game.mobs[0].yaw, game.mobs[0].head_pitch], expected);
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn teleport_to_the_current_position_marks_the_player_for_sync() {
-        use super::Target;
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
-
-        with_game(|game| {
-            let at = Vec3::new(0.5, 64.0, 0.5);
-            game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
-
-            game.teleport_to_in_level(
-                Target::Player,
-                [at.x, at.y, at.z],
-                None,
-                [false; 3],
-                false,
-                false,
-            );
-
-            assert!(game.player.as_ref().is_some_and(|p| p.teleported));
-        });
-    }
-
-    #[test]
-    fn pitch_wraps_before_clamping() {
-        assert_eq!(super::entity_pitch(360.0), 0.0);
-        assert_eq!(super::entity_pitch(450.0), 90.0);
-        assert_eq!(super::entity_pitch(-360.0), 0.0);
-        assert_eq!(super::entity_pitch(-450.0), -90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(270.0)), -90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(-270.0)), 90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(360.0)), 0.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(450.0)), 90.0);
-        assert_eq!(super::wrap_degrees(190.0), -170.0);
-        assert_eq!(super::wrap_degrees(540.0), -180.0);
-    }
-}
+mod teleport_pitch_tests;
 
 #[cfg(test)]
 mod difficulty_tests {

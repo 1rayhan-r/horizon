@@ -52,6 +52,8 @@ mod inside_walk_tests {
     static KILL_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
     static PANIC_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
     static ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Also ask for the engine's FREEZE (a chillberry bush) in the fire.
+    static FREEZES: AtomicBool = AtomicBool::new(false);
 
     fn reset(kill: usize, panic: usize, enabled: bool) {
         mod_api::__private::resolve_effects(["minecraft:wither"], |_| Some(0)).unwrap();
@@ -59,6 +61,7 @@ mod inside_walk_tests {
         KILL_AFTER.store(kill, Ordering::SeqCst);
         PANIC_AFTER.store(panic, Ordering::SeqCst);
         ENABLED.store(enabled, Ordering::SeqCst);
+        FREEZES.store(false, Ordering::SeqCst);
     }
 
     /// What the fire's callback does, as a part's would.
@@ -69,6 +72,9 @@ mod inside_walk_tests {
         drop(contacts);
         if seen > PANIC_AFTER.load(Ordering::SeqCst) {
             panic!("an entity_inside part panics");
+        }
+        if FREEZES.load(Ordering::SeqCst) {
+            staged.apply(mod_api::InsideEffect::Freeze);
         }
         if seen > KILL_AFTER.load(Ordering::SeqCst) {
             staged.run_after(
@@ -170,6 +176,52 @@ mod inside_walk_tests {
                     "the wither effect reached the mob's own list"
                 );
                 assert!(crate::block_contact::take_pending().is_empty());
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// A part's `InsideEffect::Freeze` (a chillberry bush) freezes a mob as powder snow does:
+    /// the walk sets `in_powder_snow` and the freezing read after it raises `ticks_frozen`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_parts_freeze_effect_freezes_a_mob() {
+        let _test = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset(usize::MAX, usize::MAX, true);
+        FREEZES.store(true, Ordering::SeqCst);
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in [1, 2] {
+                    world.set(x, 64, 1, stone).unwrap();
+                }
+                install_walk_hooks();
+            },
+            |w, types| {
+                let mut mob = mob_at_move(types);
+                let mut level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                crate::block_contact::in_level(Some("minecraft:overworld"), || {
+                    walk_and_freeze(&mut mob, w, &mut level.level(), &mut events);
+                });
+                assert!(mob.in_powder_snow, "FREEZE set the powder snow flag");
+                assert!(mob.ticks_frozen > 0, "the freezing read raised the frost");
+                // With the part gone the flag clears and the frost thaws.
+                reset(usize::MAX, usize::MAX, false);
+                let frozen = mob.ticks_frozen;
+                mob.previous = mob.position;
+                mob.in_powder_snow = false;
+                crate::block_contact::in_level(Some("minecraft:overworld"), || {
+                    walk_and_freeze(&mut mob, w, &mut level.level(), &mut events);
+                });
+                assert!(mob.ticks_frozen < frozen, "no part, no frost: it thaws");
             },
         );
         assert!(ran, "the vanilla test resources must be available");
@@ -441,8 +493,15 @@ pub struct Ai {
     pub last_hurt_by_time: i32,
     /// The bare UUID of an unresolved `lastHurtByMob` (see `hurt_by`).
     pub last_hurt_by_ref: Option<[i32; 4]>,
-    /// Ticks left during which kills count as player kills.
+    /// `LivingEntity.lastHurtByPlayerMemoryTime`: ticks left during which
+    /// kills count as player kills.
     pub last_hurt_by_player: i32,
+    /// The age until which a goal's or sensor's choice keeps the tick's
+    /// player on this mob (`MobWorld::see_player`, `lan_mobs::player_for`).
+    pub player_hold: i32,
+    /// `LivingEntity.lastHurtByPlayer`: the player reference (its UUID), saved
+    /// beside the memory time above; `baseTick` drops it once that runs out.
+    pub last_hurt_by_player_ref: Option<[i32; 4]>,
     pub no_action_time: i32,
     pub ai_paused: bool, // A mod paused serverAiStep (`MobRef::set_ai_paused`): mobs/ai_pause.rs.
     pub dab_turns: u32,
@@ -1124,6 +1183,9 @@ pub fn tick_until_consumption(
     m.ai.seen_cache.clear();
     if m.ai.last_hurt_by_player > 0 {
         m.ai.last_hurt_by_player -= 1;
+    } else {
+        // `LivingEntity.baseTick`: the memory spent, the reference goes too.
+        m.ai.last_hurt_by_player_ref = None;
     }
     drop_invalid_player_target(m, w);
     // Mob.tick pre-update hooks (Creeper.tick swells before super.tick).
@@ -1722,8 +1784,20 @@ pub(crate) fn effects_from_blocks(
         if !m.alive() {
             break;
         }
-        if let mod_api::PlannedInside::Write(write) = planned {
-            apply_entity_write(m, w, level, events, write);
+        match planned {
+            // The engine effects a part asks for apply as powder snow's own do: FREEZE
+            // sets `in_powder_snow` (the freezing read after the walk then raises
+            // `ticks_frozen`), EXTINGUISH puts the fire out.
+            mod_api::PlannedInside::Effect(mod_api::InsideEffect::Freeze) => {
+                m.in_powder_snow = true;
+            }
+            mod_api::PlannedInside::Effect(mod_api::InsideEffect::Extinguish) => {
+                m.extinguish_fire();
+            }
+            mod_api::PlannedInside::Effect(_) => {}
+            mod_api::PlannedInside::Write(write) => {
+                apply_entity_write(m, w, level, events, write);
+            }
         }
     }
 }
@@ -1966,6 +2040,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                 }
                 let moved = self.m.previous.subtract(self.m.position);
                 if self.w.prop(x, y, z, "age") != Some("0")
+                    && crate::gameplay_knobs::berry_bush_pricks(self.m)
                     && moved.horizontal_distance_squared() > 0.0
                     && (moved.x.abs() >= f64::from(0.003_f32)
                         || moved.z.abs() >= f64::from(0.003_f32))
@@ -2988,16 +3063,22 @@ pub(super) fn push_entities(
     {
         targets.push((Who::Player, p.position, p.passenger, false, false));
     }
-    let root = root_vehicle(w, m.id, m.extra.mount);
+    // The pusher's root vehicle, walked only for a candidate it could
+    // share: most push queries meet nobody, and the walk reads the
+    // snapshot by id for every link of a ridden stack.
+    let mut root: Option<u32> = None;
     for o in w.others_near(bounds) {
         if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
+            let root = *root.get_or_insert_with(|| root_vehicle(w, m.id, m.extra.mount));
             let same = root_vehicle(w, o.id, o.vehicle) == root;
             targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
         }
     }
     // EntitySelector.pushableBy(this): the teams' collision rules.
-    let own = w.teams.of(Who::Mob(m.id));
-    targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    if !targets.is_empty() {
+        let own = w.teams.of(Who::Mob(m.id));
+        targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+    }
     // Cramming: a quarter of the ticks spent with `maxEntityCramming` or more
     // others around that are not riding anything hurts it by 6.
     let limit = w.max_entity_cramming;
@@ -3518,7 +3599,7 @@ fn species_ai_step(
             }
         }
         s if super::equine::is_equine(s) => super::equine::ai_step(m, w, events),
-        Species::Phantom => super::phantom::flap_sound(m, events),
+        Species::Phantom => super::phantom::flap_sound_server(m, events),
         Species::Warden => super::warden::ai_step(m, events),
         Species::Guardian | Species::ElderGuardian => super::guardian::ai_step(m, w, events),
         Species::Vex => super::vex::ai_step(m, w, level),
@@ -4068,6 +4149,80 @@ pub fn walk_target_value(m: &Mob, w: &MobWorld, p: [i32; 3]) -> f32 {
     }
     0.0
 }
+/// The highest value [`walk_target_value`] can return for this mob, where
+/// the branches above cap it without reading a block: `Some(10.0)` where a
+/// branch answers 10.0 at most, `Some(0.0)` where every branch answers 0.0,
+/// and the hostile branch's cap, the exact f32 maximum of
+/// `-(brightness - 0.5)` over light levels 0..=15 at the dimension's
+/// ambient — only for an ambient in `[0, 1]`, where that curve rises.
+/// Taking the maximum over the rounded curve, rather than the closed
+/// form `0.5 - ambient`, matters: the curve can round 1 ulp below the
+/// ambient (level 4 at an ambient just below 1), scoring 1 ulp above
+/// `0.5 - ambient`, so the closed form would undershoot the true cap
+/// and let `pick_best` skip that better candidate after an earlier one
+/// reached the closed form. The branches that answer `light()` off
+/// their best block (turtle, mooshroom, other animals) cap at 10.0 only
+/// while that light tops out at 0.5, i.e. an ambient of at most 1 —
+/// brightness runs from the
+/// ambient at level 0 to 1 at level 15, so past 1 a dark cell's light alone
+/// beats 10 once the ambient passes 10.5, and no cap is proven there.
+/// Silverfish (10 on an infested host, else the hostile branch) keeps the
+/// hostile branch's `[0, 1]` gate. `None` for the guardian family's water
+/// branch (`10.0 + light`), whose cap the caller does not need.
+pub fn walk_target_ceiling(m: &Mob, w: &MobWorld) -> Option<f32> {
+    let s = m.species();
+    if family(s) == Family::Guardian {
+        return None;
+    }
+    let ambient = w.dimension_type.ambient_light;
+    if matches!(
+        s,
+        Species::HappyGhast | Species::Strider | Species::Hoglin | Species::Bee
+    ) {
+        return Some(10.0);
+    }
+    if matches!(s, Species::Turtle | Species::Mooshroom) {
+        return (ambient <= 1.0).then_some(10.0);
+    }
+    if s == Species::Silverfish {
+        return (0.0..=1.0).contains(&ambient).then_some(10.0);
+    }
+    if matches!(
+        s,
+        Species::Nautilus
+            | Species::ZombieNautilus
+            | Species::Axolotl
+            | Species::Creaking
+            | Species::Enderman
+            | Species::Pillager
+            | Species::Warden
+    ) {
+        return Some(0.0);
+    }
+    if m.hostile()
+        && !matches!(
+            s,
+            Species::Slime | Species::MagmaCube | Species::Ghast | Species::Phantom
+        )
+    {
+        if !(0.0..=1.0).contains(&ambient) {
+            return None;
+        }
+        // The rounded curve can dip below the ambient (see the doc
+        // comment), so `0.5 - ambient` is not quite an upper bound; the
+        // maximum over every level `brightness` can produce is.
+        let mut ceiling = f32::NEG_INFINITY;
+        for level in 0u8..=15 {
+            let score = -(crate::screen_effects::lightmap_brightness(ambient, level) - 0.5);
+            ceiling = ceiling.max(score);
+        }
+        return Some(ceiling);
+    }
+    if m.kind.flags.animal {
+        return (ambient <= 1.0).then_some(10.0);
+    }
+    Some(0.0)
+}
 /// Species damage filters (LivingEntity.hurtServer overrides).
 pub fn accepts_damage(
     m: &mut Mob,
@@ -4387,6 +4542,7 @@ pub(crate) fn tick_effects(
                 if let Some(mods) = mods
                     && let Some(index) = m.extra.effects[pos].registry_index
                 {
+                    m.mod_effect_ticks = m.mod_effect_ticks.wrapping_add(1);
                     // Removed before it counts down.
                     expired = !mods.tick_mod_effect(level, index, m, count, amp);
                     after_hurt(m);
@@ -7754,6 +7910,59 @@ mod silverfish_walk_target_tests {
             let dirt = walk_target_value(&m, w, [2, 65, 0]);
             assert!(dirt < 10.0, "standing on dirt falls through, got {dirt}");
         });
+        assert!(ran, "vanilla data is missing");
+    }
+}
+
+#[cfg(test)]
+mod walk_target_ceiling_tests {
+    use super::*;
+    use crate::mobs::world::with_built_test_world;
+
+    /// `walk_target_ceiling` gates its light-dependent caps on the ambient
+    /// range they are proven for: past an ambient of 1 a dark cell's
+    /// `light()` alone beats an animal's (or turtle's) 10.0 best-block
+    /// score, and below 0 a silverfish's hostile fallback beats its 10.0
+    /// infested-host score — so both answer no ceiling there, and the
+    /// in-range caps the ceiling skip relies on are unchanged. A hostile's
+    /// ceiling is the rounded curve's true maximum, which can sit 1 ulp
+    /// above the closed form `0.5 - ambient`.
+    #[test]
+    #[ignore = "daily"]
+    fn light_dependent_ceilings_gate_on_the_ambient_range() {
+        let ran = with_built_test_world(
+            &[],
+            |_, _| {},
+            |w, types| {
+                let ceiling = |id: &str, ambient: f32| {
+                    let m = Mob::new(
+                        1,
+                        std::sync::Arc::new(types.types[id].clone()),
+                        Vec3::new(0.5, 64.0, 0.5),
+                        0.0,
+                    );
+                    let mut dimension_type = w.dimension_type.clone();
+                    dimension_type.ambient_light = ambient;
+                    let w = MobWorld {
+                        dimension_type: &dimension_type,
+                        ..w.clone()
+                    };
+                    walk_target_ceiling(&m, &w)
+                };
+                assert_eq!(ceiling("minecraft:cow", 0.0), Some(10.0));
+                assert_eq!(ceiling("minecraft:cow", 100.0), None);
+                assert_eq!(ceiling("minecraft:turtle", 0.0), Some(10.0));
+                assert_eq!(ceiling("minecraft:turtle", 100.0), None);
+                assert_eq!(ceiling("minecraft:silverfish", 0.0), Some(10.0));
+                assert_eq!(ceiling("minecraft:silverfish", -20.0), None);
+                // Just below an ambient of 1 the brightness curve rounds
+                // 1 ulp below the ambient at level 4, so a hostile scores
+                // higher there than at level 0: the ceiling is that true
+                // maximum (-0.49999988), not `0.5 - ambient` (-0.49999994),
+                // which `pick_best` would wrongly treat as unreachable.
+                assert_eq!(ceiling("minecraft:zombie", 0.99999994), Some(-0.49999988));
+            },
+        );
         assert!(ran, "vanilla data is missing");
     }
 }

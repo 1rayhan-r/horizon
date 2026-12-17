@@ -2120,6 +2120,8 @@ pub fn frame_inputs(
         right_handed: u32::from(pack.right_handed),
         first_person: u32::from(frame.first_person),
         player_padding: [0; 2],
+        held_item: pack.held_item,
+        held_item_padding: [0; 2],
     }
 }
 
@@ -2490,6 +2492,21 @@ mod tests {
                 super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
             assert_eq!(inputs.boss_battle, expected, "iris bossBattle={iris}");
         }
+    }
+
+    #[test]
+    fn held_item_frame_inputs_copy_the_hands_material_ids() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.pack.held_item = [12, 0];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [12, 0]);
+        frame.pack.held_item = [0, 65535];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [0, 65535]);
+        frame.pack.held_item = [0, 0];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.held_item, [0, 0]);
     }
 
     #[test]
@@ -2889,9 +2906,10 @@ api = \"0.2\"
     fn device(needs_depth_load: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
         let adapter = crate::gfx::test_gpu::adapter()?;
         if needs_depth_load && !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return None;
         }
-        Some(crate::gfx::test_gpu::device(&adapter))
+        crate::gfx::test_gpu::request_device(&adapter, &Default::default())
     }
 
     /// A pack's frame with nothing but an SDR display written (`headroom` 1): the tonemap
@@ -3769,7 +3787,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut world_post = crate::gfx::world_post::Post::new(&device, format);
         if !world_post.supports_taa() {
-            eprintln!("TAA under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         world_post.taa = true;
@@ -3964,7 +3982,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         if !crate::gfx::world_post::Post::new(&device, format).supports_taa() {
-            eprintln!("TAA upscaling under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         // A 4×4 staircase edge from 64 below the diagonal to 192 on and above it.
@@ -4025,7 +4043,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut world_post = crate::gfx::world_post::Post::new(&device, format);
         if !world_post.supports_taa() {
-            eprintln!("TAA upscale hold under a pack GPU skipped: TAA unsupported");
+            crate::gfx::test_gpu::skip_or_fail("TAA unsupported");
             return;
         }
         world_post.taa = true;

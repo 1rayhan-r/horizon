@@ -538,6 +538,19 @@ impl Game<'_> {
         self.cooldowns = Default::default();
         self.sleeping = None;
         self.sleep_timer = 0;
+        self.ui.difficulty = 0;
+        self.level.difficulty_locked = false;
+        self.remote_world_options_difficulty(self.ui.difficulty, self.level.difficulty_locked);
+        self.remote_close_local();
+        self.close_dialogs();
+        self.link_prompt = None;
+        self.command_prompt = None;
+        self.server_packs.prompt = None;
+        self.book = None;
+        self.sign_edit = None;
+        self.ui.death_time = 0;
+        self.ui.death_confirm = None;
+        self.ui.death_cause = None;
     }
 
     fn dispatch_studio_replay_packets(
@@ -1106,12 +1119,12 @@ impl Game<'_> {
             // restore. Start the next world in first person with visible hands.
             self.camera_type = horizon_client::camera::CameraType::FirstPerson;
             if let Some(title) = self.title.as_mut() {
-                title.mode = horizon_client::title::Mode::Main;
+                title.apply_mode(horizon_client::title::Mode::Main);
             }
         } else if self.integrated.is_none() && self.lan.is_none() {
             let _ = self.close_world();
             if let Some(title) = self.title.as_mut() {
-                title.mode = horizon_client::title::Mode::Main;
+                title.apply_mode(horizon_client::title::Mode::Main);
             }
         }
         closed

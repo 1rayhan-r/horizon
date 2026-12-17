@@ -11,6 +11,8 @@ mod friction_tests;
 mod lifetime_tests;
 #[cfg(test)]
 mod paddle_sound_tests;
+#[cfg(test)]
+mod rider_fall_tests;
 mod placement;
 pub(super) use placement::OutlineFluidRay;
 
@@ -1115,7 +1117,7 @@ impl Game<'_> {
                         .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
                 {
                     for &cell in &snow {
-                        self.powder_snow_melt(BlockPos::new(cell[0], cell[1], cell[2]));
+                        self.powder_snow_melt_nonplayer(BlockPos::new(cell[0], cell[1], cell[2]));
                     }
                 }
                 if water || !snow.is_empty() {
@@ -1563,6 +1565,7 @@ impl Game<'_> {
         if damage > 0.0
             && let Some(destroyed) = hurt
         {
+            self.set_player_hurt_target(None);
             let (knockback, _) =
                 self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), scale);
             if knockback > 0.0 {

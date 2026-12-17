@@ -490,7 +490,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w, level.random());
+    tick_sensors(m, w, level.random(), events);
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
@@ -592,7 +592,7 @@ fn sync(m: &mut Mob, now: i64) {
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom, events: &mut Vec<MobEvent>) {
     for i in 0..9 {
         let fire = {
             let b = brain_mut(m);
@@ -609,7 +609,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom) {
         }
         match i {
             0 => sense_living(m, w),
-            1 => sense_players(m, w),
+            1 => sense_players(m, w, events),
             2 => brain_mut(m).scan_items = true,
             3 => sense_bed(m, w, lr),
             4 => sense_hurt(m, w),
@@ -663,30 +663,26 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     };
     list && visible_test(m, w, who)
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, FOLLOW_RANGE, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        false,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, FOLLOW_RANGE, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `NearestBedSensor`: babies remember the nearest reachable bed, trying
 /// at most four beds a scan and skipping the ones tried lately.
@@ -1875,18 +1871,15 @@ impl B {
             B::PoiCompetitorScan(r) => one(|| scan_job_competitors(m, cx), r),
             B::GoToWantedItem(r) => one(
                 || {
+                    // `GoToWantedItem.create`: `body.canPickUpLoot()` and
+                    // `item.closerThan(body, 4)`.
+                    let Some(at) = wanted_item_target(m) else {
+                        return false;
+                    };
                     let mm = mem(m);
                     if mm.walk_target.present() {
                         return false;
                     }
-                    let Some(at) = mm.nearest_wanted_item.value() else {
-                        return false;
-                    };
-                    // item.closerThan(body, 4); a villager can pick up loot.
-                    if m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) >= 16.0 {
-                        return false;
-                    }
-                    let mm = mem(m);
                     // The item's eye height is 0.2125.
                     mm.look_target.set(Tracker::Point([
                         at[0],
@@ -4534,6 +4527,42 @@ pub fn take_item_scan(m: &mut Mob) -> bool {
 /// `NearestItemSensor.doTick`: the nearest wanted item in sight, or none.
 pub fn set_wanted_item(m: &mut Mob, at: Option<[f64; 3]>) {
     mem(m).nearest_wanted_item.set_opt(at);
+}
+/// `GoToWantedItem.create`: `body.canPickUpLoot()` and
+/// `item.closerThan(body, 4)`. In vanilla the sensor behind this
+/// (`NearestItemSensor` via `Villager.wantsToPickUp`) has no
+/// `canPickUpLoot` check, unlike `Piglin.wantsToPickUp`, so a stale
+/// `NEAREST_VISIBLE_WANTED_ITEM` memory is ignored here, not targeted.
+fn wanted_item_target(m: &Mob) -> Option<[f64; 3]> {
+    if !m.can_pick_up_loot() {
+        return None;
+    }
+    let at = mem_ref(m)?.nearest_wanted_item.value()?;
+    (m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) < 16.0).then_some(at)
+}
+
+#[cfg(test)]
+mod wanted_item_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_villager_that_cannot_pick_up_loot_does_not_target_wanted_items() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mem(&mut m).nearest_wanted_item.set([1.0, 0.0, 0.0]);
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+        m.extra.pick_up_loot = false;
+        assert_eq!(wanted_item_target(&m), None);
+        // A stale memory is not targeted when loot pickup is off.
+        assert_eq!(
+            mem_ref(&m).and_then(|mm| mm.nearest_wanted_item.value()),
+            Some([1.0, 0.0, 0.0])
+        );
+        // ...and the same memory is targeted again once the flag is back on.
+        m.extra.pick_up_loot = true;
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+    }
 }
 /// What other villagers see of this one's brain.
 pub fn potential_job_site(m: &Mob) -> Option<[i32; 3]> {

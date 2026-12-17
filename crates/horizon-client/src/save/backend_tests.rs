@@ -550,6 +550,83 @@ fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
 }
 
 #[test]
+fn concurrent_region_poi_writes_preserve_each_regions_claim_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+
+    // Gate the writer thread so both regions queue their POI writes before the writer encodes them.
+    let (signal_started, started) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    *backend.write_gate.lock().unwrap() = Some((signal_started, wait_for_release));
+
+    let mut chunk_a = Chunk::empty(0, 0);
+    chunk_a.set(1, 70, 2, 1);
+    let mut chunk_b = Chunk::empty(1, 0);
+    chunk_b.set(1, 70, 2, 1); // world x = 17
+
+    let claims_a = Arc::new(HashMap::from([([1, 70, 2], 3)]));
+    let claims_b = Arc::new(HashMap::from([([17, 70, 2], 5)]));
+
+    save.save_later_with_poi_claims(
+        &[Arc::new(chunk_a)],
+        registry(),
+        biomes(),
+        None,
+        Some(claims_a),
+    )
+    .unwrap();
+    started
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("writer picked up first batch");
+
+    save.save_later_with_poi_claims(
+        &[Arc::new(chunk_b)],
+        registry(),
+        biomes(),
+        None,
+        Some(claims_b),
+    )
+    .unwrap();
+
+    let _ = release.send(());
+    save.flush().unwrap();
+
+    let free_tickets_at = |cx: i32, wx: i32| {
+        let poi = save.read_record("poi", cx, 0).expect("POI saved");
+        let Some(Tag::List(records)) = poi
+            .tag
+            .get("Sections")
+            .and_then(|s| s.get("4"))
+            .and_then(|s| s.get("Records"))
+        else {
+            panic!("POI records are missing for chunk ({cx}, 0)");
+        };
+        let record = records
+            .iter()
+            .find(|r| r.get("pos") == Some(&Tag::IntArray(vec![wx, 70, 2])))
+            .expect("POI record at expected pos");
+        number(record.get("free_tickets"))
+    };
+
+    assert_eq!(
+        free_tickets_at(0, 1),
+        Some(29),
+        "region A's POI write must preserve its own 3 taken tickets"
+    );
+    assert_eq!(
+        free_tickets_at(1, 17),
+        Some(27),
+        "region B's POI write must preserve its own 5 taken tickets"
+    );
+}
+
+#[test]
 fn queued_backend_write_overrides_the_stored_chunk() {
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(MemoryBackend::default());
@@ -887,4 +964,188 @@ fn no_factory_refuses_either_pending_dimension_conversion() {
         std::fs::remove_dir(marker).unwrap();
     }
     assert!(super::SaveDir::for_world_with_factory(world.path(), dimension, shape, None).is_ok());
+}
+
+#[test]
+fn save_later_on_persisted_waits_for_durable_write_and_skips_failed_or_superseded() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
+
+    struct GatedBackend {
+        started: Mutex<usize>,
+        started_cv: Condvar,
+        release: Mutex<Option<std::result::Result<(), String>>>,
+        release_cv: Condvar,
+    }
+
+    impl GatedBackend {
+        fn new() -> Self {
+            Self {
+                started: Mutex::new(0),
+                started_cv: Condvar::new(),
+                release: Mutex::new(None),
+                release_cv: Condvar::new(),
+            }
+        }
+        fn wait_for_write_start(&self, expected: usize) {
+            let mut started = self.started.lock().unwrap();
+            while *started < expected {
+                started = self.started_cv.wait(started).unwrap();
+            }
+        }
+        fn release_next(&self, result: std::result::Result<(), String>) {
+            let mut release = self.release.lock().unwrap();
+            *release = Some(result);
+            self.release_cv.notify_all();
+        }
+    }
+
+    impl Backend for GatedBackend {
+        fn load_chunk(
+            &self,
+            _x: i32,
+            _z: i32,
+            _context: &BackendContext<'_>,
+        ) -> Result<Option<BackendChunk>> {
+            Ok(None)
+        }
+        fn read_tag(&self, _folder: &str, _x: i32, _z: i32) -> Result<Option<NamedTag>> {
+            Ok(None)
+        }
+        fn write(&self, folder: &str, records: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+            if folder != "region" || records.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut started = self.started.lock().unwrap();
+                *started += 1;
+                self.started_cv.notify_all();
+            }
+            let mut release = self.release.lock().unwrap();
+            while release.is_none() {
+                release = self.release_cv.wait(release).unwrap();
+            }
+            match release.take().unwrap() {
+                Ok(()) => Ok(()),
+                Err(msg) => Err(msg.into()),
+            }
+        }
+        fn region_chunks(&self, _rx: i32, _rz: i32) -> Result<Vec<(i32, i32)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(GatedBackend::new());
+    let save = SaveDir::with_backend(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    save.tables.set(Arc::new(tables())).ok().unwrap();
+
+    // 1. Queued write must NOT invoke callback while write is still in flight,
+    //    and a failed write must NEVER invoke callback.
+    let failed_called = Arc::new(AtomicBool::new(false));
+    let failed_flag = Arc::clone(&failed_called);
+    let chunk = Arc::new(Chunk::empty(0, 0));
+    save.save_later_with_poi_claims_on_persisted(
+        &[chunk],
+        registry(),
+        biomes(),
+        None,
+        None,
+        Some(Box::new(move || {
+            failed_flag.store(true, Ordering::Release);
+        })),
+    )
+    .unwrap();
+    backend.wait_for_write_start(1);
+    assert!(
+        !failed_called.load(Ordering::Acquire),
+        "callback must not fire while chunk write is still in flight"
+    );
+    assert!(save.has_pending_region_write((0, 0)));
+    backend.release_next(Err("simulated disk failure".into()));
+    assert!(save.flush().is_err());
+    assert!(
+        !failed_called.load(Ordering::Acquire),
+        "callback must not fire when chunk write fails"
+    );
+
+    // 2. A fresh SaveDir: while a write for (1, 0) is blocked, queue two writes for (2, 0).
+    //    The first (superseded) callback must NOT fire; only the newer one and (1, 0) fire
+    //    once their writes actually complete.
+    let dir2 = tempfile::tempdir().unwrap();
+    let backend2 = Arc::new(GatedBackend::new());
+    let save2 = SaveDir::with_backend(
+        dir2.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend2.clone(),
+    );
+    save2.tables.set(Arc::new(tables())).ok().unwrap();
+
+    let first_called = Arc::new(AtomicBool::new(false));
+    let superseded_called = Arc::new(AtomicBool::new(false));
+    let newer_called = Arc::new(AtomicBool::new(false));
+    let f1 = Arc::clone(&first_called);
+    let f2 = Arc::clone(&superseded_called);
+    let f3 = Arc::clone(&newer_called);
+
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(1, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f1.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    backend2.wait_for_write_start(1);
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(2, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f2.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    save2
+        .save_later_with_poi_claims_on_persisted(
+            &[Arc::new(Chunk::empty(2, 0))],
+            registry(),
+            biomes(),
+            None,
+            None,
+            Some(Box::new(move || f3.store(true, Ordering::Release))),
+        )
+        .unwrap();
+    assert!(!first_called.load(Ordering::Acquire));
+    assert!(!superseded_called.load(Ordering::Acquire));
+    assert!(!newer_called.load(Ordering::Acquire));
+
+    backend2.release_next(Ok(()));
+    backend2.wait_for_write_start(2);
+    assert!(
+        first_called.load(Ordering::Acquire),
+        "completed write must invoke callback"
+    );
+    assert!(!superseded_called.load(Ordering::Acquire));
+    assert!(!newer_called.load(Ordering::Acquire));
+
+    backend2.release_next(Ok(()));
+    save2.flush().unwrap();
+    assert!(
+        !superseded_called.load(Ordering::Acquire),
+        "superseded write must not invoke callback"
+    );
+    assert!(
+        newer_called.load(Ordering::Acquire),
+        "latest completed write must invoke callback before flush returns"
+    );
+    assert!(!save2.has_pending_region_write((1, 0)));
+    assert!(!save2.has_pending_region_write((2, 0)));
 }

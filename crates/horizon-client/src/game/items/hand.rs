@@ -45,7 +45,7 @@ const OFFHAND: usize = usize::MAX;
 
 /// `AttackRange.effectiveMinRange`, `effectiveMaxRange` (for a player) and
 /// `hitboxMargin` of an `attack_range` component.
-fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
+pub(super) fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
     let value = |key: &str, default: f32| range[key].as_f64().map_or(default, |v| v as f32);
     let (min, max) = if creative {
         (
@@ -88,10 +88,11 @@ fn attack_range_contains(range: &serde_json::Value, distance: f64, creative: boo
 
 /// `FirstPersonHandsAndItems.shouldInstantlyReplaceVisibleItem`'s
 /// `ItemStack.matchesIgnoringComponents(visible, held,
-/// DataComponentType::ignoreSwapAnimation)` for one hand (every item plays
-/// the swap animation, `ItemModelResolver.shouldPlaySwapAnimation`): the same
+/// DataComponentType::ignoreSwapAnimation)` for one hand: the same
 /// stack object, or an equal one, whose damage (the one component built
-/// with `ignoreSwapAnimation`) may differ.
+/// with `ignoreSwapAnimation`) may differ. The caller's other half of
+/// vanilla's test — a held stack whose model plays no swap animation
+/// (`ItemModelResolver.shouldPlaySwapAnimation`) — is shown at once too.
 ///
 /// A stack that stays in its slot with the same item is the same object,
 /// whatever its count or damage (vanilla shrinks, grows and damages it in
@@ -159,7 +160,7 @@ impl Game<'_> {
 
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
     /// default reach (`spear::REACH`) for spear items unless explicitly removed.
-    fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
+    pub(super) fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
         let view_stack = horizon_client::item_render::stack_view_shared(stack);
         let view = self.pack.item_renderer.models.components_view(&view_stack);
         if let Some(val) = view.get("minecraft:attack_range") {
@@ -805,8 +806,10 @@ impl Game<'_> {
     /// strength and item swap tickers (`Player.tick`), then
     /// `FirstPersonHandsAndItems.tick`.
     pub(super) fn tick_hand(&mut self) {
-        // LocalPlayer.applyInput (the camera is the player's own).
-        if self.player.is_some() {
+        // LocalPlayer.applyInput: while the view is the player's own
+        // (`isControlledCamera`) the hands ease toward it; the branch for a
+        // server-attached camera skips the ease.
+        if self.player.is_some() && self.controls_camera() {
             self.sway.tick_wrapped(self.pitch, self.yaw);
         }
         self.swing.tick();
@@ -827,11 +830,25 @@ impl Game<'_> {
             self.apply_equipment();
         }
         self.attack_item = main.as_ref().map(|s| s.item.clone());
+        self.attack_item_broken = main.as_ref().is_some_and(|s| self.stack_broken(s));
         let next = [(self.selected, main), (OFFHAND, self.offhand.clone())];
         let mut changed = [false; 2];
         for h in 0..2 {
             let replaced = self.hands_replaced[h];
             let mut same = shows_held_stack(&self.visible_hands[h], &next[h], replaced);
+            // `shouldInstantlyReplaceVisibleItem`'s other half: a held stack
+            // whose model plays no swap animation is shown at once.
+            if !same
+                && next[h].1.as_ref().is_some_and(|s| {
+                    !self
+                        .pack
+                        .item_renderer
+                        .models
+                        .hand_animation_on_swap(&horizon_client::item_render::stack_view(s))
+                })
+            {
+                same = true;
+            }
             self.reequip_part(h, &next[h], &mut same);
             if same {
                 self.visible_hands[h] = next[h].clone();
@@ -963,6 +980,15 @@ impl Game<'_> {
         // Only alive mobs are hit, so a picked living entity is alive.
         Some(true)
     }
+
+    /// Host-API forwarding for `ClientViewClientHost::crosshair_living`.
+    /// Outside a logged-in client world it is `false`.
+    pub(in crate::game) fn native_crosshair_living(&self) -> bool {
+        if !self.native_window() || self.title.is_some() || self.player.is_none() {
+            return false;
+        }
+        self.crosshair_living() == Some(true)
+    }
     /// `Hud.canRenderCrosshairForSpectator` for the nearest hit in reach: an
     /// entity that is a `MenuProvider` (a chest or hopper minecart, a chest
     /// boat), or a block whose `showAsInteractableInSpectatorMode` holds.
@@ -1081,6 +1107,7 @@ impl Game<'_> {
                 .computed_value_of("minecraft:attack_speed")
                 .ok()
         }) && (self.remote.is_some()
+            || self.equipment_modifiers_applied
             || !self.applied_modifiers.is_empty()
             || !self.potions.applied.is_empty())
         {

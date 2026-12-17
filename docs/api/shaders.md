@@ -89,6 +89,7 @@ solid_materials = [10]     # optional: [[materials]] ids drawn into the map whol
 option = "shadows"         # optional: drawn while this option is not 0 (else always); off, there is no shadow pass
 resolution_option = "shadow_resolution"   # optional: an int, or a choice of numbers, whose value replaces resolution
 distance_option = "shadow_distance"       # optional: the same for distance
+entities_option = "mob_shadows"           # optional: a bool option entities cast into the map while it is on (else always); off, they keep vanilla's round shadows
 # With the Shadow Cache option on and neither [vertex] nor [displacement], the terrain's map is kept while the light,
 # the scene and the camera hold still, and only entities draw again; frame.light_direction and shadow_view_proj then
 # move in steps of 0.25 degrees of the sky's angle, so a running day keeps it for about 0.8 s at a time.
@@ -315,11 +316,20 @@ when 0.2 went on by default ([hdr-linear-light.md](../design/hdr-linear-light.md
 
 ## Not there yet
 
-An overlay showing what each pass draws (F3 already shows what each costs). Block entities kept on the GPU (chests, banners) cast
-no shadow into a pack's shadow map yet.
+An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
+  other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
+  No WGSL name changes.
+- 2026-12-16: API 0.2 (addition): `[shadow] entities_option`: a bool option entities cast into the shadow map
+  while it is on (#24891). While it is off the map holds the terrain alone and entities draw vanilla's round
+  shadows, as without a map. Like the size options it needs no `override`.
+- 2026-12-15: API 0.2 (addition, experimental): `frame.held_item` (`vec2<u32>`) holds the
+  `[[entity_materials]]` ids of the items in the main hand (x) and off hand (y), 1..65535, from
+  the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its
+  item. Only a pack whose files name `held_item` has the field (#21385).
 - 2026-12-14: API 0.2 (addition, experimental): `Frame` gets the player's state for screen effects (#21389):
   `health`, `food`, `air`, `armor` (0..1, -1 in creative and spectator), `max_health` (-1 in creative and
   spectator), `mood` (cave mood, 0..1), and the `u32` flags `is_hurt`, `is_burning`, `is_sneaking`,
@@ -747,3 +757,31 @@ no shadow into a pack's shadow map yet.
 - 2026-11-01: API 0.1 (additions): the material stage's `set_surface` and the post stage's `surface_at` and `scene_surface`: a normal, a smoothness and a value of the pack's own per pixel of solid terrain. Only a material stage that calls `set_surface` pays for the target.
 - 2026-11-01: API 0.1 (additions): `[[materials]] blocks`, ids by block, and `translucent`, moving an id's sprites into the translucent pass. `sprites` may be left out when `blocks` is there.
 - 2026-11-01: API 0.1 (additions): the `[vertex]` stage, `fn vertex(input: VertexInput) -> vec3<f32>`: waving plants and rolling water, in the world and the shadow map.
+
+## Temporary world effects from native mods
+
+A client mod can request a resource-defined post chain for the current world frame through
+`Hooks::mod_post_effects`. This works with the player's selected shader pack and with
+shaders turned off. The world and its existing post effects render first, then the mod
+effects in qualified ID order, then the HUD. The hook runs again next frame. Leaving
+the request out stops the effect.
+
+Put the chain at `assets/<namespace>/post_effect/<path>.json` in your package and use
+an ID in a namespace the package owns. Each translated pass can read four floats
+private to that chain with `layout(std140) uniform HorizonModEffect { vec4 Cue; };`.
+The hook supplies this reserved block each frame, even if the pass JSON declares
+values under `uniforms.HorizonModEffect`.
+Sample the scene from `minecraft:main`, draw to an intermediate target, then blit back
+to main. This keeps every effect's output available to the next one.
+
+```rust,ignore
+fn mod_post_effects(&self, _: &dyn ClientHost, event: &mut ModPostEffectsEvent<'_>) {
+    let strength = self.recovery_strength() * event.distortion_scale;
+    if strength > 0.0 {
+        event.effects.push(ModPostEffect {
+            id: Identifier::parse("example:focus").unwrap(),
+            params: [strength, 0.0, 0.0, 0.0],
+        });
+    }
+}
+```

@@ -99,6 +99,13 @@ impl Game<'_> {
                     armor_weapon,
                 )?
         };
+        // `Player.hurtServer` offset 48, before difficulty scaling and
+        // `super.hurtServer`: the shoulder parrots come off inside the hit,
+        // before the helmet/armour wear and the finish that broadcasts the
+        // damage, even when the hit is refused later or scaled to zero.
+        if hit.shoulders_to_remove() {
+            self.remove_entities_on_shoulder();
+        }
         if let Some(damage) = hit.helmet_damage() {
             let hit_source = hit.source(attack);
             self.hurt_helmet(&hit_source, damage);
@@ -122,6 +129,12 @@ impl Game<'_> {
             .as_mut()
             .ok_or("missing damage target")?
             .finish_hurt(&mut level, &self.health_resources, rules, hit)?;
+        // The parrots already came off above, inside the hit: `finish_hurt`
+        // recorded the same step on the body, so clear it — a later drain
+        // must not take a parrot that lands after this hit.
+        if outcome.shoulders_to_remove && let Some(p) = self.player.as_mut() {
+            p.shoulder_removal_pending = false;
+        }
         // Tell the local player's active input device at the accepted-damage point. Polling
         // health later can miss a complete simulation step, and a guest's damage belongs to that
         // guest rather than the host's controller.

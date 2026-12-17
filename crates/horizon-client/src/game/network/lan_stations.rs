@@ -159,7 +159,7 @@ impl Game<'_> {
         let station_kind = kind;
         let (menu_type, kind, input_slots) = menu_of(station_kind)?;
         // The mods may stop the menu; the click is spent.
-        if !self.guest_may_open(conn, menu_type, Some(pos)) {
+        if !self.guest_may_open(conn, menu_type, Some(pos), false) {
             return Some(None);
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -374,7 +374,7 @@ impl Game<'_> {
                 } else {
                     gs.menu.anvil_take(&self.menu_env());
                     let dropped = std::mem::take(&mut gs.menu.dropped);
-                    self.drop_guest_items(gi, dropped);
+                    self.drop_guest_items_thrown(gi, dropped);
                 }
             }
             // GrindstoneEvent.OnTakeItem: the taken result's onTake waits for the mods.
@@ -451,7 +451,12 @@ impl Game<'_> {
     /// `LecternBlock.openScreen` for a guest: `minecraft:lectern` over the
     /// block entity, with its book and page.
     pub(super) fn lan_open_lectern(&mut self, conn: u32, key: (i32, i32, i32)) {
-        if !self.guest_may_open(conn, "minecraft:lectern", Some([key.0, key.1, key.2])) {
+        if !self.guest_may_open(
+            conn,
+            "minecraft:lectern",
+            Some([key.0, key.1, key.2]),
+            false,
+        ) {
             return;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -912,7 +917,8 @@ impl Game<'_> {
             self.provenance_menu_input_before(&mut before, &mut slots);
             observation = Some(before);
         }
-        let mut took_result = false;
+        let mut clicked_result = false;
+        let mut before_inputs = Vec::new();
         let transforms = self
             .lan
             .as_ref()
@@ -922,29 +928,16 @@ impl Game<'_> {
                 !matches!(station.kind, StationKind::Enchanting | StationKind::Beacon)
             });
         let handled = self.lan_station_op(conn, Some(p.container), Answer::Click(p), |menu, env| {
-            let result = observation.is_some()
+            clicked_result = observation.is_some()
                 && transforms
                 && p.slot as usize == input_count
                 && menu.slot(input_count).is_some();
-            let n = input_count;
-            let before: Vec<_> = if result {
-                (0..n).map(|i| menu.slot(i).cloned()).collect()
-            } else {
-                Vec::new()
-            };
+            if clicked_result {
+                before_inputs = (0..input_count).map(|i| menu.slot(i).cloned()).collect();
+            }
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-            took_result = result
-                && before
-                    .iter()
-                    .enumerate()
-                    .any(|(i, item)| item.as_ref() != menu.slot(i));
         });
         if handled && let Some(mut observation) = observation {
-            observation.closed = !took_result;
-            observation.consumed_inputs = took_result;
-            if took_result {
-                observation.mint = horizon_core::provenance::MintSource::Craft;
-            }
             let Some(station) = self
                 .lan
                 .as_ref()
@@ -956,6 +949,14 @@ impl Game<'_> {
             let mut slots: Vec<_> = (0..input_count)
                 .map(|i| station.menu.slot(i).cloned())
                 .collect();
+            // Evaluate after `lan_station_op` finishes so deferred `anvil_take` and
+            // `grindstone_taken` hooks have already updated the input slots.
+            let took_result = clicked_result && before_inputs != slots;
+            observation.closed = !took_result;
+            observation.consumed_inputs = took_result;
+            if took_result {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
+            }
             let shown: Vec<_> = (slots.iter())
                 .map(|stack| stack.as_ref().map(|stack| stack.stack_id))
                 .collect();

@@ -133,6 +133,14 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
         use super::api_values::TryIntoApi;
         self.game.block_state_default(block)?.try_into_api().ok()
     }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        use super::api_values::TryIntoEngine;
+        super::native_hooks::state_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+        )
+    }
     fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
         use super::api_values::TryIntoEngine;
         self.game
@@ -500,33 +508,23 @@ impl Game<'_> {
     pub(super) fn level_world_border(&self, level: LevelRef) -> Option<[f64; 4]> {
         self.native_level_world(level)?;
         let dim = super::Dim::from_id(level.dimension_id());
-        if dim == self.dim {
-            Some(self.border.bounds())
-        } else {
-            self.levels.parked_border(dim).map(|b| b.bounds())
-        }
+        Some(self.border_of(dim).bounds())
     }
     /// `getDamagePerBlock` / `getSafeZone`: how strongly the border damages players past
     /// the safe zone, and how far outside they are safe.
     pub(super) fn level_world_border_damage(&self, level: LevelRef) -> Option<(f64, f64)> {
         self.native_level_world(level)?;
         let dim = super::Dim::from_id(level.dimension_id());
-        if dim == self.dim {
-            Some((self.border.damage_per_block, self.border.safe_zone))
-        } else {
-            self.levels.parked_border(dim).map(|b| (b.damage_per_block, b.safe_zone))
-        }
+        let border = self.border_of(dim);
+        Some((border.damage_per_block, border.safe_zone))
     }
     /// `getWarningBlocks` / `getWarningTime`: how near the border, in blocks, and how soon a
     /// shrinking border reaches the player, in ticks, before their screen tints red.
     pub(super) fn level_world_border_warning(&self, level: LevelRef) -> Option<(i32, i32)> {
         self.native_level_world(level)?;
         let dim = super::Dim::from_id(level.dimension_id());
-        if dim == self.dim {
-            Some((self.border.warning_distance, self.border.warning_time))
-        } else {
-            self.levels.parked_border(dim).map(|b| (b.warning_distance, b.warning_time))
-        }
+        let border = self.border_of(dim);
+        Some((border.warning_distance, border.warning_time))
     }
     /// The world a handle names now, or None for a stale or foreign one.
     pub(super) fn native_level_world(&self, level: LevelRef) -> Option<&World> {
@@ -562,18 +560,20 @@ impl Game<'_> {
             && level.dimension() == self.native_level_key())
         .then_some(&self.world)
     }
-    /// Find a loaded chunk in an open server level.
+    /// Find a loaded chunk in an open level: a server level in place or parked, or on a client
+    /// the level it shows or one it views.
     pub(super) fn chunk(&self, level: LevelRef, pos: [i32; 2]) -> Option<ChunkRef> {
-        self.native_level_world(level)?
+        self.native_level_view_world(level)?
             .chunks
             .contains_key(&(pos[0], pos[1]))
             .then_some(mod_api::__private::game::chunk_ref(level, pos))
     }
-    /// Every loaded chunk of an open server level as handles, ordered by chunk x then z. None
-    /// for a stale handle or on a client. Loads nothing.
+    /// Every loaded chunk of an open level as handles, ordered by chunk x then z: a server
+    /// level in place or parked, or on a client the level it shows or one it views. None for a
+    /// stale handle. Loads nothing.
     pub(super) fn level_loaded_chunks(&self, level: LevelRef) -> Option<Vec<ChunkRef>> {
         let mut positions: Vec<(i32, i32)> = self
-            .native_level_world(level)?
+            .native_level_view_world(level)?
             .chunks
             .keys()
             .copied()
@@ -620,7 +620,7 @@ impl Game<'_> {
             cursor, full, changes,
         ))
     }
-    /// Whether this chunk is loaded; false on a client or for a stale handle.
+    /// Whether this chunk is loaded (on a server or a client); false for a stale handle.
     pub(super) fn chunk_loaded(&self, chunk: ChunkRef) -> bool {
         self.chunk(chunk.level(), chunk.pos()).is_some()
     }
@@ -698,7 +698,7 @@ impl Game<'_> {
         chunk: ChunkRef,
         block: mod_api::BlockKey,
     ) -> Option<Vec<i32>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         let loaded = world.chunks.get(&(cx, cz))?;
         let name = block.id(self);

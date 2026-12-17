@@ -1485,7 +1485,7 @@ fn ruby_mod_with_pistons(dir: &Path, pistons: bool) -> ContentMod {
         ),
         (
             "data/c/tags/item/gems/ruby.json",
-            r#"{"values": ["ruby:ruby", "othermod:ruby"]}"#,
+            r##"{"values": ["ruby:ruby", "othermod:ruby", "#c:gems/diamond"]}"##,
         ),
         (
             "assets/ruby/lang/en_us.json",
@@ -1887,11 +1887,10 @@ fn content_root_loads_with_every_table() {
             None,
             None,
         ];
-        let (id, result) = recipes
-            .find(crate::test_resources::server_loop_context(), &grid, 2)
-            .unwrap();
+        let ctx = crate::test_resources::server_loop_context();
+        let (id, result) = recipes.find(ctx, &grid, 2).unwrap();
         assert_eq!(&*result.item, "ruby:ruby");
-        let rest = recipes.remainders(id, &grid, 2, &|s| items.crafting_remainder(s));
+        let rest = recipes.remainders(ctx, id, &grid, 2, &|s| items.crafting_remainder(s));
         assert_eq!(rest[0].as_ref().map(|s| &*s.item), Some("minecraft:bowl"));
         assert!(!items.items.contains_key("ruby:ruby_glass"));
         let pickaxe = &items.block_tags["minecraft:mineable/pickaxe"];
@@ -1899,7 +1898,10 @@ fn content_root_loads_with_every_table() {
         assert!(!pickaxe.contains("ruby:left_out") && !pickaxe.contains("othermod:thing"));
         assert!(pickaxe.contains("minecraft:stone"));
         // Convention tags load, with the ids nobody registers dropped.
-        assert_eq!(items.item_tag_order["c:gems/ruby"], ["ruby:ruby"]);
+        assert_eq!(
+            items.item_tag_order["c:gems/ruby"],
+            ["ruby:ruby", "minecraft:diamond"]
+        );
 
         crate::collisions::load(&root, new).unwrap();
         crate::models::load_visibility(&root, new).unwrap();

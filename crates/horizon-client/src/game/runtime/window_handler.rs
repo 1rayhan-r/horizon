@@ -85,13 +85,8 @@ impl Game<'_> {
             }
             WindowEvent::CursorMoved { position, .. } if active => {
                 // Keep the pointer current for the returning screen without moving its widgets.
-                if let Some(r) = &self.renderer {
-                    let scale = HudBatch::new(
-                        [r.config.width, r.config.height],
-                        self.settings.gui_scale_inputs(),
-                    )
-                    .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(*position);
                 }
                 true
             }
@@ -928,7 +923,9 @@ mod tests {
                     .unwrap();
                 assert!(!(game as &dyn ClientHost).preview_loading_overlay(PREVIEW_MS));
                 game.render_with(|renderer, frame| {
-                    assert_eq!(frame.hud.vertices[0].color, BACKGROUND);
+                    // The reload fades in over Options, unlike the opaque preview.
+                    assert_ne!(frame.hud.vertices[0].color, BACKGROUND);
+                    assert!(frame.hud.vertices.iter().any(|v| v.color == 0x272c_732c));
                     renderer.render(frame)
                 })
                 .unwrap();
