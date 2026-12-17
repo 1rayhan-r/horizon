@@ -1920,13 +1920,14 @@ fn write_consumable(
             .get("animation")
             .map_or(Some("eat".to_owned()), tag_text)?,
     )?);
-    // 26.4's `Optional<Holder<SoundEvent>>`: always present here, since a saved
-    // form without one still means the generic eat sound (26.3's default)
-    // until the 26.4 datafix that writes it out is ported.
-    w.bool(true);
+    // 26.4's `Optional<Holder<SoundEvent>>` has no default: absent means silent
+    // (old 26.3 saves are upgraded by the 26.4 datafix).
     match value.get("sound") {
-        Some(sound) => write_sound(sound, ids, w)?,
-        None => write_sound(&Tag::String("minecraft:entity.generic.eat".into()), ids, w)?,
+        Some(sound) => {
+            w.bool(true);
+            write_sound(sound, ids, w)?;
+        }
+        None => w.bool(false),
     }
     w.bool(
         value
@@ -3326,7 +3327,18 @@ mod tests {
         w.f32(1.0);
         assert_eq!(bytes, w.data);
         let (defaults, _) = parse_snbt("{}").unwrap();
-        assert!(builtin_component("minecraft:consumable", &defaults, &ids).is_some());
+        let Some(horizon_protocol::item::Component::Raw(default_bytes)) =
+            builtin_component("minecraft:consumable", &defaults, &ids)
+        else {
+            panic!("default consumable not written");
+        };
+        let mut dw = horizon_protocol::buf::Writer::new();
+        dw.f32(1.6);
+        dw.varint(1);
+        dw.bool(false);
+        dw.bool(true);
+        dw.varint(0);
+        assert_eq!(default_bytes, dw.data);
         let (unknown, _) = parse_snbt(r#"{animation:"juggle"}"#).unwrap();
         assert!(builtin_component("minecraft:consumable", &unknown, &ids).is_none());
     }
