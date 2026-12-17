@@ -346,8 +346,10 @@ impl Game<'_> {
             };
             fill(&mut written, &mut rest);
             if let Some(map) = reservation {
-                g.finish_map_handout(map, player, &stack, stack.count - rest.count);
-                if rest.count == stack.count {
+                let put = stack.count - rest.count;
+                let crafted = if put > 0 { stack.count } else { 0 };
+                g.finish_map_handout(map, player, &stack, crafted);
+                if put == 0 {
                     // Nothing reached the cursor. The inventory fallback must receive
                     // the original directive, not an id that was just released.
                     rest = stack;

@@ -233,7 +233,14 @@ impl Game<'_> {
             (0..menu.slot_count())
                 .filter_map(|s| menu.slot(s).cloned())
                 .chain(g.inventory.iter().flatten().cloned())
-                .chain(g.carried.clone())
+                .chain(g.armor.iter().flatten().cloned())
+                .chain(g.craft_grid.iter().flatten().cloned())
+                .chain(
+                    [&g.offhand, &g.carried, &g.craft_result]
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
                 .collect::<Vec<_>>()
         })
         .filter(|held| {

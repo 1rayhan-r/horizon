@@ -1934,6 +1934,51 @@ mod tests {
             let mut inventory = guest.inventory.iter().flatten();
             assert!(inventory.clone().any(|stack| stack == &map));
             assert!(inventory.any(|stack| stack == &ItemStack::new("minecraft:diamond", 4)));
+
+            // A partial cursor fit hands out the whole stack with the derived map id
+            // (overflowing into inventory) and must credit `crafted` for all of them.
+            {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                let gi = hub.guests.iter().position(|g| g.conn == 12).unwrap();
+                hub.guests.update(gi, |guest| guest.carried = None);
+            }
+            let max = game.containers().max_stack(&map);
+            let total = max + 3;
+            let mut batch = map.clone();
+            batch.count = total;
+            let mut crafted_before = 0;
+            assert!(game.native_as_player(player.uuid(), |g| {
+                crafted_before = g.stats.get("crafted", "minecraft:filled_map");
+            }));
+            game.transaction(|game, tx| {
+                assert_eq!(game.game_insert(&cursor, &batch, total, tx), total);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let derived = source + 2;
+            let carried = game.game_stack(&cursor).unwrap();
+            assert_eq!(carried.count, max);
+            assert_eq!(carried.data().unwrap().map_id, Some(derived));
+            assert_eq!(carried.data().unwrap().map_post_processing, None);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let overflow: u32 = guest
+                .inventory
+                .iter()
+                .flatten()
+                .filter(|s| {
+                    &*s.item == "minecraft:filled_map"
+                        && s.data().is_some_and(|d| {
+                            d.map_id == Some(derived) && d.map_post_processing.is_none()
+                        })
+                })
+                .map(|s| s.count)
+                .sum();
+            assert_eq!(overflow, 3);
+            let mut crafted_after = 0;
+            assert!(game.native_as_player(player.uuid(), |g| {
+                crafted_after = g.stats.get("crafted", "minecraft:filled_map");
+            }));
+            assert_eq!(crafted_after - crafted_before, total as i32);
         });
     }
 
