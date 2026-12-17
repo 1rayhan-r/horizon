@@ -935,7 +935,21 @@ async fn cancelled_single_stream_keeps_partial_and_resumes_without_refetching() 
 
     let cancel = AtomicBool::new(false);
     let stop = async {
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        // Wait for real partial progress rather than a fixed delay: under load
+        // the first chunk may not reach disk before a short sleep expires.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::metadata(&partial.data)
+                .await
+                .is_ok_and(|meta| meta.len() > 0)
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel.store(true, Relaxed);
     };
     let (first, _) = tokio::join!(engine.download(&artifact, &cancel), stop);
