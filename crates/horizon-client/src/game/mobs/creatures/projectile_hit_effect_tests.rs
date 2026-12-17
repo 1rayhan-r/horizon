@@ -255,6 +255,18 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
 
 /// `hitBlockEnchantmentEffects`: a datapack hit-block effect on the firing
 /// weapon runs at the clamped hit location; a plain weapon's does not.
+        game.creative = false;
+        let mut trident = ItemStack::new("minecraft:trident", 1);
+        trident.data_mut().enchantments = vec![("testhit:flame_on_hit".into(), 1)];
+        for (owner, direct, burns) in [
+            (None, "minecraft:arrow", false),
+            (None, "minecraft:trident", true),
+            (Some(Who::Mob(u32::MAX)), "minecraft:trident", true),
+        ] {
+            game.player.as_mut().unwrap().fire_ticks = 0;
+            game.projectile_weapon_post_attack(owner, &trident, Who::Player, direct, direct);
+            assert_eq!(game.player.as_ref().unwrap().fire_ticks > 0, burns);
+        }
 #[test]
 #[ignore = "daily"]
 fn a_stuck_arrow_runs_its_weapons_hit_block_effects() {

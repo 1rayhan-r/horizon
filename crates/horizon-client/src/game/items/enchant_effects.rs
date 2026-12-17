@@ -612,18 +612,28 @@ impl Game<'_> {
         direct: &str,
         damage_type: &str,
     ) {
-        // Vanilla runs the source-item loop only for a damage source whose
-        // entity is a living attacker: an ownerless shot, or a mob owner
-        // already gone, has no attacker loop at all.
+        // Arrows use the overload without a break consumer, so they have
+        // no item loop without a living owner. A thrown trident supplies a
+        // break consumer, and with no resolved owner it is its own causing
+        // entity. The separate mob-victim trident loop already handles this.
+        let ownerless_trident_player_hit =
+            matches!(victim, Who::Player) && direct == "minecraft:trident";
         let attacker_kind = match owner {
             Some(Who::Player) => Some("minecraft:player".to_owned()),
             Some(Who::Mob(id)) => self
                 .mobs
                 .iter()
                 .find(|m| m.id == id && !m.removed)
-                .map(|m| m.kind.id.clone()),
+                .map(|m| m.kind.id.clone())
+                .or_else(|| {
+                    self.dragon
+                        .as_ref()
+                        .filter(|d| ownerless_trident_player_hit && d.id == id)
+                        .map(|_| "minecraft:ender_dragon".to_owned())
+                }),
             None => None,
-        };
+        }
+        .or_else(|| ownerless_trident_player_hit.then(|| direct.to_owned()));
         let Some(attacker_kind) = attacker_kind else {
             return;
         };
