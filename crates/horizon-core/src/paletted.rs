@@ -1,4 +1,4 @@
-//! Resident `PalettedContainer` of Java Edition 26.3: single-value, linear and
+//! Resident `PalettedContainer` of Java Edition 26.4: single-value, linear and
 //! hash-map palettes with vanilla's bit-width thresholds, and the global
 //! palette beyond them, over `SimpleBitStorage` words (values never span
 //! longs). One container type serves blocks (16^3 entries), 26.4's biomes
@@ -160,7 +160,7 @@ fn first_bad(word: u64, count: usize, bits: usize, len: usize) -> PaletteError {
     unreachable!("check_indices found no field past the palette")
 }
 /// Values below this are looked up in a table indexed by value once a
-/// palette outgrows the scan: every block state and biome id of 26.3.
+/// palette outgrows the scan: every block state and biome id of 26.4.
 const DENSE_VALUES: u32 = 1 << 16;
 thread_local! {
     /// `palette_ids`' table: 1 + the id of each value seen, 0 for the others.
@@ -954,6 +954,11 @@ impl PalettedContainer {
     /// container unpacked from disk.
     pub fn from_values(strategy: Strategy, values: &[u32]) -> Self {
         assert_eq!(values.len(), strategy.entries());
+        if let Some(&first) = values.first()
+            && values[1..].iter().all(|&v| v == first)
+        {
+            return Self::new(strategy, first);
+        }
         let (palette, ids) = palette_ids(values);
         Self::build(strategy, palette, &ids)
     }

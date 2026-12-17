@@ -30,6 +30,7 @@ pub struct BlockBiomeChunk<T> {
     min_y: i32,
     height: i32,
     sections: Vec<[T; 4096]>,
+    uniform_sections: Vec<bool>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum BiomeFillError<E> {
@@ -180,13 +181,15 @@ impl<T: Clone> BlockBiomeChunk<T> {
         default: T,
     ) -> Result<Self, HeightmapError> {
         Heightmap::new(HeightmapType::WorldSurfaceWg, min_y, height)?;
+        let section_count = (height / 16) as usize;
         Ok(Self {
             position,
             min_y,
             height,
-            sections: (0..height / 16)
+            sections: (0..section_count)
                 .map(|_| std::array::from_fn(|_| default.clone()))
                 .collect(),
+            uniform_sections: vec![true; section_count],
         })
     }
     pub fn position(&self) -> ChunkPos {
@@ -194,6 +197,14 @@ impl<T: Clone> BlockBiomeChunk<T> {
     }
     pub fn section(&self, index: usize) -> Option<&[T; 4096]> {
         self.sections.get(index)
+    }
+    /// Returns the single biome of `index` when every block in that section shares it.
+    pub fn uniform_section(&self, index: usize) -> Option<&T> {
+        self.uniform_sections
+            .get(index)
+            .copied()
+            .filter(|&uniform| uniform)
+            .and_then(|_| self.sections.get(index).map(|section| &section[0]))
     }
     pub fn biome(&self, block: [i32; 3]) -> &T {
         let y = block[1].clamp(self.min_y, self.min_y + self.height - 1);
@@ -204,99 +215,147 @@ impl<T: Clone> BlockBiomeChunk<T> {
         let y = block[1].clamp(self.min_y, self.min_y + self.height - 1);
         let section = ((y - self.min_y) >> 4) as usize;
         self.sections[section][index_block(block[0], y, block[2])] = value;
+        self.uniform_sections[section] = false;
     }
 }
 
 /// Bake the 26.4 `CachedChunkBiomeResolver` result for one chunk. The source
 /// closure receives absolute quart coordinates, including the one-cell margin
 /// around the target chunk.
-pub fn bake_block_biomes<T: Clone>(
+pub fn bake_block_biomes<T: Clone + PartialEq>(
     position: ChunkPos,
     min_y: i32,
     height: i32,
     seed: i64,
     mut noise_biome: impl FnMut([i32; 3]) -> T,
 ) -> Result<BlockBiomeChunk<T>, HeightmapError> {
-    let mut out = BlockBiomeChunk::new(position, min_y, height, noise_biome([0, min_y >> 2, 0]))?;
+    Heightmap::new(HeightmapType::WorldSurfaceWg, min_y, height)?;
     let min_quart = [
         position.x.wrapping_mul(4).wrapping_sub(1),
         (min_y >> 2).wrapping_sub(1),
         position.z.wrapping_mul(4).wrapping_sub(1),
     ];
-    let y_size = height / 4 + 2;
-    let mut noise = Vec::with_capacity((6 * y_size * 6) as usize);
-    let mut fiddles = Vec::with_capacity((6 * y_size * 6) as usize);
+    let y_size = (height / 4 + 2) as usize;
+    let total_cells = 6 * 6 * y_size;
+    let mut noise = Vec::with_capacity(total_cells);
     for x in 0..6 {
         for z in 0..6 {
             for y in 0..y_size {
-                let quart = [min_quart[0] + x, min_quart[1] + y, min_quart[2] + z];
+                let quart = [
+                    min_quart[0].wrapping_add(x),
+                    min_quart[1].wrapping_add(y as i32),
+                    min_quart[2].wrapping_add(z),
+                ];
                 noise.push(noise_biome(quart));
-                let mut mixed = prepare_fiddle_seed(seed, quart);
-                let x_fiddle = fiddle_value(mixed);
-                mixed = next_fiddle_seed(seed, mixed);
-                let y_fiddle = fiddle_value(mixed);
-                mixed = next_fiddle_seed(seed, mixed);
-                let z_fiddle = fiddle_value(mixed);
-                fiddles.push([x_fiddle, y_fiddle, z_fiddle]);
             }
         }
     }
-    let index =
-        |x: i32, y: i32, z: i32| -> usize { ((x * 6 + z) as usize) * y_size as usize + y as usize };
-    let noise_at = |x: i32, y: i32, z: i32| -> &T { &noise[index(x, y, z)] };
-    let fiddle_at = |x: i32, y: i32, z: i32| -> [f64; 3] { fiddles[index(x, y, z)] };
-    for y in min_y..min_y + height {
-        for z in position.z * 16..position.z * 16 + 16 {
-            for x in position.x * 16..position.x * 16 + 16 {
-                let shifted = [x - 2, y - 2, z - 2];
-                let base = shifted.map(|v| v >> 2);
-                let fraction = shifted.map(|v| f64::from(v & 3) / 4.0);
-                let parent = [
-                    base[0] - min_quart[0],
-                    base[1] - min_quart[1],
-                    base[2] - min_quart[2],
-                ];
-                let mut selected = 0;
-                let mut best = f64::INFINITY;
-                for corner in 0..8 {
-                    let x_even = (corner & 4) == 0;
-                    let y_even = (corner & 2) == 0;
-                    let z_even = (corner & 1) == 0;
-                    let cx = parent[0] + i32::from(!x_even);
-                    let cy = parent[1] + i32::from(!y_even);
-                    let cz = parent[2] + i32::from(!z_even);
-                    let f = fiddle_at(cx, cy, cz);
-                    let dx = if x_even {
-                        fraction[0]
-                    } else {
-                        fraction[0] - 1.0
-                    } + f[0];
-                    let dy = if y_even {
-                        fraction[1]
-                    } else {
-                        fraction[1] - 1.0
-                    } + f[1];
-                    let dz = if z_even {
-                        fraction[2]
-                    } else {
-                        fraction[2] - 1.0
-                    } + f[2];
-                    let distance = dx * dx + dy * dy + dz * dz;
-                    if best > distance {
-                        best = distance;
-                        selected = corner;
+    let idx = |x: usize, y: usize, z: usize| -> usize { (x * 6 + z) * y_size + y };
+    let mut fiddles: Vec<Option<[f64; 3]>> = vec![None; total_cells];
+    let mut fiddle_at = |x: usize, y: usize, z: usize| -> [f64; 3] {
+        let slot = idx(x, y, z);
+        if let Some(cached) = fiddles[slot] {
+            return cached;
+        }
+        let quart = [
+            min_quart[0].wrapping_add(x as i32),
+            min_quart[1].wrapping_add(y as i32),
+            min_quart[2].wrapping_add(z as i32),
+        ];
+        let mut mixed = prepare_fiddle_seed(seed, quart);
+        let xf = fiddle_value(mixed);
+        mixed = next_fiddle_seed(seed, mixed);
+        let yf = fiddle_value(mixed);
+        mixed = next_fiddle_seed(seed, mixed);
+        let zf = fiddle_value(mixed);
+        let computed = [xf, yf, zf];
+        fiddles[slot] = Some(computed);
+        computed
+    };
+
+    const CELL_SPAN: [(usize, usize); 5] = [(0, 2), (2, 6), (6, 10), (10, 14), (14, 16)];
+    let section_count = (height / 16) as usize;
+    let mut sections = Vec::with_capacity(section_count);
+    let mut uniform_sections = Vec::with_capacity(section_count);
+
+    for sec_idx in 0..section_count {
+        let qy_base = sec_idx * 4;
+        let first = &noise[idx(0, qy_base, 0)];
+        let section_uniform = (0..6).all(|qx| {
+            (0..6).all(|qz| (qy_base..qy_base + 6).all(|qy| &noise[idx(qx, qy, qz)] == first))
+        });
+        if section_uniform {
+            sections.push(std::array::from_fn(|_| first.clone()));
+            uniform_sections.push(true);
+            continue;
+        }
+
+        let mut sec: [T; 4096] = std::array::from_fn(|_| first.clone());
+        for (cy_cell, &(ly0, ly1)) in CELL_SPAN.iter().enumerate() {
+            let cy = qy_base + cy_cell;
+            for (cz_cell, &(lz0, lz1)) in CELL_SPAN.iter().enumerate() {
+                for (cx_cell, &(lx0, lx1)) in CELL_SPAN.iter().enumerate() {
+                    let corners: [&T; 8] = std::array::from_fn(|corner| {
+                        let ox = (corner >> 2) & 1;
+                        let oy = (corner >> 1) & 1;
+                        let oz = corner & 1;
+                        &noise[idx(cx_cell + ox, cy + oy, cz_cell + oz)]
+                    });
+                    if corners[1..].iter().all(|c| *c == corners[0]) {
+                        let value = corners[0];
+                        for ly in ly0..ly1 {
+                            for lz in lz0..lz1 {
+                                let row = (ly << 8) | (lz << 4);
+                                for lx in lx0..lx1 {
+                                    sec[row | lx] = value.clone();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let corner_fiddles: [[f64; 3]; 8] = std::array::from_fn(|corner| {
+                        let ox = (corner >> 2) & 1;
+                        let oy = (corner >> 1) & 1;
+                        let oz = corner & 1;
+                        fiddle_at(cx_cell + ox, cy + oy, cz_cell + oz)
+                    });
+                    for ly in ly0..ly1 {
+                        let fy = f64::from((ly as i32 - 2) & 3) / 4.0;
+                        for lz in lz0..lz1 {
+                            let fz = f64::from((lz as i32 - 2) & 3) / 4.0;
+                            let row = (ly << 8) | (lz << 4);
+                            for lx in lx0..lx1 {
+                                let fx = f64::from((lx as i32 - 2) & 3) / 4.0;
+                                let mut selected = 0;
+                                let mut best = f64::INFINITY;
+                                for (corner, f) in corner_fiddles.iter().enumerate() {
+                                    let dx = (fx - f64::from(((corner >> 2) & 1) as u8)) + f[0];
+                                    let dy = (fy - f64::from(((corner >> 1) & 1) as u8)) + f[1];
+                                    let dz = (fz - f64::from((corner & 1) as u8)) + f[2];
+                                    let distance = dz * dz + dy * dy + dx * dx;
+                                    if best > distance {
+                                        best = distance;
+                                        selected = corner;
+                                    }
+                                }
+                                sec[row | lx] = corners[selected].clone();
+                            }
+                        }
                     }
                 }
-                let chosen = [
-                    parent[0] + i32::from((selected & 4) != 0),
-                    parent[1] + i32::from((selected & 2) != 0),
-                    parent[2] + i32::from((selected & 1) != 0),
-                ];
-                out.set([x, y, z], noise_at(chosen[0], chosen[1], chosen[2]).clone());
             }
         }
+        sections.push(sec);
+        uniform_sections.push(false);
     }
-    Ok(out)
+
+    Ok(BlockBiomeChunk {
+        position,
+        min_y,
+        height,
+        sections,
+        uniform_sections,
+    })
 }
 
 fn prepare_fiddle_seed(seed: i64, [x, y, z]: [i32; 3]) -> i64 {
@@ -489,5 +548,74 @@ impl<T: Clone> BiomeRegion<T> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bake_block_biomes_matches_biome_zoom_and_stays_in_margin() {
+        let min_y: i32 = -64;
+        let height: i32 = 32;
+        let seed = 0x1234_5678_9abc_def0_u64 as i64;
+        for pos in [
+            ChunkPos::new(-3, 7),
+            ChunkPos::new(i32::MAX / 16 - 1, i32::MIN / 16 + 1),
+        ] {
+            let min_quart = [
+                pos.x.wrapping_mul(4).wrapping_sub(1),
+                (min_y >> 2).wrapping_sub(1),
+                pos.z.wrapping_mul(4).wrapping_sub(1),
+            ];
+            let quart_biome = |q: [i32; 3]| -> u32 {
+                let h = q[0]
+                    .wrapping_mul(31)
+                    .wrapping_add(q[1].wrapping_mul(17))
+                    .wrapping_add(q[2].wrapping_mul(13));
+                (h.rem_euclid(5)) as u32
+            };
+            let baked = bake_block_biomes(pos, min_y, height, seed, |q| {
+                assert!(
+                    (0..6).contains(&q[0].wrapping_sub(min_quart[0]))
+                        && (0..(height / 4 + 2)).contains(&q[1].wrapping_sub(min_quart[1]))
+                        && (0..6).contains(&q[2].wrapping_sub(min_quart[2])),
+                    "queried outside 1-cell margin: {q:?} for {pos:?}"
+                );
+                quart_biome(q)
+            })
+            .unwrap();
+            let zoom = BiomeZoom::new(seed);
+            for y in min_y..min_y + height {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let block = BlockPos::new(
+                            pos.x.wrapping_mul(16).wrapping_add(x),
+                            y,
+                            pos.z.wrapping_mul(16).wrapping_add(z),
+                        );
+                        let expected = quart_biome(zoom.quart_at_block(block));
+                        assert_eq!(
+                            *baked.biome([block.x, block.y, block.z]),
+                            expected,
+                            "mismatch at {block:?} in {pos:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bake_block_biomes_uniform_section_fast_path() {
+        let pos = ChunkPos::new(5, -5);
+        let baked =
+            bake_block_biomes(pos, 0, 48, 99, |q| if q[1] >= 6 { 7u32 } else { 3u32 }).unwrap();
+        assert_eq!(baked.uniform_section(0), Some(&3));
+        assert_eq!(baked.uniform_section(1), None);
+        assert_eq!(baked.uniform_section(2), Some(&7));
+        assert_eq!(*baked.biome([80, 0, -80]), 3);
+        assert_eq!(*baked.biome([80, 32, -80]), 7);
     }
 }

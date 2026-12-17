@@ -296,61 +296,68 @@ impl UpscaleSampler {
             self.input.sample_volume(context, samples, sample_volume)?;
             let counts = self.axes.map(|axis| axis.mode.sample_count() as usize);
             let [sample_x, sample_y, sample_z] = sample_volume.sizes();
+            let [_, vol_sy, vol_sz] = volume.sizes();
+            let max_sx = sample_x as i32 - 1;
+            let max_sy = sample_y as i32 - 1;
+            let max_sz = sample_z as i32 - 1;
             for cz in first[2]..=last[2] {
                 let cell_z = cz.wrapping_mul(self.axes[2].cell_size);
                 let z0 = minimum[2].wrapping_sub(cell_z).max(0);
                 let z1 = (self.axes[2].cell_size - 1)
                     .min(maximum[2].wrapping_sub(cell_z))
                     .max(-1);
+                let base_z = cz.wrapping_sub(first[2]);
+                let sz_idx: [usize; 4] =
+                    std::array::from_fn(|sz| (base_z + sz as i32).clamp(0, max_sz) as usize);
                 for cx in first[0]..=last[0] {
                     let cell_x = cx.wrapping_mul(self.axes[0].cell_size);
                     let x0 = minimum[0].wrapping_sub(cell_x).max(0);
                     let x1 = (self.axes[0].cell_size - 1)
                         .min(maximum[0].wrapping_sub(cell_x))
                         .max(-1);
+                    let base_x = cx.wrapping_sub(first[0]);
+                    let sx_idx: [usize; 4] =
+                        std::array::from_fn(|sx| (base_x + sx as i32).clamp(0, max_sx) as usize);
                     for cy in first[1]..=last[1] {
                         let cell_y = cy.wrapping_mul(self.axes[1].cell_size);
                         let y0 = minimum[1].wrapping_sub(cell_y).max(0);
                         let y1 = (self.axes[1].cell_size - 1)
                             .min(maximum[1].wrapping_sub(cell_y))
                             .max(-1);
-                        let base = [
-                            cx.wrapping_sub(first[0]),
-                            cy.wrapping_sub(first[1]),
-                            cz.wrapping_sub(first[2]),
-                        ];
+                        if x0 > x1 || z0 > z1 || y0 > y1 {
+                            continue;
+                        }
+                        let base_y = cy.wrapping_sub(first[1]);
+                        let sy_idx: [usize; 4] = std::array::from_fn(|sy| {
+                            (base_y + sy as i32).clamp(0, max_sy) as usize
+                        });
+                        let rel_y0 = cell_y.wrapping_add(y0).wrapping_sub(minimum[1]) as usize;
                         for x in x0..=x1 {
                             let mut along_x = [0.0; 64];
                             for sz in 0..counts[2] {
+                                let z_base = sz_idx[sz];
                                 for sy in 0..counts[1] {
+                                    let y_base = sy_idx[sy];
                                     let mut value = 0.0;
                                     for (offset, coefficient) in self.coefficients[0][x as usize]
                                         .iter()
                                         .take(counts[0])
                                         .enumerate()
                                     {
-                                        let index = sample_volume
-                                            .index([
-                                                (base[0] + offset as i32)
-                                                    .clamp(0, sample_x as i32 - 1)
-                                                    as usize,
-                                                (base[1] + sy as i32).clamp(0, sample_y as i32 - 1)
-                                                    as usize,
-                                                (base[2] + sz as i32).clamp(0, sample_z as i32 - 1)
-                                                    as usize,
-                                            ])
-                                            .ok_or(DensityError::VolumeTooLarge)?;
+                                        let sample = samples[y_base
+                                            + (z_base + sx_idx[offset] * sample_z) * sample_y];
                                         if self.axes[0].mode == UpscaleMode::NearestNeighbor {
-                                            value = samples[index];
+                                            value = sample;
                                         } else if offset == 0 {
-                                            value = *coefficient * samples[index];
+                                            value = *coefficient * sample;
                                         } else {
-                                            value += *coefficient * samples[index];
+                                            value += *coefficient * sample;
                                         }
                                     }
                                     along_x[sy + sz * counts[1]] = value;
                                 }
                             }
+                            let rel_x = cell_x.wrapping_add(x).wrapping_sub(minimum[0]) as usize;
                             for z in z0..=z1 {
                                 let mut along_z = [0.0; 16];
                                 if self.axes[2].mode == UpscaleMode::InterpolateLinear
@@ -371,6 +378,9 @@ impl UpscaleSampler {
                                         );
                                     }
                                 }
+                                let rel_z =
+                                    cell_z.wrapping_add(z).wrapping_sub(minimum[2]) as usize;
+                                let out_col = (rel_z + rel_x * vol_sz) * vol_sy + rel_y0;
                                 for y in y0..=y1 {
                                     let value = match self.axes[1].mode {
                                         UpscaleMode::NearestNeighbor => along_z[0],
@@ -387,15 +397,7 @@ impl UpscaleSampler {
                                             1,
                                         ),
                                     };
-                                    let relative = [
-                                        cell_x.wrapping_add(x).wrapping_sub(minimum[0]),
-                                        cell_y.wrapping_add(y).wrapping_sub(minimum[1]),
-                                        cell_z.wrapping_add(z).wrapping_sub(minimum[2]),
-                                    ];
-                                    let index = volume
-                                        .index(relative.map(|v| v as usize))
-                                        .ok_or(DensityError::VolumeTooLarge)?;
-                                    output[index] = value;
+                                    output[out_col + (y - y0) as usize] = value;
                                 }
                             }
                         }

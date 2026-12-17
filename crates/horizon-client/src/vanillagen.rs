@@ -711,12 +711,34 @@ impl VanillaTerrain {
                 }
             }
         }
+        let baked_min_y = chunk.terrain.min_y();
         for si in 0..out.sections.len() as i32 {
+            let section_y = out.min_y() + si * 16;
+            if section_y >= lo
+                && section_y + 15 < hi
+                && let Some(baked_si) = ((section_y - baked_min_y) >> 4).try_into().ok()
+            {
+                if let Some(id) = chunk.baked_biomes().uniform_section(baked_si) {
+                    let mapped = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
+                    Arc::make_mut(&mut out.sections[si as usize]).biomes =
+                        PalettedContainer::new(BLOCK_BIOME_STRATEGY, mapped);
+                    continue;
+                }
+                if let Some(baked_section) = chunk.baked_biomes().section(baked_si) {
+                    let mut values = [0u32; 4096];
+                    for (value, id) in values.iter_mut().zip(baked_section) {
+                        *value = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
+                    }
+                    Arc::make_mut(&mut out.sections[si as usize]).biomes =
+                        PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, &values);
+                    continue;
+                }
+            }
             let mut values = [0u32; 4096];
             for (j, value) in values.iter_mut().enumerate() {
                 let x = j as i32 & 15;
                 let z = j as i32 >> 4 & 15;
-                let y = out.min_y() + si * 16 + (j as i32 >> 8);
+                let y = section_y + (j as i32 >> 8);
                 let id = chunk
                     .baked_biomes()
                     .biome([bx + x, y.clamp(lo, hi - 1), bz + z]);

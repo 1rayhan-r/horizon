@@ -248,12 +248,18 @@ impl ChunkGenerator for ModTerrain {
                 )
                 .expect("valid mod dimension bounds");
                 for (si, section) in chunk.sections.iter_mut().enumerate() {
+                    if let Some(id) = baked.uniform_section(si) {
+                        Arc::make_mut(section).biomes =
+                            horizon_core::paletted::PalettedContainer::new(
+                                crate::chunk::BLOCK_BIOME_STRATEGY,
+                                u32::from(*id),
+                            );
+                        continue;
+                    }
+                    let baked_section = baked.section(si).expect("valid mod dimension section");
                     let mut values = [0u32; 4096];
-                    for (i, value) in values.iter_mut().enumerate() {
-                        let x = i as i32 & 15;
-                        let z = i as i32 >> 4 & 15;
-                        let y = self.shape.min_y + si as i32 * 16 + (i as i32 >> 8);
-                        *value = u32::from(*baked.biome([cx * 16 + x, y, cz * 16 + z]));
+                    for (value, id) in values.iter_mut().zip(baked_section) {
+                        *value = u32::from(*id);
                     }
                     Arc::make_mut(section).biomes =
                         horizon_core::paletted::PalettedContainer::from_values(
