@@ -299,6 +299,7 @@ impl Game<'_> {
                 drop_item,
                 fall_distance,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::from_nbt(
                     &tag,
@@ -408,6 +409,7 @@ impl Game<'_> {
                 velocity: entity_nbt::motion(&tag),
                 fuse,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 fall_distance: horizon_client::save::float(tag.get("fall_distance")).unwrap_or(0.0),
                 stuck: Vec3::ZERO,
                 in_water: false,
@@ -1065,7 +1067,13 @@ impl Game<'_> {
                 }
             }
         }
-        for vehicle in self.riding.into_iter().chain(
+        let general = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter_map(|r| r.mount);
+        for vehicle in self.riding.into_iter().chain(general).chain(
             self.lan
                 .iter()
                 .flat_map(|host| host.hub.guests.iter().filter_map(|guest| guest.vehicle)),

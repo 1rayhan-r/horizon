@@ -641,7 +641,7 @@ fn print_heart(
 /// The damage of a mob's direct hit on the player (others count as none).
 fn player_damage(e: &MobEvent) -> f32 {
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -669,7 +669,7 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
         return false;
     };
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -1277,6 +1277,10 @@ pub fn main() -> horizon_client::Result<()> {
                     teams: Default::default(),
                     professions: horizon_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
+                    behaviours: None,
+                    block_registries: None,
+                    enabled_features: None,
+                    api_level: None,
                     world: &world,
                     registry,
                     facts: &facts,
@@ -1705,6 +1709,7 @@ pub fn main() -> horizon_client::Result<()> {
                     test_level.random(),
                     &mut host,
                     &mut heart_events,
+                    creaking_heart::creaking_active(&w),
                 );
                 added.append(&mut host.added);
             }

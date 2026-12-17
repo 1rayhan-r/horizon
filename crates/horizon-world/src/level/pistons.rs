@@ -752,8 +752,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.game_event_state(*pos, "minecraft:block_destroy", state);
             to_update.push(state);
         }
-        let guard_rails = !self.level.is_client_side() && !self.level.allow_rail_duplication();
-        let guard_carpets = !self.level.is_client_side() && !self.level.allow_carpet_duplication();
+        let guard_rails = !self.level.is_client_side() && self.level.disable_rail_duplication();
+        let guard_carpets = !self.level.is_client_side() && self.level.disable_carpet_duplication();
         let is_guarded = |state: BlockStateId| -> bool {
             (guard_rails && b.instance_of(state, super::classes::Class::BaseRail))
                 || (guard_carpets
@@ -993,6 +993,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     // ---- PistonHeadBlock ----
+    pub(crate) fn piston_head_fitting_base(&self, head: BlockStateId, base: BlockStateId) -> bool {
+        self.signals().piston_head_fitting_base(head, base)
+    }
+}
+
+impl<L: LevelAccess + ?Sized> super::Signals<'_, L> {
     pub(crate) fn piston_head_fitting_base(&self, head: BlockStateId, base: BlockStateId) -> bool {
         let b = self.b;
         let expected = if b.table.text(head, b.props.kind) == "sticky" {

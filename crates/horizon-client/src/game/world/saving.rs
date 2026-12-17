@@ -198,10 +198,7 @@ impl Game<'_> {
                 provenance_pot(&mut view, &mut self.world, world_items!(self), at);
             }
             if view.changed_ids() {
-                // Queued directly, not through `World::mark_dirty`: an unload
-                // census runs after streaming removed the column, and the IDs
-                // it assigned must still select the chunk for its unload save
-                // before its block entities drop.
+                // The IDs assigned by this census belong in the same save.
                 self.world.modified.insert((cx, cz));
             }
             self_ids.extend(view.finish());
@@ -393,7 +390,6 @@ impl Game<'_> {
                     Ok(true)
                 }
                 Stage::Generation => {
-                    self.install_poi_claim_snapshot();
                     if save.started.elapsed() > Duration::from_secs(30) {
                         return Err("chunk generation did not finish before saving".into());
                     }
@@ -409,6 +405,7 @@ impl Game<'_> {
                                 self.native_proto_snapshots(&protos);
                                 if self.streaming.submit_protos(protos) {
                                     self.sync_dirty_tick_chunks();
+                                    self.restore_failed_chunks();
                                     save.stage = Stage::Chunks(
                                         self.world.modified.iter().copied().collect(),
                                     );
@@ -420,16 +417,18 @@ impl Game<'_> {
                     Ok(false)
                 }
                 Stage::Chunks(keys) => {
-                    self.install_poi_claim_snapshot();
+                    let poi_claims = self.poi_claim_snapshot();
                     let started = Instant::now();
                     for _ in 0..SNAPSHOTS_PER_FRAME {
                         let Some(&key) = keys.front() else { break };
                         let chunks = self.with_entities(self.world.chunks.get(&key));
                         self.native_full_chunk_snapshots(&chunks);
-                        self.save.save_later(
+                        self.save.save_later_with_poi_claims(
                             &chunks,
                             self.pack.assets.registry,
                             world_biomes!(self),
+                            None,
+                            Some(poi_claims.clone()),
                         )?;
                         self.world.modified.remove(&key);
                         keys.pop_front();
@@ -460,14 +459,21 @@ impl Game<'_> {
                         self.save_raids();
                         self.save.save_attachments(&self.world.attachments)?;
                         self.save_chunk_tickets()?;
-                        self.save_game_metadata()?;
+                        self.save_game_metadata(false)?;
                         save.stage = Stage::Writes;
                     }
                     Ok(false)
                 }
                 Stage::Writes => {
                     let players = self.finish_player_autosaves(false)?;
-                    Ok(self.save.writes_finished()? && players)
+                    let chunks = self.save.writes_finished()?;
+                    let metadata = self.world_writes.writes_finished()?;
+                    if !chunks || !players || !metadata {
+                        return Ok(false);
+                    }
+                    self.restore_failed_chunks();
+                    self.save.ensure_durable()?;
+                    Ok(true)
                 }
             }
         })();
@@ -477,6 +483,9 @@ impl Game<'_> {
             && error.is::<horizon_client::save::StorageFailed>()
         {
             self.save.flush().ok();
+            if let Err(error) = self.world_writes.flush() {
+                log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
+            }
             result = self.finish_player_autosaves(true);
         }
         match result {
@@ -678,6 +687,19 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
+    /// Eager saves and asynchronous passes take their dirty keys before the
+    /// encoder runs. Retry rejected snapshots that are still resident on the
+    /// next level save, not on every tick.
+    fn restore_failed_chunks(&mut self) -> HashSet<(i32, i32)> {
+        let failed = self.save.failed_chunk_writes();
+        for &key in &failed {
+            if self.world.chunks.contains_key(&key) {
+                self.world.modified.insert(key);
+            }
+        }
+        failed
+    }
+
     /// Save the level in place: its changed chunks, its entities and its raids.
     pub(super) fn save_level(&mut self, wait: bool) -> Result<()> {
         self.save_level_pass(wait, wait, true)
@@ -689,14 +711,21 @@ impl Game<'_> {
         self.save_level_pass_inner(true, false, true, true, true)
     }
 
+    /// Snapshot the tickets the living villagers in this game currently hold so a
+    /// queued POI write records each block's live `free_tickets` (`PoiSection.pack`)
+    /// without mutating a shared global slot across concurrent regions.
+    pub(crate) fn poi_claim_snapshot(
+        &self,
+    ) -> std::sync::Arc<std::collections::HashMap<[i32; 3], i32>> {
+        std::sync::Arc::new(crate::mobs::villager_brain::taken_poi_tickets(&self.mobs))
+    }
+
     /// Publish the tickets the living villagers hold, so the POI records a
     /// chunk save queues write each record's live `free_tickets`
-    /// (`PoiSection.pack`) instead of its type's max. Called before every
-    /// chunk save queues its records, eager saves included.
+    /// (`PoiSection.pack`) instead of its type's max.
+    #[allow(dead_code)]
     pub(crate) fn install_poi_claim_snapshot(&self) {
-        self.save.install_poi_claim_snapshot(std::sync::Arc::new(
-            crate::mobs::villager_brain::taken_poi_tickets(&self.mobs),
-        ));
+        self.save.install_poi_claim_snapshot(self.poi_claim_snapshot());
     }
 
     /// With `drain`, the generation and the saves in flight are waited for, and their proto
@@ -747,10 +776,6 @@ impl Game<'_> {
             self.save_chunk_tickets()?;
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        // Fresh chunks this writes through `save_finished` save their POI
-        // records too, so the snapshot is installed before the loop as well
-        // as before the modified chunks below.
-        self.install_poi_claim_snapshot();
         loop {
             match self
                 .streaming
@@ -775,6 +800,7 @@ impl Game<'_> {
             }
         }
         self.sync_dirty_tick_chunks();
+        self.restore_failed_chunks();
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
         let census = self.collect_chunk_provenance(keys.iter().copied());
         // The level's attachments stay with the server's game (`World::lend` leaves them).
@@ -784,27 +810,36 @@ impl Game<'_> {
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
         }
-        for key in &keys {
-            self.world.modified.remove(key);
-        }
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
-        self.install_poi_claim_snapshot();
+        let poi_claims = self.poi_claim_snapshot();
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
         }
         let fence = self.regions.abandoned.as_deref();
-        self.save.save_later_fenced(
+        self.save.save_later_with_poi_claims(
             &chunks,
             self.pack.assets.registry,
             world_biomes!(self),
             fence,
+            Some(poi_claims),
         )?;
+        // A refused submission must leave the next sweep or save able to retry.
+        for key in &keys {
+            self.world.modified.remove(key);
+        }
         // Prepare entities while the chunk writer runs, then use one barrier.
         if !drain {
             self.world.modified.autosaved(&keys, Instant::now());
         }
-        self.save_entities_with(false, terminal_shutdown)?;
+        let mut limbo_error = None;
+        if let Err(error) = self.save_entities_with(false, terminal_shutdown) {
+            if error.is::<super::persist::LimboEntityReadError>() {
+                limbo_error = Some(error);
+            } else {
+                return Err(error);
+            }
+        }
         if !region {
             self.save_raids();
         }
@@ -812,13 +847,23 @@ impl Game<'_> {
             if !self.region_write_allowed() {
                 return Err(super::region_saves::RegionAbandoned.into());
             }
-            self.save.flush()?;
-        }
-        if let Some(census) = census {
-            if publish_provenance {
-                self.publish_provenance_census(Pass::Save, &census);
-            } else {
-                self.pending_provenance_saves.extend(census);
+            let result = self.save.flush();
+            let failed = self.restore_failed_chunks();
+            result?;
+            if let Some(mut census) = census {
+                if !failed.is_empty() {
+                    census.retain(|(place, _)| {
+                        !matches!(place, Place::Chunk { cx, cz, .. } if failed.contains(&(*cx, *cz)))
+                    });
+                }
+                if publish_provenance {
+                    self.publish_provenance_census(Pass::Save, &census);
+                } else {
+                    self.pending_provenance_saves.extend(census);
+                }
+            }
+            if durable {
+                self.save.ensure_durable()?;
             }
         }
         if !region && mod_api::__private::listened(mod_api::HookId::LevelSave) {
@@ -829,6 +874,9 @@ impl Game<'_> {
         if notify_regions && !region && self.has_active_resident_regions() {
             self.ask_regions_to_save(durable);
             self.dispatch_region_save_ask(durable);
+        }
+        if let Some(error) = limbo_error {
+            return Err(error);
         }
         Ok(())
     }

@@ -11,6 +11,8 @@ mod friction_tests;
 mod lifetime_tests;
 #[cfg(test)]
 mod paddle_sound_tests;
+#[cfg(test)]
+mod rider_fall_tests;
 mod placement;
 pub(super) use placement::OutlineFluidRay;
 
@@ -513,14 +515,16 @@ impl Game<'_> {
             movement,
         );
         let movement = gate.delta();
-        if let Ok(moved) = horizon_client::move_gate::entities_resolve(
-            &mut gate,
-            &mut scene,
-            b.bounds(),
-            movement,
-            0.0,
-            b.on_ground,
-        ) {
+        if !gate.skipped()
+            && let Ok(moved) = horizon_client::move_gate::entities_resolve(
+                &mut gate,
+                &mut scene,
+                self.client_boat_bounds(&b),
+                movement,
+                0.0,
+                b.on_ground,
+            )
+        {
             // A step the collisions cut to under sqrt(1e-7) is dropped; the rest of the
             // move's effects still run.
             if horizon_client::entities::move_applies(movement, moved) {
@@ -529,6 +533,15 @@ impl Game<'_> {
             }
             let vertical_collision = moved.y != movement.y;
             b.on_ground = movement.y < 0.0 && vertical_collision;
+            horizon_client::entities::check_body_support(
+                &mut scene.blocks,
+                b.position,
+                self.client_boat_bounds(&b),
+                b.on_ground,
+                Some(moved),
+                None,
+                &mut b.support,
+            );
             // checkFallDamage saves lastYd before the collisions below zero it.
             b.last_yd = b.velocity.y;
             b.fall_distance = self.boat_fall(&b, moved.y);
@@ -551,7 +564,7 @@ impl Game<'_> {
             self.world_movement(),
             &self.loop_context,
             b.position,
-            None,
+            b.support.supporting_block,
         );
         b.velocity = horizon_world::entity_move::scale_by_block_speed(b.velocity, factor);
         Self::tick_boat_paddles(&mut b, &mut self.audio, self.remote.is_none());
@@ -777,11 +790,11 @@ impl Game<'_> {
     /// `Entity.canSimulateMovement`: for a boat (`AUTHORITATIVE_SIDE`) a
     /// server leaves the boat its player drives to that player's client, and a
     /// client moves only the boat its player drives.
-    fn boat_can_simulate_movement(&self, id: u32) -> bool {
+    pub(super) fn boat_can_simulate_movement(&self, id: u32) -> bool {
         if self.remote.is_some() {
             self.controls_boat(id)
         } else {
-            !self.guest_vehicles().contains(&id)
+            !self.guest_rides(id)
         }
     }
     /// `AbstractBoat.tick`: `status = getStatus()` for a boat this window
@@ -1115,7 +1128,7 @@ impl Game<'_> {
                         .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
                 {
                     for &cell in &snow {
-                        self.powder_snow_melt(BlockPos::new(cell[0], cell[1], cell[2]));
+                        self.powder_snow_melt_nonplayer(BlockPos::new(cell[0], cell[1], cell[2]));
                     }
                 }
                 if water || !snow.is_empty() {
@@ -1378,13 +1391,13 @@ impl Game<'_> {
     }
     pub(super) fn boat_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
         for (i, b) in self.boats.iter().enumerate() {
             if self.same_camera_vehicle_chain(b.id) {
                 continue;
             }
-            let bb = b.bounds();
+            let bb = self.client_boat_bounds(b);
             let (lo, hi) = (bb.min_position(), bb.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -1563,6 +1576,7 @@ impl Game<'_> {
         if damage > 0.0
             && let Some(destroyed) = hurt
         {
+            self.set_player_hurt_target(None);
             let (knockback, _) =
                 self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), scale);
             if knockback > 0.0 {
@@ -1675,7 +1689,6 @@ impl Game<'_> {
             }
             if self
                 .with_destroying_vehicle(super::commands::Target::Boat(id), |game| {
-                    game.dismount_destroyed_vehicle_players(id);
                     if let Some(i) = game.boats.iter().position(|boat| boat.id == id) {
                         game.eject_boat_mobs(i, true);
                     }
@@ -1732,10 +1745,12 @@ impl Game<'_> {
         Some(destroyed)
     }
     /// AbstractBoatRenderer.
-    pub(super) fn boat_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
-        if self.boats.is_empty() {
-            return;
-        }
+    pub(super) fn boat_geometry<'a>(
+        &'a self,
+        camera: glam::DVec3,
+        alpha: f64,
+        sprite: &'a mut String,
+    ) -> impl FnMut(&Boat, &mut Vec<Vertex>) + 'a {
         let a = alpha as f32;
         let range = super::entity_culling::default_range(
             glam::DVec3::new(WIDTH, HEIGHT, WIDTH),
@@ -1743,22 +1758,21 @@ impl Game<'_> {
         );
         let mut poses = Poses::pooled();
         let mut patch_poses = Option::<horizon_client::mobs::anim::PooledPoses>::None;
-        let mut sprite = String::with_capacity(32);
-        for b in &self.boats {
+        move |b, out| {
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(b.id) {
-                continue;
+                return;
             }
             // EntityRenderer.shouldRender.
             let (previous, position) = (at(b.previous), at(b.position));
             let Some(sight) = self.standing_entity_sight(
                 camera, previous, position, alpha, WIDTH, HEIGHT, range, 0.0,
             ) else {
-                continue;
+                return;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(b, alpha));
             if culling.hides_entity() {
-                continue;
+                return;
             }
             let entity_start = out.len();
             self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(b.id));
@@ -1768,7 +1782,7 @@ impl Game<'_> {
                 &self.boat_models.models
             };
             let Some(model) = models.get(&*b.wood) else {
-                continue;
+                return;
             };
             sprite.clear();
             sprite.push_str(if b.chest {
@@ -1784,8 +1798,11 @@ impl Game<'_> {
                 .get(sprite.as_str())
                 .map(|r| [r.u0, r.v0, r.u1, r.v1])
             else {
-                continue;
+                return;
             };
+            sprite.clear();
+            b.write_entity_type(sprite);
+            self.mark_entity(entity_start, sprite);
             let p = glam::DVec3::new(
                 b.previous.x + (b.position.x - b.previous.x) * alpha,
                 b.previous.y + (b.position.y - b.previous.y) * alpha,
@@ -1875,6 +1892,7 @@ impl Game<'_> {
                 );
             }
             self.finish_lit_entity(culling, b, out, entity_start);
+            self.lit_entity(entity_start..out.len());
         }
     }
 }

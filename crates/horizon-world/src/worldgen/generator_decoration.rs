@@ -891,7 +891,13 @@ impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     /// The parts' `canSurvive` answer for `state` at `pos`, asked before the block's own rule
     /// exactly as the live game's level asks it: a mod's answer replaces the rule, so a feature
     /// and a hand placement agree (#17943).
-    fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
+    fn before_can_survive(
+        &self,
+        _ticks: &crate::level::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
         *survives = crate::native_worldgen_hooks::can_survive(state, [pos.x, pos.y, pos.z]);
     }
     /// The parts of the soil `ground`'s answer for the plant `state` above it, asked before the
@@ -1736,6 +1742,9 @@ impl PlacementContext for World<'_> {
             )
             .copied()
             .map_err(Into::into)
+    }
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        self.biome_names.get(biome.0 as usize).map(AsRef::as_ref)
     }
     fn biome_allows_feature(
         &mut self,
