@@ -194,6 +194,18 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The server dialog open now: title, body text, input keys, labels and
+    /// kinds, and button labels. Read-only, sends nothing; None when no
+    /// dialog is open. Dialogs can open during configuration, before a
+    /// logged-in world exists.
+    fn client_dialog_view(&self) -> Option<ClientDialogView> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_dialog_view",
+            "client_dialog_view",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
     /// Existing local frame counters; None outside a logged-in client world.
     /// This read collects no history and sends nothing anywhere.
     fn client_frame_stats(&self) -> Option<ClientFrameStats> {
@@ -241,6 +253,19 @@ pub trait Commands {
         crate::world::phase::unprovided(
             "Commands::feedback_broadcast",
             "feedback_broadcast",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// A command's failure line (`CommandSourceStack.sendFailure`), formatted in red and routed
+    /// to its originating source using vanilla's silence and block/cart track-output rules,
+    /// independent of `send_command_feedback`. Unlike returning `Err` from a command executor,
+    /// the executor keeps control of its return value (for example `Ok(0)`).
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn failure(&mut self, line: Text) -> Result<(), TextFormError> {
+        crate::world::phase::unprovided(
+            "Commands::failure",
+            "failure",
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }

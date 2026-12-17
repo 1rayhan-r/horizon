@@ -599,6 +599,7 @@ pub(super) struct Remote {
     /// The block, item and fluid tags of `registries` by name, as native mods read them
     /// (`install_remote_tags`).
     pub(super) tags: Option<horizon_client::items::Items>,
+    pub(super) has_item_tags: bool,
     /// Synced data maps sent by the server on join or `/reload` (`install_remote_data_maps`).
     pub(in crate::game) data_maps: Option<crate::game::native_data_maps::DataMaps>,
     initial_data_maps: Option<Vec<u8>>,
@@ -608,6 +609,8 @@ pub(super) struct Remote {
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
     /// The host's banner patterns and ordered loom tags, when synchronized.
     pub(super) banners: Option<Arc<horizon_client::banner::Banners>>,
+    /// The host's painting variants and `#minecraft:placeable` tag, when synchronized.
+    pub(super) painting_variants: Option<crate::game::paintings::PaintingVariants>,
     pub(super) joined: bool,
     /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
     /// `TransferState`): a failed join is titled `connect.failed.transfer`.
@@ -1739,7 +1742,7 @@ impl Game<'_> {
     fn remote_reject_container(&mut self, container: i32) {
         self.remote_reject_container_body(container)
     }
-    fn remote_close_local(&mut self) {
+    pub(in crate::game) fn remote_close_local(&mut self) {
         self.remote_close_local_body()
     }
     fn remote_open_merchant(
@@ -2276,8 +2279,17 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
     fn pick(&mut self) {
         // Minecraft.pickBlockOrEntity: an entity before the block is asked
         // for (`handlePickItemFromEntity`), else the block.
-        if let Some(entity) = self.0.pick_entity_hit() {
-            if let Some(id) = entity {
+        let mut block = None;
+        let mut entity = None;
+        if let Some(hit) = self.0.pick_entity_hit() {
+            let Some(id) = hit else { return };
+            entity = self
+                .0
+                .native_lifecycle
+                .epoch()
+                .map(|epoch| mod_api::EntityRef::new(epoch, id as u32));
+            if entity.is_none() {
+                // No epoch to name the entity with: vanilla pick stands.
                 if self
                     .0
                     .native_interaction(
@@ -2293,21 +2305,44 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
                     id,
                     include_data: self.0.has_control_down(),
                 }));
-            }
-        } else if let Some(hit) = self.0.pick() {
-            if self
-                .0
-                .native_interaction(
-                    InteractionKey::PickBlock,
-                    Hand::Main,
-                    mod_api::InteractionAttempt::Press,
-                )
-                .canceled
-            {
                 return;
             }
+        } else if let Some(hit) = self.0.pick() {
+            block = Some(mod_api::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]));
+        } else {
+            return;
+        }
+        if self
+            .0
+            .native_interaction(
+                InteractionKey::PickBlock,
+                Hand::Main,
+                mod_api::InteractionAttempt::Press,
+            )
+            .canceled
+        {
+            return;
+        }
+        // `client_pick`: observe, cancel, or redirect the target. The stack
+        // is the server's to decide here, so a set stack is ignored.
+        let mut stack = None;
+        let mut canceled = false;
+        self.0
+            .native_client_pick(&mut block, &mut entity, &mut stack, &mut canceled);
+        // Clearing both targets cancels; a final target outside vanilla
+        // reach, or a stale-epoch entity, is not sent either. The server
+        // checks reach again, but it cannot recover a discarded epoch.
+        if canceled || !self.0.client_pick_target_ok(block, entity) {
+            return;
+        }
+        if let Some(entity) = entity {
+            self.0.send(S::PickItemFromEntity(play::PickItemFromEntity {
+                id: entity.id() as i32,
+                include_data: self.0.has_control_down(),
+            }));
+        } else if let Some(block) = block {
             self.0.send(S::PickItemFromBlock(play::PickItemFromBlock {
-                pos: hit.pos,
+                pos: [block.x, block.y, block.z],
                 include_data: self.0.has_control_down(),
             }));
         }

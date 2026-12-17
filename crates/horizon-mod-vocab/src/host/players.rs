@@ -703,6 +703,19 @@ pub trait PlayersBackend {
     /// experience orb.
     #[access(WorldOnly)]
     fn player_exp_cooldown(&self, player: PlayerRef) -> Option<u32>;
+    /// Side: server.
+    /// The player's `WardenSpawnTracker.cooldownTicks`: the ticks left
+    /// during which sculk shriekers they set off, or set off near them,
+    /// don't warn. `Some(0)` when no cooldown is running. None for a
+    /// stale, offline, or displaced player.
+    #[access(WorldOnly)]
+    fn player_warden_warning_cooldown(&self, player: PlayerRef) -> Option<u32>;
+    /// Side: server.
+    /// The player's `WardenSpawnTracker.warningLevel`: how close they are
+    /// to a warden spawn, as stored. None for a stale, offline, or
+    /// displaced player.
+    #[access(WorldOnly)]
+    fn player_warden_warning_level(&self, player: PlayerRef) -> Option<i32>;
     /// Side: both.
     /// The dimension and block of the player's last death
     /// (`Player.getLastDeathLocation`).
@@ -1960,13 +1973,25 @@ pub trait PlayersBackendMut {
         into_inventory: bool,
     ) -> bool;
     /// Side: both.
-    /// Simulate one client movement tick for this server player without changing the player. Refuses stale, absent, dead, spectator or riding players and invalid input.
+    /// Simulate one client movement tick for this server player or fake player without
+    /// changing it. Refuses stale, absent, dead, spectator or riding players and invalid
+    /// input.
     #[access(WorldOnly)]
     fn player_simulate_move(
         &mut self,
         player: PlayerRef,
         input: PlayerInput,
     ) -> Option<SimulatedMove>;
+    /// Side: server.
+    /// Runs one movement tick of `input` on a fake player and keeps it: its position,
+    /// velocity, look, ground and sprint become the simulated ones, as a client's own move
+    /// would leave them, and the next call starts from there. A real player's client owns its
+    /// movement, so only a fake takes it; the level is read as `player_simulate_move` reads
+    /// it. None for a real player, a stale handle, an input refused there, and inside another
+    /// player's turn (a fake's own included) or while a guest is swapped in.
+    #[access(WorldOnly)]
+    fn player_apply_move(&mut self, player: PlayerRef, input: PlayerInput)
+    -> Option<SimulatedMove>;
     /// Side: server.
     /// Respawns a dead player as their client's Respawn button does
     /// (`ServerGamePacketListenerImpl.handleClientCommand`'s `PERFORM_RESPAWN`, then

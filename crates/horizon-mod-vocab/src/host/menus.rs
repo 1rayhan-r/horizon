@@ -223,6 +223,21 @@ pub trait MenusClientBackend {
         &self,
         menu: MenuRef,
     ) -> Result<Option<Vec<MerchantOffer>>, LevelReadError>;
+    /// Side: client.
+    /// The selected offer index of the local player's open merchant menu
+    /// (`MerchantContainer`'s selection hint, set when the player picks a
+    /// trade on the merchant screen): an index into the offers
+    /// [`MenuRef::merchant_offers`] returns, in the same display order.
+    /// Reading does not select or take a trade or send a packet.
+    ///
+    /// `Ok(None)` means the menu is stale, foreign, closed, or not a merchant
+    /// menu. A fresh menu starts at 0; later reads return the raw hint even
+    /// when refreshed offers are empty or shrunk, so check the index against
+    /// the offers before using it. Returns
+    /// [`LevelReadError::Unavailable`] when the phase or backend cannot
+    /// supply the read.
+    #[access(WorldOnly)]
+    fn menu_merchant_selected_trade(&self, menu: MenuRef) -> Result<Option<usize>, LevelReadError>;
 }
 /// The handles' client writes of the `menus` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -284,4 +299,16 @@ pub trait MenusBackendMut {
     /// inventory menu, which is never closed. A client closes its own screen with `close`.
     #[access(WorldOnly)]
     fn menu_close_container(&mut self, menu: MenuRef) -> bool;
+    /// Side: server.
+    /// Destroy the carried (cursor) stack of a player's open menu, as clicking a trash slot
+    /// does: the stack is deleted, not dropped or returned to the inventory, and the
+    /// client is sent the menu and the empty cursor again. Unlike the creative-only
+    /// `destroy_carried` (a client write to the creative screen's own cursor), this is the
+    /// server's authoritative write and works in survival: the player's own inventory menu and
+    /// the container menus the game can address (those `menu_carried` reads). Returns
+    /// `Some(true)` when a non-empty stack was destroyed, `Some(false)` when the cursor was
+    /// already empty, and `None` for a client, a stale menu, or a player whose menu the game
+    /// cannot address. A client mod asks its server half (a payload it sends) to call it.
+    #[access(WorldOnly)]
+    fn menu_discard_carried(&mut self, menu: MenuRef) -> Option<bool>;
 }

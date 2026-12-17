@@ -180,6 +180,31 @@ impl BlockMetadata for BlockStates<'_> {
 }
 
 impl BlockStates<'_> {
+    /// `state` turned by `rotation` about the vertical axis, as a structure template turns each
+    /// state it places at `pos` (`BlockState.rotate`): facings and axes turn, stair and rail
+    /// shapes and a sign's 16-step `rotation` remap, fences and walls swap their sides. A mod
+    /// block whose parts answer the `rotate` hook is asked; any other turns as the vanilla block
+    /// it was declared from does. None for an unknown state, or a host without a game.
+    pub fn rotated(
+        &self,
+        state: BlockState,
+        pos: [i32; 3],
+        rotation: crate::StructureRotation,
+    ) -> Option<BlockState> {
+        self.backend?.block_state_rotated(state, pos, rotation)
+    }
+    /// `state` mirrored by `mirror`, as a structure template mirrors each state it places
+    /// at `pos` (`BlockState.mirror`): the game's blocks swap their facings, shapes and sides. A
+    /// mod block whose parts answer the `mirror` hook is asked; any other mirrors as the vanilla
+    /// block it was declared from does. None as for `rotated`.
+    pub fn mirrored(
+        &self,
+        state: BlockState,
+        pos: [i32; 3],
+        mirror: crate::StructureMirror,
+    ) -> Option<BlockState> {
+        self.backend?.block_state_mirrored(state, pos, mirror)
+    }
     /// `BlockState.canBeReplaced()`: whether placing a block where `state` stands replaces it
     /// (air, grass, water, snow layers). None for an unknown state, or a host without a game.
     pub fn replaceable(&self, state: BlockState) -> Option<bool> {
@@ -343,6 +368,25 @@ impl BlockStates<'_> {
         self.backend?
             .block_state_correct_tool_for_drops(state, stack)
     }
+    /// `BlockState.getLightDampening()`: how many light levels `state` stops, 0 to 15 (stone 15,
+    /// water and leaves 1, glass and air 0). None as for `replaceable`.
+    pub fn light_dampening(&self, state: BlockState) -> Option<u8> {
+        self.backend?.block_state_light_dampening(state)
+    }
+    /// `BlockState.isSuffocating` for `state` alone (without a level position): stone and mud
+    /// yes, glass, leaves, moving pistons and extended pistons no, retracted pistons yes. None
+    /// when the answer needs a position or a block entity (a shulker box or a dynamic collision
+    /// shape; ask [`LevelRef::state_is_suffocating`](crate::LevelRef::state_is_suffocating)),
+    /// and as for `replaceable`.
+    pub fn is_suffocating(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_suffocating(state)
+    }
+    /// `BlockState.isValidSpawn` for `state` and `entity_type` (`minecraft:zombie`,
+    /// `minecraft:parrot`, `minecraft:polar_bear`): whether a mob of that type may spawn on top
+    /// of `state`. None for an entity type with no spawn species, and as for `replaceable`.
+    pub fn is_valid_spawn(&self, state: BlockState, entity_type: &str) -> Option<bool> {
+        self.backend?.block_state_is_valid_spawn(state, entity_type)
+    }
     /// Whether `state`'s block belongs to `class` (`block instanceof ...`), read from the game's
     /// exported block-behaviour tables (including mod blocks inheriting a vanilla template).
     /// None as for `replaceable`.
@@ -403,10 +447,12 @@ mod tests {
         assert_eq!(facts.is_bonemealable(state), None);
         assert_eq!(facts.is_fire(state), None);
         assert_eq!(facts.is_redstone_conductor(state), None);
-        assert_eq!(facts.is_fire(state), None);
         assert_eq!(facts.requires_correct_tool(state), None);
         let stack = crate::ItemStack::of(crate::ItemKey(0));
         assert_eq!(facts.is_correct_tool_for_drops(state, &stack), None);
+        assert_eq!(facts.light_dampening(state), None);
+        assert_eq!(facts.is_suffocating(state), None);
+        assert_eq!(facts.is_valid_spawn(state, "minecraft:zombie"), None);
         assert_eq!(facts.block_class(state, BlockClass::Fallable), None);
         assert_eq!(facts.poi_type(state), None);
         assert_eq!(facts.push_reaction(state), None);

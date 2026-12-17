@@ -92,6 +92,7 @@ fn pack_files(world_tables: &Option<Arc<WorldTables>>) -> horizon_world::loot::P
     }
 }
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
+pub(crate) use inventory_add::{inventory_add, place_whole_in_empty};
 mod host;
 mod native_hooks;
 use editor_overlay::EditorOverlay;
@@ -799,10 +800,9 @@ struct WorldTables {
     reload_sources: Option<Arc<horizon_client::crafting::ResolvedSources>>,
     /// The values of the data map types native mods registered (`native_data_map_types`).
     data_maps: native_data_maps::DataMaps,
-    /// The entity type, biome, structure and damage type tags with the packs'
-    /// over the game's own, by registry (`TagLoader.loadTagsForExistingRegistries`):
-    /// what the predicates' `#tag`s of those registries read.
+    /// The entity type, biome, structure and damage type tags (`TagLoader.loadTagsForExistingRegistries`).
     pack_tags: HashMap<&'static str, HashMap<String, HashSet<String>>>,
+    painting_variants: paintings::PaintingVariants,
     /// The mob variant registries with the packs' entries over the game's own
     /// (`RegistryDataLoader.WORLDGEN_REGISTRIES`): read when the world opens and
     /// kept through `/reload`, as vanilla freezes them with the server.
@@ -1006,6 +1006,11 @@ struct TickScratch {
     later: Vec<BlockPos>,
 }
 
+#[cfg(feature = "horizon-extras")]
+type LoadingOverlayLogo = [horizon_client::level_loading::LogoFill; 5];
+#[cfg(not(feature = "horizon-extras"))]
+type LoadingOverlayLogo = [horizon_client::level_loading::LogoFill; 0];
+
 #[derive(Clone, Copy)]
 enum LoadingOverlayPreview {
     Queued(Duration),
@@ -1058,8 +1063,16 @@ struct Game<'a> {
         Vec<(String, u64, Option<std::time::SystemTime>)>,
     )>,
     /// A pack reload staged on a worker (`LoadingOverlay`): the frame draws
-    /// its progress until `drive_pack_reload` applies it.
+    /// its progress and fades back to the screen after application.
     pack_reload: Option<packs::PackReload>,
+    /// A mod hid the reload overlay in `reload_overlay` on the last frame it
+    /// was consulted: the world or screen draws as usual and input stays
+    /// live until the reload applies. Cleared when a reload starts or applies.
+    reload_overlay_hidden: bool,
+    /// The hiding mod's draw for the frame being built, merged onto its HUD
+    /// in `prepare_frame_hud`; taken there, so a frame that never reaches it
+    /// drops it with the next frame's clear.
+    reload_overlay_draw: Option<HudBatch>,
     loading_overlay_preview: Cell<Option<LoadingOverlayPreview>>,
     loading_overlay_preview_input: LoadingOverlayPreviewInput,
     /// A server's resource packs (game/world/server_packs.rs).
@@ -1132,6 +1145,9 @@ struct Game<'a> {
     /// The last update that unloaded columns while `release_when_settled` is set: the release
     /// waits for a quiet spell after it (`update_world`, #19332).
     release_last_unload: Option<Instant>,
+    /// The far terrain distance `apply_settings` last applied: a smaller one
+    /// arms the same settled release as a smaller render distance (#19332).
+    applied_far_distance: u32,
     options: Options,
     /// Command parity uses the oracle's 5x5 ticking area for scheduled ticks too. Vanilla's
     /// normal simulation ticket intentionally leaves scheduled ticks one chunk farther out.
@@ -1171,6 +1187,8 @@ struct Game<'a> {
     /// `lastQuickMoved`: what the last Shift click moved, which a Shift
     /// double click moves every stack of.
     last_quick_moved: Option<ItemStack>,
+    /// The slot and tick of a shift-click the mods declined, so one physical click asks `menu_quick_move` once.
+    mod_quick_move_declined: Option<(usize, u64)>,
     /// Open container block entity, if any.
     container: Option<(i32, i32, i32)>,
     /// The open container and the slots it had when it opened:
@@ -1209,7 +1227,7 @@ struct Game<'a> {
     right_click_emulation: horizon_client_input::mouse::RightClickEmulation,
     left: bool,
     right: bool,
-    cursor: (f32, f32),
+    cursor: GuiPointer,
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
     captured: bool,
@@ -1397,6 +1415,10 @@ struct Game<'a> {
     level: Level,
     /// Must precede session_lock: dropping the writer drains writes while the world is locked.
     player_autosaves: horizon_client::lan::playerdata::Autosaves,
+    /// The autosave's `level.dat` write: its tag is built on the tick, the file is compressed
+    /// and written on this writer. Must precede session_lock, for the same reason as the
+    /// player autosaves.
+    world_writes: horizon_client::save::DatWrites,
     session_lock: Option<horizon_client::save::SessionLock>,
     /// The prepared world is installed. The session lock is taken earlier so tag
     /// reads see ready tables, and is not this marker: a final save before the
@@ -1548,7 +1570,7 @@ struct Game<'a> {
     native_title_request: Option<native_title_request::PendingTitleRequest>,
     /// Armor slots: head, chest, legs, feet.
     armor: [Option<ItemStack>; 4],
-    /// The off hand (Inventory slot 40, saved as slot 150; menu slot 504 here).
+    /// The off hand (Inventory slot 40, saved as slot 150; menu slot 564 here).
     offhand: Option<ItemStack>,
     /// The body and saddle slots (`EquipmentSlot.BODY`, `SADDLE`; Inventory
     /// slots 41 and 42, saved as 151 and 152). The hands and armor stay in
@@ -1629,6 +1651,8 @@ struct Game<'a> {
     narrator_toast: Option<horizon_client::toasts::SystemToast>,
     /// Per-mod holds that defer newly queued toasts until the last holder releases.
     toast_holds: native_hooks::ToastHolds,
+    /// The toasts mods added (`ToastsClientHost::add_toast`).
+    mod_toasts: native_hooks::ModToasts,
     /// The open screen's narration (`Screen`'s narration state and timing).
     narration: horizon_client::screen_narrator::ScreenNarrator,
     /// Where the options screen returns: true = title, false = pause menu.
@@ -2388,263 +2412,6 @@ struct Game<'a> {
     wasm_dispatch_failures: horizon_mod_runtime::dispatch_failures::DispatchFailures,
 }
 use horizon_gameplay::dim::Dim;
-/// Keep a tracked stack's identity by placing all of it in one empty slot.
-fn place_whole_in_empty(inventory: &mut [Option<ItemStack>], max: u32, stack: &ItemStack) -> bool {
-    if stack.count > max {
-        return false;
-    }
-    let Some(slot) = inventory.iter_mut().take(36).find(|slot| slot.is_none()) else {
-        return false;
-    };
-    *slot = Some(stack.clone());
-    true
-}
-
-/// `Inventory.add` on a player's 36 slots (hotbar first) and off hand,
-/// `max` the stack's own maximum: onto equal stacks first
-/// (`getSlotWithRemainingSpace`: the selected slot, the off hand, then the
-/// hotbar and the main inventory), then into empty slots of the inventory
-/// (`getFreeSlot`, never the off hand). What does not fit stays in `stack`;
-/// true when some of it is left. A damaged stack (`damaged`:
-/// `ItemStack.isDamaged`) never merges or splits by `max`: the whole of it
-/// goes into the first free slot at pop time 5, as the menu path; with no
-/// free slot a player with infinite materials (`instabuild`:
-/// `hasInfiniteMaterials`) loses it, anyone else keeps it all.
-fn inventory_add(
-    inventory: &mut [Option<ItemStack>],
-    offhand: &mut Option<ItemStack>,
-    selected: usize,
-    max: u32,
-    instabuild: bool,
-    damaged: bool,
-    hotbar_pop: &mut [u8; 10],
-    stack: &mut ItemStack,
-) -> bool {
-    if stack.count == 0 || &*stack.item == "minecraft:air" {
-        return false;
-    }
-    if damaged {
-        let Some(slot) = inventory.iter().take(36).position(Option::is_none) else {
-            if instabuild {
-                stack.count = 0;
-                return false;
-            }
-            return true;
-        };
-        if slot < 9 {
-            hotbar_pop[slot] = 5;
-        }
-        inventory[slot] = Some(stack.clone());
-        stack.count = 0;
-        return false;
-    }
-    if stack.has_provenance() {
-        if !place_whole_in_empty(inventory, max, stack) {
-            return true;
-        }
-        stack.count = 0;
-        return false;
-    }
-    let order = std::iter::once(selected)
-        .chain(std::iter::once(shield::OFFHAND_SLOT))
-        .chain((0..36).filter(|&i| i != selected));
-    for i in order {
-        let slot = if i == shield::OFFHAND_SLOT {
-            &mut *offhand
-        } else {
-            &mut inventory[i]
-        };
-        if let Some(slot) = slot
-            && slot.same_item_same_components(stack)
-            && slot.count < max
-        {
-            let moved = (max - slot.count).min(stack.count);
-            slot.count += moved;
-            stack.count -= moved;
-            if stack.count == 0 {
-                return false;
-            }
-        }
-    }
-    for slot in inventory.iter_mut().take(36) {
-        if slot.is_none() {
-            let moved = stack.count.min(max);
-            *slot = Some(ItemStack {
-                count: moved,
-                ..stack.clone()
-            });
-            stack.count -= moved;
-            if stack.count == 0 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[cfg(test)]
-mod inventory_add_tests {
-    use super::*;
-
-    #[test]
-    fn provenance_native_give_never_splits_or_merges_a_tracked_stack() {
-        use horizon_core::provenance::StackId;
-
-        let mut inventory = [const { None }; 36];
-        let mut offhand = None;
-        let mut hotbar_pop = [0; 10];
-        let mut source = ItemStack::new("minecraft:diamond", 65);
-        source.stack_id = StackId::from_raw(1);
-        inventory[0] = Some(ItemStack::new("minecraft:diamond", 60));
-        assert!(inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            false,
-            false,
-            &mut hotbar_pop,
-            &mut source
-        ));
-        assert_eq!(source.count, 65);
-        assert_eq!(source.stack_id.raw(), 1);
-        assert!(inventory[1..].iter().all(Option::is_none));
-
-        source.count = 4;
-        inventory[1..].fill(Some(ItemStack::new("minecraft:stone", 64)));
-        assert!(inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            false,
-            false,
-            &mut hotbar_pop,
-            &mut source
-        ));
-        assert_eq!(source.count, 4);
-        assert_eq!(source.stack_id.raw(), 1);
-        assert_eq!(inventory[0].as_ref().unwrap().count, 60);
-
-        inventory[1] = None;
-        assert!(!inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            false,
-            false,
-            &mut hotbar_pop,
-            &mut source
-        ));
-        assert_eq!(inventory[0].as_ref().unwrap().count, 60);
-        assert_eq!(inventory[1].as_ref().unwrap().stack_id.raw(), 1);
-        assert_eq!(inventory[1].as_ref().unwrap().count, 4);
-    }
-
-    #[test]
-    fn inventory_add_leaves_empty_stacks_out_of_slots() {
-        for mut stack in [
-            ItemStack::new("minecraft:air", 1),
-            ItemStack::new("minecraft:stone", 0),
-        ] {
-            let mut inventory = [const { None }; 36];
-            let mut offhand = None;
-            let mut hotbar_pop = [0; 10];
-            let count = stack.count;
-            assert!(!inventory_add(
-                &mut inventory,
-                &mut offhand,
-                0,
-                64,
-                false,
-                false,
-                &mut hotbar_pop,
-                &mut stack
-            ));
-            assert!(inventory.iter().all(Option::is_none));
-            assert!(offhand.is_none());
-            assert_eq!(stack.count, count);
-        }
-    }
-
-    #[test]
-    fn damaged_stack_is_placed_whole_in_the_first_free_slot() {
-        let sword = |count| {
-            let mut stack = ItemStack::new("minecraft:iron_sword", count);
-            stack.damage = 40;
-            stack
-        };
-        let mut inventory = [const { None }; 36];
-        let mut offhand = None;
-        let mut hotbar_pop = [0; 10];
-        // The selected slot holds an equally damaged sword with room to
-        // spare (`max` 64, as a stack-size patch would allow): a damaged
-        // stack still never merges onto it, and never splits by `max`.
-        inventory[0] = Some(sword(10));
-        inventory[1] = Some(ItemStack::new("minecraft:stone", 64));
-        let mut incoming = sword(5);
-        assert!(!inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            false,
-            true,
-            &mut hotbar_pop,
-            &mut incoming
-        ));
-        assert_eq!(incoming.count, 0);
-        assert_eq!(inventory[0].as_ref().unwrap().count, 10);
-        let placed = inventory[2].as_ref().unwrap();
-        assert_eq!((placed.count, placed.damage), (5, 40));
-        assert!(inventory[3..].iter().all(Option::is_none));
-        assert!(offhand.is_none());
-        assert_eq!(hotbar_pop[2], 5, "the placed hotbar stack pops");
-
-        // Count one is placed the same way, not merged onto the equal stack.
-        let mut incoming = sword(1);
-        assert!(!inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            64,
-            false,
-            true,
-            &mut hotbar_pop,
-            &mut incoming
-        ));
-        assert_eq!(inventory[0].as_ref().unwrap().count, 10);
-        assert_eq!(inventory[3].as_ref().unwrap().count, 1);
-    }
-
-    #[test]
-    fn damaged_stack_with_no_free_slot_is_lost_in_creative_and_kept_in_survival() {
-        let mut sword = ItemStack::new("minecraft:iron_sword", 5);
-        sword.damage = 40;
-        for instabuild in [false, true] {
-            let mut inventory = [const { None }; 36];
-            inventory.fill(Some(ItemStack::new("minecraft:stone", 64)));
-            let mut offhand = None;
-            let mut hotbar_pop = [0; 10];
-            let mut incoming = sword.clone();
-            let left = inventory_add(
-                &mut inventory,
-                &mut offhand,
-                0,
-                1,
-                instabuild,
-                true,
-                &mut hotbar_pop,
-                &mut incoming,
-            );
-            assert_eq!(left, !instabuild);
-            assert_eq!(incoming.count, if instabuild { 0 } else { 5 });
-            assert!(offhand.is_none(), "never into an empty off hand");
-            assert_eq!(hotbar_pop, [0; 10]);
-        }
-    }
-}
 
 fn facing_offset(facing: &str) -> [i32; 3] {
     match facing {
@@ -5600,6 +5367,15 @@ impl Game<'_> {
     fn title_input_active(&self) -> bool {
         self.title.is_some() && !matches!(self.screen, Screen::DebugOptions | Screen::ConfirmLink)
     }
+    /// `EditBox.keyPressed` on the title screens' caret fields: Backspace,
+    /// Delete, the arrows, Home and End, word-stepping on
+    /// `hasControlDownWithQuirk`.
+    fn title_caret_key(&mut self, key: KeyCode) {
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
+        if let Some(t) = self.title.as_mut() {
+            t.field_key(key, ctrl, shift);
+        }
+    }
 
     pub(super) fn close_container(&mut self) {
         // `Gui.setScreen` clears the old screen's focus before it goes: the
@@ -6605,10 +6381,10 @@ impl Game<'_> {
         self.resolve_parts()?;
         // A code-mod switch can have rebuilt the root since `Game::new`.
         self.structure_spawns = horizon_client::mobs::spawn_selection::StructureSpawns::load(&root);
-        // Native tag reads use the lock to tell that the tag tables are ready.
+        // Native tag reads use the lock to tell that the tag tables are ready; refresh loop tags.
         self.session_lock = Some(session_lock);
-        // Keep the no-pack preload; a world's packs replace it atomically.
-        // A later /reload keeps this session's synchronized registries.
+        self.refresh_recipe_property_context();
+        // Keep the no-pack preload; a world's packs replace it atomically (reloads keep sync).
         lan::sync::open_world_sync_data(
             &self.options.resources,
             &self.res.core.item_data,
@@ -6809,6 +6585,7 @@ impl Game<'_> {
     pub(super) fn give_back_memory_after_world_close(&mut self) {
         self.release_when_settled = false;
         self.release_last_unload = None;
+        self.applied_far_distance = 0;
         // Dropped before forgetting the cache, or the bundle outlives the world.
         self.end.set_locator(None);
         horizon_client::vanillagen::forget_shared_data();
@@ -6830,6 +6607,10 @@ impl Game<'_> {
         self.ui.dispatcher = Default::default();
         self.server_loot.set(None);
         self.set_server_items(None);
+        if let Err(error) = self.world_writes.flush() {
+            log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
+        }
+        self.world_writes.clear_error();
         self.session_lock = None;
         self.clear_world_parts();
         self.world_adopted = false;
@@ -7726,24 +7507,39 @@ impl Game<'_> {
         }
         let (screenshot, screenshot_result) = (old.screenshot.take(), old.screenshot_result.take());
         let display = old.display_reading();
+        let env_api = horizon_client::graphics::GraphicsApi::from_env()
+            .filter(|&api| api != horizon_client::graphics::GraphicsApi::Auto);
+        let previous_api = old
+            .graphics_api()
+            .filter(|&prev| env_api.is_none_or(|env| env == prev));
         drop(old);
-        let mut renderer = build_renderer(
-            window,
-            self.options.offscreen,
-            &self.pack,
-            &self.gui,
-            None,
-            None,
-            self.settings.horizon.effective_api(),
-            self.settings.horizon.translucent_batching,
-            self.settings.vsync,
-            &self.settings.horizon,
-            shader_packs::picked_pack_shape(&self.settings),
-            display,
-            (
-                self.settings.file.int("textureFiltering"),
-                self.settings.file.int("maxAnisotropyBit"),
-            ),
+        let fallback_api = self.settings.horizon.effective_api();
+        let texture_filtering = self.settings.file.int("textureFiltering");
+        let max_anisotropy_bit = self.settings.file.int("maxAnisotropyBit");
+        let picked_pack = shader_packs::picked_pack_shape(&self.settings);
+        let mut renderer = recover_renderer_with_retry(
+            previous_api,
+            fallback_api,
+            &DEVICE_RECOVERY_RETRY_DELAYS,
+            std::thread::sleep,
+            Renderer::graphics_api,
+            |api| {
+                build_renderer(
+                    window.clone(),
+                    self.options.offscreen,
+                    &self.pack,
+                    &self.gui,
+                    None,
+                    None,
+                    api,
+                    self.settings.horizon.translucent_batching,
+                    self.settings.vsync,
+                    &self.settings.horizon,
+                    picked_pack,
+                    display,
+                    (texture_filtering, max_anisotropy_bit),
+                )
+            },
         )?;
         (renderer.screenshot, renderer.screenshot_result) = (screenshot, screenshot_result);
         self.adopt_renderer(renderer);
@@ -8578,6 +8374,7 @@ impl Game<'_> {
         consume: impl FnOnce(&mut Renderer, &Frame<'_>) -> Result<bool>,
     ) -> Result<bool> {
         self.shader_overlay_frame = false;
+        self.reload_overlay_draw = None;
         // Every read of `hud_layer_bounds` in this frame sees the last HUD pass's boxes.
         self.hud_layers_drawn.frame_start();
         self.begin_frame_draws();
@@ -8635,7 +8432,7 @@ impl Game<'_> {
                         &mut hud,
                         &self.gui.atlas,
                         upgrade,
-                        self.cursor,
+                        self.cursor.pixel(),
                     );
                     pr.lap("pr_loading");
                     drop(prepare);
@@ -8708,28 +8505,6 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        // A pack reload covers the frame with its progress
-        // (`LoadingOverlay`) until `drive_pack_reload` applies it.
-        if let Some(reload) = &self.pack_reload {
-            if let Some(renderer) = &mut self.renderer {
-                let mut hud = HudBatch::new(
-                    [renderer.config.width, renderer.config.height],
-                    self.settings.gui_scale_inputs(),
-                );
-                Self::draw_native_loading_overlay(
-                    &mut hud,
-                    &self.gui.atlas,
-                    reload.progress.line(),
-                    reload.progress.fraction(),
-                    self.settings.file.bool("darkMojangStudiosBackground"),
-                    mod_api::LoadingOverlayPhase::Reload,
-                );
-                pr.lap("pr_loading");
-                drop(prepare);
-                return consume(renderer, &loading_frame(&hud));
-            }
-            return Ok(false);
-        }
         let Some(size) = self
             .renderer
             .as_ref()
@@ -8737,6 +8512,64 @@ impl Game<'_> {
         else {
             return Ok(false);
         };
+        // A pack reload covers the frame with its progress (`LoadingOverlay`)
+        // until its fade-out finishes, unless a mod hides it in
+        // `reload_overlay`: then the frame below draws the world or screen as
+        // usual, input stays live (the input gate reads `reload_overlay_hidden`),
+        // and the mod's draw rides on its HUD.
+        //
+        // `LoadingOverlay.extractRenderState`: draw the actual screen underneath
+        // during both transitions. Skip preparing the world only when fully covered.
+        let reload_checkpoint = self.pack_reload.as_ref().map(packs::PackReload::checkpoint);
+        let reload_frame = if let Some((line, progress, stage)) = reload_checkpoint {
+            let mut canceled = false;
+            let mut draw = None;
+            if mod_api::__private::listened(mod_api::HookId::ReloadOverlay) {
+                let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+                self.native_reload_overlay(progress, stage, line, &mut batch, &mut canceled);
+                draw = canceled.then_some(batch);
+            }
+            let was_hidden = self.reload_overlay_hidden;
+            self.reload_overlay_hidden = canceled;
+            self.reload_overlay_draw = draw;
+            if was_hidden && !canceled {
+                // The stock overlay takes input again: let go of what was pressed
+                // while it was hidden (`KeyMapping.releaseAll`).
+                self.keys.clear();
+                self.physical_keys.clear();
+                self.left = false;
+                self.right = false;
+            }
+            let frame = self
+                .pack_reload
+                .as_mut()
+                .unwrap()
+                .overlay
+                .frame(Instant::now(), progress);
+            (!canceled).then(|| {
+                let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+                let (style, logo) = Self::native_loading_overlay_brand(
+                    self.settings.file.bool("darkMojangStudiosBackground"),
+                    gui.width,
+                    gui.height,
+                    mod_api::LoadingOverlayPhase::Reload,
+                    frame.progress,
+                );
+                (frame, style, logo)
+            })
+        } else {
+            None
+        };
+        if let Some((frame, style, logo)) = &reload_frame
+            && frame.background_alpha == 255
+            && style.background >> 24 == 255
+        {
+            let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
+            frame.draw(&mut hud, &self.gui.atlas, style, logo);
+            pr.lap("pr_loading");
+            drop(prepare);
+            return consume(self.renderer.as_mut().unwrap(), &loading_frame(&hud));
+        }
         if let Some((progress, next)) = self.loading_overlay_preview_frame() {
             let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
             Self::draw_native_loading_overlay(
@@ -8773,7 +8606,7 @@ impl Game<'_> {
                 self.native_camera_frame = None;
                 self.locator_camera = None;
                 self.screen_blur_requested.set(false);
-                let mut hud = self.prepare_frame_hud(size);
+                let mut hud = self.prepare_frame_hud(size, reload_frame);
                 hud.patches.append(&mut self.map_patches);
                 hud.patches.append(self.text_patches.get_mut());
                 pr.lap("pr_hud");
@@ -9187,7 +9020,7 @@ impl Game<'_> {
             self.apply_local_player_skin_override();
         }
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
-        let mut hud = self.prepare_frame_hud(size);
+        let mut hud = self.prepare_frame_hud(size, reload_frame);
         pr.lap("pr_hud");
         self.locator_camera =
             (!title).then_some((camera.to_array(), view_yaw, view_pitch, fov_degrees));
@@ -9468,6 +9301,11 @@ impl Game<'_> {
             bob,
             spin,
             sky,
+            celestial_visibility: horizon_client::gfx::CelestialVisibility {
+                hide_sun: self.dimension_type().hide_sun,
+                hide_moon: self.dimension_type().hide_moon,
+                hide_sunrise: self.dimension_type().hide_sunrise,
+            },
             shadow_scene_revision: (self.world.revision, self.world.chunks.membership_revision()),
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
@@ -9668,12 +9506,28 @@ impl Game<'_> {
     }
 
     /// Takes `hud_batch` for this frame's HUD; the frame gives it back when it ends.
-    fn prepare_frame_hud(&mut self, size: [u32; 2]) -> HudBatch {
+    fn prepare_frame_hud(
+        &mut self,
+        size: [u32; 2],
+        reload: Option<(
+            horizon_client::level_loading::ReloadFrame,
+            mod_api::LoadingOverlayStyle,
+            LoadingOverlayLogo,
+        )>,
+    ) -> HudBatch {
         let mut hud = std::mem::replace(&mut self.hud_batch, HudBatch::scratch([1, 1]));
         horizon_client::spans::time("hud", || self.hud_into(size, &mut hud));
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
+        // A mod hiding the reload overlay drew over this frame in
+        // `reload_overlay`; its vertices ride on top of the HUD and screen.
+        if let Some(mut draw) = self.reload_overlay_draw.take() {
+            hud.append(&mut draw);
+        }
         self.resolve_inline_profiles(&hud.inline_profiles);
+        if let Some((frame, style, logo)) = reload {
+            frame.draw(&mut hud, &self.gui.atlas, &style, &logo);
+        }
         hud
     }
 
@@ -9903,7 +9757,7 @@ impl Game<'_> {
         // The screen's narration hears of the input before the screen takes
         // it; the pointer events the keyboard's focus sends aren't the mouse.
         if !self.key_focus_quiet() {
-            narrator::narrate_input(&mut self.narration, &event, self.cursor);
+            narrator::narrate_input(&mut self.narration, &event, self.cursor.input());
         }
         // MouseHandler.onButton: a mouse-bound global key (fullscreen,
         // screenshot) is taken before the screen, the grab or any mapping
@@ -9924,7 +9778,7 @@ impl Game<'_> {
             let pressed = *state == ElementState::Pressed;
             if pressed {
                 self.track_drag_button(*button, true);
-                if self.pack_reload.is_none() && self.global_mouse_press(*button) {
+                if !self.reload_overlay_shown() && self.global_mouse_press(*button) {
                     return;
                 }
             } else {
@@ -9954,12 +9808,8 @@ impl Game<'_> {
             let upgrade = starting.handle.upgrade();
             match &event {
                 WindowEvent::CursorMoved { position, .. } => {
-                    if let Some(r) = &self.renderer {
-                        let b = Self::gui_metrics(
-                            [r.config.width, r.config.height],
-                            self.settings.gui_scale_inputs(),
-                        );
-                        self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                    if let Some(metrics) = self.pointer_metrics() {
+                        self.cursor = metrics.project(*position);
                     }
                 }
                 WindowEvent::MouseInput {
@@ -9969,7 +9819,7 @@ impl Game<'_> {
                 } if !upgrade.is_canceled() => {
                     let (w, h) = self.gui_size();
                     let (x, y) = horizon_client::level_loading::file_fixer_cancel(w, h);
-                    if horizon_client::ui::hovered(self.cursor, x, y, 200.0, 20.0) {
+                    if horizon_client::ui::hovered(self.cursor.input(), x, y, 200.0, 20.0) {
                         self.audio.play_button_click();
                         upgrade.set_canceled();
                     }
@@ -10002,7 +9852,8 @@ impl Game<'_> {
         }
         // The pack reload's progress overlay takes no input
         // (`LoadingOverlay`): `spawn_pack_reload` released what was held.
-        if self.pack_reload.is_some()
+        // A mod that hid it in `reload_overlay` keeps input live instead.
+        if self.reload_overlay_shown()
             && !matches!(
                 &event,
                 WindowEvent::CloseRequested
@@ -10299,24 +10150,27 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    if let Some(r) = &self.renderer {
-                        let dim = [r.config.width, r.config.height];
-                        let b = Self::gui_metrics(dim, self.settings.gui_scale_inputs());
+                    if let Some(b) = self.pointer_metrics() {
                         let previous = self.cursor;
-                        self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                        self.cursor = b.project(position);
                         let editor_active = self.active_editor_overlay().is_some();
                         if !editor_active && self.studio_mouse_dragged(b.width) {
                             return Ok(());
                         }
-                        match self.screen_mouse_dragged(previous) {
+                        match self.screen_mouse_dragged(previous, b) {
                             native_hooks::ScreenMousePre::Canceled => return Ok(()),
                             native_hooks::ScreenMousePre::Passed(post) => {
                                 if self.container_mouse_input_pre(&post) {
                                     return Ok(());
                                 }
+                                self.screen_pointer_motion_drag(&post);
                                 mouse_post = Some(post);
                             }
-                            native_hooks::ScreenMousePre::NotFired => {}
+                            native_hooks::ScreenMousePre::NotFired => {
+                                if self.screen_mouse_moved_canceled(previous, b) {
+                                    return Ok(());
+                                }
+                            }
                         }
                         if editor_active {
                             return Ok(());
@@ -10343,9 +10197,11 @@ impl Game<'_> {
                             self.world_options_drag();
                         }
                         if self.screen == Screen::Creative {
-                            let batch = HudBatch::new(dim, self.settings.gui_scale_inputs());
+                            let mut batch = HudBatch::scratch(b.gui.size);
+                            batch.reset_with_gui_size(b.gui);
                             let (_, oy) = Self::creative_origin(&batch);
-                            self.creative_screen.drag_scrollbar(self.cursor.1 - oy);
+                            self.creative_screen
+                                .drag_scrollbar(self.cursor.input().1 - oy);
                         }
                         if self.screen == Screen::Inventory {
                             self.station_drag();
@@ -10357,8 +10213,8 @@ impl Game<'_> {
                         if self.title_input_active()
                             && let Some(title) = &mut self.title
                         {
-                            title.drag(self.cursor, (b.width, b.height));
-                            title.drag_field(&self.gui.atlas, self.cursor.0);
+                            title.drag(self.cursor.input(), (b.width, b.height));
+                            title.drag_field(&self.gui.atlas, self.cursor.input().0);
                         }
                         if self.dragging && self.screen == Screen::Options {
                             self.options_drag()?;
@@ -10443,11 +10299,11 @@ impl Game<'_> {
                         );
                         let gui = (batch.width, batch.height);
                         if step_scroll {
-                            title.step_scroll(d, self.cursor, gui);
+                            title.step_scroll(d, self.cursor.input(), gui);
                         } else if stick_scroll {
-                            title.stick_scroll(d, self.cursor, gui);
+                            title.stick_scroll(d, self.cursor.input(), gui);
                         } else {
-                            title.scroll_worlds(d, self.cursor, gui);
+                            title.scroll_worlds(d, self.cursor.input(), gui);
                         }
                     }
                     // MouseHandler.onScroll: the hotbar (or the spectator
@@ -10601,9 +10457,13 @@ impl Game<'_> {
                     let atlas = &self.gui.atlas;
                     let shift = self.has_shift_down();
                     let (action, sound) = self.title.as_mut().map_or((Action::None, false), |t| {
-                        let clicked = t.click(self.cursor.0, self.cursor.1, (b.width, b.height));
-                        t.press_field(atlas, self.cursor, (b.width, b.height), shift);
-                        let rules = t.press_rules(atlas, self.cursor, (b.width, b.height));
+                        let clicked = t.click(
+                            self.cursor.input().0,
+                            self.cursor.input().1,
+                            (b.width, b.height),
+                        );
+                        t.press_field(atlas, self.cursor.input(), (b.width, b.height), shift);
+                        let rules = t.press_rules(atlas, self.cursor.input(), (b.width, b.height));
                         (clicked.0, clicked.1 || rules)
                     });
                     self.save_title_options();
@@ -10629,7 +10489,11 @@ impl Game<'_> {
                         .unwrap_or([1, 1]);
                     let b = Self::gui_metrics(size, self.settings.gui_scale_inputs());
                     if let Some(title) = self.title.as_mut() {
-                        title.select_world_at(self.cursor.0, self.cursor.1, (b.width, b.height));
+                        title.select_world_at(
+                            self.cursor.input().0,
+                            self.cursor.input().1,
+                            (b.width, b.height),
+                        );
                     }
                 }
                 WindowEvent::MouseInput { .. } if self.title_input_active() => {}
@@ -10926,14 +10790,7 @@ impl Game<'_> {
                     } else if let Some(shortcut) = self.edit_shortcut(&event) {
                         self.creative_search_shortcut(shortcut);
                     } else if let PhysicalKey::Code(key) = event.physical_key {
-                        // EditBox.keyPressed: arrows, Home, End, Delete and Backspace.
-                        let before = self.creative_screen.search.value.clone();
-                        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
-                        if self.creative_screen.search.key(key, ctrl, shift) {
-                            if self.creative_screen.search.value != before {
-                                self.creative_screen.scroll = 0.0;
-                            }
-                        } else {
+                        if !self.creative_search_key(key) {
                             self.creative_search_edit(event.text.as_deref());
                         }
                     } else {
@@ -11075,11 +10932,7 @@ impl Game<'_> {
                                 | KeyCode::Home
                                 | KeyCode::End),
                             ) if self.title.as_mut().is_some_and(|t| t.has_caret_field()) => {
-                                let (ctrl, shift) =
-                                    (self.has_control_down(), self.has_shift_down());
-                                if let Some(t) = self.title.as_mut() {
-                                    t.field_key(key, ctrl, shift);
-                                }
+                                self.title_caret_key(key);
                             }
                             PhysicalKey::Code(
                                 key @ (KeyCode::ArrowLeft
@@ -11591,6 +11444,8 @@ impl<'a> Game<'a> {
             frame_attempted: render_settings::FrameAttempt::default(),
             pack_folder: None,
             pack_reload: None,
+            reload_overlay_hidden: false,
+            reload_overlay_draw: None,
             loading_overlay_preview: Cell::new(None),
             loading_overlay_preview_input: LoadingOverlayPreviewInput::default(),
             server_packs: Default::default(),
@@ -11629,6 +11484,7 @@ impl<'a> Game<'a> {
             view_arriving: false,
             release_when_settled: false,
             release_last_unload: None,
+            applied_far_distance: 0,
             options,
             command_harness_scheduled_tick_range: false,
             player: None,
@@ -11653,6 +11509,7 @@ impl<'a> Game<'a> {
             last_inv_click: None,
             inv_double_click: false,
             last_quick_moved: None,
+            mod_quick_move_declined: None,
             container: None,
             open_container_slots: None,
             station: None,
@@ -11678,7 +11535,7 @@ impl<'a> Game<'a> {
             right_click_emulation: Default::default(),
             left: false,
             right: false,
-            cursor: (0.0, 0.0),
+            cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
             captured: false,
             capture_mode: None,
@@ -11768,6 +11625,7 @@ impl<'a> Game<'a> {
             pending_provenance_saves: Vec::new(),
             level,
             player_autosaves: Default::default(),
+            world_writes: Default::default(),
             session_lock: None,
             world_adopted: false,
             audio,
@@ -11896,6 +11754,7 @@ impl<'a> Game<'a> {
             tutorial_toasts: Vec::new(),
             narrator_toast: None,
             toast_holds: Default::default(),
+            mod_toasts: Default::default(),
             narration: Default::default(),
             options_from_title: false,
             dragging: false,
@@ -12449,6 +12308,7 @@ pub(crate) fn run_with(
     {
         log::warn!("Mod structure types already installed; keeping the first table");
     }
+    native_structure_types::install_candidate_selectors();
     // The levels they registered, below the data packs of every world opened.
     if horizon_world::worldgen::overrides::install_mod_dimensions(
         native_dimensions::installed_dimensions(),
@@ -12758,6 +12618,20 @@ fn write_level_for_role(
     }
 }
 
+/// [`write_level_for_role`] without the final level file write: the build, for the game's
+/// metadata writer.
+fn build_level_for_role(
+    level: &mut Level,
+    dir: &std::path::Path,
+    role: execution_role::ExecutionRole,
+) -> Result<horizon_client::save::LevelDat> {
+    if role.writes_singleplayer_player() {
+        level.build_dat(dir, true, false, false)
+    } else {
+        level.build_dat(dir, false, false, false)
+    }
+}
+
 /// A server's data load with no mods and no settings, for loaders under test.
 #[cfg(test)]
 fn test_server_load() -> horizon_world::native_load_context::LoadContext {
@@ -12828,6 +12702,10 @@ mod sign_chain_tests;
 mod sign_use_tests;
 
 #[cfg(test)]
+#[path = "game/interface/tests/editbox_quirk_tests.rs"]
+mod editbox_quirk_tests;
+
+#[cfg(test)]
 #[path = "game/interface/tests/camera_roll_tests.rs"]
 mod camera_roll_tests;
 
@@ -12838,10 +12716,160 @@ mod level_event_sound_share_tests;
 /// Stack-only GUI metrics computed without allocating a scratch [`HudBatch`].
 #[derive(Clone, Copy)]
 struct GuiMetrics {
+    /// Window extent in the same units as the pointer, not necessarily the framebuffer.
+    screen: [u32; 2],
     gui: horizon_client_input::window::GuiSize,
     scale: f32,
     width: f32,
     height: f32,
+}
+
+/// The physical pointer and its projection. Keep both through resize and drag; only
+/// the existing widget and mod interfaces take single-precision coordinates.
+#[derive(Clone, Copy, Default)]
+struct GuiPointer {
+    physical: Option<winit::dpi::PhysicalPosition<f64>>,
+    position: (f64, f64),
+}
+
+impl From<(f32, f32)> for GuiPointer {
+    fn from((x, y): (f32, f32)) -> Self {
+        Self {
+            physical: None,
+            position: (x.into(), y.into()),
+        }
+    }
+}
+
+impl GuiPointer {
+    /// Drawing uses a pixel, truncated toward zero even outside the window.
+    fn pixel_i32(self) -> (i32, i32) {
+        // Gui.extractRenderState casts each scaled double to int.
+        (self.position.0 as i32, self.position.1 as i32)
+    }
+
+    fn pixel(self) -> (f32, f32) {
+        let (x, y) = self.pixel_i32();
+        (x as f32, y as f32)
+    }
+
+    /// Keep a point just inside a half-open widget from rounding onto its far edge.
+    fn input(self) -> (f32, f32) {
+        let narrow = |v: f64| {
+            let f = v as f32;
+            if f.fract() == 0.0 && f64::from(f) > v {
+                f.next_down()
+            } else {
+                f
+            }
+        };
+        (narrow(self.position.0), narrow(self.position.1))
+    }
+}
+
+impl GuiMetrics {
+    /// `MouseHandler.getScaledXPos` / `getScaledYPos`. winit reports physical positions,
+    /// so use the physical window extent too: no second DPI conversion. The GUI size
+    /// comes separately from the framebuffer, rounded up by `Window.setGuiScale`.
+    fn project(self, point: winit::dpi::PhysicalPosition<f64>) -> GuiPointer {
+        use horizon_client_input::window::scaled_pos;
+        let [w, h] = self.gui.size;
+        let [sw, sh] = self.screen;
+        GuiPointer {
+            physical: Some(point),
+            position: (
+                scaled_pos(point.x, w as i32, sw as i32),
+                scaled_pos(point.y, h as i32, sh as i32),
+            ),
+        }
+    }
+
+    /// Scale the movement itself, even when both ends round to the same widget point.
+    fn drag_delta(self, previous: GuiPointer, current: GuiPointer) -> [f32; 2] {
+        // MouseHandler.handleAccumulatedMovement projects the delta before dispatch.
+        let (dx, dy) = match (previous.physical, current.physical) {
+            (Some(from), Some(to)) => self.project((to.x - from.x, to.y - from.y).into()).position,
+            _ => (
+                current.position.0 - previous.position.0,
+                current.position.1 - previous.position.1,
+            ),
+        };
+        [dx as f32, dy as f32]
+    }
+
+    /// Controller and control-socket points already name GUI pixels. Send the inverse
+    /// through winit, keeping an exact edge on that edge's inclusive side after division.
+    fn window_position(self, (x, y): (f32, f32)) -> winit::dpi::PhysicalPosition<f64> {
+        use horizon_client_input::window::scaled_pos;
+        let axis = |v: f32, i: usize| {
+            let gui = self.gui.size[i] as i32;
+            let screen = self.screen[i] as i32;
+            let pos = scaled_pos(f64::from(v), screen, gui);
+            if scaled_pos(pos, gui, screen) < f64::from(v) {
+                pos.next_up()
+            } else {
+                pos
+            }
+        };
+        winit::dpi::PhysicalPosition::new(axis(x, 0), axis(y, 1))
+    }
+}
+
+#[cfg(test)]
+mod gui_pointer_tests {
+    use super::*;
+    use horizon_client_render::hud::GuiScale;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn odd_window_projects_the_whole_gui_and_keeps_fractional_input() {
+        let metrics = Game::gui_metrics(
+            [1282, 721],
+            GuiScale {
+                requested: 3,
+                unicode: false,
+            },
+        );
+        let at = |x, y| metrics.project(PhysicalPosition::new(x, y));
+        let inside = at(940.0, 350.0);
+        assert_eq!(inside.position, (402320.0 / 1282.0, 84350.0 / 721.0));
+        assert_eq!(inside.pixel(), (313.0, 116.0));
+        assert_ne!(inside.input(), inside.pixel());
+        let hovered = |p| horizon_client::ui::hovered(p, 114.0, 108.0, 200.0, 20.0);
+        assert!(hovered(inside.pixel()));
+        assert!(!hovered(at(941.0, 350.0).pixel()));
+        assert!(!hovered(at(941.0, 350.0).input()));
+        assert_eq!(at(1282.0, 721.0).pixel(), (428.0, 241.0));
+        assert_eq!(at(-1.0, -4.0).pixel(), (0.0, -1.0));
+        let almost = at(314.0 * 1282.0 / 428.0 - 1e-8, 350.0);
+        assert!(hovered(almost.pixel()));
+        assert!(hovered(almost.input()));
+        let from = at(940.0, 350.0);
+        let to = at(940.0 + 1.0 / 65536.0, 350.0);
+        assert_eq!(
+            metrics.drag_delta(from, to),
+            [428.0 / 1282.0 / 65536.0, 0.0]
+        );
+        let edge = metrics.project(metrics.window_position((314.0, 108.5)));
+        assert_eq!(edge.input(), (314.0, 108.5));
+        assert!(!hovered(edge.pixel()));
+    }
+
+    #[test]
+    fn hidpi_window_and_framebuffer_use_their_own_units() {
+        let mut metrics = Game::gui_metrics(
+            [2564, 1442],
+            GuiScale {
+                requested: 3,
+                unicode: false,
+            },
+        );
+        let physical = metrics.project(PhysicalPosition::new(1282.0, 721.0));
+        assert_eq!(physical.position, (427.5, 240.5));
+        metrics.screen = [1282, 721];
+        let logical = metrics.project(PhysicalPosition::new(641.0, 360.5));
+        assert_eq!(logical.position, physical.position);
+    }
 }
 
 #[cfg(test)]
@@ -12978,4 +13006,258 @@ fn block_entity_reach(resources: &Resources) -> Arc<[u8]> {
                 .collect()
         })
         .clone()
+}
+
+/// Backoff delays between retries on the session's previous graphics backend
+/// after a device loss (about 3.25 s total before falling back).
+const DEVICE_RECOVERY_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+];
+
+/// Retry building a renderer on `preferred` (or `fallback` when `preferred` is
+/// `None`) with `delays` between failures before falling back to `fallback`.
+///
+/// When `preferred` is `Some(p)`, `build_renderer`'s `device_search` can still
+/// return a different backend (e.g. OpenGL) inside the same call; those
+/// fallback renderers are dropped while retries remain so `p` gets its full
+/// backoff window before accepting another backend.
+fn recover_renderer_with_retry<T, E, F, S, A>(
+    preferred: Option<horizon_client::graphics::GraphicsApi>,
+    fallback: horizon_client::graphics::GraphicsApi,
+    delays: &[Duration],
+    mut sleep: S,
+    actual_api: A,
+    mut try_build: F,
+) -> std::result::Result<T, E>
+where
+    F: FnMut(horizon_client::graphics::GraphicsApi) -> std::result::Result<T, E>,
+    S: FnMut(Duration),
+    A: Fn(&T) -> Option<horizon_client::graphics::GraphicsApi>,
+{
+    let primary = preferred.unwrap_or(fallback);
+    let total = delays.len() + 1;
+    let mut last_err = None;
+    for attempt in 0..total {
+        if attempt > 0 {
+            log::warn!(
+                "Horizon: retrying {} after graphics device loss (attempt {}/{})",
+                primary.name(),
+                attempt + 1,
+                total
+            );
+        }
+        match try_build(primary) {
+            Ok(renderer) => {
+                let matches_preferred = preferred.is_none_or(|p| actual_api(&renderer) == Some(p));
+                if matches_preferred {
+                    return Ok(renderer);
+                }
+                if attempt + 1 == total && fallback == primary {
+                    return Ok(renderer);
+                }
+                drop(renderer);
+                if let Some(&delay) = delays.get(attempt) {
+                    sleep(delay);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if let Some(&delay) = delays.get(attempt) {
+                    sleep(delay);
+                }
+            }
+        }
+    }
+    if fallback != primary {
+        log::warn!(
+            "Horizon: {} did not recover; falling back to {}",
+            primary.name(),
+            fallback.name()
+        );
+        return try_build(fallback);
+    }
+    Err(last_err.expect("at least one attempt"))
+}
+
+#[cfg(test)]
+mod device_recovery_tests {
+    use super::{DEVICE_RECOVERY_RETRY_DELAYS, recover_renderer_with_retry};
+    use horizon_client::graphics::GraphicsApi;
+    use std::time::Duration;
+
+    #[test]
+    fn preferred_backend_succeeds_on_retry_without_fallback() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = recover_renderer_with_retry(
+            Some(GraphicsApi::Vulkan),
+            GraphicsApi::Auto,
+            &DEVICE_RECOVERY_RETRY_DELAYS,
+            |d| sleeps.push(d),
+            |&(api, _)| Some(api),
+            |api| {
+                calls.push(api);
+                if calls.len() < 3 {
+                    Err("driver resetting")
+                } else {
+                    Ok((GraphicsApi::Vulkan, "vulkan-recovered"))
+                }
+            },
+        );
+        assert_eq!(result, Ok((GraphicsApi::Vulkan, "vulkan-recovered")));
+        assert_eq!(
+            calls,
+            vec![
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan
+            ]
+        );
+        assert_eq!(sleeps, DEVICE_RECOVERY_RETRY_DELAYS[..2]);
+    }
+
+    #[test]
+    fn preferred_backend_retries_when_search_returns_another_backend() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = recover_renderer_with_retry(
+            Some(GraphicsApi::Vulkan),
+            GraphicsApi::Auto,
+            &DEVICE_RECOVERY_RETRY_DELAYS,
+            |d| sleeps.push(d),
+            |&(api, _)| Some(api),
+            |api| -> Result<(GraphicsApi, &'static str), &'static str> {
+                calls.push(api);
+                if calls.len() < 3 {
+                    Ok((GraphicsApi::OpenGl, "premature-gl"))
+                } else {
+                    Ok((GraphicsApi::Vulkan, "vulkan-recovered"))
+                }
+            },
+        );
+        assert_eq!(result, Ok((GraphicsApi::Vulkan, "vulkan-recovered")));
+        assert_eq!(
+            calls,
+            vec![
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan
+            ]
+        );
+        assert_eq!(sleeps, DEVICE_RECOVERY_RETRY_DELAYS[..2]);
+    }
+
+    #[test]
+    fn preferred_backend_exhausts_retries_then_falls_back_once() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = recover_renderer_with_retry(
+            Some(GraphicsApi::Vulkan),
+            GraphicsApi::Auto,
+            &DEVICE_RECOVERY_RETRY_DELAYS,
+            |d| sleeps.push(d),
+            |&(api, _)| Some(api),
+            |api| {
+                calls.push(api);
+                if api == GraphicsApi::Auto {
+                    Ok((GraphicsApi::OpenGl, "auto-fallback"))
+                } else {
+                    Err("vulkan still gone")
+                }
+            },
+        );
+        assert_eq!(result, Ok((GraphicsApi::OpenGl, "auto-fallback")));
+        assert_eq!(
+            calls,
+            vec![
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Vulkan,
+                GraphicsApi::Auto,
+            ]
+        );
+        assert_eq!(sleeps, DEVICE_RECOVERY_RETRY_DELAYS);
+    }
+
+    #[test]
+    fn preferred_matching_fallback_makes_no_extra_call() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result: Result<(GraphicsApi, &'static str), &'static str> = recover_renderer_with_retry(
+            Some(GraphicsApi::Dx12),
+            GraphicsApi::Dx12,
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            |d| sleeps.push(d),
+            |&(api, _)| Some(api),
+            |api| {
+                calls.push(api);
+                Err("dx12 failed")
+            },
+        );
+        assert_eq!(result, Err("dx12 failed"));
+        assert_eq!(
+            calls,
+            vec![GraphicsApi::Dx12, GraphicsApi::Dx12, GraphicsApi::Dx12]
+        );
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+    }
+
+    #[test]
+    fn missing_preferred_retries_fallback_with_backoff() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = recover_renderer_with_retry(
+            None,
+            GraphicsApi::Auto,
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            |d| sleeps.push(d),
+            |&(api, _)| Some(api),
+            |api| {
+                calls.push(api);
+                if calls.len() == 2 {
+                    Ok((GraphicsApi::Vulkan, "recovered"))
+                } else {
+                    Err("not yet")
+                }
+            },
+        );
+        assert_eq!(result, Ok((GraphicsApi::Vulkan, "recovered")));
+        assert_eq!(calls, vec![GraphicsApi::Auto, GraphicsApi::Auto]);
+        assert_eq!(sleeps, vec![Duration::from_millis(10)]);
+    }
+
+    #[test]
+    fn software_adapter_actual_api_none_does_not_short_circuit_preferred_gpu_retries() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = recover_renderer_with_retry(
+            Some(GraphicsApi::Dx12),
+            GraphicsApi::Auto,
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            |d| sleeps.push(d),
+            |&(actual, _)| actual,
+            |api| {
+                calls.push(api);
+                if api == GraphicsApi::Dx12 && calls.len() == 1 {
+                    // Software adapter (e.g. WARP on Dx12) reports None from graphics_api().
+                    Ok((None, "warp"))
+                } else if api == GraphicsApi::Dx12 && calls.len() == 2 {
+                    Ok((Some(GraphicsApi::Dx12), "dx12-gpu"))
+                } else {
+                    Err("failed")
+                }
+            },
+        );
+        assert_eq!(result, Ok((Some(GraphicsApi::Dx12), "dx12-gpu")));
+        assert_eq!(calls, vec![GraphicsApi::Dx12, GraphicsApi::Dx12]);
+        assert_eq!(sleeps, vec![Duration::from_millis(10)]);
+    }
 }

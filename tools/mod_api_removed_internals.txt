@@ -49,6 +49,8 @@ horizon_client_render::ui::NINE_SLICE  #13220
 horizon_client_render::ui::draw_sprite  #13220
 horizon_client_render::ui::nine_slice_metadata  #13220
 horizon_client::game::interactions::Game<'_>::interaction_hit  #15412
+horizon_client::game::dedicated::LEGACY_PRESET_NAMES  #19722
+horizon_client::game::dedicated::parse_identifier  #19722
 horizon_client_render::font::TrueType::ids  kind=field  #20187
 horizon_client_render::audio::Stream  #16268
 horizon_client::game::Game<'_>::hud  #20196
@@ -291,6 +293,9 @@ horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
 horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
 horizon_client::game::perspective::Game<'_>::snap_player_model_pitch  kind=method  #23289
 horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
+horizon_client_render::audio::Muffle  #21122
+horizon_client_render::audio::Samples  #21122
+horizon_client_render::audio::SoundCache  #21122
 horizon_client::game::remote_vehicles::Game<'_>::remote_set_passengers  #23109
 horizon_client::game::native_fluid_render::draw_fluid_box  #22697
 horizon_client::game::native_fluid_render::fluid_visual  #22697
@@ -298,6 +303,16 @@ horizon_client::game::dragon::Dragon::hurt_part_from  cfg=  #22721
 horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
 horizon_client::game::native_feature_types::DIMENSION_WARNED  #22398
 horizon_client::game::pick_entity::Game<'_>::entity_pick_result  #22774
+horizon_client::game::native_server::LEVELS  #22872
+horizon_client::game::native_server::command_tree  kind=fn  #22872
+horizon_client::game::native_server::command_tree_accepting  #22872
+horizon_client::game::native_server::finish  #22872
+horizon_client::game::native_server::register_dispatcher  #22872
+horizon_client::game::native_server::runs_at  #22872
+horizon_client::game::native_server::usage_nodes  #22872
+horizon_command::args::CustomArgument  #22872
+horizon_command::args::CustomArgumentKind  #22872
+horizon_command::args::CustomSuggestion  #22872
 horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
 horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
 horizon_client::game::dedicated::Game<'_>::online_player  #16619
@@ -353,9 +368,18 @@ horizon_client::game::persist::save_index::SaveIndex::carts  kind=field  #24543
 horizon_client::game::persist::save_index::SaveIndex::mounted  kind=field  #24543
 horizon_client::game::persist::save_index::SaveIndex::is_mounted  kind=method  #24543
 horizon_client::game::lan_mobs::Game<'_>::lan_hook_triggers  #24494
+horizon_client::game::pad_craft::RecipeKey  #15395
+horizon_client::game::pad_craft::RecipeKey::display  #15395
+horizon_client::game::pad_craft::RecipeKey::id  #15395
+horizon_client::game::recipe_book::Game<'_>::recipe_craftable  #15395
+horizon_client::game::recipe_book::Game<'_>::recipe_entry_index  #15395
+horizon_client::game::recipe_book::Game<'_>::recipe_results  #15395
+horizon_client::game::recipe_book::Game<'_>::recipe_stable_key  #15395
 horizon_client::game::Game<'_>::candle_offsets  kind=method  #11857
 horizon_client::game::Game<'_>::candle_smoke  kind=method  #11857
 horizon_client::game::Game<'_>::lever_puff  kind=method  #11857
+horizon_client::game::place_whole_in_empty  kind=fn  #11857
+horizon_client::game::inventory_add  kind=fn  #11857
 # Terrain view state split from per-hub Views into SharedViews + per-hub terrain_resident for [regions] anti-xray sharing (#24896).
 horizon_client_lib::lan::hub::Hub::terrain  #24890
 horizon_client_lib::lan::terrain_view::Views  #24890
@@ -400,3 +424,31 @@ horizon_client::game::bossbars::Scope  #24889
 horizon_client::game::bossbars::Scope::Level::0  #24889
 # Replaced by existing_dropped dropped-ID snapshot in PlayerObservation (#24888, PR #24895).
 horizon_client::game::lan_actions::interaction::PlayerObservation::first_entity  #24888
+
+# Pad synthetic pointer surface moved into pad_menu::pointer (#15394).
+horizon_client::game::pad_menu::Game<'_>::pad_click_at  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_glide_to  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_mod_field_drawn  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_mod_field_focused  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_mod_screen_input  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_over_target  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_pointer_button  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_pointer_to  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_step_scroll  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_step_wheel  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_stick_scroll  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_stick_wheel  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_synthetic_event  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_synthetic_input  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_take_pointer  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_wheel  kind=method  #15394
+horizon_client::game::pad_menu::Game<'_>::pad_with_modifier  kind=method  #15394
+
+# ReloadOverlay now owns the one-second minimum as part of the fade timing.
+horizon_client::game::packs::OVERLAY_HOLD  kind=const  #23982
+# A worker no longer carries an independent wait duration.
+horizon_client::game::packs::PackReload::hold  kind=field  #23982
+# Tests advance the frame clock instead of spawning a worker with a different delay.
+horizon_client::game::packs::PackReload::spawn_holding  kind=method  #23982
+# The first rendered frame starts the animation, not the worker's launch.
+horizon_client::game::packs::PackReload::started  kind=field  #23982

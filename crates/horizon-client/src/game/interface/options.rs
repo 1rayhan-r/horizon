@@ -184,31 +184,53 @@ impl Game<'_> {
                 if !horizon_client::options_file::keys().contains(key) {
                     return self.set_graphics_option(key, value).map(Some);
                 }
-                let narrator = self.settings.narrator();
-                let reduced = self.settings.reduced_debug_info;
-                self.settings = self.settings.with_option(key, value)?;
-                if self.settings.reduced_debug_info != reduced {
-                    self.debug_entries.invalidate();
-                }
-                // As the options screen applies a change (OptionInstance.set
-                // runs the narrator's onValueUpdate for a new value only).
-                let mut events = vec![Event::Changed];
-                if self.settings.narrator() != narrator {
-                    events.push(Event::Narrator);
-                }
-                self.handle_option_events(events)?;
-                match *key {
-                    "lang" => self.load_language(&self.settings.language.clone()),
-                    "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(),
-                    _ => {}
-                }
-                // Labels change (a language, a value): `ui` reads the redrawn screen.
-                self.ui_wait.clicked();
+                self.apply_client_option(key, value)?;
                 let now = self.settings.to_file().describe(key);
                 Ok(Some(json!({ "ok": true, "key": key, "option": now })))
             }
             _ => Ok(None),
         }
+    }
+    /// Applies one `options.txt` value as `options-set` does: validate it, save
+    /// it, and run the Options screen's live side effects for a changed value.
+    pub(in crate::game) fn apply_client_option(&mut self, key: &str, value: &str) -> Result<()> {
+        let next = self.settings.with_option(key, value)?;
+        self.apply_client_settings(key, next)
+    }
+    /// Applies settings already validated for one option and runs the same side
+    /// effects as changing that option in the Options screen.
+    pub(in crate::game) fn apply_client_settings(
+        &mut self,
+        key: &str,
+        next: horizon_client::settings::Settings,
+    ) -> Result<()> {
+        let narrator = self.settings.narrator();
+        let reduced = self.settings.reduced_debug_info;
+        self.settings = next;
+        if self.settings.reduced_debug_info != reduced {
+            self.debug_entries.invalidate();
+        }
+        // As the options screen applies a change (OptionInstance.set runs the
+        // narrator's onValueUpdate for a new value only).
+        let mut events = Vec::new();
+        if key == "highContrast" && self.settings.sync_high_contrast_pack() {
+            self.ui.options.pack_selection = self.settings.resource_packs.clone();
+            self.ui.options.pack_screen = None;
+            events.push(Event::Packs(self.settings.resource_packs.clone()));
+        }
+        events.push(Event::Changed);
+        if self.settings.narrator() != narrator {
+            events.push(Event::Narrator);
+        }
+        self.handle_option_events(events)?;
+        match key {
+            "lang" => self.load_language(&self.settings.language.clone()),
+            "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(),
+            _ => {}
+        }
+        // Labels change (a language, a value): `ui` reads the redrawn screen.
+        self.ui_wait.clicked();
+        Ok(())
     }
     /// `options-set` for a key options.txt doesn't have: Horizon's own graphics settings
     /// (`horizon-graphics.txt`), routed through the Graphics settings screen's side effects
@@ -314,6 +336,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         self.watch_pack_folder();
         let tuning =
             (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
@@ -343,11 +366,11 @@ impl Game<'_> {
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         self.ui
             .options
-            .draw_contents(&self.settings, batch, &self.gui.atlas, self.cursor);
+            .draw_contents(&self.settings, batch, &self.gui.atlas, cursor);
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         self.ui
             .options
-            .draw_overlays(batch, &self.gui.atlas, self.cursor);
+            .draw_overlays(batch, &self.gui.atlas, cursor);
         self.show_calibration((batch.width, batch.height));
     }
     /// Whose controller settings these are and what this game sees (`controller_ui`): the
@@ -407,6 +430,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn options_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
+        let cursor = self.cursor.input();
         if !pressed {
             if right {
                 return Ok(());
@@ -427,8 +451,8 @@ impl Game<'_> {
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
-            self.cursor.0,
-            self.cursor.1,
+            cursor.0,
+            cursor.1,
             size,
             framebuffer,
             false,
@@ -438,6 +462,7 @@ impl Game<'_> {
         self.handle_option_events(events)
     }
     pub(super) fn options_drag(&mut self) -> Result<()> {
+        let cursor = self.cursor.input();
         let size = self.gui_size();
         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
             [r.config.width as i32, r.config.height as i32]
@@ -446,8 +471,8 @@ impl Game<'_> {
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
-            self.cursor.0,
-            self.cursor.1,
+            cursor.0,
+            cursor.1,
             size,
             framebuffer,
             true,
@@ -480,14 +505,15 @@ impl Game<'_> {
             .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
     }
     pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
+        let cursor = self.cursor.input();
         if self.pad_stick_scroll() {
             let size = self.gui_size();
             // The Mods screen scrolls what the pointer is over, and a controller's sits on the
             // focused widget: the stick scrolls the list or the panel that widget goes with.
             let options = &self.ui.options;
             let at = match &options.mods_screen {
-                Some(mods) if options.page() == Page::Mods => mods.stick_scroll_point(self.cursor),
-                _ => self.cursor,
+                Some(mods) if options.page() == Page::Mods => mods.stick_scroll_point(cursor),
+                _ => cursor,
             };
             self.ui.options.scroll_at(&self.settings, size, at, amount);
             return Ok(());
@@ -503,10 +529,10 @@ impl Game<'_> {
             return self.handle_option_events(events);
         }
         let size = self.gui_size();
-        let events =
-            self.ui
-                .options
-                .wheel(&mut self.settings, size, self.cursor, framebuffer, amount);
+        let events = self
+            .ui
+            .options
+            .wheel(&mut self.settings, size, cursor, framebuffer, amount);
         self.handle_option_events(events)
     }
     /// Mouse buttons pressed while a key is being bound.
@@ -576,7 +602,7 @@ impl Game<'_> {
                         Screen::Paused
                     };
                     self.set_screen(back);
-                    if to_game {
+                    if (to_game || back == Screen::Playing) && self.screen == Screen::Playing {
                         self.capture(true);
                     }
                     self.dragging = false;
@@ -866,6 +892,17 @@ impl Game<'_> {
         let Some(window) = &self.window else { return };
         let now = self.resize_state_of(window.inner_size());
         if now.differs_from(&mut self.resize_state) {
+            if let Some(position) = self.cursor.physical {
+                // pad_follow_resize needs the old GUI point until the new layout is drawn.
+                // Its synthesized window position is no longer a valid drag origin.
+                if (self.pad.in_use || self.pad.menu.keyboard)
+                    && self.pad.menu.pos == Some(self.cursor.input())
+                {
+                    self.cursor.physical = None;
+                } else if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(position);
+                }
+            }
             self.native_window_resize(
                 now.size.width,
                 now.size.height,
@@ -1228,10 +1265,18 @@ mod parallel_tick_tests {
                     horizon_client::parallel::set_setting(ParallelTickMode::Auto);
                     game.options.dedicated = Some(Vec::new());
                     game.apply_ui_settings();
-                    assert_eq!(horizon_client::parallel::status().0, "auto", "the server's Auto");
+                    assert_eq!(
+                        horizon_client::parallel::status().0,
+                        "auto",
+                        "the server's Auto"
+                    );
                     game.options.dedicated = None;
                     game.apply_ui_settings();
-                    assert_eq!(horizon_client::parallel::status().0, "off", "a window's setting");
+                    assert_eq!(
+                        horizon_client::parallel::status().0,
+                        "off",
+                        "a window's setting"
+                    );
                 });
             },
         );

@@ -1202,8 +1202,7 @@ file = \"material.wgsl\"
     fn sixteen_post_outputs_are_refused_by_a_device_with_sixteen_textures_a_stage() {
         use horizon_shader_api::{MANIFEST, Pack, check};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let mut manifest =
@@ -1222,15 +1221,19 @@ file = \"material.wgsl\"
         let build = |limit: u32| {
             let mut limits = adapter.limits();
             if limits.max_sampled_textures_per_shader_stage < limit {
+                crate::gfx::test_gpu::skip_or_fail(format_args!(
+                    "requires {limit} sampled textures per stage"
+                ));
                 return None;
             }
             limits.max_sampled_textures_per_shader_stage = limit;
-            let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            let (device, queue) = crate::gfx::test_gpu::request_device(
+                &adapter,
+                &wgpu::DeviceDescriptor {
                     required_limits: limits,
                     ..Default::default()
-                }))
-                .ok()?;
+                },
+            )?;
             let (globals, empty) = terrain_layouts(&device);
             let shape = terrain_shape(&globals, &empty);
             Some(
@@ -1259,7 +1262,7 @@ file = \"material.wgsl\"
         // test threads at once deadlocked NVIDIA's driver (#5238). The lock keeps this one alone.
         // CI's `WGPU_BACKEND=dx12` keeps GPU tests off Mesa's software drivers (ci.yml); honour it.
         if wgpu::Backends::from_env().is_some_and(|b| !b.contains(wgpu::Backends::GL)) {
-            eprintln!("skipped: WGPU_BACKEND leaves out OpenGL");
+            crate::gfx::test_gpu::skip_or_fail("WGPU_BACKEND leaves out OpenGL");
             return;
         }
         let _gpu = crate::gfx::test_gpu::lock();
@@ -1267,16 +1270,16 @@ file = \"material.wgsl\"
         desc.backends = wgpu::Backends::GL;
         let instance = wgpu::Instance::new(desc);
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipped: no OpenGL adapter");
+            crate::gfx::test_gpu::skip_or_fail("no OpenGL adapter");
             return;
         };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipped: no OpenGL device");
+            },
+        ) else {
             return;
         };
         eprintln!("OpenGL: {}", adapter.get_info().name);
@@ -1324,15 +1327,18 @@ file = \"material.wgsl\"
     #[test]
     fn a_pack_tells_the_renderer_what_it_draws_in_its_place() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let does = |stages: &str| {
             let shape = terrain_shape(&globals, &empty);
@@ -1416,20 +1422,24 @@ file = \"material.wgsl\"
     }
 
     /// `[sky] moon = false` reaches the renderer as `hides_moon`, and the celestial pass then
-    /// draws the sun's quad without the moon's; the same sky without the key keeps both.
+    /// draws the sun's quad without the moon's; the same sky without the key keeps both. A
+    /// dimension's mod-owned visibility flags are applied by the outer renderer fallback.
     #[test]
     fn a_pack_sky_without_minecraft_s_moon_leaves_it_out_of_the_celestial_pass() {
         use crate::mesher::{LOW, VERY_BRIGHT, Vertex};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let quad = |tier: u8| {
             let mut v: Vertex = bytemuck::Zeroable::zeroed();
@@ -1710,23 +1720,16 @@ file = \"material.wgsl\"
     }
 
     fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipping native pack GPU test: no adapter");
-            return None;
-        };
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let mut limits = adapter.limits();
         limits.max_sampled_textures_per_shader_stage = 16;
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: limits,
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipping native pack GPU test: no device");
-            return None;
-        };
-        Some((device, queue))
+            },
+        )
     }
 
     fn test_pack(
@@ -1922,14 +1925,18 @@ file = \"material.wgsl\"
         };
         // The adapter's own limits, as the game asks for: a sky and terrain take more sampled
         // textures than the defaults' 16.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let flags = adapter.get_downlevel_capabilities().flags;
         if !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
-            eprintln!("no vertex storage: skipped");
+            crate::gfx::test_gpu::skip_or_fail(format_args!("no vertex storage"));
             return;
         }
         let (globals, empty) = terrain_layouts(&device);
@@ -1958,11 +1965,27 @@ file = \"material.wgsl\"
             label: None,
             entries: &super::super::entity_binding_entries(),
         });
+        // And the retained block entities' draw, their place (the renderer's static entity
+        // group 1).
+        let retained = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let shape = TerrainShape {
             pbr: Some(&pbr),
             entity_maps: [None, None],
             looks: Some(&looks),
             entities: &entities,
+            retained_entities: &retained,
             ..terrain_shape(&globals, &empty)
         };
         let report = pack("[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n");
@@ -2114,14 +2137,19 @@ file = \"material.wgsl\"
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         if !(adapter.get_downlevel_capabilities().flags)
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
         {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks VERTEX_STORAGE");
             return;
         }
         let (globals, empty) = terrain_layouts(&device);

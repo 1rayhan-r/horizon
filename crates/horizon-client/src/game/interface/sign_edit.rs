@@ -938,7 +938,7 @@ impl Game<'_> {
     pub(super) fn sign_edit_click(&mut self, size: [u32; 2]) {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (x, y) = done_button(b.width, b.height);
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         if mx >= x && mx < x + 200.0 && my >= y && my < y + 20.0 {
             self.audio.play_button_click();
             self.close_sign_editor();
@@ -1102,8 +1102,10 @@ impl Game<'_> {
             }
             horizon_client::preedit::report_caret(caret_x, ly, line_height);
         }
-        // The four lines are fields (a click picks one, as `sign_edit_click` does) and Done is a
-        // button, so `ui` lists them and `click-button Done` presses it, as on the book screen.
+        // The four lines are fields (a click picks one, as `sign_edit_click` does)
+        // and Done is a button, so `ui` lists them and `click-button Done` presses it,
+        // as on the book screen. These are controller-only targets; keyboard targets
+        // filter out Kind::Field when the sign overlay is active.
         let max_width = sign.max_line_width();
         for i in 0..text.lines.len() {
             horizon_client::widgets::target_as(
@@ -1116,6 +1118,8 @@ impl Game<'_> {
                 horizon_client::widgets::Kind::Field,
             );
         }
+        // Done is a button, so `ui` lists it and `click-button Done` presses it,
+        // as on the book screen.
         let (bx, by) = done_button(w, h);
         horizon_client::widgets::record(&done_label(), [bx, by, 200.0, 20.0], true);
         horizon_client::widgets::target([bx, by, 200.0, 20.0]);
@@ -1128,7 +1132,7 @@ impl Game<'_> {
             horizon_client::widgets::Narratable::button(done_label(), [bx, by, 200.0, 20.0], true)
         });
         // AbstractButton.renderDefaultSprite: the highlighted sprite while hovered.
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.pixel();
         let hovered = mx >= bx && mx < bx + 200.0 && my >= by && my < by + 20.0;
         batch.sprite_scaled(
             atlas,

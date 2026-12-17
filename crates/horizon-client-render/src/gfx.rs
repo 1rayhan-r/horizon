@@ -311,7 +311,7 @@ use cull::occlusion_culling_requested;
 use entity_batch::EntityBatch;
 pub use entity_batch::{
     ADDITIVE_PARTICLE_OVERLAY, BANNER_PATTERN, DISSOLVE_OVERLAY, DRAGON_RAYS_OVERLAY,
-    ENERGY_SWIRL_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
+    ENERGY_SWIRL_OVERLAY, FADED_GLINT_ITEM_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
     TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY, TERRAIN_MODEL_CUTOUT_OVERLAY, TERRAIN_MODEL_SOLID_OVERLAY,
     TEXT_POLYGON_OFFSET_OVERLAY, TRANSLUCENT_GLINT_ITEM_OVERLAY, TRANSLUCENT_ITEM_OVERLAY,
     TRANSLUCENT_PARTICLE_OVERLAY, WATER_MASK_OVERLAY, WORLD_TEXT_OVERLAY,
@@ -703,8 +703,8 @@ pub mod external;
 mod flat;
 mod frame_export;
 mod frame_gen;
-#[cfg(test)]
-mod lightmap_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod lightmap_test_support;
 pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
 pub(crate) mod frame_targets;
 mod frustum;
@@ -869,6 +869,15 @@ fn sky_visible(frame: &Frame) -> bool {
 /// it in Iris 1.11.7.
 fn end_fog_sky(frame: &Frame) -> bool {
     !frame.title && frame.end_sky && frame.boss_world_fog
+}
+
+/// The vanilla-equivalent celestial parts the renderer leaves out for a mod-owned dimension.
+/// A shader pack's own replacement sky remains responsible for its custom output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CelestialVisibility {
+    pub hide_sun: bool,
+    pub hide_moon: bool,
+    pub hide_sunrise: bool,
 }
 
 /// The world pass's part that draws a shader pack's solid terrain: the world's colour and
@@ -1404,6 +1413,8 @@ pub struct Frame<'a> {
     /// (`crate::camera::spinning_effect_matrix`), not the hand's.
     pub spin: Mat4,
     pub sky: Sky,
+    /// Vanilla celestial parts hidden by the active dimension's mod-owned sky settings.
+    pub celestial_visibility: CelestialVisibility,
     /// Block edits and chunk membership that can change the shader pack's shadow map.
     pub shadow_scene_revision: (u64, u64),
     /// Opt-in reuse of the shader pack's last shadow map when the key still matches
@@ -1814,6 +1825,7 @@ struct SkyDeferral {
     has_stars: bool,
     core_sky_draws_disc: bool,
     core_sky_draws_stars: bool,
+    core_sky_draws_sunrise: bool,
 }
 
 /// Whether the vanilla sky pass can run after solid and cutout terrain so
@@ -1833,6 +1845,7 @@ fn should_defer_sky(s: SkyDeferral) -> bool {
         && !s.gl_backend
         && !s.core_sky_draws_disc
         && !(s.has_stars && s.core_sky_draws_stars)
+        && !s.core_sky_draws_sunrise
 }
 
 pub struct Renderer {
@@ -2351,6 +2364,8 @@ pub struct Renderer {
     pack_post: Option<(i32, Option<pack_post::PackPost>)>,
     /// A `shaders/` pack whose pipelines build on a thread of their own (`load_shader_pack`).
     pack_loading: Option<PackLoading>,
+    /// Cancelled or superseded classic pack build threads kept until they exit or teardown.
+    retired_pack_builds: RetiredPackBuilds,
     /// Horizon's own shader pack building on a background worker thread (`load_native_shader_pack`).
     native_pack_loader: native_pack_async::NativePackLoader,
     /// The manifest of the Horizon pack `external` runs, as the game reads it.
@@ -5756,6 +5771,7 @@ impl Renderer {
             hdr_driver,
             pack_post: None,
             pack_loading: None,
+            retired_pack_builds: RetiredPackBuilds::default(),
             native_pack_loader: native_pack_async::NativePackLoader::default(),
             pack_metadata: None,
             executor: None,
@@ -6054,6 +6070,8 @@ impl Renderer {
         for section in self.static_entity_sections.values_mut() {
             section.revision = 0;
         }
+        // The camera's transform was written by commands that never ran.
+        self.static_entity_camera = None;
         self.cloud_mesh.forget();
         self.border_stale = true;
         self.animations.forget();
@@ -6061,6 +6079,10 @@ impl Renderer {
         self.animated_tick.forget();
         self.last_hud_animated_tick = None;
         self.hud.forget_pictures();
+        // The given-up frame's commands never reached the GPU, so TAA history from it is
+        // stale (including an external-upscaler handoff recorded into its encoder): the
+        // next frame resets instead of sampling it.
+        self.world_post.forget_history();
         if let Some(gpu) = &mut self.gpu_culling {
             gpu.forget();
         }
@@ -7819,6 +7841,49 @@ impl Renderer {
             arena::free_later(released);
         }
     }
+    /// The view shrank and has settled (`update_world`'s release, #19332):
+    /// the stores the peak view filled keep its capacity after their entries
+    /// leave (`remove_columns` removes, never shrinks), so shrink each to the
+    /// resident view's size. Output is unchanged: entries, ids and draws stay,
+    /// only spare capacity goes; the next frame refills at the new size. A
+    /// world close runs `clear_sections` instead, which empties these.
+    pub fn release_settled_memory(&mut self) {
+        self.sections.shrink_to_fit();
+        self.lods.shrink_to_fit();
+        self.lod_tracker.shrink_to_fit();
+        self.lod_cutout.shrink_to_fit();
+        self.lod_retiring.shrink_to_fit();
+        self.lod_leaving.shrink_to_fit();
+        self.lod_cull_free.shrink_to_fit();
+        self.detail_columns.shrink_to_fit();
+        self.upload_retries.shrink_to_fit();
+        for blocks in self.block_entities.values_mut() {
+            blocks.shrink_to_fit();
+        }
+        self.block_entities.shrink_to_fit();
+        self.block_entity_section_revisions.shrink_to_fit();
+        self.block_entity_membership_revisions.shrink_to_fit();
+        self.section_uploaded.shrink_to_fit();
+        self.light_blocks.shrink_to_fit();
+        self.occlusion.shrink_to_fit();
+        if let Some(gpu) = &mut self.gpu_culling {
+            gpu.records.shrink_to_fit();
+        }
+        self.solid_runs.shrink_to_fit();
+        self.phase2_runs.shrink_to_fit();
+        self.shadow_runs.shrink_to_fit();
+        self.visible.shrink_to_fit();
+        self.visible_lods.shrink_to_fit();
+        self.shadow_lods.shrink_to_fit();
+        self.shadow_visible.shrink_to_fit();
+        self.translucent_draws.shrink_to_fit();
+        self.origins.shrink_to_fit();
+        self.draws.shrink_to_fit();
+        self.draw_pages.shrink_to_fit();
+        self.phase2_draws.shrink_to_fit();
+        self.phase2_pages.shrink_to_fit();
+        self.water_tops_scratch.shrink_to_fit();
+    }
     /// Horizon's resolution scale (world pixels per window pixel) and FXAA.
     /// Configures `surface` and, while HDR output is on, sends its HDR metadata
     /// again: a new swapchain starts without it. Errs when `surface` was left
@@ -7919,6 +7984,19 @@ impl Renderer {
     /// starts from it (`Renderer::new`'s `display`).
     pub fn display_reading(&self) -> output::DisplayReading {
         self.reading
+    }
+    /// The selectable GPU graphics API this renderer is currently running on, if any.
+    /// Software adapters (`Cpu`) return `None` so recovery does not treat WARP/llvmpipe as a GPU match.
+    pub fn graphics_api(&self) -> Option<GraphicsApi> {
+        if self.info.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
+        match self.info.backend {
+            wgpu::Backend::Vulkan => Some(GraphicsApi::Vulkan),
+            wgpu::Backend::Dx12 => Some(GraphicsApi::Dx12),
+            wgpu::Backend::Gl => Some(GraphicsApi::OpenGl),
+            _ => None,
+        }
     }
     /// Whether HDR output is on: the setting, where the display offers it.
     pub fn hdr_on(&self) -> bool {
@@ -8147,7 +8225,7 @@ impl Renderer {
             )
             .map(|p| p.with_attribute_ids(|| block_ids.to_vec()))
         });
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.install_shader_pack(dimension, post.transpose())
     }
     /// Runs the pack `set_shader_pack` or `load_shader_pack` built (`None`: no pack), or none when
@@ -8451,6 +8529,7 @@ impl Renderer {
                 None => built,
             }
         };
+        self.retire_pack_loading();
         // wgpu validates each of the pack's modules again, and runs its backend, on this thread.
         let thread = horizon_shaders::spawn_on_glsl_stack("Shader pack", build);
         match thread {
@@ -8468,7 +8547,6 @@ impl Renderer {
             Err(e) => {
                 log::error!("shader pack {label}: no thread to build it on: {e}");
                 // Off for this dimension, as a pack that fails, not tried again every frame.
-                self.pack_loading = None;
                 self.replace_pack_post(Some((dimension, None)));
             }
         }
@@ -8485,6 +8563,7 @@ impl Renderer {
         std::time::Instant,
         std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused>,
     )> {
+        self.retired_pack_builds.reap_finished();
         if !self.pack_loading.as_ref()?.thread.is_finished() {
             return None;
         }
@@ -8536,12 +8615,26 @@ impl Renderer {
         self.unload_shader_pack();
         self.pack_atlases.release();
     }
+    /// Moves any active classic pack build into `retired_pack_builds`, cancelling it without
+    /// detaching its thread.
+    fn retire_pack_loading(&mut self) {
+        if let Some(loading) = self.pack_loading.take() {
+            self.retired_pack_builds.retire(loading);
+        }
+    }
+    /// Cancels and joins all active or retired shader pack build threads (classic and native)
+    /// before tearing down the renderer's GPU queue, surface, and device.
+    pub(super) fn join_pack_builds(&mut self) {
+        self.retire_pack_loading();
+        self.retired_pack_builds.join_all();
+        self.native_pack_loader.shutdown();
+    }
     /// Drops the running shader pack for its `shaders/` pack to be loaded again (its options or
     /// the tags its ids read changed). The block atlases stay: they are made from the game's
     /// sprites, not from the pack, and `pack_inputs` makes them again only where those changed.
     pub fn unload_shader_pack(&mut self) {
         self.world_held = false;
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.native_pack_loader.cancel();
         self.replace_pack_post(None);
         self.replace_executor(None);
@@ -8552,7 +8645,7 @@ impl Renderer {
     /// running pipeline (#23294).
     fn unload_classic_shader_pack(&mut self) {
         self.world_held = false;
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.pack_post = None;
         self.separate_ao = false;
     }
@@ -10253,6 +10346,7 @@ impl Renderer {
                 0,
             ],
             sunrise_fan: if frame.sky.sunrise_color[3] > 0.001
+                && !frame.celestial_visibility.hide_sunrise
                 && !frame.title
                 && frame.skybox
                 && sky_visible
@@ -10291,7 +10385,12 @@ impl Renderer {
         // own view (no TAA jitter; the bob and the spin, as `fs_sky`'s `view_ray`),
         // and its apex weight interpolates the barycentric the shader used to
         // compute for every sky pixel.
-        if frame.sky.sunrise_color[3] > 0.001 && !frame.title && frame.skybox && sky_visible {
+        if frame.sky.sunrise_color[3] > 0.001
+            && !frame.celestial_visibility.hide_sunrise
+            && !frame.title
+            && frame.skybox
+            && sky_visible
+        {
             let sky_view_proj = views.primary().view_proj(pose);
             let mut mesh = [[0.0f32; 5]; sunrise_fan::VERTICES];
             for (to, from) in mesh
@@ -11508,10 +11607,12 @@ impl Renderer {
             frame.weather,
             frame.weather_time,
         );
-        // Native mods' world primitives, drawn as the world is: its jittered projection, the
-        // line widths in the frame's pixels as the gizmo lines'.
+        let pack = self.pack_blocks(frame, fog, globals.fog_ends);
+        // Draw native world primitives with the world’s jittered projection and pixel widths.
         let world_primitives = !frame.title && {
             let (uploads, encoder) = (&mut self.uploads, &mut encoder);
+            self.world_primitives
+                .set_core_blocks(&pack, views.primary(), pose, jitter, fog_color);
             self.world_primitives
                 .set_world_warp(WorldWarp::uniform(frame.world_warp));
             self.world_primitives.prepare(
@@ -11523,7 +11624,6 @@ impl Renderer {
                 &self.entity_atlas,
             )
         };
-        let pack = self.pack_blocks(frame, fog, globals.fog_ends);
         self.write_core_text(&pack, views.primary(), pose, jitter, fog_color);
         let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
         if outline_edges > 0 {
@@ -11595,16 +11695,23 @@ impl Renderer {
                 )
             });
             let sunrise_color = frame.sky.sunrise_color;
-            let sunrise = (core.draws_sunrise() && sunrise_color[3] > 0.001).then(|| {
-                core_sky::uniforms(
-                    block,
-                    projection,
-                    core_sky::sunrise_model_view(view.view, frame.sky.sun_angle, sunrise_color[3]),
-                    sunrise_color,
-                    fog_color,
-                    fog,
-                )
-            });
+            let sunrise = (core.draws_sunrise()
+                && sunrise_color[3] > 0.001
+                && !frame.celestial_visibility.hide_sunrise)
+                .then(|| {
+                    core_sky::uniforms(
+                        block,
+                        projection,
+                        core_sky::sunrise_model_view(
+                            view.view,
+                            frame.sky.sun_angle,
+                            sunrise_color[3],
+                        ),
+                        sunrise_color,
+                        fog_color,
+                        fog,
+                    )
+                });
             core.prepare(
                 &mut self.uploads,
                 &mut encoder,
@@ -12326,9 +12433,26 @@ impl Renderer {
             self.static_entity_index_quads = quads;
             self.static_entity_indices = indices;
         }
-        if !frame.visible_static_block_entity_sections.is_empty()
-            && self.static_entity_camera != Some(frame.camera)
-        {
+        // A Horizon pack's shadow pass draws every retained section, not only those in view.
+        // Those are extra casters: when the indices can't grow for them, the frame goes on and
+        // the shadow pass leaves out the sections that don't fit.
+        if self.native_entity_shadow() {
+            let max_resident_quads = (self.static_entity_sections.values())
+                .map(|section| section.vertices / 4)
+                .max()
+                .unwrap_or(0);
+            if max_resident_quads > self.static_entity_index_quads {
+                let quads = max_resident_quads.next_power_of_two();
+                if let Some(indices) = Self::grown_quad_indices(&self.device, &self.queue, quads) {
+                    self.static_entity_index_quads = quads;
+                    self.static_entity_indices = indices;
+                }
+            }
+        }
+        // A Horizon pack's shadow pass places every resident section, in view or not.
+        let placed = !frame.visible_static_block_entity_sections.is_empty()
+            || (self.native_entity_shadow() && !self.static_entity_sections.is_empty());
+        if placed && self.static_entity_camera != Some(frame.camera) {
             let camera_floor = [
                 frame.camera.x.floor() as i32,
                 frame.camera.y.floor() as i32,
@@ -12395,6 +12519,9 @@ impl Renderer {
             has_stars: frame.stars.is_some(),
             core_sky_draws_disc: self.core_sky.as_ref().is_some_and(|c| c.draws_disc()),
             core_sky_draws_stars: self.core_sky.as_ref().is_some_and(|c| c.draws_stars()),
+            core_sky_draws_sunrise: frame.sky.sunrise_color[3] > 0.001
+                && !frame.celestial_visibility.hide_sunrise
+                && self.core_sky.as_ref().is_some_and(|c| c.draws_sunrise()),
         });
         let pack_tilt = self
             .external
@@ -12888,7 +13015,7 @@ impl Renderer {
                 &mut encoder,
                 &views.primary().projection,
                 !self.fullbright && self.pack_lightmap.is_some(),
-                [water_mask_quads > 0, oit_clouds_visible],
+                [water_mask_quads > 0, oit_clouds_visible, weather_quads > 0],
             );
         }
         let oit = self.oit.as_ref().filter(|_| oit_on);
@@ -12974,6 +13101,20 @@ impl Renderer {
                 entity_quads,
                 shadow_only_quads,
                 outline_base,
+                // Every retained block-entity section, in view or not: the light sees past the
+                // camera's frustum, and sections that aren't resident hold nothing to cast.
+                static_entities: external::StaticEntityLists {
+                    group: &self.static_entity_group,
+                    indices: &self.static_entity_indices,
+                    sections: (self.static_entity_sections.values())
+                        .filter(|gpu| gpu.vertices / 4 <= self.static_entity_index_quads)
+                        .map(|gpu| external::StaticEntitySection {
+                            vertices: &gpu.buffer,
+                            origin: &gpu.origin_buffer,
+                            quads: gpu.vertices / 4,
+                        })
+                        .collect(),
+                },
             });
             native.draw_shadow(external::ShadowDraws {
                 device: &self.device,
@@ -13065,6 +13206,11 @@ impl Renderer {
                     inverse_view,
                     fog_ends,
                     hdr_light: [0.0, 0.0, globals.hdr_light[2], 0.0],
+                    sunrise: if frame.celestial_visibility.hide_sunrise {
+                        [0.0; 4]
+                    } else {
+                        globals.sunrise
+                    },
                     ..globals
                 };
                 self.uploads.buffer(
@@ -13366,6 +13512,7 @@ impl Renderer {
                             frame.end_sky,
                             (own(|c| c.hides_sun), own(|c| c.hides_moon)),
                             pack_sky_visibility,
+                            frame,
                         );
                         pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
                         self.celestial.draw_bodies(&mut pass, lifted, bodies);
@@ -13973,7 +14120,9 @@ impl Renderer {
                 if frame.skybox {
                     pass.set_pipeline(&self.sky_base_after_solid);
                     pass.draw(0..3, 0..1);
-                    if frame.sky.sunrise_color[3] > 0.001 {
+                    if frame.sky.sunrise_color[3] > 0.001
+                        && !frame.celestial_visibility.hide_sunrise
+                    {
                         pass.set_pipeline(&self.sunrise_after_solid);
                         pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
                         pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
@@ -13989,7 +14138,11 @@ impl Renderer {
                     if celestial_vertices > 0 {
                         let lifted = hdr_gain && self.hdr.as_ref().is_some_and(|h| h.lighting);
                         let quads = &frame.celestial[..celestial_vertices];
-                        let bodies = celestial::bodies(quads, false, false);
+                        let bodies = celestial::bodies(
+                            quads,
+                            !frame.end_sky && frame.celestial_visibility.hide_sun,
+                            !frame.end_sky && frame.celestial_visibility.hide_moon,
+                        );
                         pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
                         self.celestial_after_solid
                             .draw_bodies(&mut pass, lifted, bodies);
@@ -14391,7 +14544,6 @@ impl Renderer {
                         item_quads: translucent_item_quads,
                         entity_quads: oit_entity_quads,
                         additive_quads,
-                        weather_quads,
                         lightning_bolts: !frame.lightning.bolts.is_empty(),
                         world_border: frame
                             .border
@@ -14399,7 +14551,9 @@ impl Renderer {
                             .is_some_and(|b| !frame.title && !b.sides.is_empty()),
                     }
                     .any();
-                    if has_oit_terrain || has_oit_features || oit_clouds_visible {
+                    let has_oit_weather = weather_quads > 0;
+                    if has_oit_terrain || has_oit_features || has_oit_weather || oit_clouds_visible
+                    {
                         drop(pass);
                         // LevelRenderer.executeOitWaterMask and CloudRenderer.renderOit.
                         let mask = |pass: &mut wgpu::RenderPass<'_>| {
@@ -14511,8 +14665,6 @@ impl Renderer {
                                 }
                                 quads(pass, &f.additive[s], additive_quads, world_quads);
                             }
-                            self.weather
-                                .draw_with(pass, &f.weather[s], &self.entity_group);
                             if stage != oit::Stage::Transmittance
                                 && let Some(b) = frame
                                     .border
@@ -14528,10 +14680,22 @@ impl Renderer {
                                 }
                             }
                         };
+                        let weather = |pass: &mut wgpu::RenderPass<'_>, stage: oit::Stage| {
+                            pass.set_index_buffer(
+                                self.indices.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            self.weather.draw_with(
+                                pass,
+                                &oit.features().weather[stage as usize],
+                                &self.entity_group,
+                            );
+                        };
                         let extras = oit::Extras {
                             water_mask: (water_mask_quads > 0).then_some(&mask as _),
                             clouds: oit_clouds_visible.then_some(&clouds as _),
                             features: has_oit_features.then_some(&features as _),
+                            weather: has_oit_weather.then_some(&weather as _),
                         };
                         // The draw closure below borrows all of `self`, so the timer is taken out.
                         let mut own_timing = self.own_timing.take();
@@ -14542,6 +14706,7 @@ impl Renderer {
                             has_oit_terrain,
                             any_opaque_translucent
                                 || has_oit_features
+                                || has_oit_weather
                                 || (oit_clouds_visible && cloud_alpha > 0.99),
                             &|pass, stage| {
                                 pass.set_bind_group(0, &self.group, &[]);
@@ -15113,6 +15278,7 @@ impl Renderer {
                 .then(|| {
                     (self.world_post).resolve_taa_staged(
                         &self.device,
+                        &self.queue,
                         &mut self.uploads,
                         &mut encoder,
                         self.own_timing.as_mut(),
@@ -15124,6 +15290,8 @@ impl Renderer {
                     .then(|| self.world_post.resolved(&self.device))
                     .flatten()?;
                 self.world_post.finish(
+                    &self.device,
+                    &self.queue,
                     &mut self.uploads,
                     &mut encoder,
                     &fxaa,
@@ -15183,6 +15351,8 @@ impl Renderer {
             fg_made = self.draw_generated(&mut encoder, frame, &camera, &overlay, onto);
         } else if scaled.is_some() {
             self.world_post.finish(
+                &self.device,
+                &self.queue,
                 &mut self.uploads,
                 &mut encoder,
                 &view_target,
@@ -18458,6 +18628,7 @@ mod tests {
             has_stars: true,
             core_sky_draws_disc: false,
             core_sky_draws_stars: false,
+            core_sky_draws_sunrise: false,
         }
     }
     #[test]
@@ -18577,6 +18748,13 @@ mod tests {
                 super::SkyDeferral {
                     has_stars: true,
                     core_sky_draws_stars: true,
+                    ..base
+                },
+            ),
+            (
+                "core_sky_sunrise",
+                super::SkyDeferral {
+                    core_sky_draws_sunrise: true,
                     ..base
                 },
             ),
@@ -19142,6 +19320,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             }
             tested.push(backend);
         }
+        test_gpu::require_any_tested(!tested.is_empty(), "no adapter with INDIRECT_EXECUTION");
         eprintln!("the pack shadow's indirect draws ran on {tested:?}");
     }
 
@@ -19385,20 +19564,70 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
     }
 }
 
+type PackBuildResult =
+    std::result::Result<std::result::Result<pack_post::PackPost, pack_post::Refused>, String>;
+
 /// A `shaders/` pack building on its own thread (`Renderer::load_shader_pack`): the dimension it
 /// is for, the thread (a panic in it contained), and what the game named it with and when.
-/// Dropping it (another pack, none, or another dimension) cancels the build: the thread stops at
-/// the next program instead of compiling the rest for nothing.
+/// Retiring it (another pack, none, or another dimension) cancels the build and keeps its
+/// `JoinHandle` in [`RetiredPackBuilds`] so teardown can wait for the thread to exit.
 struct PackLoading {
     dimension: i32,
-    /// Held to be dropped with it: that cancels the build.
+    /// Held to be dropped on retire: that cancels the build.
     _cancel: CancelOnDrop,
-    #[allow(clippy::type_complexity)]
-    thread: std::thread::JoinHandle<
-        std::result::Result<std::result::Result<pack_post::PackPost, pack_post::Refused>, String>,
-    >,
+    thread: std::thread::JoinHandle<PackBuildResult>,
     label: String,
     started: std::time::Instant,
+}
+
+/// Retired classic shader pack build threads whose results are no longer needed, kept so
+/// renderer teardown joins them before dropping GPU resources and reaped opportunistically
+/// as they finish.
+#[derive(Default)]
+struct RetiredPackBuilds {
+    handles: Vec<std::thread::JoinHandle<PackBuildResult>>,
+}
+
+impl RetiredPackBuilds {
+    /// Cancels `loading`, discards its result, and tracks its thread until it exits.
+    fn retire(&mut self, loading: PackLoading) {
+        self.reap_finished();
+        let PackLoading {
+            _cancel, thread, ..
+        } = loading;
+        drop(_cancel);
+        if thread.is_finished() {
+            let _ = thread.join();
+        } else {
+            self.handles.push(thread);
+        }
+    }
+
+    /// Joins and removes any retired threads that have already finished, discarding results
+    /// and ignoring panics.
+    fn reap_finished(&mut self) {
+        let mut i = 0;
+        while i < self.handles.len() {
+            if self.handles[i].is_finished() {
+                let _ = self.handles.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Blocks until every retired build thread has exited, discarding results and ignoring panics.
+    fn join_all(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RetiredPackBuilds {
+    fn drop(&mut self) {
+        self.join_all();
+    }
 }
 
 /// Sets its flag when dropped: `PackLoading`'s cancel, which `PackPost::new` checks per program.
@@ -19802,5 +20031,113 @@ mod block_entity_mark_tests {
         }
         std::fs::write(std::env::temp_dir().join("hz-measure-frustum.txt"), &report).unwrap();
         println!("{report}");
+    }
+}
+
+#[cfg(test)]
+mod pack_loading_tests {
+    use super::*;
+
+    #[test]
+    fn retired_pack_builds_wait_for_blocked_thread_on_teardown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+
+        let s = started.clone();
+        let r = release.clone();
+        let c = cancel.clone();
+        let e = exited.clone();
+        let sc = saw_cancel.clone();
+        let thread = std::thread::spawn(move || {
+            s.wait();
+            let (lock, cvar) = &*r;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            sc.store(c.load(Ordering::Relaxed), Ordering::Release);
+            e.store(true, Ordering::Release);
+            Err("blocked build released".to_string())
+        });
+        started.wait();
+
+        let loading = PackLoading {
+            dimension: 0,
+            _cancel: CancelOnDrop(cancel.clone()),
+            thread,
+            label: "blocked".into(),
+            started: std::time::Instant::now(),
+        };
+
+        let mut retired = RetiredPackBuilds::default();
+        retired.retire(loading);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(retired.handles.len(), 1);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let teardown = std::thread::spawn(move || {
+            retired.join_all();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "teardown must not return while retired pack build thread is still running"
+        );
+        assert!(!exited.load(Ordering::Acquire));
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("teardown completes once blocked build exits");
+        teardown.join().unwrap();
+        assert!(exited.load(Ordering::Acquire));
+        assert!(saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn retired_pack_builds_reaps_finished_and_ignores_panics() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+
+        let done = Arc::new(Barrier::new(2));
+        let d = done.clone();
+        let panicker = PackLoading {
+            dimension: 0,
+            _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+            thread: std::thread::spawn(move || {
+                d.wait();
+                panic!("simulated build panic");
+            }),
+            label: "panic".into(),
+            started: std::time::Instant::now(),
+        };
+
+        let mut retired = RetiredPackBuilds::default();
+        retired.retire(panicker);
+        done.wait();
+
+        // Wait until the panicking thread finishes, then verify reaping joins it without panicking.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !retired.handles.is_empty() && std::time::Instant::now() < deadline {
+            retired.reap_finished();
+            if !retired.handles.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert!(retired.handles.is_empty());
     }
 }

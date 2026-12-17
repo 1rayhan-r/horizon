@@ -341,6 +341,8 @@ impl<'b> RaycastBlockCache<'b> {
     }
 }
 
+mod nearby;
+
 impl MobWorld<'_> {
     /// `Level.getEntity(uuid)`: the entity a UUID a mob stored names, while it
     /// is in the level. Nothing when this world keeps no entity UUIDs, or when
@@ -871,6 +873,19 @@ impl MobWorld<'_> {
         };
         own.or_else(|| self.foreign?.seen(id))
     }
+    fn visit_nearby_indices(&self, area: Aabb, mut visit: impl FnMut(u32) -> bool) -> bool {
+        let mut buf = take_near_buf();
+        let indexed = self
+            .others_grid
+            .is_some_and(|grid| grid.candidates(area, &mut buf));
+        let found = if indexed {
+            buf.iter().copied().any(&mut visit)
+        } else {
+            (0..self.others.len() as u32).any(&mut visit)
+        };
+        give_near_buf(buf);
+        found
+    }
     /// [`Self::nearby`] for a `pred` that only accepts the mobs of `species`: the same mobs in the
     /// same order, read from the species' slots when the loop keeps them and they are few,
     /// instead of every entry the grid finds near `from`.
@@ -1020,23 +1035,21 @@ pub enum VisualShape<'a> {
 }
 
 /// The visual shape of `state`, by the block class that overrides
-/// `getVisualShape`.
+/// `getVisualShape`: the class chain is most specific first, so the first
+/// overriding class in it decides, as in vanilla dispatch. Selecting by
+/// class (not registry name) keeps template-expanded blocks on their
+/// template's behaviour under their new name.
 pub fn visual_shape(facts: &BlockFacts, state: BlockStateId) -> VisualShape<'_> {
     let f = facts.get(state);
-    let name = f.name.trim_start_matches("minecraft:");
-    if name.ends_with("glass")
-        || name.ends_with("glass_pane")
-        || name.ends_with("_bars")
-        || name.ends_with("copper_grate")
-        || name == "powder_snow"
-    {
-        return VisualShape::Empty;
-    }
-    if matches!(name, "mud" | "soul_sand") {
-        return VisualShape::Block;
-    }
-    if name == "snow" || name.ends_with("_fence") {
-        return VisualShape::Outline(&f.outline);
+    for class in f.classes.iter() {
+        match &**class {
+            "TransparentBlock" | "IronBarsBlock" | "PowderSnowBlock" => {
+                return VisualShape::Empty;
+            }
+            "SoulSandBlock" | "MudBlock" => return VisualShape::Block,
+            "FenceBlock" | "SnowLayerBlock" => return VisualShape::Outline(&f.outline),
+            _ => {}
+        }
     }
     VisualShape::Collision
 }
@@ -1254,6 +1267,10 @@ fn run_test_world(
         teams: Default::default(),
         professions: crate::mobs::villager::profession_table(),
         loop_context: crate::test_resources::server_loop_context(),
+        behaviours: None,
+        block_registries: None,
+        enabled_features: None,
+        api_level: None,
         world: &world,
         registry,
         facts,

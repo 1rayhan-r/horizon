@@ -79,6 +79,31 @@ impl Launcher {
                 let _ = horizon_launcher::desktop::repair(backend::exe_path());
             });
         }
+        // macOS: the .dmg only puts Horizon.app in Applications, so Terminal can't find
+        // `horizon-launcher`. Link it into ~/.local/bin and the shell's PATH (`cli_path`),
+        // unless the player turned that off. Only from the app bundle: a test or development
+        // binary leaves the real home alone.
+        #[cfg(target_os = "macos")]
+        if settings.cli_path() && backend::app_bundle(backend::exe_path()).is_some() {
+            std::thread::spawn(|| {
+                if !Settings::load().cli_path() {
+                    // Turned off since this start read it: install nothing.
+                    return;
+                }
+                if let Ok(installed) = horizon_launcher::cli_path::install(backend::exe_path()) {
+                    if !Settings::load().cli_path() {
+                        // Turned off while this worker ran: the player's last choice wins.
+                        let _ = horizon_launcher::cli_path::remove();
+                        return;
+                    }
+                    if installed.startup.is_some() {
+                        crate::glass_toast::say(tr(
+                            "horizon-launcher is now in Terminal: turn it off in Settings › About.",
+                        ));
+                    }
+                }
+            });
+        }
         let installed = backend::installed();
         let installed_minecraft = installed
             .iter()
@@ -182,6 +207,8 @@ impl Launcher {
             pending_consent: None,
             consent_error: None,
             native_for: None,
+            native_failed_request: None,
+            native_tools_install: None,
             native_built_mods: Vec::new(),
             rooms: Default::default(),
             native_builds: Default::default(),
@@ -263,6 +290,7 @@ impl Launcher {
             starting_instance: None,
             pre_launch_stop: None,
             play_when_prepared: None,
+            auto_prepared: None,
             friend_code: line_edit::LineEdit::new(String::new(), 256, 32),
             friend_focused: false,
             window_width: 0.,

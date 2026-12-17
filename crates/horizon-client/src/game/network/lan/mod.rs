@@ -165,6 +165,13 @@ impl LanHost {
         }
     }
 
+    /// Test only: mark `uuid` as this host's integrated owner, as the
+    /// integrated server does for its own player.
+    #[cfg(test)]
+    pub(in crate::game) fn set_owner_for_test(&mut self, uuid: u128) {
+        self.owner = Some(Owner { uuid, saved: None });
+    }
+
     /// The players on `conns` (with their turns' state) and what is kept for the mobs `mobs` (the guest each sees,
     /// its hurt and swing state), lent to region host `r` for its tick; `guests` are the ones the hub split off for
     /// every region at once.
@@ -1836,12 +1843,19 @@ impl Game<'_> {
                 view.saved_vehicle(guest);
                 Some((tick, view.finish()))
             });
-            let saved = if self
+            let owner = self
                 .lan
                 .as_ref()
                 .and_then(|host| host.owner.as_ref())
-                .is_some_and(|o| o.uuid == guest.uuid)
+                .map(|owner| owner.uuid);
+            // An autosave's `level.dat` may still be in flight: the owner's rewrite below is of
+            // the same file, and is the one that must be last.
+            if owner == Some(guest.uuid)
+                && let Err(e) = self.world_writes.flush()
             {
+                log::warn!("Horizon: an autosave's level.dat did not reach the disk: {e}");
+            }
+            let saved = if owner == Some(guest.uuid) {
                 // The record's map is the live one outside the owner's own turn, and a save runs
                 // outside one: the turn's slot is empty here.
                 debug_assert!(
@@ -7348,7 +7362,7 @@ mod connected_statistics_save_exclusion_tests {
         assert!(granted);
         let advancements_path =
             super::super::stats::player_json(&game.world_root, "advancements", [0, 0, 0, 1]);
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(path.exists(), "integrated save writes the guest's statistics");
         let saved_advancements: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&advancements_path).unwrap()).unwrap();
@@ -7360,7 +7374,7 @@ mod connected_statistics_save_exclusion_tests {
         std::fs::remove_file(&advancements_path).unwrap();
         game.options.dedicated = Some(Vec::new());
         game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(!path.exists(), "a client save writes no guest statistics");
         assert!(
             !advancements_path.exists(),
@@ -7368,7 +7382,7 @@ mod connected_statistics_save_exclusion_tests {
         );
         game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
         let host = game.lan.take().unwrap();
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(!path.exists(), "no hub: no substituted record");
         assert_eq!(
             host.play[&1].stats.get("used", "minecraft:diamond_sword"),

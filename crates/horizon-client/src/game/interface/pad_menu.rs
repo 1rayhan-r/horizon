@@ -23,6 +23,8 @@ mod mod_screen_tests;
 #[cfg(test)]
 #[path = "pad_menu/mods_list_keyboard_tests.rs"]
 mod mods_list_keyboard_tests;
+#[path = "pad_menu/pointer.rs"]
+mod pointer;
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 #[path = "pad_menu/tab_drop_tests.rs"]
 mod tab_drop_tests;
@@ -45,12 +47,7 @@ use horizon_client::{
 };
 use horizon_client_input::snap;
 use std::time::Instant;
-use winit::{
-    dpi::PhysicalPosition,
-    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-    keyboard::KeyCode,
-    window::WindowId,
-};
+use winit::{dpi::PhysicalPosition, keyboard::KeyCode};
 
 /// How far the stick must lean to step focus.
 const STICK_STEP: f32 = 0.55;
@@ -254,6 +251,14 @@ impl MenuCursor {
         self.pending = None;
         self.armed = None;
     }
+
+    /// Tab past the last widget of an editor overlay returns to text editing:
+    /// the focus goes, and `pos` must go too, or the next poll refocuses the
+    /// nearest target (`pad_follow_focus`).
+    pub(super) fn clear_keyboard_focus(&mut self) {
+        self.focus = None;
+        self.pos = None;
+    }
 }
 
 /// The target of the one widget called `name` (`widgets::slug`). None when several are: the
@@ -449,7 +454,17 @@ impl Game<'_> {
                 self.screen,
                 Screen::Inventory | Screen::Creative | Screen::Advancements | Screen::Stats
             );
-        key_focus::keyboard_targets(self.pad_visible_targets(), inventory)
+        let targets = key_focus::keyboard_targets(self.pad_visible_targets(), inventory);
+        // When the sign editor overlay is active, keyboard targets filter out
+        // Kind::Field (controller-only), keeping only Done and other widgets.
+        if self.active_editor_overlay() == Some(EditorOverlay::Sign) {
+            targets
+                .into_iter()
+                .filter(|t| !matches!(t.kind, Kind::Field))
+                .collect()
+        } else {
+            targets
+        }
     }
 
     fn pad_visible_targets(&self) -> Vec<Target> {
@@ -622,239 +637,6 @@ impl Game<'_> {
                     .copied()
             })
             .or(targets.first().copied())
-    }
-
-    /// The pointer is over a slot or control.
-    fn pad_over_target(&self) -> bool {
-        let (x, y) = self.cursor;
-        self.pad_targets().iter().any(|t| {
-            let [tx, ty, w, h] = t.rect;
-            (tx..tx + w).contains(&x) && (ty..ty + h).contains(&y)
-        })
-    }
-
-    /// Start the cursor's glide onto `to` (GUI pixels), from wherever it is.
-    fn pad_glide_to(&mut self, to: (f32, f32)) {
-        self.pad.menu.glide = Some((self.cursor, to, Instant::now()));
-    }
-
-    /// Send the window a pointer move to `at` (GUI pixels), as the mouse would.
-    fn pad_pointer_to(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32)) {
-        let (Some(window), Some(batch)) = (self.window.as_ref(), self.gui_batch()) else {
-            return;
-        };
-        let id = window.id();
-        let at = (
-            at.0.clamp(0.0, batch.width - 1.0),
-            at.1.clamp(0.0, batch.height - 1.0),
-        );
-        let position =
-            PhysicalPosition::new(f64::from(at.0 * batch.scale), f64::from(at.1 * batch.scale));
-        self.pad_synthetic_event(
-            event_loop,
-            id,
-            WindowEvent::CursorMoved {
-                device_id: DeviceId::dummy(),
-                position,
-            },
-        );
-        // Read back what the window made of it, so a real mouse move shows.
-        self.pad.menu.pos = Some(self.cursor);
-    }
-
-    fn pad_pointer_button(&mut self, event_loop: &dyn EventLoopCtl, right: bool, pressed: bool) {
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
-            return;
-        };
-        self.pad.menu.held[usize::from(right)] = pressed;
-        let button = if right {
-            MouseButton::Right
-        } else {
-            MouseButton::Left
-        };
-        let state = if pressed {
-            ElementState::Pressed
-        } else {
-            ElementState::Released
-        };
-        self.pad_synthetic_event(
-            event_loop,
-            id,
-            WindowEvent::MouseInput {
-                device_id: DeviceId::dummy(),
-                state,
-                button,
-            },
-        );
-    }
-
-    /// A click (press and release) at a point, the pointer staying there.
-    /// A pointer event of the pad's or the keyboard's, as the window would
-    /// send it (marked, so it isn't taken for the real mouse). Over a mod's
-    /// own screen the pad's reach the mouse hooks, and so does the release of
-    /// a press that reached them, wherever the screen has gone since.
-    fn pad_synthetic_event(
-        &mut self,
-        event_loop: &dyn EventLoopCtl,
-        id: WindowId,
-        event: WindowEvent,
-    ) {
-        let button = match &event {
-            WindowEvent::MouseInput {
-                state,
-                button: b @ (MouseButton::Left | MouseButton::Right),
-                ..
-            } => Some((
-                usize::from(*b == MouseButton::Right),
-                *state == ElementState::Pressed,
-            )),
-            _ => None,
-        };
-        let owed = button.is_some_and(|(i, pressed)| !pressed && self.pad.menu.hooked[i]);
-        let hear = owed
-            || (!self.pad.menu.key_sends && !self.prompt_open() && self.mod_screen().is_some());
-        let was = std::mem::replace(&mut self.pad.menu.synthetic, true);
-        let heard = std::mem::replace(&mut self.pad.menu.hooks_hear, hear);
-        self.handle_window_event(event_loop, id, event, super::input_trace::InputOrigin::Game);
-        self.pad.menu.synthetic = was;
-        self.pad.menu.hooks_hear = heard;
-        if let Some((i, pressed)) = button {
-            self.pad.menu.hooked[i] = pressed && hear;
-        }
-    }
-
-    /// The event being handled is one the pad or the keyboard's focus made
-    /// up (`pad_synthetic_event`), or a registered input source made
-    /// (`input_made_pointer_event`), not the window's. A controller's click or
-    /// a focused widget's is not the mouse, so the native mods' mouse hooks
-    /// skip it, but for the pad's over a mod's own screen (`pad_mod_screen_input`).
-    pub(super) fn pad_synthetic_input(&self) -> bool {
-        self.input_made_pointer_event()
-    }
-
-    /// The pad's pointer event being handled reaches the mods' mouse hooks as the mouse's does:
-    /// a mod's own screen takes its input only through them.
-    pub(in crate::game) fn pad_mod_screen_input(&self) -> bool {
-        self.pad.menu.hooks_hear
-    }
-
-    /// A mod's own screen drew one of its text fields with the focus, in the frame being drawn.
-    pub(super) fn pad_mod_field_drawn(&self) {
-        if self.mod_screen().is_some() {
-            self.pad.menu.mod_field_drawn.set(widgets::generation() + 1);
-        }
-    }
-
-    /// A text field of the open mod's screen had the focus in the last drawn frame (or the one
-    /// being drawn): the on-screen keyboard types into it.
-    pub(super) fn pad_mod_field_focused(&self) -> bool {
-        let at = self.pad.menu.mod_field_drawn.get();
-        self.mod_screen().is_some() && at != 0 && at >= widgets::generation()
-    }
-
-    fn pad_click_at(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32), right: bool) {
-        self.pad_pointer_to(event_loop, at);
-        self.pad_pointer_button(event_loop, right, true);
-        self.pad_pointer_button(event_loop, right, false);
-    }
-
-    /// The wheel event being handled only scrolls (`MenuCursor::stick_scroll`).
-    pub(super) fn pad_stick_scroll(&self) -> bool {
-        self.pad.menu.stick_scroll || self.pad.menu.step_scroll
-    }
-
-    /// It came from a focus step, so the pointer still decides what scrolls.
-    pub(super) fn pad_step_scroll(&self) -> bool {
-        self.pad.menu.step_scroll
-    }
-
-    /// The right stick's wheel: in focus mode a list scrolls and the focus
-    /// goes with it (`pad_follow_focus`, once the next frame is drawn).
-    fn pad_stick_wheel(
-        &mut self,
-        event_loop: &dyn EventLoopCtl,
-        focus_mode: bool,
-        targets: &[Target],
-        [x, y]: [f32; 2],
-    ) {
-        if focus_mode && y != 0.0 && self.pad.menu.stick_scrolled.is_none() {
-            let amount = self
-                .pad
-                .menu
-                .focus
-                .and_then(|f| list_amount(&widgets::last_scroll_areas(), &f.rect));
-            self.pad.menu.stick_scrolled = Some(StickScrolled {
-                amount,
-                screen: self.key_screen(),
-                generation: widgets::generation(),
-                down: y < 0.0,
-                before: targets.iter().map(|t| t.rect).collect(),
-            });
-        }
-        self.pad.menu.stick_scroll = focus_mode;
-        self.pad_wheel(event_loop, x, y);
-        self.pad.menu.stick_scroll = false;
-    }
-
-    fn pad_step_wheel(&mut self, event_loop: &dyn EventLoopCtl, button: Button) {
-        let y = if button == Button::DPadUp { 1.0 } else { -1.0 };
-        self.pad.menu.step_scroll = true;
-        self.pad_wheel(event_loop, 0.0, y);
-        self.pad.menu.step_scroll = false;
-    }
-
-    fn pad_wheel(&mut self, event_loop: &dyn EventLoopCtl, x: f32, y: f32) {
-        // Another row can scroll under the armed button's rect.
-        self.pad.menu.armed = None;
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
-            return;
-        };
-        self.pad_synthetic_event(
-            event_loop,
-            id,
-            WindowEvent::MouseWheel {
-                device_id: DeviceId::dummy(),
-                delta: MouseScrollDelta::LineDelta(x, y),
-                phase: TouchPhase::Moved,
-            },
-        );
-    }
-
-    /// Put the pointer where the pad last left it, or on the first target
-    /// (focus mode: focus lands there too).
-    fn pad_take_pointer(&mut self, event_loop: &dyn EventLoopCtl) {
-        if self.pad.menu.pos.is_some() {
-            return;
-        }
-        let targets = self.pad_targets();
-        let first = self.pad_first_target(&targets);
-        if self.pad_focus_mode() && first.is_some() {
-            self.pad.menu.focus = first;
-            if let Some(target) = first {
-                self.pad_focus_selects_row(target);
-            }
-        }
-        let at = first.map_or(self.cursor, |t| t.center());
-        self.pad_pointer_to(event_loop, at);
-    }
-
-    /// Run `f` with `key` held as a keyboard holds it, in the modifier word
-    /// screens read as well as the physical keys, then put both back. The
-    /// pad's only way to send Shift or Ctrl, so it can't fall out of step
-    /// with what the keyboard sends.
-    fn pad_with_modifier<T>(&mut self, key: KeyCode, f: impl FnOnce(&mut Self) -> T) -> T {
-        let held = horizon_client_input::modifiers::hold(
-            &mut self.modifiers,
-            &mut self.physical_keys,
-            key,
-        );
-        let result = f(self);
-        horizon_client_input::modifiers::restore(
-            &mut self.modifiers,
-            &mut self.physical_keys,
-            held,
-        );
-        result
     }
 
     /// Focus mode with something to focus on this screen.
@@ -1065,7 +847,7 @@ impl Game<'_> {
                 // in focus mode (not the right click).
                 if button == Button::South
                     && !self.pad_focusing()
-                    && field_at(&self.pad_targets(), self.cursor)
+                    && field_at(&self.pad_targets(), self.cursor.input())
                 {
                     self.pad_open_keyboard();
                 }
@@ -1174,12 +956,12 @@ impl Game<'_> {
                 .filter(|t| matches!(t.kind, Kind::Slot))
                 .collect();
             let on_slot = slots.iter().map(Target::center).collect::<Vec<_>>();
-            if snap::nearest(self.cursor, &on_slot, 0.5).is_some() {
+            if snap::nearest(self.cursor.input(), &on_slot, 0.5).is_some() {
                 let spread = slots.iter().filter(|t| Some(**t) != destroy);
                 let centres: Vec<(f32, f32)> = spread.map(Target::center).collect();
-                if let Some(i) = gamepad::focus_step(self.cursor, button, &centres)
+                if let Some(i) = gamepad::focus_step(self.cursor.input(), button, &centres)
                     && (self.pad.menu.repeats == 0
-                        || !gamepad::repeat_crosses_slots(self.cursor, centres[i], true))
+                        || !gamepad::repeat_crosses_slots(self.cursor.input(), centres[i], true))
                 {
                     self.pad_pointer_to(event_loop, centres[i]);
                 }
@@ -1191,7 +973,7 @@ impl Game<'_> {
                 Button::DPadUp => (0.0, -2.0),
                 _ => (0.0, 2.0),
             };
-            let at = self.cursor;
+            let at = self.cursor.input();
             self.pad_pointer_to(event_loop, (at.0 + dx, at.1 + dy));
             return;
         }
@@ -1202,7 +984,11 @@ impl Game<'_> {
             return;
         }
         // A step during a glide goes on from where the glide ends.
-        let from = self.pad.menu.glide.map_or(self.cursor, |(_, to, _)| to);
+        let from = self
+            .pad
+            .menu
+            .glide
+            .map_or(self.cursor.input(), |(_, to, _)| to);
         let targets = self.pad_targets();
         let centres: Vec<(f32, f32)> = targets.iter().map(Target::center).collect();
         let Some(i) = gamepad::focus_step(from, button, &centres) else {
@@ -1640,7 +1426,8 @@ impl Game<'_> {
         // A real mouse move hands the pointer back. The keyboard's focus
         // stays where the next Tab or arrow goes on from.
         if let Some(at) = self.pad.menu.pos
-            && ((at.0 - self.cursor.0).abs() > 0.5 || (at.1 - self.cursor.1).abs() > 0.5)
+            && ((at.0 - self.cursor.input().0).abs() > 0.5
+                || (at.1 - self.cursor.input().1).abs() > 0.5)
         {
             self.pad.menu.pos = None;
             let focus = self.pad.menu.focus.take();
@@ -1709,14 +1496,14 @@ impl Game<'_> {
             if dx != 0.0 || dy != 0.0 {
                 self.pad.menu.glide = None;
                 self.pad_take_pointer(event_loop);
-                let at = self.cursor;
+                let at = self.cursor.input();
                 self.pad.menu.gesture.get_or_insert(at);
                 self.pad_pointer_to(event_loop, (at.0 + dx, at.1 + dy));
                 self.pad.menu.moving = true;
             } else if self.pad.menu.moving {
                 // Let go: the snapping engine picks where it settles.
                 self.pad.menu.moving = false;
-                let start = self.pad.menu.gesture.take().unwrap_or(self.cursor);
+                let start = self.pad.menu.gesture.take().unwrap_or(self.cursor.input());
                 // A drag (A held) never settles on Destroy Item, as the D-pad's never reaches it.
                 let destroy = self.pad_destroy_slot().filter(|_| self.pad.menu.held[0]);
                 let centres: Vec<(f32, f32)> = self
@@ -1725,7 +1512,7 @@ impl Game<'_> {
                     .filter(|t| Some(**t) != destroy)
                     .map(Target::center)
                     .collect();
-                if let Some(i) = snap::settle(start, self.cursor, &centres, tuning) {
+                if let Some(i) = snap::settle(start, self.cursor.input(), &centres, tuning) {
                     self.pad_glide_to(centres[i]);
                 }
             } else if let Some((from, to, since)) = self.pad.menu.glide {
@@ -1789,7 +1576,7 @@ impl Game<'_> {
         let prompt = self.pad_prompt_key();
         if prompt != self.pad.menu.prompt {
             let pointer_screen = self.pad_pointer_screen();
-            let (screen, cursor) = (self.screen, self.cursor);
+            let (screen, cursor) = (self.screen, self.cursor.input());
             let menu = &mut self.pad.menu;
             let opened = menu.prompt.is_none();
             menu.prompt = prompt;
@@ -1885,7 +1672,7 @@ impl Game<'_> {
                 .or_else(|| self.pad.menu.focus.and_then(|focus| found(focus.rect)))
                 .map(|i| targets[i]);
         } else if self.pad.menu.pos.is_some() && self.pad.menu.held == [false; 2] {
-            let at = self.cursor;
+            let at = self.cursor.input();
             let on = before.iter().find(|r| {
                 (r[0] + r[2] / 2.0 - at.0).abs() <= 0.5 && (r[1] + r[3] / 2.0 - at.1).abs() <= 0.5
             });
@@ -1951,7 +1738,7 @@ impl Game<'_> {
             return;
         }
         if let Some((_, before)) = before
-            && let Some(i) = snap::follow(self.cursor, &before, &centres)
+            && let Some(i) = snap::follow(self.cursor.input(), &before, &centres)
         {
             self.pad_glide_to(centres[i]);
         }
@@ -2078,7 +1865,8 @@ impl Game<'_> {
                 self.pad.menu.focus = if self.prompt_open() {
                     self.pad_first_target(targets)
                 } else {
-                    gamepad::nearest(self.cursor, &centres, f32::INFINITY).map(|i| targets[i])
+                    gamepad::nearest(self.cursor.input(), &centres, f32::INFINITY)
+                        .map(|i| targets[i])
                 };
             }
             // The stick can scroll the focused mod's row away, and the focus goes to another.
@@ -2116,11 +1904,13 @@ impl Game<'_> {
         // A text field the keyboard focused keeps the pointer where its
         // click put the caret.
         let [x, y, w, h] = focus.rect;
-        let inside = (x..x + w).contains(&self.cursor.0) && (y..y + h).contains(&self.cursor.1);
+        let inside = (x..x + w).contains(&self.cursor.input().0)
+            && (y..y + h).contains(&self.cursor.input().1);
         if self.pad.menu.keyboard && focus.kind == Kind::Field && inside {
             return;
         }
-        if (at.0 - self.cursor.0).abs() > 0.5 || (at.1 - self.cursor.1).abs() > 0.5 {
+        if (at.0 - self.cursor.input().0).abs() > 0.5 || (at.1 - self.cursor.input().1).abs() > 0.5
+        {
             self.pad_pointer_to(event_loop, at);
         }
     }
@@ -2157,7 +1947,7 @@ impl Game<'_> {
             "mode": if self.pad_focus_mode() { "focus" } else { "pointer" },
             "focus": self.pad.menu.focus.as_ref().map(target),
             "holding_slider": self.pad_holding_slider(),
-            "pointer": self.pad.menu.pos.map(|_| self.cursor),
+            "pointer": self.pad.menu.pos.map(|_| self.cursor.input()),
             "keyboard": self.pad.menu.osk.is_some(),
             "crafting": self.pad.menu.craft.is_some(),
             "craft_hint": self.direct_craft_usable(),
@@ -2379,7 +2169,8 @@ impl Game<'_> {
                 .focus
                 .is_some_and(|f| f.center().1 > batch.height / 2.0)
                 || self.screen == Screen::Chat;
-            let mut ui = horizon_client::ui_theme::Ui::new(&self.gui.atlas, batch, self.cursor);
+            let mut ui =
+                horizon_client::ui_theme::Ui::new(&self.gui.atlas, batch, self.cursor.pixel());
             let options = &self.ui.options;
             keyboard.draw(&mut ui, at_top, options.pad_glyphs);
             ui.finish();
@@ -2597,6 +2388,21 @@ mod tests {
         assert!(menu.focus.is_none());
         assert!(menu.origin.is_none());
         assert!(!menu.slider_edit);
+    }
+
+    #[test]
+    fn clear_keyboard_focus_clears_pos_too() {
+        let mut menu = MenuCursor {
+            focus: Some(Target {
+                rect: [229.0, 98.0, 20.0, 18.0],
+                kind: Kind::Button,
+            }),
+            pos: Some((100.0, 120.0)),
+            ..MenuCursor::default()
+        };
+        menu.clear_keyboard_focus();
+        assert!(menu.focus.is_none());
+        assert!(menu.pos.is_none());
     }
 
     #[test]

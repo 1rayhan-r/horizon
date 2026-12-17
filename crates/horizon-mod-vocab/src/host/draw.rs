@@ -265,6 +265,16 @@ pub trait DrawContext {
     fn pop_clip(&mut self) -> Result<(), GuiClipRefusal> {
         unimplemented!("DrawContext::pop_clip")
     }
+    /// `GuiGraphicsExtractor.requestCursor`: the mouse cursor becomes `shape` for this frame, as
+    /// vanilla shows the hand over its buttons and the I-beam over its text fields. Ask in each
+    /// frame the mouse is over your control ([`ClientHost::cursor`](crate::ClientHost)): a frame
+    /// that asks for nothing shows the arrow, so there is nothing to reset. The frame's last
+    /// request wins, the game's own widgets included. Nothing shows while the pointer is
+    /// grabbed, with the player's Allow Cursor Changes option off, or while the keyboard or a
+    /// controller drives the screen.
+    fn request_cursor(&mut self, shape: CursorShape) {
+        unimplemented!("DrawContext::request_cursor")
+    }
     /// Draws living entity `entity` standing in `view.rect`, `view.size` GUI
     /// pixels a block, turned as `view.look` says: vanilla's
     /// `InventoryScreen.renderEntityInInventoryFollowsMouse` (`GuiEntityLook::At`
@@ -303,6 +313,22 @@ pub trait DrawContext {
     /// Uses the same nonresident stack encoding as `item_stack`, not write validation.
     fn gui_draw_item_with(&mut self, stack: &ItemStack, at: [f32; 2], text: Option<&str>) {
         unimplemented!("DrawContext::gui_draw_item_with")
+    }
+    /// Draw an item stack with custom count/decoration text (or None) at `at` in GUI units,
+    /// multiplying every emitted vertex colour (item, enchantment glint, and decorations) by the
+    /// straight-alpha ARGB `argb`. `0xFFFFFFFF` matches
+    /// [`gui_draw_item_with`](Self::gui_draw_item_with); a zero alpha (`argb >> 24 == 0`) draws
+    /// nothing. Uses the same nonresident stack encoding as `item_stack`, not write validation.
+    fn gui_draw_item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        at: [f32; 2],
+        text: Option<&str>,
+        argb: u32,
+    ) {
+        if argb >> 24 != 0 {
+            self.gui_draw_item_with(stack, at, text);
+        }
     }
     /// A button as the game's screens draw one (`AbstractButton`): `label` centred on the
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
@@ -590,6 +616,25 @@ pub trait BlockEntityDrawContext {
         seed: i32,
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_item")
+    }
+    /// Draws `stack` as [`item`](Self::item) does, multiplying every vertex colour by
+    /// straight-alpha `argb` (`0xAARRGGBB`), tinted layers included.
+    ///
+    /// When the alpha byte is below `255`, plain and foil item quads move to the translucent
+    /// item sheet so they draw alpha-blended (in submission order, like the other translucent
+    /// items); foil quads take a faded-glint sheet whose alpha follows the tint rather than
+    /// stopping at the glint strength. Quads already on the translucent plain sheet or using
+    /// special overlays keep their material and take only the colour.
+    /// `0xFFFFFFFF` draws identically to `item`. A zero alpha draws nothing and returns `false`.
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        display: ItemDisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_item_tinted")
     }
     /// What is drawn next turns by itself: `degrees_per_tick` degrees each tick of the
     /// animation clock (`animation_time`; a shaft at `rpm` turns `rpm * 0.3`), about `axis`

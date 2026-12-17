@@ -1322,7 +1322,7 @@ impl Game<'_> {
         pos: [i32; 3],
         grid: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
-        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos)) {
+        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos), false) {
             return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -2482,6 +2482,7 @@ mod recipe_check_tests {
                     size: 3,
                     result: 0,
                 }),
+                player_equipment: false,
             }));
             let mut items = vec![None; 10];
             items[5] = Some(ItemStack::new("minecraft:cobblestone", 1));

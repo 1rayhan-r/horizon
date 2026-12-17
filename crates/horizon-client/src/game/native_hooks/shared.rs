@@ -452,7 +452,7 @@ impl Game<'_> {
             return;
         };
         title.gated = gated;
-        let Some(mode) = title.take_requested() else {
+        let Some((mode, pending)) = title.take_requested() else {
             return;
         };
         let (current, id) = (title.mode.id(), mode.id());
@@ -465,16 +465,17 @@ impl Game<'_> {
             let to = screen_view_with_id(&none, id);
             self.decide_screen(&from, &to, true)
         };
-        let accepted = matches!(decision, ScreenDecision::Open);
         if let ScreenDecision::Keep = decision {
+            // Vetoed: the requested screen drops, and so does its pending
+            // side effect — a Realms-create request it carried is restored
+            // to the form still on screen, nothing is started or removed.
+            if let Some(title) = self.title.as_mut() {
+                title.reject_requested(pending);
+            }
             return;
         }
         if let Some(title) = self.title.as_mut() {
-            if accepted {
-                title.apply_accepted_mode(mode);
-            } else {
-                title.mode = mode;
-            }
+            title.apply_requested(mode, pending);
             title.clear_removed_children();
         }
         self.build_screen();
@@ -719,6 +720,7 @@ pub(super) struct OpenNativeScreen {
     block: Option<String>,
     block_origin: Option<Pos>,
     screen: mod_api::Screen,
+    player_equipment: bool,
     slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
@@ -934,10 +936,10 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
-        let held = self.toasts_held();
+        let blocked = self.toasts_held() || self.toast_slots_used() & 1 != 0;
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            (!held).then(|| title.take_pending_toast()).flatten()
+            (!blocked).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -1098,8 +1100,12 @@ impl Game<'_> {
         // left down, right down, left up sends no drag while right is still held.
         self.drag_button = pressed.then_some(button);
     }
-    pub(super) fn screen_mouse_dragged(&self, previous: (f32, f32)) -> ScreenMousePre {
-        if !self.screen_mouse_hooks_input() || self.cursor == previous {
+    pub(super) fn screen_mouse_dragged(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> ScreenMousePre {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
             return ScreenMousePre::NotFired;
         }
         let button = if self.pad_synthetic_input() {
@@ -1121,7 +1127,7 @@ impl Game<'_> {
             return ScreenMousePre::NotFired;
         };
         let button = super::glfw_button(button);
-        let delta = [self.cursor.0 - previous.0, self.cursor.1 - previous.1];
+        let delta = metrics.drag_delta(previous, self.cursor);
         let mut canceled = false;
         self.native_screen_mouse_dragged_pre(
             &screen,
@@ -1133,8 +1139,61 @@ impl Game<'_> {
         if canceled {
             ScreenMousePre::Canceled
         } else {
+            // The pointer-motion notification waits for the caller's
+            // container gate (`screen_pointer_motion_drag`), so a drag a
+            // container listener cancels notifies no observers.
             ScreenMousePre::Passed(ScreenMousePost::Drag { button, delta })
         }
+    }
+    /// Hover motion's Pre: no button held, same gates as the drag Pre.
+    /// Cancel skips screen motion handlers; the cursor keeps its new
+    /// position either way. Motion that passes also reaches the
+    /// `screen_pointer_motion` listeners.
+    pub(super) fn screen_mouse_moved_canceled(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> bool {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
+            return false;
+        }
+        let held = if self.pad_synthetic_input() {
+            self.pad.menu.held[0] || self.pad.menu.held[1]
+        } else {
+            // Any held button, not only the active drag button: a release
+            // clears `drag_button` while another button stays held, and
+            // that movement is not hover.
+            !self.physical_buttons.is_empty()
+        };
+        if held {
+            return false;
+        }
+        let Some(screen) = self.screen_view_now() else {
+            return false;
+        };
+        let delta = metrics.drag_delta(previous, self.cursor);
+        let modifiers = super::glfw_modifiers(self.modifiers);
+        let mut canceled = false;
+        self.native_screen_mouse_moved_pre(&screen, delta, modifiers, &mut canceled);
+        if !canceled {
+            self.native_screen_pointer_motion(&screen, delta, modifiers);
+        }
+        canceled
+    }
+    /// Notify `screen_pointer_motion` observers of a drag that passed both
+    /// the screen Pre and the container gate.
+    pub(super) fn screen_pointer_motion_drag(&self, post: &ScreenMousePost) {
+        let ScreenMousePost::Drag { delta, .. } = post else {
+            return;
+        };
+        let Some(screen) = self.screen_view_now() else {
+            return;
+        };
+        self.native_screen_pointer_motion(
+            &screen,
+            *delta,
+            super::glfw_modifiers(self.modifiers),
+        );
     }
     /// The Post of a mouse input whose Pre let it through, once the screen's
     /// own handling has run. The screen is the one open then (none, and no
@@ -1956,8 +2015,9 @@ pub(super) fn level_sound_playable(at: [f64; 3], volume: f32, pitch: f32) -> boo
 }
 
 /// Whether a native mod's particles can be sent. Block particle types need
-/// a known state (`state_ok`), item particles a validated stack; trail and vibration
-/// aren't supported by the network dispatch. A mod's own type must be namespaced.
+/// a known state (`state_ok`); item, trail and vibration particles need the
+/// option fields the network dispatch encodes (a stack, a target, a
+/// destination). A mod's own type must be namespaced.
 pub(super) fn mod_particles_ok(
     options: &ParticleOptions,
     state: Option<BlockStateId>,
@@ -2092,7 +2152,8 @@ impl GameLevel<'_> {
     /// Queue particles in this authoritative level. A zero count sends one
     /// directional particle. The return value means accepted, not delivered.
     /// Block particle types require their block state; item, trail and
-    /// vibration particles are not supported by the current network dispatch.
+    /// vibration particles require their option fields (stack, target,
+    /// destination).
     /// `ParticleOptions::named("mymod:spark")` sends a mod's own type
     ///: Horizon clients draw it from the sprite
     /// set in the mod's `assets/<namespace>/particles/<path>.json`, a client
@@ -2181,7 +2242,13 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        b.neighbour_update(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+            update,
+        );
         true
     }
     /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
@@ -2199,7 +2266,12 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        b.neighbor_changed_at(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+        );
         true
     }
     pub(super) fn native_set_block(
@@ -3272,60 +3344,106 @@ impl Game<'_> {
     ) -> Option<BlockEntity> {
         self.with_level(|_, level, _| level.new_block_entity_for_state(state))
     }
-    /// The containers of the mod blocks' block entities, by block state
-    /// (`native_block_entity_container`), checked.
-    pub(super) fn native_containers(&self) -> FxHashMap<u32, Arc<ModContainer>> {
+    /// The tables of the mod blocks' block entities of one kind, by block state: `table` of each
+    /// mod block, made once, shared by its states. A table naming a `facing` property (written
+    /// for the block facing north) is turned for each state by that property's value
+    /// (`machines::turned_faces`); a block whose states don't all give a direction there has
+    /// none, with a warning.
+    fn mod_tables_by_state<T>(
+        &self,
+        kind: &str,
+        mut table: impl FnMut(&str) -> Option<T>,
+        facing: impl Fn(&T) -> Option<&str>,
+        turn: impl Fn(&T, Direction) -> T,
+    ) -> FxHashMap<u32, Arc<T>> {
+        use crate::game::machines::dir_from_name;
         let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModContainer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
+        let mut states: FxHashMap<&str, Vec<(u32, &horizon_world::chunk::BlockProperties)>> =
+            FxHashMap::default();
         for i in 0..registry.len() as u32 {
             let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
                 continue;
             };
-            if state.name.starts_with("minecraft:") {
-                continue;
+            if !state.name.starts_with("minecraft:") {
+                let block = states.entry(state.name.as_str()).or_default();
+                block.push((i, &state.properties));
             }
-            let container = by_block.entry(state.name.clone()).or_insert_with(|| {
-                let mut container = None;
-                self.native_block_entity_container(&state.name, &mut container);
-                // A content mod's block names its menu in `block/<name>.json`;
-                // no native hook answers for it.
-                if container.is_none() {
-                    container = content_container(&state.name);
-                }
-                container
-                    .and_then(|c| checked_block_container(&state.name, c))
-                    .map(Arc::new)
-            });
-            if let Some(c) = container {
-                out.insert(i, Arc::clone(c));
+        }
+        let mut out = FxHashMap::default();
+        for (block, states) in states {
+            let Some(base) = table(block) else {
+                continue;
+            };
+            let Some(property) = facing(&base) else {
+                let base = Arc::new(base);
+                out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
+                continue;
+            };
+            let faced: Option<Vec<(u32, Direction)>> = states
+                .iter()
+                .map(|&(i, properties)| {
+                    let value = properties.get(property)?;
+                    Some((i, dir_from_name(value)?))
+                })
+                .collect();
+            let Some(faced) = faced else {
+                // Kept, unturned: refusing the declaration would also cost the block the game's
+                // own handling of what it stores, such as scattering its items when it is broken.
+                log::warn!(
+                    "mod block {kind} for {block} keep faces fixed to the world: they turn with \
+                     the property `{property}`, which not all of its states give as a direction",
+                );
+                let base = Arc::new(base);
+                out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
+                continue;
+            };
+            let mut turned: FxHashMap<Direction, Arc<T>> = FxHashMap::default();
+            for (i, toward) in faced {
+                let table = turned
+                    .entry(toward)
+                    .or_insert_with(|| Arc::new(turn(&base, toward)));
+                out.insert(i, Arc::clone(table));
             }
         }
         out
     }
+    /// The containers of the mod blocks' block entities, by block state
+    /// (`native_block_entity_container`), checked; turned by their `facing`.
+    pub(super) fn native_containers(&self) -> FxHashMap<u32, Arc<ModContainer>> {
+        self.mod_tables_by_state(
+            "item slots",
+            |block| {
+                let mut container = None;
+                self.native_block_entity_container(block, &mut container);
+                // A content mod's block names its menu in `block/<name>.json`;
+                // no native hook answers for it.
+                if container.is_none() {
+                    container = content_container(block);
+                }
+                container.and_then(|c| checked_block_container(block, c))
+            },
+            |c| c.facing.as_deref(),
+            |c, toward| ModContainer {
+                faces: crate::game::machines::turned_faces(&c.faces, toward),
+                ..c.clone()
+            },
+        )
+    }
     /// The fluid tanks of the mod blocks' block entities, by block state
-    /// (`native_block_entity_fluids`), checked as the containers are.
+    /// (`native_block_entity_fluids`), checked as the containers are; turned by their `facing`.
     pub(super) fn native_fluid_tables(&self) -> FxHashMap<u32, Arc<ModFluidTanks>> {
-        let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModFluidTanks>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
-        for i in 0..registry.len() as u32 {
-            let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
-                continue;
-            };
-            if state.name.starts_with("minecraft:") {
-                continue;
-            }
-            let tanks = by_block.entry(state.name.clone()).or_insert_with(|| {
+        self.mod_tables_by_state(
+            "fluid tanks",
+            |block| {
                 let mut fluids = None;
-                self.native_block_entity_fluids(&state.name, &mut fluids);
+                self.native_block_entity_fluids(block, &mut fluids);
                 fluids.map(|mut f| {
                     f.tanks.truncate(16);
                     super::machines::native_fluids::check_filters(
                         &mut f,
                         self.native_tag_items(),
                         |problem| {
-                            log::warn!("mod block {} fluid filters: {problem}", state.name);
+                            log::warn!("mod block {} fluid filters: {problem}", block);
                         },
                     );
                     // Clamped, not dropped: the face and fill lists name
@@ -3337,42 +3455,38 @@ impl Game<'_> {
                     for list in f.faces.iter_mut().chain([&mut f.inputs, &mut f.outputs]) {
                         list.retain(|&t| t < n);
                     }
-                    Arc::new(f)
+                    f
                 })
-            });
-            if let Some(t) = tanks {
-                out.insert(i, Arc::clone(t));
-            }
-        }
-        out
+            },
+            |f| f.facing.as_deref(),
+            |f, toward| {
+                let mut turned = f.clone();
+                turned.faces = crate::game::machines::turned_faces(&f.faces, toward);
+                turned
+            },
+        )
     }
     /// The energy buffers of the mod blocks' block entities, by block state
-    /// (`native_block_entity_energy`), checked as the containers are.
+    /// (`native_block_entity_energy`), checked as the containers are; turned by their `facing`.
     pub(super) fn native_energy_tables(&self) -> FxHashMap<u32, Arc<ModEnergyBuffer>> {
-        let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModEnergyBuffer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
-        for i in 0..registry.len() as u32 {
-            let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
-                continue;
-            };
-            if state.name.starts_with("minecraft:") {
-                continue;
-            }
-            let buffer = by_block.entry(state.name.clone()).or_insert_with(|| {
+        self.mod_tables_by_state(
+            "energy faces",
+            |block| {
                 let mut energy = None;
-                self.native_block_entity_energy(&state.name, &mut energy);
+                self.native_block_entity_energy(block, &mut energy);
                 energy.filter(|e| e.capacity >= 1).map(|mut e| {
                     e.max_insert = e.max_insert.clamp(0, e.capacity);
                     e.max_extract = e.max_extract.clamp(0, e.capacity);
-                    Arc::new(e)
+                    e
                 })
-            });
-            if let Some(b) = buffer {
-                out.insert(i, Arc::clone(b));
-            }
-        }
-        out
+            },
+            |e| e.facing.as_deref(),
+            |e, toward| ModEnergyBuffer {
+                insert_faces: crate::game::machines::turned_faces(&e.insert_faces, toward),
+                extract_faces: crate::game::machines::turned_faces(&e.extract_faces, toward),
+                ..e.clone()
+            },
+        )
     }
     /// Whether a native mod's block `name` has a ticking block entity.
     pub(in crate::game) fn native_ticks(&self, name: &str) -> bool {
@@ -3478,22 +3592,40 @@ impl Game<'_> {
             .as_ref()
             .map(|s| (s.position[0], s.position[1]))
     }
-    /// The container slots the open mod screen shows (300.. ids).
+    /// The container slots the open mod screen shows (300.. ids), plus
+    /// 560..565 when the menu declares `player_equipment`.
     pub(super) fn native_screen_slots(&self) -> Option<Vec<usize>> {
         let s = self.shown_native_screen()?;
         let shown = s.screen.slots.iter().enumerate();
-        Some(
-            shown
-                .filter(|(_, p)| p.is_some())
-                .map(|(i, _)| 300 + i)
-                .collect(),
-        )
+        let mut out: Vec<usize> = shown
+            .filter(|(_, p)| p.is_some())
+            .map(|(i, _)| 300 + i)
+            .collect();
+        if s.player_equipment {
+            out.extend(560..565);
+        }
+        Some(out)
     }
     /// How many of those slots `native_screen_slots` lists, without building
     /// it (`Game::slot_count` asks every frame).
     pub(super) fn native_screen_slot_count(&self) -> Option<usize> {
         let s = self.shown_native_screen()?;
-        Some(s.screen.slots.iter().filter(|p| p.is_some()).count())
+        Some(
+            s.screen.slots.iter().filter(|p| p.is_some()).count()
+                + if s.player_equipment { 5 } else { 0 },
+        )
+    }
+    /// Top-left of the armour column on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_armor(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.armor_x, s.screen.armor_y))
+    }
+    /// Top-left of the off-hand slot on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_offhand(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.offhand_x, s.screen.offhand_y))
     }
     /// The first row of the player's inventory on the open mod screen.
     pub(super) fn native_screen_inventory_y(&self) -> Option<f32> {
@@ -3615,7 +3747,8 @@ impl Game<'_> {
     }
     fn native_screen_cursor(&self, batch: &HudBatch) -> [f32; 2] {
         let (ox, oy) = self.inventory_origin(batch);
-        [self.cursor.0 - ox, self.cursor.1 - oy]
+        let (x, y) = self.cursor.input();
+        [x - ox, y - oy]
     }
     /// The cursor from the open mod screen's top left, with its block and
     /// data, for its press and tooltip hooks.
@@ -3645,12 +3778,13 @@ impl Game<'_> {
     }
     /// The open mod screen's tooltip under the cursor.
     pub(super) fn draw_native_screen_tooltip(&mut self, batch: &mut HudBatch) {
+        let (x, y) = self.cursor.pixel();
         let lines: Vec<(horizon_client::text::Text, u32)> = self
             .native_screen_tooltip_lines(batch)
             .into_iter()
             .map(|l| (horizon_client::text::Text::literal(l), u32::MAX))
             .collect();
-        self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+        self.draw_tooltip_lines(batch, &lines, x, y);
     }
     /// Options > Mods' rows for loaded code mods, after the content-only rows.
     pub(super) fn list_native_mods(&mut self) {
@@ -3996,6 +4130,7 @@ fn content_container(block: &str) -> Option<ModContainer> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         menu: Some(id.to_owned()),
+        facing: None,
     })
 }
 
@@ -4055,11 +4190,10 @@ fn config_dir(game_dir: &Path) -> std::io::Result<PathBuf> {
 fn finite_params(params: [[f32; 4]; 8]) -> [[f32; 4]; 8] {
     params.map(|v| v.map(|x| if x.is_finite() { x } else { 0.0 }))
 }
-
 /// Whether `play_local_sound` takes this sound: a sound event's id (`sound_id`, as
 /// `native_play_sound` takes), a finite position, a volume and pitch at or above 0, a repeat
 /// gap that isn't negative, and a start a minute away at most.
-fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
+pub(in crate::game) fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
     sound_id(&sound.identifier)
         && sound
             .position
@@ -4070,6 +4204,7 @@ fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
         && sound.pitch.is_finite()
         && sound.pitch >= 0.0
         && sound.delay >= 0
+        && sound.effects.valid()
         && after <= 1200
 }
 
@@ -5581,6 +5716,7 @@ mod tests {
             block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
+            player_equipment: false,
             slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,
