@@ -16,8 +16,8 @@ impl Game<'_> {
     /// nothing in the level yet (`ai.last_hurt_by_ref`) is written as it is.
     /// `last_hurt_by_player` and `last_hurt_by_player_memory_time` follow the
     /// player reference as `mob_to_nbt` wrote it, with the exact acting
-    /// player's UUID from the credit map when one stands, else the level's
-    /// player while the memory of the hit stands. This is not
+    /// player's UUID from the credit map when one stands. A bare memory
+    /// timer never identifies a player. This is not
     /// `baseTick`'s cleanup itself, the AI's record, or `#no_anger`.
     pub(in crate::game) fn put_last_hurt_by_mob(&self, m: &Mob, tag: &mut Tag) {
         let Tag::Compound(c) = tag else { return };
@@ -69,18 +69,7 @@ impl Game<'_> {
                 }
             }
         }
-        // No exact credit recorded (a hit the mob layer only saw as
-        // `Who::Player`): the level's single player, while the memory of
-        // the hit stands.
-        let level_player = if m.ai.last_hurt_by_player > 0 {
-            self.level.player_uuid
-        } else {
-            None
-        };
-        match credit_uuid
-            .or(m.ai.last_hurt_by_player_ref)
-            .or(level_player)
-        {
+        match credit_uuid.or(m.ai.last_hurt_by_player_ref) {
             Some(uuid) => {
                 c.insert("last_hurt_by_player".into(), Tag::IntArray(uuid.to_vec()));
                 c.insert(

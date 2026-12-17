@@ -15,16 +15,8 @@ pub(super) fn read_last_hurt_by(m: &mut Mob, tag: &Tag) {
     // `LivingEntity.readAdditionalSaveData`: `lastHurtByPlayer` is likewise a
     // lazy reference, and its memory time defaults to 0 when absent.
     m.ai.last_hurt_by_player_ref = uuid_from_tag(tag.get("last_hurt_by_player"));
-    // A memory time whose reference the save does not carry (removed by
-    // `/data remove`, or never written) is no hit: keep it and the save
-    // projection would name the level's player for a reference nobody
-    // holds. A live unidentified hit never passes through here - the mob
-    // layer sets the pair's timer itself (`hurt_by::resolve`).
-    m.ai.last_hurt_by_player = if m.ai.last_hurt_by_player_ref.is_some() {
-        number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32
-    } else {
-        0
-    };
+    m.ai.last_hurt_by_player =
+        number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32;
 }
 
 /// The entity a stored UUID names, while it is in the level: `player` (the
@@ -153,15 +145,16 @@ mod tests {
             load(r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f}"#);
         assert_eq!(plain.ai.last_hurt_by_player_ref, None);
         assert_eq!(plain.ai.last_hurt_by_player, 0);
-        // A memory time with no reference in the save (`/data remove` took
-        // the reference) stays removed: no timer for the save projection
-        // to resurrect the level's player from.
+        // A timer is read independently. Saving must not turn it into a
+        // player reference when it did not identify one.
         let orphan = load(
             r#"{id:"minecraft:pig",UUID:[I;5,0,0,1],Pos:[2.5d,200d,4.5d],Health:10f,last_hurt_by_player_memory_time:42}"#,
         );
         assert_eq!(orphan.ai.last_hurt_by_player_ref, None);
-        assert_eq!(orphan.ai.last_hurt_by_player, 0);
+        assert_eq!(orphan.ai.last_hurt_by_player, 42);
         assert_eq!(orphan.impulse_impact_pos, None);
+        let orphan_tag = mob_to_nbt(&orphan, [5, 0, 0, 1], None, None, |_| None);
+        assert_eq!(orphan_tag.get("last_hurt_by_player"), None);
         assert_eq!(plain.impulse_grace_time, 0);
         let tag = mob_to_nbt(&plain, [5, 0, 0, 1], None, None, |_| None);
         assert_eq!(tag.get("last_hurt_by_player"), None);
