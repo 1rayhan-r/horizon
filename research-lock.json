@@ -2,6 +2,13 @@
   "minecraft": {
     "version": "26.4",
     "manifest_sha1": "f28593f100192e4ff35c66734d29aad86fc7afd8",
+    "accepted_manifest_sha1": [
+      "3a6156214e8e872d28b5b9e8a0ec6d668db7508c"
+    ],
+    "accepted_manifest_note": "Other 26.4 version JSONs Mojang republished: only assetIndex differs; client and server jars and Java major are unchanged.",
+    "accepted_asset_index_sha1": [
+      "d6b9da100a5398e18577c55d30b83c85e9f3adbc"
+    ],
     "client_sha1": "4c2bf9e253762186ec9d85a4583ace96caa2a82e",
     "server_sha1": "61082a6d523bb729ae1e775a0c3c74bdee576c27",
     "java_major": 25
