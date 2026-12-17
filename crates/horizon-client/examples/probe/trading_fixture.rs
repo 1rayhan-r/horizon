@@ -393,11 +393,12 @@ pub fn main() -> horizon_client::Result<()> {
                 let trade = mob.extra.trade.as_ref();
                 writeln!(
                     out,
-                    "{name} rt {} xp {} lr {} offers {}",
+                    "{name} rt {} xp {} lr {} offers {} unset {}",
                     trade.map_or(0, |t| t.restocks_today),
                     trade.map_or(0, |t| t.xp),
                     trade.map_or(0, |t| t.last_restock),
-                    trade.map_or(0, |t| t.offers.len())
+                    trade.map_or(0, |t| t.offers.len()),
+                    trade.is_some_and(|t| t.unset)
                 )?;
             }
             "trade" => {
