@@ -11,6 +11,7 @@ COPY crates crates
 # The files outside crates/ that the build reads: the generator's data and what a crate includes (tests/test_service_images.py
 # derives the list from their sources).
 COPY tools/layering/mod_vocab_state.json tools/layering/mod_vocab_state.json
+COPY third_party/libmimalloc-sys third_party/libmimalloc-sys
 RUN cargo build --release --locked --manifest-path crates/horizon-mod-registry/Cargo.toml
 
 FROM debian:stable-slim

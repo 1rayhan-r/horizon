@@ -32,6 +32,16 @@ def path_packages(lock: Path) -> set[str]:
     return {package["name"] for package in tomllib.loads(lock.read_text())["package"] if "source" not in package}
 
 
+def path_manifest(lock: Path, name: str) -> Path:
+    """Resolve a source-less package to its manifest, including vendored patches."""
+    manifest = tomllib.loads(lock.with_name("Cargo.toml").read_text())
+    for registry in manifest.get("patch", {}).values():
+        for alias, dep in registry.items():
+            if isinstance(dep, dict) and dep.get("package", alias) == name and "path" in dep:
+                return (lock.parent / dep["path"] / "Cargo.toml").resolve()
+    return ROOT / "crates" / name / "Cargo.toml"
+
+
 def generator_reads() -> tuple[set[str], bool]:
     """The crates the mod API generator reads by a path it names (`"crates/<name>/..."`), and whether it also
     reads crates it names only at run time (`root.join("crates").join(krate)`: a hook target's crate)."""
@@ -93,6 +103,29 @@ def needed_crates(service: str) -> set[str]:
     return needed
 
 
+def needed_paths(service: str) -> set[str]:
+    lock = ROOT / "crates" / service / "Cargo.lock"
+    return {path_manifest(lock, name).parent.relative_to(ROOT).as_posix() for name in needed_crates(service)}
+
+
+def copied_paths(dockerfile: Path) -> set[str]:
+    """A directory copied to its exact repository-relative build location."""
+    paths = {f"crates/{name}" for name in copied_crates(dockerfile)}
+    paths.update(re.findall(r"^COPY (third_party/[a-z0-9-]+) \1\s*$", dockerfile.read_text(), re.MULTILINE))
+    return paths
+
+
+def watched_paths(deploy: Path) -> set[str]:
+    paths = {f"crates/{name}" for name in watched_crates(deploy)}
+    patterns = json.loads(deploy.read_text())["watchPatterns"]
+    paths.update(
+        match.group(1)
+        for pattern in patterns
+        if (match := re.fullmatch(r"/(third_party/[a-z0-9-]+)/\*\*", pattern))
+    )
+    return paths
+
+
 class ServiceImageTests(unittest.TestCase):
     def test_each_image_copies_every_path_crate_of_its_lockfile(self):
         for service in SERVICES:
@@ -101,8 +134,10 @@ class ServiceImageTests(unittest.TestCase):
             with self.subTest(service=service):
                 self.assertIn(service, needed)
                 for name in needed:
-                    self.assertTrue((ROOT / "crates" / name / "Cargo.toml").is_file(), f"{name} is not crates/{name}")
-                missing = sorted(needed_crates(service) - copied_crates(crate / "Dockerfile"))
+                    manifest = path_manifest(crate / "Cargo.lock", name)
+                    self.assertTrue(manifest.is_file(), f"{name} has no path manifest at {manifest}")
+                    self.assertEqual(tomllib.loads(manifest.read_text())["package"]["name"], name)
+                missing = sorted(needed_paths(service) - copied_paths(crate / "Dockerfile"))
                 self.assertEqual(missing, [], f"{service}/Dockerfile must COPY these crates")
 
     def test_an_image_that_runs_the_generator_copies_every_crate(self):
@@ -139,8 +174,20 @@ class ServiceImageTests(unittest.TestCase):
         for service in SERVICES:
             crate = ROOT / "crates" / service
             with self.subTest(service=service):
-                missing = sorted(needed_crates(service) - watched_crates(crate / "deploy.json"))
+                missing = sorted(needed_paths(service) - watched_paths(crate / "deploy.json"))
                 self.assertEqual(missing, [], f"{service}/deploy.json watchPatterns must list these crates")
+
+    def test_vendored_lock_packages_use_the_manifest_patch_path(self):
+        for service in SERVICES:
+            with self.subTest(service=service):
+                lock = ROOT / "crates" / service / "Cargo.lock"
+                self.assertIn("libmimalloc-sys", path_packages(lock))
+                self.assertEqual(
+                    path_manifest(lock, "libmimalloc-sys"),
+                    ROOT / "third_party/libmimalloc-sys/Cargo.toml",
+                )
+                self.assertIn(f"crates/{service}", needed_paths(service))
+                self.assertIn("third_party/libmimalloc-sys", needed_paths(service))
 
     def test_the_checks_read_real_dockerfile_lines(self):
         # A COPY of a crate is recognised, a COPY of anything else is not, and a lockfile's registry packages
