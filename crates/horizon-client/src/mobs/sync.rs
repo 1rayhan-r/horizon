@@ -50,13 +50,12 @@ pub fn pose_id(m: &Mob) -> u8 {
         Species::Warden => warden::pose_id(m),
         Species::Breeze => breeze::pose_id(m),
         Species::Camel | Species::CamelHusk if camel::sitting(m) => SITTING,
-        Species::Frog | Species::Cat | Species::Ocelot | Species::Goat => m.extra.pose,
         // LivingEntity.startSleeping: the pose, with the bed in index 14.
         Species::Villager | Species::WanderingTrader if villager::sleeping(m) => SLEEPING,
         // Mannequin.setPose from its `pose` field.
         Species::Mannequin => m.extra.avatar_pose.id() as u8,
         _ if villager::loaded_sleeping(m) => SLEEPING,
-        _ => STANDING,
+        _ => m.extra.pose,
     }
 }
 

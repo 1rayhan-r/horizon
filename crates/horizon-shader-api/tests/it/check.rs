@@ -227,6 +227,33 @@ file = "post.wgsl"
 }
 
 #[test]
+fn naming_either_block_selection_field_declares_both() {
+    let manifest = r#"
+schema = 1
+id = "selection"
+name = "Selection"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in [
+        "frame.selected_block",
+        "vec4<f32>(f32(frame.selected_block_material))",
+    ] {
+        let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("selected_block: vec4<f32>"));
+        assert!(composed.contains("selected_block_material: u32"));
+    }
+}
+
+#[test]
 fn naming_boss_battle_exposes_the_field() {
     let manifest = r#"
 schema = 1
@@ -353,6 +380,37 @@ file = "post.wgsl"
         assert!(composed.contains("dynamic_light_count: u32"));
         assert!(!composed.contains("end_flash: f32"));
     }
+}
+
+#[test]
+fn naming_held_item_exposes_the_field() {
+    let manifest = r#"
+schema = 1
+id = "held_item"
+name = "Held item"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * vec4<f32>(vec2<f32>(frame.held_item), 0.0, 1.0); }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("held_item: vec2<u32>"));
+    assert!(!composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(!composed.contains("held_item: vec2<u32>"));
 }
 
 #[test]
@@ -508,17 +566,37 @@ fn only_a_material_that_calls_set_surface_needs_its_target() {
     let pack = Pack::from_files(files.clone()).unwrap();
     assert!(!calls(&pack));
     let material = pack.manifest.material.as_ref().unwrap().file.clone();
-    files.insert(
-        material,
-        b"override reflections: bool = true;
-fn material(input: MaterialInput) -> Surface {
-    set_surface(input.normal, 0.5, 7.0);
+    for (statement, expected) in [
+        ("set_surface(input.normal, 0.5, 7.0);", true),
+        ("set_surface (input.normal, 0.5, 7.0);", true),
+        ("set_surface /* note */ (input.normal, 0.5, 7.0);", true),
+        (
+            "set_surface /* outer /* nested */ end */ // args\n(input.normal, 0.5, 7.0);",
+            true,
+        ),
+        (
+            "let flags = Flags(1.0); let value = flags.set_surface;",
+            false,
+        ),
+        ("// set_surface(input.normal, 0.5, 7.0);", false),
+        ("/* set_surface(input.normal, 0.5, 7.0); */", false),
+    ] {
+        let source = format!(
+            "override reflections: bool = true;
+struct Flags {{ set_surface: f32 }}
+fn material(input: MaterialInput) -> Surface {{
+    {statement}
     return Surface(input.albedo);
-}
+}}
 "
-        .to_vec(),
-    );
-    assert!(calls(&Pack::from_files(files).unwrap()));
+        );
+        files.insert(material.clone(), source.into_bytes());
+        assert_eq!(
+            calls(&Pack::from_files(files.clone()).unwrap()),
+            expected,
+            "{statement}"
+        );
+    }
 }
 
 /// The sample with `[displacement]` added to its manifest and `material.wgsl` replaced.
@@ -677,11 +755,11 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
         [("tonemap.wgsl".into(), 2)],
         "{p:#?}"
     );
-    let fields: Vec<String> = horizon_shader_api::Frame::WGSL
-        .fields
-        .iter()
-        .map(|f| format!("{}()", f.ty))
-        .collect();
+    let fields: Vec<String> =
+        horizon_shader_api::Frame::declared(false, false, false, false, false, false)
+            .into_iter()
+            .map(|f| format!("{}()", f.ty))
+            .collect();
     let tonemap = format!(
         "const still = Frame({});\n\
          fn tonemap(input: TonemapInput) -> vec3<f32> {{ return input.color * still.headroom; }}\n",
@@ -691,7 +769,7 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
     assert_eq!(refused(&p, "Frame"), [("tonemap.wgsl".into(), 1)], "{p:#?}");
 
     let material = "fn material(input: MaterialInput) -> Surface {\n    \
-                    let again = MaterialInput(input.albedo, input.tint, input.light, input.lightmap, \
+                    let again = MaterialInput(input.albedo, input.tint, input.shade, input.ao, input.light, input.lightmap, \
                     input.position, input.uv, input.translucent, input.tags, input.material, input.screen, \
                     input.face, input.fluid, input.emission, input.normal, input.tangent, input.colored_light, \
                     input.displaced);\n    \
