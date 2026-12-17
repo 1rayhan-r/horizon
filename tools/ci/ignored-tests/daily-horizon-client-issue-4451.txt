@@ -367,6 +367,7 @@ horizon-client game::core_tests::wind_charge_burst_tests::a_nether_charge_bursts
 horizon-client game::core_tests::wind_charge_burst_tests::a_wind_charge_kill_of_a_mob_deals_the_wind_charge_damage_type lib daily resources
 horizon-client game::creaking::nested_spawn_tests::lifted_heart_callback_keeps_nested_spawns_until_the_next_pass lib daily resources
 horizon-client game::create_fluid_source_tests::a_mod_keeps_one_source_from_counting lib daily resources
+horizon-client game::creative_catalog_tests::native_creative_catalog_game_dispatch lib daily resources
 horizon-client game::creative_hotbar::saved_row_tests::saving_a_toolbar_keeps_the_others_as_saved lib daily resources
 horizon-client game::creative_hotbar::saved_row_tests::saved_toolbar_stacks_are_the_worlds lib daily resources
 horizon-client game::creator_mod_id_tests::a_part_names_the_mod_that_made_the_stack lib daily resources
@@ -461,6 +462,7 @@ horizon-client game::creatures::mob_subscription_tests::empty_mod_never_defers_t
 horizon-client game::creatures::projectile_batch_tests::a_projectile_removed_in_its_impact_hook_stays_removed_after_replay lib daily resources
 horizon-client game::creatures::projectile_batch_tests::canceled_impacts_keep_projectile_batch_joins_and_survivor_order lib daily resources
 horizon-client game::creatures::projectile_batch_tests::no_impact_expiration_retires_only_the_expired_owner lib daily resources
+horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::a_fish_spawning_after_an_absent_touch_stings_on_the_next_touch lib daily resources
 horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::a_silent_fish_damages_and_poisons_without_the_sting lib daily resources
 horizon-client game::creatures::pufferfish_player::pufferfish_sting_tests::the_sting_event_goes_out_once_per_accepted_hit lib daily resources
 horizon-client game::creatures::retained_limits_tests::interrupted_refusal_stays_latched_until_empty lib daily resources
@@ -501,6 +503,7 @@ horizon-client game::debug_renderer_tests::debug_renderer_respawn_invalidates_un
 horizon-client game::debug_renderer_tests::debug_renderer_same_value_reduced_info_off_invalidates lib daily resources
 horizon-client game::debug_renderer_tests::debug_renderer_same_value_reduced_info_on_invalidates lib daily resources
 horizon-client game::debug_renderer_tests::debug_renderer_second_login_invalidates_first_world_view lib daily resources
+horizon-client game::debug_renderer_tests::hitbox_replacement_keeps_other_gizmos_and_reads_the_client_view lib daily resources
 horizon-client game::debug_renderer_tests::the_renderer_list_refreshes_with_the_selection_and_leaves_nothing_behind lib daily resources
 horizon-client game::dedicated::console_command_hook_tests::a_mod_hears_and_cancels_a_console_line lib daily resources
 horizon-client game::dedicated::console_source_tests::the_console_runs_as_the_server_not_the_player_in_place lib daily resources

@@ -680,21 +680,6 @@ pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
         None => string("minecraft:air"),
     }
 }
-/// The string-valued entries of a compound tag field, lossily decoded: a
-/// missing or non-compound field reads as no entries, and a non-string
-/// value is skipped (an invalid value for its property).
-fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
-    match tag.get(key) {
-        Some(Tag::Compound(map)) => map
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
 /// A modern saved entry read tolerantly: a bare block name, or
 /// `{id, properties}` with its string-valued properties. `None` when the
 /// entry carries no readable block name.
@@ -705,7 +690,10 @@ fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> 
             let Tag::String(name) = tag.get("id")? else {
                 return None;
             };
-            Some((name.to_string_lossy(), string_properties(tag, "properties")))
+            Some((
+                name.to_string_lossy(),
+                horizon_world::registry::string_properties(tag, "properties"),
+            ))
         }
     }
 }
@@ -716,7 +704,10 @@ fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> 
 /// own property's default. A name the registry does not know is `None`.
 pub fn state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
     let (name, properties) = match tag.get("Name") {
-        Some(Tag::String(name)) => (name.to_string_lossy(), string_properties(tag, "Properties")),
+        Some(Tag::String(name)) => (
+            name.to_string_lossy(),
+            horizon_world::registry::string_properties(tag, "Properties"),
+        ),
         _ => modern_name_properties(tag)?,
     };
     let properties: Vec<(&str, &str)> = properties
@@ -3211,6 +3202,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         previous: position,
         velocity: motion(tag),
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         // Entity.load: getDoubleOr, any number widened.
@@ -3327,6 +3319,7 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         value: tag.get("Value").and_then(int_value).unwrap_or(0) as i16 as i32,
         age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         count,
         ticks: 0,
         health: number(tag.get("Health")).unwrap_or(5) as i32,
@@ -4331,6 +4324,10 @@ fn normalize_pitch(pitch: f32) -> f32 {
 pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
+    // Entity.load sets yaw/head yaw from Rotation without writing yBodyRot,
+    // so a freshly loaded stand starts with zero current body yaw.
+    a.body_yaw = 0.0;
+    a.previous_body_yaw = 0.0;
     a.pitch = normalize_pitch(rot[1]);
     a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
@@ -4844,7 +4841,7 @@ fn restore_axolotl_memories(m: &mut Mob, tag: &Tag) {
 /// `Axolotl.Variant` names, by id.
 pub const AXOLOTL_VARIANTS: [&str; 5] = ["lucy", "wild", "gold", "cyan", "blue"];
 /// `Salmon.Variant` names, by id.
-const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
+pub(crate) const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
 /// `TropicalFish.Pattern` names in enum order: the six small patterns, then
 /// the six large ones (the order of `extra.variant`).
 pub const TROPICAL_PATTERNS: [&str; 12] = [
