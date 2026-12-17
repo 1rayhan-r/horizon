@@ -1167,6 +1167,26 @@ pub enum Spawner {
     },
 }
 
+/// The monster spawner whose activity `spawner_active` asks about (`BaseSpawner.isNearPlayer`):
+/// `Block` for a monster spawner block, `Minecart` for a spawner minecart. Its own type, not
+/// [`Spawner`]: `Spawner` is what the spawn checks are told, and a variant added there would
+/// change its wire layout for every mod built before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ActiveSpawner {
+    /// A monster spawner block (`SpawnerBlockEntity`).
+    Block {
+        /// Where the block is.
+        pos: BlockPos,
+    },
+    /// A spawner minecart (`MinecartSpawner`).
+    Minecart {
+        /// The minecart entity.
+        entity: EntityRef,
+    },
+}
+
 /// What a mod answers a spawn check (`MobSpawnEvent.PositionCheck.Result` and
 /// `MobSpawnEvent.SpawnPlacementCheck.Result`, one type for both).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1274,12 +1294,21 @@ pub enum ClipBlock {
     Visual,
 }
 
-/// Fluid mode for a level ray. Only the listed modes are supported.
+/// Fluid mode for a level ray (`ClipContext.Fluid`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum ClipFluid {
-    /// None.
+    /// Ignore all fluids (`ClipContext.Fluid.NONE`).
     None,
+    /// Match only source fluids (`FluidState.isSource`, `ClipContext.Fluid.SOURCE_ONLY`),
+    /// including waterlogged blocks.
+    SourceOnly,
+    /// Match any non-empty fluid (`!FluidState.isEmpty`, `ClipContext.Fluid.ANY`),
+    /// including waterlogged blocks.
+    Any,
+    /// Match fluids in the `minecraft:water` fluid tag (`FluidState.is(FluidTags.WATER)`,
+    /// `ClipContext.Fluid.WATER`), including tagged mod fluids and waterlogged blocks.
+    Water,
 }
 
 /// Result of a block ray, including the vanilla miss result.

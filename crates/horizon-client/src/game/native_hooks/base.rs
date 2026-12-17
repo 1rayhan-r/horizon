@@ -144,12 +144,15 @@ impl GameLevel<'_> {
 
     /// An authoritative server is about to deliver `neighborChanged`.
     /// State and block IDs are valid in this level's registries for this call.
-    /// The host is the level with its ticks, as vanilla's `neighborChanged` gets the
-    /// level: a part may read its inputs (`signal`, `has_neighbor_signal`) and
-    /// schedule its tick here, as a diode does (`DiodeBlock.checkTickOnNeighbor`).
+    /// The host is the mutable level with its ticks (`&mut dyn LevelWriteHost`), as
+    /// vanilla's `neighborChanged` gets the level: a part may read its inputs
+    /// (`signal`, `has_neighbor_signal`), schedule its tick, or write blocks
+    /// immediately (`set_block`, `remove_block`, `set_block_property`). Follow-up
+    /// neighbour updates queue on the active `NeighborUpdater` and stay bounded by
+    /// `maxChainedNeighborUpdates`.
     #[inline(always)]
     pub(in crate::game) fn native_neighbor_changed(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         dimension: LevelDimension,
         pos: BlockPos,
@@ -1554,6 +1557,19 @@ impl Game<'_> {
         carried: &mut Option<mod_api::ItemStack>,
     ) {
         self.fire_menu_button(context, entity, carried);
+    }
+    /// A player pressed a mod menu's button (`clickMenuButtonClick`), on the server.
+    /// For a block-backed menu, `entity` is `Some` (out of the world during the
+    /// call); for a blockless menu, `entity` is `None`. Mods may change `entity`
+    /// (when present) and the clicking player's carried stack.
+    pub(in crate::game) fn native_menu_button_click(
+        &mut self,
+        menu: &str,
+        context: &mod_api::item::menu::MenuButtonClickContext,
+        entity: Option<&mut ModBlockEntity>,
+        carried: &mut Option<mod_api::ItemStack>,
+    ) {
+        self.fire_menu_button_click(menu, context, entity, carried);
     }
     /// A player shift-clicked slot `slot` of the menu of the mod block
     /// entity at `pos` (`AbstractContainerMenu.quickMoveStack`, the method a
@@ -3720,6 +3736,18 @@ impl Game<'_> {
         self.fire_break_block(pos, state, canceled, exp_to_drop);
         *exp_to_drop = exp_to_drop.or(initial);
     }
+    /// `break_block` listeners only, for `PlayerRef::break_canceled`: skips
+    /// `prepare_part_break_experience` so a veto ask neither fires scoped `exp_drop`
+    /// listeners nor advances `level.world.random` on uniform/spawner XP blocks.
+    pub(in crate::game) fn native_break_block_veto(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        canceled: &mut bool,
+    ) {
+        let mut exp_to_drop = None;
+        self.fire_break_block(pos, state, canceled, &mut exp_to_drop);
+    }
     /// A player right clicks a block (NeoForge's
     /// `PlayerInteractEvent.RightClickBlock`): once per hand, where
     /// `useItemOn` starts, on the clicking client and on the server (`click`
@@ -4885,10 +4913,12 @@ impl Game<'_> {
             return open;
         }
         self.native_mod_screen = Some(mod_id.to_owned());
+        self.native_replaced_screen = None;
         self.set_screen(Screen::Mod);
         if self.screen != Screen::Mod {
             // `screen_opening` kept the world.
             self.native_mod_screen = None;
+            self.native_replaced_screen = None;
             return false;
         }
         self.mod_screen() == Some(mod_id)
@@ -4964,6 +4994,9 @@ impl Game<'_> {
             self.screen_state.observed = None;
         }
         self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
+        if !replacing_sub && self.mod_screen().is_some() {
+            self.native_replaced_screen = Some(Screen::Inventory);
+        }
         self.mod_screen() == Some(mod_id)
     }
     /// Closes mod `mod_id`'s own screen, if it is open.
@@ -5061,7 +5094,7 @@ impl Game<'_> {
     }
     /// Where the mouse is, in GUI pixels.
     pub(in crate::game) fn cursor(&self) -> [f32; 2] {
-        [self.cursor.0, self.cursor.1]
+        self.cursor.input().into()
     }
     /// A line of text at `(x, y)` in GUI pixels, in `argb` as vanilla's `GuiGraphics` takes it
     /// (`0xFFFFFFFF` is opaque white). Fully transparent text draws nothing, as vanilla's.
@@ -5335,6 +5368,15 @@ impl Game<'_> {
     ) -> Result<(), String> {
         let item = mod_api::__private::item_key_id(item).ok_or("unknown item key")?;
         self.recipe_give(item, count)
+    }
+    /// Creative mode only: gives the player `stack`, preserving components, damage, and the
+    /// stack's own `max_stack_size`, syncing changed slots immediately on a remote client, and
+    /// returning any remainder that did not fit.
+    pub(in crate::game) fn give_stack(
+        &mut self,
+        stack: &mod_api::ItemStack,
+    ) -> Result<Option<mod_api::ItemStack>, mod_api::CreativeGiveError> {
+        self.creative_give_stack(stack)
     }
 }
 

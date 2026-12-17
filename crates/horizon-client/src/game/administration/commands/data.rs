@@ -557,6 +557,7 @@ impl Game<'_> {
                     new.join = slot.join;
                     new.random = slot.random.clone();
                     let old = horizon_client::join_seq::store_back(slot, new);
+                    slot.needs_sync = old.needs_sync || old.no_gravity != slot.no_gravity;
                     // Entity.load does not replace the live passenger graph or
                     // the runtime seating state, even for an off-level vehicle.
                     slot.extra.mount = old.extra.mount;
@@ -683,6 +684,7 @@ impl Game<'_> {
                     new.join = slot.join;
                     new.bob_offset = slot.bob_offset;
                     new.random = slot.random.clone();
+                    new.needs_sync = slot.needs_sync || slot.no_gravity != new.no_gravity;
                     // The item keeps its place in its section; a `Pos` into another
                     // section files it there after the items already in it.
                     let at = new.position;
@@ -940,7 +942,7 @@ impl Game<'_> {
                 let (pos, facing) =
                     entity_nbt::painting_placement_from_nbt(&tag).ok_or_else(stale)?;
                 let known = entity_nbt::painting_from_nbt(&tag)
-                    .and_then(|(_, _, v)| self.painting_variants.get(&v?).cloned());
+                    .and_then(|(_, _, v)| self.painting_variants().get(&v?).cloned());
                 let p = self
                     .paintings
                     .iter_mut()
@@ -1648,7 +1650,7 @@ impl Game<'_> {
                 .as_ref()
                 == WATER_CAULDRON
         {
-            self.after_commit(super::super::transactions::After::CauldronData(key));
+            self.after_commit_here(super::super::transactions::After::CauldronData(key));
             return;
         }
         self.mark_block_entity_updated(key);

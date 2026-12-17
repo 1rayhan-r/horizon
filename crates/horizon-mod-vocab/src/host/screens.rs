@@ -257,6 +257,15 @@ pub trait ScreensClientHost {
     /// on native and wasm alike.
     #[access(ClientSetup)]
     fn current_screen(&self) -> Option<ScreenIdentity>;
+    /// The identity of the stock screen a mod's own screen replaced, or the
+    /// container screen a mod's own screen covers: the screen that was up when
+    /// `screen_opening` answered `ModScreen` or `mod_screen_open_over_menu`
+    /// opened over a server menu. `None` while a mod screen opened over the
+    /// world is up, and once the mod screen closes, another screen replaces it,
+    /// the covered server menu closes, or the player disconnects. The `menu`
+    /// field tracks the live menu type where it can be derived.
+    #[access(ClientSetup)]
+    fn replaced_screen(&self) -> Option<ScreenIdentity>;
     /// Side: client.
     /// Whether a specific key or mouse button is currently held down.
     /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
@@ -303,4 +312,32 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     #[default_on_unavailable]
     fn set_toasts_held(&self, held: bool) -> bool;
+    /// Side: client.
+    /// Shows vanilla's link confirmation screen (`ConfirmLinkScreen`, untrusted) for `url`
+    /// over the current screen, so the player can choose to open it in the system browser,
+    /// copy it to the clipboard, or cancel and return to the screen underneath. Only `http`
+    /// and `https` URLs with a non-empty host and no whitespace or control characters are
+    /// accepted; the confirmation screen is always shown before anything opens.
+    ///
+    /// Returns `true` when the prompt is queued, and `false` without changing anything for
+    /// a non-`http`/`https` or malformed URL, while another link confirmation prompt is
+    /// already open or queued, on a server, for a splitscreen guest, or in headless mode.
+    /// Native and wasm alike.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn open_url(&self, url: &str) -> bool;
+    /// Side: client.
+    /// Opens one of the allowed folders in the desktop's file manager (`Blaze3D.openPath`),
+    /// creating the folder first if it does not exist: the calling mod's own `config/<mod id>/`
+    /// folder (`ClientFolder::Config`), its own `horizon-mod-data/<mod id>/` folder
+    /// (`ClientFolder::Data`), or the player's `screenshots/` folder
+    /// (`ClientFolder::Screenshots`).
+    ///
+    /// Returns `true` when the desktop opener accepts the folder, and `false` without opening
+    /// anything on a server, for a splitscreen guest, in headless mode, outside a mod call
+    /// (for `Config` and `Data`), or if creating or opening the folder fails. Native and wasm
+    /// alike.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn open_folder(&self, folder: ClientFolder) -> bool;
 }

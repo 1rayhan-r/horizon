@@ -341,9 +341,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         let rect = self.translated_rect(field.rect);
-        let inside_clip = self
-            .clips
-            .contains([self.game.cursor.0, self.game.cursor.1]);
+        let inside_clip = self.clips.contains(self.game.cursor.pixel().into());
         self.game
             .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
     }
@@ -496,6 +494,29 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_item(&mut *self.surface, &stack, display, owner_yaw, seed)
+    }
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        display: ItemDisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        let Ok(stack) = crate::game::api_values::stack_value(stack) else {
+            return false;
+        };
+        let Ok(display) = display.try_into_engine(self.game.items()) else {
+            return false;
+        };
+        self.game.native_draw_item_tinted(
+            &mut *self.surface,
+            &stack,
+            display,
+            owner_yaw,
+            seed,
+            argb,
+        )
     }
     fn spin(&mut self, axis: [f32; 3], pivot: [f32; 3], degrees_per_tick: f32, phase: f32) {
         self.game

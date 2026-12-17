@@ -323,6 +323,30 @@ pub(super) struct Creatures {
 /// `projectiles[j]` during `tick_projectiles`, below the dragon's reserved ids.
 const PICKABLE_PROJECTILE_IDS: u32 = super::dragon::SPECIAL - 0x10000;
 
+/// The pearl already received its push in Projectile::tick. Only collect the
+/// bubble-column tops for the server's particle pass.
+fn collect_pearl_bubble_tops(
+    w: &MobWorld<'_>,
+    p: &Projectile,
+    keep: bool,
+    hit: Hit,
+    bubble_tops: &mut Vec<BlockPos>,
+) {
+    if keep && hit == Hit::None && matches!(p.kind, ProjectileKind::EnderPearl) {
+        let (at, h) = (p.position, 0.125);
+        bubble_tops.extend(horizon_client::motion::bubble_column_surfaces(
+            w.world,
+            w.registry,
+            w.facts,
+            w.collision,
+            Aabb::new(
+                Vec3::new(at.x - h, at.y, at.z - h),
+                Vec3::new(at.x + h, at.y + 2.0 * h, at.z + h),
+            ),
+        ));
+    }
+}
+
 /// The index of the projectile a `pickable_projectile_hitboxes` id stands for.
 pub(super) fn pickable_projectile_hit(id: u32) -> Option<usize> {
     (PICKABLE_PROJECTILE_IDS..super::dragon::SPECIAL)
@@ -587,7 +611,7 @@ impl Game<'_> {
             last_hurt: self
                 .combat
                 .last_hurt_mob
-                .map(|(id, at)| (self.hurt_mob_who(id, own_id), at)),
+                .map(|(id, at)| (self.hurt_mob_who(id, own_id), i64::from(at))),
             team: self
                 .player_team()
                 .map(|t| (std::sync::Arc::from(t.name.as_str()), t.allow_friendly_fire)),
@@ -2973,8 +2997,22 @@ impl Game<'_> {
                     self.combat.post_attack = attack;
                     // The landed hit of this blow, as `AttackPlayer` records
                     // it: what follows it in the batch (`IgniteIfHit`, a
-                    // spear stab's Fire Aspect) runs only if it hurt.
+                    // spear stab's Fire Aspect, `RememberHurtTarget`) runs only
+                    // if it hurt.
                     self.combat.hit_landed = self.mob_hits_player(amount, from, kind);
+                }
+                MobEvent::RememberHurtTarget {
+                    attacker,
+                    target,
+                    require_damage,
+                } => {
+                    if !require_damage || self.combat.hit_landed {
+                        let id = match target {
+                            Who::Mob(id) => id,
+                            Who::Player => self.own_entity_id() as u32,
+                        };
+                        self.set_mob_hurt_target(attacker, Some(id));
+                    }
                 }
                 MobEvent::ElderCurse { at, silent } => self.elder_curse(at, silent),
                 MobEvent::SetVelocity { target, velocity } => {
@@ -5478,22 +5516,7 @@ impl Game<'_> {
                     if super::remote_projectiles::has_smoke_trail(&p.kind) {
                         trails.push(p.position);
                     }
-                    // ThrownEnderpearl.onAboveBubbleColumn / onInsideBubbleColumn.
-                    if keep && hit == Hit::None && matches!(p.kind, ProjectileKind::EnderPearl) {
-                        let (at, h) = (p.position, 0.125);
-                        horizon_client::motion::bubble_column_push_over(
-                            w.world,
-                            w.registry,
-                            w.facts,
-                            w.collision,
-                            Aabb::new(
-                                Vec3::new(at.x - h, at.y, at.z - h),
-                                Vec3::new(at.x + h, at.y + 2.0 * h, at.z + h),
-                            ),
-                            &mut p.velocity,
-                            |pos| bubble_tops.push(pos),
-                        );
-                    }
+                    collect_pearl_bubble_tops(&w, p, keep, hit, &mut bubble_tops);
                     let events_from = arrow_events.len();
                     if let Some(a) = p.arrow.as_mut() {
                         arrow_events.extend(a.events.drain(..).map(|e| {
@@ -5763,7 +5786,7 @@ impl Game<'_> {
                         }
                     ) =>
                 {
-                    self.guest_projectile_hit(conn, &p, hit)?;
+                    self.guest_projectile_hit(conn, &mut p, hit)?;
                 }
                 _ => self.projectile_hit(&p, hit)?,
             }
@@ -5811,11 +5834,11 @@ impl Game<'_> {
         Ok(())
     }
     /// `projectile_hit` for a projectile the guest `conn` shot, run as them;
-    /// as the host's when they have left.
+    /// without a live owner when they have left.
     pub(super) fn guest_projectile_hit(
         &mut self,
         conn: u32,
-        p: &Projectile,
+        p: &mut Projectile,
         hit: Hit,
     ) -> Result<()> {
         // A pearl whose thrower another region holds now: it lands here, and takes them there
@@ -5853,7 +5876,13 @@ impl Game<'_> {
         }
         match result {
             Some(r) => r,
-            None => self.projectile_hit(p, hit),
+            None => {
+                // Keep the saved UUID, but do not transfer the hit (or a
+                // reflected fireball's blast) to the host.
+                p.owner = None;
+                p.guest = None;
+                self.projectile_hit(p, hit)
+            }
         }
     }
     /// `EnchantmentHelper.doPostAttackEffects` after the player's shot `p`
@@ -6341,6 +6370,32 @@ impl Game<'_> {
         });
     }
 
+    /// `LivingEntity.setLastHurtMob` for a mob's own attack or projectile.
+    fn set_mob_hurt_target(&mut self, attacker: u32, target: Option<u32>) {
+        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == attacker && !m.removed) {
+            m.last_hurt_mob = target.map(|id| (id, m.age as i32));
+        }
+    }
+
+    /// `LivingEntity.setLastHurtMob` for a projectile's living owner.
+    /// The player in place on impact may be the victim, not the shooter.
+    pub(super) fn remember_projectile_target(&mut self, p: &Projectile, target: Option<u32>) {
+        match p.owner {
+            Some(Who::Mob(id)) => self.set_mob_hurt_target(id, target),
+            Some(Who::Player) if p.guest == self.lan_acting => self.set_player_hurt_target(target),
+            Some(Who::Player) => {
+                if let Some(conn) = p.guest
+                    && let Some(shooter) = self.lan.as_ref().and_then(|h| h.hub.guest(conn))
+                    && let Some(body) = shooter.motion.as_ref()
+                {
+                    self.guest_combat.entry(conn).or_default().last_hurt_mob =
+                        target.map(|id| (id, body.health.tick_count));
+                }
+            }
+            None => {}
+        }
+    }
+
     /// A projectile's hit, landed in the attack of its owner.
     pub(super) fn projectile_hit(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
         let attack = self.projectile_attack(p);
@@ -6393,6 +6448,28 @@ impl Game<'_> {
             && self.lan_projectile_hit(p, id, at)
         {
             return Ok(());
+        }
+        // AbstractArrow.onHitEntity and AbstractWindCharge.onHitEntity
+        // record contact before asking the victim to take damage. A trident
+        // overrides the former, even though it also carries arrow state.
+        if let Hit::Entity { who, .. } = hit
+            && p.owner.is_some()
+            && matches!(
+                p.kind,
+                ProjectileKind::Arrow { .. }
+                    | ProjectileKind::WindCharge
+                    | ProjectileKind::BreezeWindCharge
+            )
+        {
+            let target = match who {
+                Who::Player => Some(self.own_entity_id() as u32),
+                Who::Mob(id) => matches!(
+                    self.level_entity(id as i32),
+                    Some(super::commands::Target::Mob(_) | super::commands::Target::Stand(_))
+                )
+                .then_some(id),
+            };
+            self.remember_projectile_target(p, target);
         }
         // An armor stand or an item frame (`projectile_targets.rs`).
         if let Hit::Entity {
@@ -6569,9 +6646,8 @@ impl Game<'_> {
         // Projectile.onHit: the landing is heard, as the shooter's, even in
         // the turn of the player it hit.
         self.projectile_landed_by(p.id, p.owner, p.guest, atp);
-        // Both fireballs keep the `fireball` damage kind (a small one is
-        // refused by a ghast's fire immunity, a large one's direct hit from
-        // a player reflects: the arms below mark it via `damage_projectile`).
+        // Both fireballs keep the `fireball` damage kind. The scoped
+        // projectile attack carries their actual class.
         let source_kind = self.projectile_damage_kind(p);
         let attacker_species = match p.owner {
             Some(Who::Mob(id)) => self.mobs.iter().find(|m| m.id == id).map(|m| m.species()),
@@ -6587,7 +6663,9 @@ impl Game<'_> {
         ) && (p.on_fire() || p.arrow.as_ref().is_some_and(|a| a.on_fire()));
         let source = Damage {
             kind: source_kind,
-            attacker: p.owner,
+            attacker: p
+                .owner
+                .filter(|who| *who == Who::Player || attacker_species.is_some()),
             from: Some([p.previous.x, p.previous.y, p.previous.z]),
             attacker_species,
             direct: true,
@@ -6905,7 +6983,6 @@ impl Game<'_> {
                         source,
                         aim,
                         [p.velocity.x, p.velocity.z],
-                        false,
                     );
                     self.settle_creaking_hurt(id);
                     if hurt {
@@ -6936,7 +7013,6 @@ impl Game<'_> {
                                 source,
                                 aim,
                                 push,
-                                false,
                             )
                         });
                         self.settle_creaking_hurt(id);
@@ -6990,7 +7066,6 @@ impl Game<'_> {
                         source,
                         aim,
                         [p.velocity.x, p.velocity.z],
-                        false,
                     );
                     self.settle_creaking_hurt(id);
                     if hurt {
@@ -7071,7 +7146,6 @@ impl Game<'_> {
                         source,
                         aim,
                         [p.velocity.x, p.velocity.z],
-                        false,
                     );
                     self.settle_creaking_hurt(id);
                     if hurt {
@@ -7168,7 +7242,6 @@ impl Game<'_> {
                                 source,
                                 aim,
                                 [p.velocity.x, p.velocity.z],
-                                matches!(p.kind, ProjectileKind::LargeFireball { .. }),
                             );
                             if !hurt {
                                 m.fire_ticks = remaining;
@@ -7240,7 +7313,6 @@ impl Game<'_> {
                                     source,
                                     aim,
                                     [p.velocity.x, p.velocity.z],
-                                    matches!(p.kind, ProjectileKind::LargeFireball { .. }),
                                 )
                             });
                             self.settle_creaking_hurt(id);
@@ -7353,7 +7425,6 @@ impl Game<'_> {
                             source,
                             aim,
                             [p.velocity.x, p.velocity.z],
-                            false,
                         );
                         self.settle_creaking_hurt(id);
                         if hurt {
@@ -7382,7 +7453,6 @@ impl Game<'_> {
                             source,
                             aim,
                             [p.velocity.x, p.velocity.z],
-                            false,
                         );
                         if hurt {
                             // Shulker.hurtServer: a shulker hit by a bullet.

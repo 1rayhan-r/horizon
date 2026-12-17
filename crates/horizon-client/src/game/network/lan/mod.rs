@@ -610,6 +610,11 @@ pub(super) fn mob_meta_sync(
     // A name taken away or hidden again is sent as none / false.
     defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
     defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
+    // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
+    if m.no_gravity {
+        meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
+    }
+    defaults.push((5, serializer::BOOLEAN, Value::Bool(false)));
     // LivingEntity.DATA_LIVING_ENTITY_FLAGS: using an item 1, in the off
     // hand 2 (a skeleton draws its bow). A drinking witch is the exception:
     // vanilla never sets these for her drink (her `usingTime` ends her own
@@ -1719,6 +1724,10 @@ impl Game<'_> {
             let closed = catch_unwind(AssertUnwindSafe(|| {
                 if self.enter_level(dim).is_ok() {
                     self.guest_close_all(conn);
+                    // The inventory menu's own 2x2 grid too (`InventoryMenu.removed`):
+                    // `guest_close_all` closes the open container only, and the grid is
+                    // not in the player file, so it goes back before the save.
+                    self.lan_crafting_closed(conn, Some(0));
                 }
             }));
             if let Err(payload) = closed {
@@ -2438,7 +2447,7 @@ impl Game<'_> {
             if self.tracked_entity_glowing(d.id) {
                 e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
             }
-            // Entity.DATA_NO_GRAVITY.
+            // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
             if d.no_gravity {
                 e.meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
             }
@@ -7868,3 +7877,6 @@ mod spawn_location_hook_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod no_gravity_sync_tests;

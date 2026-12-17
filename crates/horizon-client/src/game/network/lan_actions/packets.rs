@@ -1246,6 +1246,15 @@ impl Game<'_> {
                 self.guest_try_suggestions(conn);
             }
             S::PlaceRecipe(p) => self.lan_place_recipe(conn, &p),
+            // handleDebugSubscriptionRequest: the requested set replaces the
+            // connection's; the permission gate applies when emitters read
+            // it (ServerPlayer.debugSubscriptions), not here.
+            S::DebugSubscriptionRequest(p) => {
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                host.hub.request_debug_subscriptions(conn, &p.subscriptions);
+            }
             // handleClientCommand: PERFORM_RESPAWN after the poem leaves the End
             // (the next server tick sends the player on).
             S::ClientCommand(c) if c.action == 0 && won_game => {
@@ -1276,14 +1285,8 @@ impl Game<'_> {
                         return None;
                     }
                     let eye = g.eye_position()?;
-                    let d2: f64 = (0..3)
-                        .map(|a| {
-                            let lo = f64::from(p.pos[a]);
-                            (eye[a] - eye[a].clamp(lo, lo + 1.0)).powi(2)
-                        })
-                        .sum();
-                    let range = g.reach() + 1.0;
-                    if d2 >= range * range {
+                    if !horizon_client::lan::guest::within_block_range(eye, g.reach() + 1.0, p.pos)
+                    {
                         return None;
                     }
                     // The block's item, a part's in its place, then the block

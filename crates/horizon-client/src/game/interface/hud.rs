@@ -16,11 +16,28 @@ impl Game<'_> {
         let gui =
             horizon_client_input::window::GuiSize::new(size, inputs.requested, inputs.unicode);
         GuiMetrics {
+            screen: size,
             gui,
             scale: gui.scale as f32,
             width: gui.size[0] as f32,
             height: gui.size[1] as f32,
         }
+    }
+
+    pub(super) fn pointer_metrics(&self) -> Option<GuiMetrics> {
+        let renderer = self.renderer.as_ref()?;
+        let viewport = [renderer.config.width, renderer.config.height];
+        let mut metrics = Self::gui_metrics(viewport, self.settings.gui_scale_inputs());
+        // Split windows already sent a position relative to this player's viewport.
+        if !self.options.paced_by_split
+            && let Some(state) = self.resize_state
+        {
+            let size = state.size;
+            if size.width != 0 && size.height != 0 {
+                metrics.screen = [size.width, size.height];
+            }
+        }
+        Some(metrics)
     }
     #[cfg(test)]
     pub(super) fn hud(&mut self, size: [u32; 2]) -> HudBatch {
@@ -53,6 +70,7 @@ impl Game<'_> {
         }
         self.draw_pack_prompt(batch);
         self.draw_code_of_conduct(batch);
+        self.apply_pending_mod_link();
         self.draw_link_prompt(batch);
         self.draw_command_prompt(batch);
         // The ToastManager draws over every screen, the title and the
@@ -232,7 +250,7 @@ impl Game<'_> {
                     &self.gui.atlas,
                     Some(&self.pack.item_renderer),
                     batch,
-                    self.cursor,
+                    self.cursor.pixel(),
                     self.settings.file.bool("hideSplashTexts"),
                     self.settings.file.bool("hideServerAddress"),
                     &mut |phase, batch| self.draw_screen_phase(batch, phase),
@@ -392,7 +410,7 @@ impl Game<'_> {
             // before any of the affected HUD layers draw.
             let has_experience = !self.creative && !spectator;
             let jumpable_vehicle = !spectator && self.jumpable_mount();
-            let has_waypoints = self.waypoints.has_waypoints();
+            let has_waypoints = self.has_waypoints();
             let experience_recent = self.experience_recent();
             let vanilla_contextual_bar = hud_layout::ContextualBar::next(
                 has_waypoints,
@@ -654,7 +672,7 @@ impl Game<'_> {
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             Screen::GameModeSwitcher => self.draw_gamemode_switcher(batch),
-            Screen::EmoteWheel => self.draw_emote_wheel(batch),
+            Screen::Overlay(_) => self.draw_overlay(batch),
             Screen::Dead => self.draw_death_screen(batch),
             Screen::Stats => self.draw_stats(batch),
             Screen::Advancements => self.draw_advancements(batch),

@@ -23,6 +23,7 @@ use horizon_core::{
 use horizon_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, CreativeTab, EntityType, FluidLook, MenuType,
     MobEffect, Rarity, StateProperty, StateValues, VanillaBlockShapes, VanillaShape,
+    sort_creative_tabs,
 };
 use horizon_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
@@ -1068,7 +1069,7 @@ struct Plan<'a> {
     defaults: BTreeMap<String, u32>,
     /// The gameplay rows' sound objects, by block, for `sounds` overrides.
     sounds: BTreeMap<String, J>,
-    /// The mods' creative tabs, in mod order.
+    /// The mods' creative tabs, in display order.
     tabs: Vec<&'a CreativeTab>,
     /// The mods' English names of their items and blocks (`item.<ns>.<path>`,
     /// `block.<ns>.<path>`), for the search tab.
@@ -1537,6 +1538,18 @@ impl<'a> Plan<'a> {
                     Some(file) => format!("{file}: {}", decl.id),
                     None => decl.id.clone(),
                 };
+                // Its block entity publishes its shapes, so one must stand there: a block entity
+                // type's, or the one a block with a menu gets.
+                if decl.shapes_from_block_entity
+                    && !block_entity_factories.contains_key(decl.id.as_str())
+                    && decl.menu.is_none()
+                {
+                    return Err(format!(
+                        "{decl_label}: shapes_from_block_entity needs a block entity type that \
+                         owns the block"
+                    )
+                    .into());
+                }
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
                         return Err(format!(
@@ -1816,10 +1829,11 @@ impl<'a> Plan<'a> {
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
-        let mut tabs = Vec::new();
-        for m in &sorted {
-            tabs.extend(m.content.creative_tabs.iter());
-        }
+        let mut tabs: Vec<_> = sorted
+            .iter()
+            .flat_map(|m| &m.content.creative_tabs)
+            .collect();
+        sort_creative_tabs(&mut tabs)?;
         let effects = mob_effects(mods);
         let mut stew_effects = BTreeMap::new();
         if blocks
@@ -2653,6 +2667,17 @@ impl<'a> Plan<'a> {
             if !scaffolding.is_empty() {
                 root.insert("scaffolding_collision".into(), Tag::IntArray(scaffolding));
             }
+            let mut published = Vec::new();
+            for block in &self.blocks {
+                if block.decl.shapes_from_block_entity {
+                    for offset in 0..block.order.len() {
+                        published.push((block.rename.first as usize + offset) as i32);
+                    }
+                }
+            }
+            if !published.is_empty() {
+                root.insert("block_entity_shapes".into(), Tag::IntArray(published));
+            }
         }
         let Some(Tag::IntArray(mapping)) = root.get_mut(&JavaString::from("cached_shapes")) else {
             return Err("collision table has no mapping".into());
@@ -2690,7 +2715,17 @@ impl<'a> Plan<'a> {
             row.set("column", J::Num((slot % 5).into()));
             row.set("page", J::Num((1 + i / 10).into()));
             row.set("title", J::Str(tab.title.clone()));
-            row.set("icon", stack(&tab.icon));
+            let icon = tab.icon_components.as_ref().map_or_else(
+                || stack(&tab.icon),
+                |components| {
+                    J::Str(format!(
+                        "{{count:1,id:\"{}\",components:{}}}",
+                        tab.icon,
+                        horizon_world::snbt_text::to_snbt(components)
+                    ))
+                },
+            );
+            row.set("icon", icon);
             row.set("visible", J::Bool(true));
             let items = tab
                 .items
@@ -3415,7 +3450,7 @@ struct Known {
     /// The worldgen loader's biomes and biome tags.
     biomes: std::collections::BTreeSet<String>,
     biome_tags: std::collections::BTreeSet<String>,
-    /// `data/<ns>/tags/<kind>/<path>.json` files the mods add.
+    /// The mods' tag paths and the virtual files in the convention layer.
     tag_files: std::collections::BTreeSet<String>,
     /// Vanilla's block and item tags, by kind (their paths in the base's
     /// `data/minecraft/tags/<kind>/`); a kind whose folder the base lacks is
@@ -3442,7 +3477,12 @@ impl Known {
             })
         };
         let mut vanilla_tags = BTreeMap::new();
+        let mut tag_files: std::collections::BTreeSet<_> = tags.keys().cloned().collect();
         for kind in ["block", "item"] {
+            for (id, _) in horizon_core::convention_tags::defaults(kind) {
+                let (ns, path) = id.split_once(':').unwrap();
+                tag_files.insert(format!("data/{ns}/tags/{kind}/{path}.json"));
+            }
             let dir = base.join("data/minecraft/tags").join(kind);
             if dir.is_dir() {
                 let mut paths = std::collections::BTreeSet::new();
@@ -3455,7 +3495,7 @@ impl Known {
             items,
             biomes: keys("worldgen/biomes.json")?,
             biome_tags: keys(BIOME_TAGS)?,
-            tag_files: tags.keys().cloned().collect(),
+            tag_files,
             vanilla_tags,
         })
     }

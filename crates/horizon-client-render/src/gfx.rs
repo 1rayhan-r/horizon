@@ -311,7 +311,7 @@ use cull::occlusion_culling_requested;
 use entity_batch::EntityBatch;
 pub use entity_batch::{
     ADDITIVE_PARTICLE_OVERLAY, BANNER_PATTERN, DISSOLVE_OVERLAY, DRAGON_RAYS_OVERLAY,
-    ENERGY_SWIRL_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
+    ENERGY_SWIRL_OVERLAY, FADED_GLINT_ITEM_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
     TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY, TERRAIN_MODEL_CUTOUT_OVERLAY, TERRAIN_MODEL_SOLID_OVERLAY,
     TEXT_POLYGON_OFFSET_OVERLAY, TRANSLUCENT_GLINT_ITEM_OVERLAY, TRANSLUCENT_ITEM_OVERLAY,
     TRANSLUCENT_PARTICLE_OVERLAY, WATER_MASK_OVERLAY, WORLD_TEXT_OVERLAY,
@@ -2364,6 +2364,8 @@ pub struct Renderer {
     pack_post: Option<(i32, Option<pack_post::PackPost>)>,
     /// A `shaders/` pack whose pipelines build on a thread of their own (`load_shader_pack`).
     pack_loading: Option<PackLoading>,
+    /// Cancelled or superseded classic pack build threads kept until they exit or teardown.
+    retired_pack_builds: RetiredPackBuilds,
     /// Horizon's own shader pack building on a background worker thread (`load_native_shader_pack`).
     native_pack_loader: native_pack_async::NativePackLoader,
     /// The manifest of the Horizon pack `external` runs, as the game reads it.
@@ -3983,6 +3985,7 @@ impl Renderer {
                                             | wgpu::TextureUsages::COPY_SRC
                                             | wgpu::TextureUsages::COPY_DST,
                                         view_formats: &[],
+                                        texture_binding_view_dimension: None,
                                     },
                                     &data,
                                 )
@@ -4022,6 +4025,7 @@ impl Renderer {
                             | wgpu::TextureUsages::COPY_SRC
                             | wgpu::TextureUsages::STORAGE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     &mips,
                 )
@@ -4068,6 +4072,7 @@ impl Renderer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -4092,6 +4097,7 @@ impl Renderer {
                 // A pack's core/lightmap draws the texture in place (`Lightmap.render`).
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let lightmap_view = lightmap.create_view(&Default::default());
         let lightmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -4217,6 +4223,7 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             atlas_pixels,
         );
@@ -4240,6 +4247,7 @@ impl Renderer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             glint_pixels,
@@ -4271,6 +4279,7 @@ impl Renderer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             glint_armor_pixels,
@@ -4891,6 +4900,7 @@ impl Renderer {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &forcefield_mips,
@@ -5769,6 +5779,7 @@ impl Renderer {
             hdr_driver,
             pack_post: None,
             pack_loading: None,
+            retired_pack_builds: RetiredPackBuilds::default(),
             native_pack_loader: native_pack_async::NativePackLoader::default(),
             pack_metadata: None,
             executor: None,
@@ -5880,6 +5891,7 @@ impl Renderer {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &map.pixels,
@@ -6142,6 +6154,7 @@ impl Renderer {
             format: config.format,
             usage: config.usage,
             view_formats: &config.view_formats,
+            texture_binding_view_dimension: None,
         })
     }
     /// Hand the window surface over to the renderer that replaces this one on
@@ -6217,6 +6230,7 @@ impl Renderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }
@@ -8222,7 +8236,7 @@ impl Renderer {
             )
             .map(|p| p.with_attribute_ids(|| block_ids.to_vec()))
         });
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.install_shader_pack(dimension, post.transpose())
     }
     /// Runs the pack `set_shader_pack` or `load_shader_pack` built (`None`: no pack), or none when
@@ -8526,6 +8540,7 @@ impl Renderer {
                 None => built,
             }
         };
+        self.retire_pack_loading();
         // wgpu validates each of the pack's modules again, and runs its backend, on this thread.
         let thread = horizon_shaders::spawn_on_glsl_stack("Shader pack", build);
         match thread {
@@ -8543,7 +8558,6 @@ impl Renderer {
             Err(e) => {
                 log::error!("shader pack {label}: no thread to build it on: {e}");
                 // Off for this dimension, as a pack that fails, not tried again every frame.
-                self.pack_loading = None;
                 self.replace_pack_post(Some((dimension, None)));
             }
         }
@@ -8560,6 +8574,7 @@ impl Renderer {
         std::time::Instant,
         std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused>,
     )> {
+        self.retired_pack_builds.reap_finished();
         if !self.pack_loading.as_ref()?.thread.is_finished() {
             return None;
         }
@@ -8611,12 +8626,26 @@ impl Renderer {
         self.unload_shader_pack();
         self.pack_atlases.release();
     }
+    /// Moves any active classic pack build into `retired_pack_builds`, cancelling it without
+    /// detaching its thread.
+    fn retire_pack_loading(&mut self) {
+        if let Some(loading) = self.pack_loading.take() {
+            self.retired_pack_builds.retire(loading);
+        }
+    }
+    /// Cancels and joins all active or retired shader pack build threads (classic and native)
+    /// before tearing down the renderer's GPU queue, surface, and device.
+    pub(super) fn join_pack_builds(&mut self) {
+        self.retire_pack_loading();
+        self.retired_pack_builds.join_all();
+        self.native_pack_loader.shutdown();
+    }
     /// Drops the running shader pack for its `shaders/` pack to be loaded again (its options or
     /// the tags its ids read changed). The block atlases stay: they are made from the game's
     /// sprites, not from the pack, and `pack_inputs` makes them again only where those changed.
     pub fn unload_shader_pack(&mut self) {
         self.world_held = false;
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.native_pack_loader.cancel();
         self.replace_pack_post(None);
         self.replace_executor(None);
@@ -8627,7 +8656,7 @@ impl Renderer {
     /// running pipeline (#23294).
     fn unload_classic_shader_pack(&mut self) {
         self.world_held = false;
-        self.pack_loading = None;
+        self.retire_pack_loading();
         self.pack_post = None;
         self.separate_ao = false;
     }
@@ -9453,6 +9482,7 @@ impl Renderer {
                 format: first[kind].format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for (array, pair) in arrays.iter().enumerate() {
                 for level in 0..levels {
@@ -11589,10 +11619,12 @@ impl Renderer {
             frame.weather,
             frame.weather_time,
         );
-        // Native mods' world primitives, drawn as the world is: its jittered projection, the
-        // line widths in the frame's pixels as the gizmo lines'.
+        let pack = self.pack_blocks(frame, fog, globals.fog_ends);
+        // Draw native world primitives with the world’s jittered projection and pixel widths.
         let world_primitives = !frame.title && {
             let (uploads, encoder) = (&mut self.uploads, &mut encoder);
+            self.world_primitives
+                .set_core_blocks(&pack, views.primary(), pose, jitter, fog_color);
             self.world_primitives
                 .set_world_warp(WorldWarp::uniform(frame.world_warp));
             self.world_primitives.prepare(
@@ -11604,7 +11636,6 @@ impl Renderer {
                 &self.entity_atlas,
             )
         };
-        let pack = self.pack_blocks(frame, fog, globals.fog_ends);
         self.write_core_text(&pack, views.primary(), pose, jitter, fog_color);
         let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
         if outline_edges > 0 {
@@ -13149,6 +13180,7 @@ impl Renderer {
                             format,
                             usage,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         })
                         .create_view(&Default::default())
                 };
@@ -15794,7 +15826,9 @@ impl Renderer {
         }
         if self.surface.is_none() || self.unpaced() {
             // No swapchain paces these frames: keep two on the GPU at most.
-            self.in_flight.push_back(submission);
+            if let Some(submission) = submission {
+                self.in_flight.push_back(submission);
+            }
             if !self.paced_elsewhere {
                 self.wait_in_flight();
             }
@@ -17507,6 +17541,7 @@ mod tests {
                     &naga::back::hlsl::Options::default(),
                     &naga::back::hlsl::PipelineOptions {
                         entry_point: Some((entry.stage, entry.name.clone())),
+                        multisampled: false,
                     },
                 )
                 .write(&module, &info, None)
@@ -17725,6 +17760,7 @@ mod tests {
                 &Default::default(),
                 &naga::back::hlsl::PipelineOptions {
                     entry_point: Some((stage, entry.to_owned())),
+                    multisampled: false,
                 },
             )
             .write(&module, &info, None)
@@ -19189,6 +19225,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = target.create_view(&Default::default());
                 let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -19301,6 +19338,7 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
             }
             tested.push(backend);
         }
+        test_gpu::require_any_tested(!tested.is_empty(), "no adapter with INDIRECT_EXECUTION");
         eprintln!("the pack shadow's indirect draws ran on {tested:?}");
     }
 
@@ -19544,20 +19582,70 @@ fn fs(v: Drawn) -> @location(0) vec4<f32> {{
     }
 }
 
+type PackBuildResult =
+    std::result::Result<std::result::Result<pack_post::PackPost, pack_post::Refused>, String>;
+
 /// A `shaders/` pack building on its own thread (`Renderer::load_shader_pack`): the dimension it
 /// is for, the thread (a panic in it contained), and what the game named it with and when.
-/// Dropping it (another pack, none, or another dimension) cancels the build: the thread stops at
-/// the next program instead of compiling the rest for nothing.
+/// Retiring it (another pack, none, or another dimension) cancels the build and keeps its
+/// `JoinHandle` in [`RetiredPackBuilds`] so teardown can wait for the thread to exit.
 struct PackLoading {
     dimension: i32,
-    /// Held to be dropped with it: that cancels the build.
+    /// Held to be dropped on retire: that cancels the build.
     _cancel: CancelOnDrop,
-    #[allow(clippy::type_complexity)]
-    thread: std::thread::JoinHandle<
-        std::result::Result<std::result::Result<pack_post::PackPost, pack_post::Refused>, String>,
-    >,
+    thread: std::thread::JoinHandle<PackBuildResult>,
     label: String,
     started: std::time::Instant,
+}
+
+/// Retired classic shader pack build threads whose results are no longer needed, kept so
+/// renderer teardown joins them before dropping GPU resources and reaped opportunistically
+/// as they finish.
+#[derive(Default)]
+struct RetiredPackBuilds {
+    handles: Vec<std::thread::JoinHandle<PackBuildResult>>,
+}
+
+impl RetiredPackBuilds {
+    /// Cancels `loading`, discards its result, and tracks its thread until it exits.
+    fn retire(&mut self, loading: PackLoading) {
+        self.reap_finished();
+        let PackLoading {
+            _cancel, thread, ..
+        } = loading;
+        drop(_cancel);
+        if thread.is_finished() {
+            let _ = thread.join();
+        } else {
+            self.handles.push(thread);
+        }
+    }
+
+    /// Joins and removes any retired threads that have already finished, discarding results
+    /// and ignoring panics.
+    fn reap_finished(&mut self) {
+        let mut i = 0;
+        while i < self.handles.len() {
+            if self.handles[i].is_finished() {
+                let _ = self.handles.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Blocks until every retired build thread has exited, discarding results and ignoring panics.
+    fn join_all(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RetiredPackBuilds {
+    fn drop(&mut self) {
+        self.join_all();
+    }
 }
 
 /// Sets its flag when dropped: `PackLoading`'s cancel, which `PackPost::new` checks per program.
@@ -19961,5 +20049,113 @@ mod block_entity_mark_tests {
         }
         std::fs::write(std::env::temp_dir().join("hz-measure-frustum.txt"), &report).unwrap();
         println!("{report}");
+    }
+}
+
+#[cfg(test)]
+mod pack_loading_tests {
+    use super::*;
+
+    #[test]
+    fn retired_pack_builds_wait_for_blocked_thread_on_teardown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+
+        let s = started.clone();
+        let r = release.clone();
+        let c = cancel.clone();
+        let e = exited.clone();
+        let sc = saw_cancel.clone();
+        let thread = std::thread::spawn(move || {
+            s.wait();
+            let (lock, cvar) = &*r;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            sc.store(c.load(Ordering::Relaxed), Ordering::Release);
+            e.store(true, Ordering::Release);
+            Err("blocked build released".to_string())
+        });
+        started.wait();
+
+        let loading = PackLoading {
+            dimension: 0,
+            _cancel: CancelOnDrop(cancel.clone()),
+            thread,
+            label: "blocked".into(),
+            started: std::time::Instant::now(),
+        };
+
+        let mut retired = RetiredPackBuilds::default();
+        retired.retire(loading);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(retired.handles.len(), 1);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let teardown = std::thread::spawn(move || {
+            retired.join_all();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "teardown must not return while retired pack build thread is still running"
+        );
+        assert!(!exited.load(Ordering::Acquire));
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("teardown completes once blocked build exits");
+        teardown.join().unwrap();
+        assert!(exited.load(Ordering::Acquire));
+        assert!(saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn retired_pack_builds_reaps_finished_and_ignores_panics() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+
+        let done = Arc::new(Barrier::new(2));
+        let d = done.clone();
+        let panicker = PackLoading {
+            dimension: 0,
+            _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+            thread: std::thread::spawn(move || {
+                d.wait();
+                panic!("simulated build panic");
+            }),
+            label: "panic".into(),
+            started: std::time::Instant::now(),
+        };
+
+        let mut retired = RetiredPackBuilds::default();
+        retired.retire(panicker);
+        done.wait();
+
+        // Wait until the panicking thread finishes, then verify reaping joins it without panicking.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !retired.handles.is_empty() && std::time::Instant::now() < deadline {
+            retired.reap_finished();
+            if !retired.handles.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert!(retired.handles.is_empty());
     }
 }

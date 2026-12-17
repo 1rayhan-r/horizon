@@ -96,6 +96,76 @@ impl Game<'_> {
         remote.tracked_entity(super::entity_id_to_wire(entity.id()))
     }
 
+    /// Project the exact hitbox walk, using this client's entity epoch and packet state.
+    pub(super) fn native_debug_hitboxes(
+        &self,
+        alpha: f32,
+        hitboxes: &mut Vec<mod_api::DebugEntityHitbox>,
+    ) {
+        let remote = self.remote.as_ref().filter(|r| r.has_level());
+        let epoch = self.native_lifecycle.epoch();
+        let kind_name = |id: i32| {
+            let remote = remote?;
+            if id == remote.entity_id {
+                return Some("minecraft:player");
+            }
+            remote.tracked_entity(id).map(|(kind, _)| kind)
+        };
+        let visible_entity = |id: i32| Some((EntityRef::new(epoch?, id as u32), kind_name(id)?));
+        let handle = |id| visible_entity(id).map(|(entity, _)| entity);
+        let type_key = mod_api::__private::resolved_entity_type_key;
+        self.for_each_debug_hitbox(alpha, |id, projectile, parent, shape| {
+            let id = id as i32;
+            let mut hitbox = mod_api::DebugEntityHitbox::from_box(shape.position, shape.bounds);
+            if let Some(parent) = parent {
+                hitbox.part_of = handle(parent as i32);
+                hitbox.entity = hitbox
+                    .part_of
+                    .map(|parent| EntityRef::new(parent.epoch(), id as u32));
+            } else {
+                if let Some((entity, kind)) = visible_entity(id) {
+                    hitbox.entity = Some(entity);
+                    hitbox.kind = type_key(kind);
+                }
+                hitbox.eye_height = f64::from(shape.eye);
+                let [x, y, z] = shape.position;
+                hitbox.eye = Some([x, y + hitbox.eye_height, z]);
+                hitbox.look = Some(horizon_client::gizmos::view_vector(
+                    shape.view.0,
+                    shape.view.1,
+                ));
+                hitbox.living = shape.living;
+                hitbox.seat = remote
+                    .and_then(|r| {
+                        if id == r.entity_id {
+                            self.riding
+                        } else {
+                            r.passenger_vehicles
+                                .get(&(id as u32))
+                                .map(|seat| seat.vehicle)
+                        }
+                    })
+                    .and_then(|vehicle| {
+                        let offset = shape
+                            .vehicle_attachment
+                            .filter(|&(seated_in, _)| seated_in == vehicle)
+                            .map_or(0.0, |(_, offset)| offset);
+                        Some((handle(vehicle as i32)?, [x, y + offset, z]))
+                    });
+                hitbox.projectile = projectile;
+                if projectile
+                    && let Some((owner, kind)) = remote
+                        .and_then(|r| r.tracked_projectile_owner(id))
+                        .and_then(visible_entity)
+                {
+                    hitbox.projectile_owner = Some(owner);
+                    hitbox.projectile_owner_kind = type_key(kind);
+                }
+            }
+            hitboxes.push(hitbox);
+        });
+    }
+
     /// The tracked display's position at the current interpolation tick.
     fn native_client_display_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
         let id = super::entity_id_to_wire(entity.id());
@@ -595,7 +665,7 @@ impl Game<'_> {
             return Ok(false);
         }
         use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
-        if !self.transactions.is_empty() && type_for(WATER_CAULDRON).is_some() {
+        if self.transaction_open_here() && type_for(WATER_CAULDRON).is_some() {
             let old = self.world.block(pos[0], pos[1], pos[2]);
             let facts = self.res.facts();
             let was = facts.get(old).name.as_ref();
@@ -1146,7 +1216,7 @@ impl Game<'_> {
         }
         // One resend for each changed column, however many of its cells changed.
         for key in columns {
-            self.after_commit(crate::game::transactions::After::Biome(key));
+            self.after_commit_here(crate::game::transactions::After::Biome(key));
         }
         Ok(changed)
     }
@@ -1202,7 +1272,7 @@ impl Game<'_> {
         };
         Some(self.state_shape_boxes(world, anims, state, pos, kind))
     }
-    /// Clip a ray against collider, outline or visual shapes, without fluids, in the world
+    /// Clip a ray against collider, outline or visual shapes and optional fluids, in the world
     /// `native_level_view_world` reads, with an empty collision context. The legacy
     /// form of `level_clip_typed`: a miss answers the miss hit, and an unloaded
     /// column, a stale level or a non-finite ray answers None.
@@ -1220,7 +1290,6 @@ impl Game<'_> {
             to,
         )
     }
-
     /// Gameplay's face support in the current or a parked server level, including
     /// live block entities for dynamic shapes. None for stale or closed levels,
     /// unloaded blocks, unsupported states or a shape query error.
@@ -2838,6 +2907,174 @@ pub(super) mod tests {
             assert_eq!(on_places(), [(top, false)]);
             assert_eq!(&*block(game, top), "minecraft:tnt");
             assert_eq!(&*block(game, [6, 66, 5]), "minecraft:stone");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn neighbor_changed_writes_blocks_immediately_and_bounds_recursion() {
+        use mod_api::{
+            BlockKey, BlockPart, BlockUpdateFlags, Hooks, LevelWriteHost, ModEntry, Mods,
+            NeighborChangedEvent, Registrar, RegistrationContext,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ImmediateToggle {
+            lamp_pos: [i32; 3],
+        }
+        #[mod_api::horizon_part]
+        impl BlockPart for ImmediateToggle {
+            fn neighbor_changed(
+                &self,
+                level: &mut dyn LevelWriteHost,
+                event: &mut NeighborChangedEvent,
+            ) {
+                let pos = [event.pos.x, event.pos.y, event.pos.z];
+                if level.has_neighbor_signal(pos)
+                    && let Some(state) = level
+                        .block_state(self.lamp_pos)
+                        .and_then(|state| level.state_with_property(state, "lit", "true"))
+                {
+                    level.set_block(
+                        self.lamp_pos,
+                        state,
+                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                    );
+                }
+            }
+        }
+
+        struct PingPong {
+            own: BlockKey,
+            other: BlockKey,
+            calls: Arc<AtomicUsize>,
+        }
+        #[mod_api::horizon_part]
+        impl BlockPart for PingPong {
+            fn neighbor_changed(
+                &self,
+                level: &mut dyn LevelWriteHost,
+                event: &mut NeighborChangedEvent,
+            ) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let target = if event.state.block() == self.other {
+                    self.own
+                } else {
+                    self.other
+                };
+                if let Some(next) = level.block_state_default(target) {
+                    level.set_block(
+                        [event.pos.x, event.pos.y, event.pos.z],
+                        next,
+                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                    );
+                }
+            }
+        }
+
+        struct WriterMod {
+            lamp_pos: [i32; 3],
+            calls: Arc<AtomicUsize>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for WriterMod {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let glass = r.block_key("minecraft:glass");
+                r.block_part(
+                    glass,
+                    ImmediateToggle {
+                        lamp_pos: self.lamp_pos,
+                    },
+                );
+                let white = r.block_key("minecraft:white_wool");
+                let black = r.block_key("minecraft:black_wool");
+                r.block_part(
+                    white,
+                    PingPong {
+                        own: white,
+                        other: black,
+                        calls: self.calls.clone(),
+                    },
+                );
+                r.block_part(
+                    black,
+                    PingPong {
+                        own: black,
+                        other: white,
+                        calls: self.calls.clone(),
+                    },
+                );
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lamp_pos = [6, 64, 3];
+        let mods: Mods = vec![ModEntry::new(
+            "neighbor_write_test",
+            Box::new(WriterMod {
+                lamp_pos,
+                calls: calls.clone(),
+            }),
+        )]
+        .into();
+
+        mod_platform::testing::with_mods(mods.clone(), || {
+            mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                let registry = game.pack.assets.registry;
+                let glass = registry.default_state("minecraft:glass").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let redstone = registry.default_state("minecraft:redstone_block").unwrap();
+                let unlit_lamp = registry.default_state("minecraft:redstone_lamp").unwrap();
+                let lit_lamp = registry
+                    .resolve(&horizon_world::chunk::BlockState {
+                        name: "minecraft:redstone_lamp".into(),
+                        properties: [("lit", "true")]
+                            .into_iter()
+                            .map(|(k, v)| (k.into(), v.into()))
+                            .collect(),
+                    })
+                    .unwrap();
+                let wool_white = registry.default_state("minecraft:white_wool").unwrap();
+                for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+                    let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                    chunk.lit = true;
+                    game.world.chunks.insert((x, z), Arc::new(chunk));
+                }
+                let dimension = game.dim.id().to_owned();
+
+                // 1. Immediate same-tick block write: powering glass toggles the lamp at
+                //    `lamp_pos` synchronously inside `neighbor_changed`, with no scheduled tick.
+                game.world.set(6, 64, 4, glass).unwrap();
+                game.world.set(lamp_pos[0], lamp_pos[1], lamp_pos[2], unlit_lamp).unwrap();
+                assert!(game.native_set_block(&dimension, [6, 64, 5], redstone, 3));
+                assert_eq!(
+                    game.world.block(lamp_pos[0], lamp_pos[1], lamp_pos[2]),
+                    lit_lamp,
+                    "lamp must be lit immediately in the same tick inside neighbor_changed"
+                );
+
+                // 2. Bounded recursive neighbour writes: two adjacent wool blocks toggle each
+                //    other on every `neighbor_changed`, bounded cleanly by maxChainedNeighborUpdates.
+                game.world.set(10, 64, 10, wool_white).unwrap();
+                game.world.set(11, 64, 10, wool_white).unwrap();
+                game.world.set(9, 64, 10, stone).unwrap();
+                game.block_ticks.set_max_chained_neighbor_updates(12);
+                assert!(game.native_set_block(&dimension, [9, 64, 10], redstone, 3));
+                let total = calls.load(Ordering::Relaxed);
+                assert!(
+                    total > 2,
+                    "recursive neighbour writes should chain across adjacent parts (got {total})"
+                );
+                assert!(
+                    total <= 80,
+                    "recursive neighbour writes must stay bounded by maxChainedNeighborUpdates (got {total})"
+                );
+            });
         });
     }
 

@@ -99,10 +99,9 @@ mod tests {
     #[test]
     fn terrain_model_and_fluid_match_float_frame_attachments() {
         let _gpu = gfx::test_gpu::lock();
-        let Some(adapter) = gfx::test_gpu::adapter() else {
+        let Some((_, device, queue)) = gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = gfx::test_gpu::device(&adapter);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Native terrain materials"),
             source: wgpu::ShaderSource::Wgsl(gfx::terrain_shader().into()),
@@ -131,6 +130,7 @@ mod tests {
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };

@@ -255,8 +255,12 @@ pub(super) struct Tracked {
     /// this base, so the server's next delta still lands where it means.
     codec_base: [f64; 3],
     silent: bool,
+    /// AddEntity data (for projectiles, the owner's entity id).
+    spawn_data: i32,
     /// `Entity.vehicle`: the entity it rides (`SetPassengers`), whatever either one's type.
     pub(in crate::game) vehicle: Option<u32>,
+    /// `Entity.tickCount` on the client copy, wrapping like vanilla's `int`.
+    pub(in crate::game) tick_count: i32,
 }
 
 /// `Entity.startRiding` / `removePassenger` for a `SetPassengers` packet: the
@@ -609,6 +613,8 @@ pub(super) struct Remote {
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
     /// The host's banner patterns and ordered loom tags, when synchronized.
     pub(super) banners: Option<Arc<horizon_client::banner::Banners>>,
+    /// The host's painting variants and `#minecraft:placeable` tag, when synchronized.
+    pub(super) painting_variants: Option<crate::game::paintings::PaintingVariants>,
     pub(super) joined: bool,
     /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
     /// `TransferState`): a failed join is titled `connect.failed.transfer`.
@@ -623,6 +629,8 @@ pub(super) struct Remote {
     pub(super) logged_in: bool,
     status: String,
     pub(in crate::game) entity_id: i32,
+    /// `Entity.tickCount` of the client's own `LocalPlayer`, wrapping like vanilla's `int`.
+    pub(in crate::game) own_tick_count: i32,
     local_entity_silent: bool,
     /// `Minecraft.cameraEntity` when the server put the view on another
     /// entity (ClientboundSetCameraPacket); None while it is the player.
@@ -754,8 +762,9 @@ pub(super) struct Remote {
     pub(super) first_passenger: bool,
     /// The player's place in its vehicle's `getPassengers`.
     pub(super) passenger_index: usize,
-    /// Item entities waiting for their item data: where they are and their motion.
-    pub(super) pending_items: HashMap<i32, ([f64; 3], Vec3)>,
+    /// Item entities waiting for their item data: where they are, their motion,
+    /// and any entity flags (`DATA_NO_GRAVITY`) that arrived before the stack.
+    pub(super) pending_items: HashMap<i32, entity_updates::PendingItem>,
     /// The entities in view as the server's packets last said them, for a recording that starts
     /// mid-session (`studio::entity_mirror`).
     pub(super) entity_mirror: horizon_client::studio::entity_mirror::EntityMirror,
@@ -1505,6 +1514,9 @@ impl Game<'_> {
     pub(super) fn send_creative_slots(&mut self) {
         self.send_creative_slots_body()
     }
+    pub(super) fn send_creative_slots_since(&mut self, before: &[Option<ItemStack>]) {
+        self.send_creative_slots_since_body(before)
+    }
     fn remote_synced(&mut self) {
         self.remote_synced_body()
     }
@@ -1838,7 +1850,7 @@ fn look_at_rotation(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
 
 /// `PositionMoveRotation.calculateAbsolute`'s pitch: the packet's pitch,
 /// added to `source` when it is relative, clamped to +-90.
-fn position_packet_pitch(source: f32, change: f32, relative: bool) -> f32 {
+pub(super) fn position_packet_pitch(source: f32, change: f32, relative: bool) -> f32 {
     let offset = if relative { source } else { 0.0 };
     (offset + change).clamp(-90.0, 90.0)
 }
@@ -2469,6 +2481,12 @@ impl Remote {
             .get(&id)
             .map(|t| (t.kind.as_str(), t.position))
     }
+    /// Owner id from `Projectile.recreateFromPacket`. Only call for a projectile:
+    /// other entity classes give the packet's data field different meanings.
+    pub(super) fn tracked_projectile_owner(&self, id: i32) -> Option<i32> {
+        let owner = self.entities.get(&id)?.spawn_data;
+        (owner != 0 && owner != id).then_some(owner)
+    }
     /// The profile of the player entity `id`: this window's own player, or
     /// another one by the UUID it was added with and its profile name.
     pub(super) fn level_player(&self, id: i32) -> Option<(u128, Option<&str>)> {
@@ -2840,6 +2858,8 @@ pub(crate) mod tests;
 mod client_tick_rate_tests;
 #[cfg(test)]
 mod movement_input_tests;
+#[cfg(test)]
+mod no_gravity_tests;
 #[cfg(test)]
 #[path = "player_tick_tests.rs"]
 mod player_tick_tests;

@@ -19,7 +19,7 @@ use horizon_protocol::{
         configuration::{ClientInformation, CustomPayload},
         play,
     },
-    passage_sync,
+    passage_sync, player_displacement,
 };
 use std::{
     collections::VecDeque,
@@ -289,6 +289,9 @@ pub struct Guest {
     pub(super) logout_guard: Option<Arc<()>>,
     /// A validated movement report the mods have not ruled on yet (`player_move`).
     pub pending_move: Option<super::hub::PendingMove>,
+    /// Server translations the client has not echoed on the ordered play stream.
+    player_displacements: VecDeque<(u64, u64, [f64; 3])>,
+    player_displacement_sequence: u64,
     /// Validated movement packets waiting to be told to `player_move_packet`, oldest first, and
     /// the hub tick with how many were told in it (the per-tick budget, `MOVE_PACKET_BUDGET`).
     pub move_packet_queue: VecDeque<super::hub::MovePacket>,
@@ -351,6 +354,11 @@ pub struct Guest {
     pub previous_game_mode: Option<i32>,
     /// The permission level (0 none, 2 game masters, 4 owners).
     pub permission: u8,
+    /// `ServerPlayer.requestedDebugSubscriptions`: the debug subscription
+    /// registry ids this connection asked for (deduped, request order).
+    /// See `Hub::debug_subscriptions` for the permission-gated view
+    /// vanilla's emitters read.
+    pub debug_subscriptions: Vec<i32>,
     pub sneaking: bool,
     /// The last `ServerboundPlayerInputPacket` flags (forward 1, backward 2,
     /// left 4, right 8, jump 16, shift 32, sprint 64).
@@ -878,6 +886,7 @@ impl Guest {
             return false;
         }
         self.disconnect_pending = true;
+        self.clear_player_displacements();
         self.left_reason = text;
         self.sender.disconnect(reason);
         true
@@ -965,6 +974,8 @@ impl Guest {
             left_reason: String::new(),
             logout_guard: None,
             pending_move: None,
+            player_displacements: VecDeque::new(),
+            player_displacement_sequence: 0,
             disconnect_pending: false,
             leaving: false,
             personal_sidebar: false,
@@ -994,6 +1005,7 @@ impl Guest {
             game_mode: SURVIVAL,
             previous_game_mode: None,
             permission: 0,
+            debug_subscriptions: Vec::new(),
             sneaking: false,
             input: 0,
             vehicle: None,
@@ -1235,6 +1247,97 @@ impl Guest {
     pub fn negotiated_attachment_sync(&self) -> bool {
         crate::raw_payloads::negotiated(self.sender.payload_transport(), attachment_sync::CHANNEL)
     }
+    /// A connected, loaded player we can move without using a teleport.
+    pub fn next_player_displacement(&self) -> Option<u64> {
+        const MAX_IN_FLIGHT: usize = 64;
+        if !self.participates_online()
+            || !self.placed
+            || !self.client_loaded()
+            || self.disconnect_pending
+            || self.landing
+            || self.handover.is_some()
+            || self.awaiting_teleport.is_some()
+            || self.vehicle.is_some()
+            || self.watching
+            || self.sleeping
+            || self.player_displacements.len() >= MAX_IN_FLIGHT
+            || !crate::raw_payloads::negotiated(
+                self.sender.payload_transport(),
+                player_displacement::CHANNEL,
+            )
+        {
+            return None;
+        }
+        self.player_displacement_sequence.checked_add(1)
+    }
+
+    /// Commit a displacement already sent to this client. The authoritative body and the
+    /// packet validation baselines move together; walking still starts at the old report.
+    pub fn record_player_displacement(
+        &mut self,
+        sequence: u64,
+        tick: u64,
+        from: [f64; 3],
+        at: [f64; 3],
+        grounded: bool,
+    ) {
+        debug_assert_eq!(sequence, self.player_displacement_sequence + 1);
+        let movement = std::array::from_fn(|i| at[i] - from[i]);
+        self.player_displacement_sequence = sequence;
+        self.player_displacements
+            .push_back((sequence, tick, movement));
+        self.previous_position = self.position;
+        self.position = at;
+        self.release_tickets();
+        self.moved = true;
+        self.on_ground = grounded;
+        self.rests_on_ground = grounded;
+        self.client_is_floating = false;
+        for (i, delta) in movement.into_iter().enumerate() {
+            self.first_good[i] += delta;
+            self.last_reported.0[i] += delta;
+            if let Some(pending) = self.pending_move.as_mut() {
+                pending.report.to[i] += delta;
+            }
+        }
+    }
+
+    pub(super) fn displacement_expired(&self, tick: u64) -> bool {
+        self.player_displacements
+            .front()
+            .is_some_and(|(_, sent, _)| tick.saturating_sub(*sent) > 20)
+    }
+
+    pub(super) fn has_player_displacement(&self) -> bool {
+        !self.player_displacements.is_empty()
+    }
+
+    pub(super) fn rebase_player_position(&self, mut position: [f64; 3]) -> [f64; 3] {
+        for (_, _, movement) in &self.player_displacements {
+            for (axis, delta) in position.iter_mut().zip(movement) {
+                *axis += delta;
+            }
+        }
+        position
+    }
+
+    pub(super) fn acknowledge_player_displacement(&mut self, data: &[u8]) {
+        if self
+            .player_displacements
+            .front()
+            .is_some_and(|(sequence, _, _)| {
+                player_displacement::decode_ack(data).is_ok_and(|ack| ack == *sequence)
+            })
+        {
+            self.player_displacements.pop_front();
+        }
+    }
+
+    pub(super) fn clear_player_displacements(&mut self) {
+        // Sequence numbers are connection-local and never recycled after travel.
+        self.player_displacements.clear();
+    }
+
     /// Passages to hold or forget (arismoko/horizon#3775), if the guest is on a Horizon client, the only
     /// one that reads them, and placed or held (a hand-over's arrival is sent its chunks,
     /// so their passages too); a message that cannot be written is not sent.
@@ -1415,6 +1518,10 @@ impl Guest {
         if mode != self.game_mode {
             self.previous_game_mode = Some(self.game_mode);
             self.game_mode = mode;
+            // Guest menu validity runs before the next player attribute tick.
+            if let Some(body) = self.motion.as_mut() {
+                body.update_creative_reach(mode == CREATIVE);
+            }
         }
     }
     pub fn spectator(&self) -> bool {
@@ -1449,18 +1556,31 @@ impl Guest {
     }
     /// The pose this player's own data tells its client, where this sender owns it (standing,
     /// crouching, gliding): a glide's pose goes too (vanilla's updatePlayerPose), and one ended this
-    /// tick still shows until the next tick's data, which this takes (`glide_end_unsent`).
+    /// tick still shows until the next tick's data, which this takes (`glide_end_unsent`). A mod-held
+    /// pose (`EntityRef::set_pose` with `hold`) outranks that delay: the marker is consumed, but the
+    /// held pose is what the owner and the watchers are both told.
     pub fn own_pose(&mut self) -> Option<Pose> {
-        let pose = if std::mem::take(&mut self.glide_end_unsent) {
+        let glide_ended = std::mem::take(&mut self.glide_end_unsent);
+        if let Some(m) = &self.motion
+            && m.held_pose
+        {
+            return Some(m.pose);
+        }
+        let pose = if glide_ended {
             Pose::FallFlying
         } else {
             self.pose()
         };
         matches!(pose, Pose::Standing | Pose::Crouching | Pose::FallFlying).then_some(pose)
     }
-    /// `Player.getDesiredPose`: sleeping, gliding, then the body's own pose
-    /// (swimming, crawling, crouching) once its server tick has run.
+    /// `Player.getDesiredPose`: a held pose first, then sleeping, gliding, then
+    /// the body's own pose (swimming, crawling, crouching) once its server tick has run.
     pub fn pose(&self) -> Pose {
+        if let Some(m) = &self.motion
+            && m.held_pose
+        {
+            return m.pose;
+        }
         if self.sleeping {
             Pose::Sleeping
         } else if self.fall_flying {
@@ -1541,10 +1661,9 @@ impl Guest {
         f64::from(self.dimensions().eye_height)
     }
     /// `Player.isWithinBlockInteractionRange(pos, buffer)` for the guest:
-    /// its block interaction range is 4.5, 5 in creative.
+    /// reads the live `block_interaction_range` (4.5, 5 in creative, more with `/attribute`).
     pub fn within_block_range(&self, pos: [i32; 3], buffer: f64) -> bool {
-        let range = if self.creative() { 5.0 } else { 4.5 };
-        within_block_range(self.eye(), range + buffer, pos)
+        within_block_range(self.eye(), self.block_interaction_range() + buffer, pos)
     }
     /// Where the guest's eyes are: its feet raised by its pose's eye height.
     pub fn eye(&self) -> [f64; 3] {
@@ -1559,20 +1678,14 @@ impl Guest {
     /// ServerGamePacketListenerImpl.handleUseItemOn): from the eyes of the
     /// guest's body in its pose (crouching, swimming, gliding), with its
     /// `block_interaction_range` (4.5, 5 in creative, more with `/attribute`).
-    pub fn may_reach_block(&mut self, pos: [i32; 3]) -> bool {
+    pub fn may_reach_block(&self, pos: [i32; 3]) -> bool {
         let eye = self
             .motion
             .as_ref()
             .map_or_else(|| self.eye_height(), |m| f64::from(m.dimensions.eye_height));
-        let otherwise = if self.creative() { 5.0 } else { 4.5 };
-        let range = self
-            .motion
-            .as_mut()
-            .and_then(|m| m.attribute("minecraft:block_interaction_range").ok())
-            .unwrap_or(otherwise);
         within_block_range(
             [self.position[0], self.position[1] + eye, self.position[2]],
-            range + 1.0,
+            self.block_interaction_range() + 1.0,
             pos,
         )
     }
@@ -1600,6 +1713,13 @@ impl Guest {
     /// on clicks the client has predicted since.
     pub fn inventory_told(&mut self) {
         for slot in 9..45 {
+            self.menu_sent[slot] = self.menu_slot(slot);
+        }
+    }
+    /// The open menu's packets also told the client the armour (5..=8) and
+    /// off-hand (45) slots, so the inventory menu's sync has nothing to add.
+    pub fn equipment_told(&mut self) {
+        for slot in [5, 6, 7, 8, 45] {
             self.menu_sent[slot] = self.menu_slot(slot);
         }
     }
@@ -3088,17 +3208,12 @@ fn custom_model_data(t: &horizon_core::nbt::Tag) -> horizon_protocol::item::Comp
     }
 }
 
-/// `Player.isWithinBlockInteractionRange`: `eye` closer than `range` to the
-/// box of the block at `pos` (`AABB.distanceToSqr`).
-pub fn within_block_range(eye: [f64; 3], range: f64, pos: [i32; 3]) -> bool {
-    (0..3)
-        .map(|k| {
-            let lo = f64::from(pos[k]);
-            (lo - eye[k]).max(eye[k] - lo - 1.0).max(0.0).powi(2)
-        })
-        .sum::<f64>()
-        < range * range
-}
+#[path = "reach.rs"]
+mod reach;
+pub use reach::{
+    eye_to_aabb_distance_squared, eye_to_box_closest_and_distance_squared,
+    eye_to_box_distance_squared, within_block_range,
+};
 
 #[cfg(test)]
 mod tests {

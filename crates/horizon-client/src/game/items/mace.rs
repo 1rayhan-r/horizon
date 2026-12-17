@@ -292,6 +292,17 @@ impl Game<'_> {
             .or(self.level.player_uuid)?;
         (actual == owner).then_some(actual)
     }
+    /// Verified UUID of whichever player currently occupies `self.player`:
+    /// an acting LAN guest's UUID when `lan_acting` is set, otherwise the
+    /// owner's verified UUID.
+    pub(super) fn acting_damage_uuid(&self) -> Option<[i32; 4]> {
+        if self.lan_acting.is_some() {
+            self.lan_acting_uuid
+                .map(horizon_client::lan::playerdata::uuid_ints)
+        } else {
+            self.owner_damage_uuid()
+        }
+    }
     /// `DamageSource.getWeaponItem` for a hit on the player, when its
     /// `armor_effectiveness` enchantments (Breach) can thin the armour: the
     /// stack the mob that swung holds, and the registry its effects are read
@@ -562,7 +573,7 @@ impl Game<'_> {
     ) -> Option<Vec3> {
         let p = self.player.as_mut()?;
         let marked = std::mem::take(&mut p.health.sync_velocity);
-        self.combat.last_hurt_mob = Some((dealt.id as u32, self.world.game_time));
+        self.set_player_hurt_target(Some(dealt.id as u32));
         self.weapon_hit_player(victim);
         let p = self.player.as_mut()?;
         let sent = std::mem::replace(&mut p.health.sync_velocity, marked).then_some(p.velocity);

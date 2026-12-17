@@ -25,6 +25,7 @@ pub(crate) mod density_function;
 pub(crate) mod diagnostics;
 pub(crate) mod dimension;
 pub(crate) mod dimension_transition;
+pub(crate) mod environment_value;
 pub(crate) mod explosion_settings;
 pub(crate) mod feature_refusal;
 pub(crate) mod feature_type;
@@ -65,6 +66,7 @@ pub(crate) mod server_console;
 pub(crate) mod server_reload;
 pub mod snapshots;
 pub(crate) mod startup_progress;
+pub(crate) mod structure_candidate;
 pub(crate) mod structure_template;
 pub(crate) mod structure_type;
 // hidden: a module of game-side types; mods use their re-exports

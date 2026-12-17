@@ -156,6 +156,7 @@ impl Game<'_> {
     }
 
     fn pad_menu_guide_facts(&mut self, batch: &HudBatch) -> MenuFacts {
+        let cursor = self.cursor.input();
         let creative = self.screen == Screen::Creative;
         // The creative grid's items aren't slots: there, only what the screen's buttons do.
         let under = if creative || self.spectator() {
@@ -167,7 +168,7 @@ impl Game<'_> {
             }
         } else if self.recipe_book_under_pointer() {
             Under::Control
-        } else if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
+        } else if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) {
             let stack = self.slot_view(slot);
             let same = match (&stack, &self.carried) {
                 (Some(a), Some(b)) => a.same_item_same_components(b),
@@ -704,9 +705,9 @@ impl Game<'_> {
             return false;
         }
         let info = self.items().get(&carried.item);
-        if (500..504).contains(&slot) {
+        if (560..564).contains(&slot) {
             const ARMOR: [&str; 4] = ["head", "chest", "legs", "feet"];
-            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 500]));
+            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 560]));
         }
         // A full stack of the same thing has no room, and a click does nothing.
         let max = info.map_or(64, |i| i.max_stack);
@@ -731,7 +732,6 @@ mod target_tests {
     fn primed_tnt_prompts_to_attack_without_an_entity_use() {
         with_client_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
-            game.entity_reach = 3.0;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);

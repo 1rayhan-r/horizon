@@ -98,6 +98,14 @@ pub(super) trait Entity: EntityRules {
     /// `Entity.getDeltaMovement`.
     fn velocity(&self) -> Vec3;
     fn velocity_mut(&mut self) -> &mut Vec3;
+    fn current_fall_distance(&self) -> f64;
+    /// `Entity.stuckSpeedMultiplier`, absent on bodies with no stuck state.
+    fn stuck_multiplier(&self) -> Vec3 {
+        Vec3::ZERO
+    }
+    fn stuck_multiplier_mut(&mut self) -> Option<&mut Vec3> {
+        None
+    }
     /// `Entity.resetFallDistance`: how far it has fallen is forgotten, so its next landing
     /// hurts it as a step does. Required, so a new kind states whether it keeps a fall distance.
     fn reset_fall_distance(&mut self);
@@ -851,7 +859,18 @@ mod render_bounds_tests {
 
 /// The fields every kind stores under the same names.
 macro_rules! stored_motion {
-    () => {
+    ($fall:ident $(, $stuck:ident)?) => {
+        fn current_fall_distance(&self) -> f64 {
+            self.$fall
+        }
+        $(
+            fn stuck_multiplier(&self) -> Vec3 {
+                self.$stuck
+            }
+            fn stuck_multiplier_mut(&mut self) -> Option<&mut Vec3> {
+                Some(&mut self.$stuck)
+            }
+        )?
         fn id(&self) -> u32 {
             self.id
         }
@@ -1064,7 +1083,7 @@ impl Game<'_> {
         entity_boxes: &[Aabb],
         client: bool,
         splash: &mut impl FnMut(horizon_client::entities::ItemSplash),
-    ) -> (bool, bool, super::ahead::Landed, Option<Vec3>) {
+    ) -> (bool, bool, super::ahead::Landed, Option<Vec3>, Vec<BlockPos>) {
         let no_physics = escape_speed.is_some();
         let (step, landed) = self
             .item_tables()
@@ -1104,13 +1123,14 @@ impl Game<'_> {
                 }
             }
             if discarded || item.stack.count == 0 {
-                return (false, true, landed, step.original_movement());
+                return (false, true, landed, step.original_movement(), Vec::new());
             }
         }
+        let mut bubble_surfaces = Vec::new();
         let alive = self
             .item_tables()
-            .settle_item(item, no_physics, step, splash);
-        (alive, false, landed, step.original_movement())
+            .settle_item(item, no_physics, step, splash, &mut bubble_surfaces);
+        (alive, false, landed, step.original_movement(), bubble_surfaces)
     }
 }
 
@@ -2070,7 +2090,7 @@ impl Entity for Mob {
         load_with_transfer!(game, transferred, load_mob, load_mob_transferred, tag, None);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck_multiplier);
     fn portal_size(&self) -> Option<(f32, f32)> {
         Some((self.width(), self.height()))
     }
@@ -2220,7 +2240,7 @@ impl Entity for ItemEntity {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
@@ -2257,7 +2277,7 @@ impl Entity for ExperienceOrb {
     }
 
     fn reset_fall_distance(&mut self) {
-        // An orb keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2305,7 +2325,7 @@ impl Entity for ExperienceOrb {
         load_with_transfer!(game, transferred, load_orb, load_orb_transferred, tag, uuid);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
@@ -2336,7 +2356,7 @@ impl Entity for ExperienceOrb {
 
 impl Entity for Boat {
     fn reset_fall_distance(&mut self) {
-        // A boat keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2396,7 +2416,7 @@ impl Entity for Boat {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn is_vehicle(&self) -> bool {
         true
     }
@@ -2492,7 +2512,7 @@ impl Entity for Minecart {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn is_vehicle(&self) -> bool {
         true
     }
@@ -2596,7 +2616,7 @@ impl Entity for ArmorStand {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(enchantment_fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Stand(self.id))
     }
@@ -2687,7 +2707,7 @@ impl Entity for ArmorStand {
 
 impl Entity for PrimedTnt {
     fn reset_fall_distance(&mut self) {
-        // Primed TNT keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2739,7 +2759,7 @@ impl Entity for PrimedTnt {
         load_with_transfer!(game, transferred, load_tnt, load_tnt_transferred, tag, uuid);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     /// `EntityTypes.TNT`'s explicit `eyeHeight(0.15F)`. Nothing vanilla reads
     /// for TNT depends on it (only `isEyeInFluid` does), but it is the type's.
     fn fluid_eye_y(&self) -> f64 {
@@ -2844,7 +2864,7 @@ impl Entity for FallingBlock {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Falling(self.id))
     }
@@ -2962,7 +2982,7 @@ impl Entity for Projectile {
         }
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck_speed);
     /// Arrows and the thrown items and fireballs a chunk saves.
     fn portal_size(&self) -> Option<(f32, f32)> {
         (super::nether_portal::is_arrow(self) || super::nether_portal::is_portal_projectile(self))
@@ -3034,7 +3054,7 @@ impl Entity for Projectile {
 
 impl Entity for Rocket {
     fn reset_fall_distance(&mut self) {
-        // A firework rocket keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -3094,7 +3114,7 @@ impl Entity for Rocket {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     /// A rocket that carries its owner stays.
     fn portal_size(&self) -> Option<(f32, f32)> {
         (self.attached_to.is_none() && !self.attached).then(|| {
@@ -3124,7 +3144,7 @@ impl Entity for Rocket {
 
 impl Entity for ThrownTrident {
     fn reset_fall_distance(&mut self) {
-        // A thrown trident keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn portal_after_move(&self) -> bool {
         true
@@ -3180,7 +3200,7 @@ impl Entity for ThrownTrident {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))

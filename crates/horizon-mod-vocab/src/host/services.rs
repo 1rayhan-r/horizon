@@ -194,6 +194,18 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The lectern block entity this client tracks at `pos`: its book and
+    /// current page, read without opening the lectern screen. What this
+    /// client has been sent; None outside a logged-in client world or when
+    /// no lectern is tracked there. Sends nothing.
+    fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_lectern",
+            "client_lectern",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
     /// The server dialog open now: title, body text, input keys, labels and
     /// kinds, and button labels. Read-only, sends nothing; None when no
     /// dialog is open. Dialogs can open during configuration, before a
@@ -253,6 +265,19 @@ pub trait Commands {
         crate::world::phase::unprovided(
             "Commands::feedback_broadcast",
             "feedback_broadcast",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// A command's failure line (`CommandSourceStack.sendFailure`), formatted in red and routed
+    /// to its originating source using vanilla's silence and block/cart track-output rules,
+    /// independent of `send_command_feedback`. Unlike returning `Err` from a command executor,
+    /// the executor keeps control of its return value (for example `Ok(0)`).
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn failure(&mut self, line: Text) -> Result<(), TextFormError> {
+        crate::world::phase::unprovided(
+            "Commands::failure",
+            "failure",
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }

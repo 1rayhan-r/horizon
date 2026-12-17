@@ -377,6 +377,146 @@ fn a_glide_ended_this_tick_reaches_its_client_a_tick_later() {
     );
 }
 
+/// A mod-held pose (`EntityRef::set_pose` with `hold`) outranks the glide-end delay in
+/// `own_pose`: landing from a glide while held publishes the held pose (what the watchers
+/// already see), not one tick of `FallFlying`, and the glide-end marker is still consumed.
+#[test]
+fn a_held_pose_outranks_the_glide_end_pose_for_its_owner() {
+    use crate::pose::Pose;
+    fn data(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(u8, Value)> {
+        let mut sent = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            if let C::SetEntityData(p) = C::decode(id, r.rest()).unwrap() {
+                sent.extend(
+                    p.values
+                        .into_iter()
+                        .filter(|(i, _, _)| *i == 0 || *i == 6)
+                        .map(|(i, _, v)| (i, v)),
+                );
+            }
+        }
+        sent
+    }
+    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    if !root.join("movement-properties.nbt").exists() {
+        return;
+    }
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+    let mut body =
+        crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap();
+    body.set_held_pose(Pose::Crouching, true).unwrap();
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.motion = Some(Box::new(body)));
+    hub.sync_player_state(0);
+    let _ = data(&rx);
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.guests.update(0, |g| g.end_glide());
+    hub.sync_player_state(0);
+    // The shared fall-flying flag still shows for the landing tick (vanilla's delayed glide
+    // end, as in `a_glide_ended_this_tick_reaches_its_client_a_tick_later`), but no pose
+    // packet follows it: the pose stays the held Crouching the watchers already see.
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(-128))],
+        "no FallFlying pose interlude for a held pose"
+    );
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.sync_player_state(0);
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(0))],
+        "the flag clears a tick later"
+    );
+    assert!(
+        !hub.guests[0].glide_end_unsent,
+        "the glide-end marker was consumed"
+    );
+}
+
+/// `fill_player_state` (the live watcher path used by `track_entities`) gives a mod-held
+/// pose precedence over the unheld desired pose, including holding `Standing` while swimming.
+#[test]
+fn fill_player_state_publishes_held_pose_ahead_of_desired_pose() {
+    use crate::pose::Pose;
+    let pose_meta = |flags: (bool, bool, bool), body: BodyFlags| -> Option<i32> {
+        let mut state = EntityState::default();
+        Hub::fill_player_state(
+            &mut state,
+            [0.0; 3],
+            (0.0, 0.0, 0.0),
+            true,
+            flags,
+            body,
+            0,
+            None,
+            0,
+            1,
+            20.0,
+        );
+        state.meta.into_iter().find_map(|(idx, ser, val)| {
+            (idx == 6 && ser == serializer::POSE)
+                .then_some(val)
+                .and_then(|v| match v {
+                    Value::Id(id) => Some(id),
+                    _ => None,
+                })
+        })
+    };
+
+    // Held non-standing poses reach watchers even when the guest is not in a bed/gliding/riptide.
+    for held in [Pose::Sleeping, Pose::FallFlying, Pose::SpinAttack] {
+        assert_eq!(
+            pose_meta(
+                (false, false, false),
+                BodyFlags {
+                    held_pose: Some(held),
+                    ..BodyFlags::default()
+                },
+            ),
+            Some(held.id()),
+            "watchers should see held {held:?}"
+        );
+    }
+
+    // Held Standing suppresses an unheld Swimming/Crouching pose (default 0 is omitted).
+    assert_eq!(
+        pose_meta(
+            (true, false, false),
+            BodyFlags {
+                swimming: true,
+                held_pose: Some(Pose::Standing),
+                ..BodyFlags::default()
+            },
+        ),
+        None,
+        "held Standing should override swimming/sneaking"
+    );
+
+    // Without a hold, desired pose still applies.
+    assert_eq!(
+        pose_meta(
+            (false, false, false),
+            BodyFlags {
+                swimming: true,
+                ..BodyFlags::default()
+            },
+        ),
+        Some(Pose::Swimming.id()),
+    );
+}
+
 #[test]
 fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     use crate::pose::Pose;
@@ -951,6 +1091,56 @@ fn hub_with_sync(sync: SyncData) -> (Hub, std::sync::mpsc::Receiver<crate::lan::
     (hub, rx)
 }
 
+/// `handleDebugSubscriptionRequest` → `ServerPlayer.requestDebugSubscriptions`,
+/// then `ServerPlayer.debugSubscriptions`' permission gate, wholesale
+/// replacement, and the disconnect prune (`ServerDebugSubscribers.tick`).
+#[test]
+fn debug_subscription_requests_register_gate_replace_and_unregister() {
+    use horizon_protocol::packets::play::debug_subscription::*;
+    let (mut hub, _rx) = hub_with_a_guest();
+    // The guest (conn 1, no permissions) asks for tick time and pois, with
+    // a duplicate: stored once, as a set.
+    hub.request_debug_subscriptions(1, &[DEDICATED_SERVER_TICK_TIME, POIS, POIS]);
+    assert_eq!(
+        hub.guests[0].debug_subscriptions,
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    // Without the permissions the gated view is empty and no emitter sees
+    // a subscriber, exactly as debugSubscriptions() returns Set.of().
+    assert!(hub.debug_subscriptions(&hub.guests[0]).is_empty());
+    assert!(
+        hub.debug_subscriber_conns(DEDICATED_SERVER_TICK_TIME)
+            .is_empty()
+    );
+    assert!(!hub.has_debug_subscriber(POIS));
+
+    // An op (permission level 2) sees its subscriptions.
+    hub.guests.update(0, |g| g.permission = 2);
+    assert_eq!(
+        hub.debug_subscriptions(&hub.guests[0]),
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+    assert!(hub.has_debug_subscriber(DEDICATED_SERVER_TICK_TIME));
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
+
+    // The integrated owner is allowed at level 0 too.
+    hub.guests.update(0, |g| g.permission = 0);
+    hub.singleplayer_owner = Some(1);
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+
+    // A second request replaces the set wholesale.
+    hub.request_debug_subscriptions(1, &[RAIDS]);
+    assert!(hub.debug_subscriber_conns(POIS).is_empty());
+    assert_eq!(hub.debug_subscriber_conns(RAIDS), [1]);
+
+    // Disconnect unregisters: the leaving guest's set is cleared and no
+    // subscriber remains.
+    let gone = hub.remove_guest(0, "disconnect");
+    assert!(gone.debug_subscriptions.is_empty());
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
+}
+
 /// #20418/#19251: a login whose profile already has a participating guest
 /// (the old connection's Left was lost, so neither its kick nor its leave
 /// ever landed) replaces that guest instead of leaving two rows loading
@@ -1479,6 +1669,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
             inputs: vec![],
             links: None,
             crafting: None,
+            player_equipment: false,
         }));
     let (mut hub, _rx) = hub_with_a_guest();
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
@@ -1534,6 +1725,94 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
     open(&mut hub);
     hub.respawn(0, [0.5, 64.0, 0.5], None, &ctx);
     assert!(hub.guests[0].menu.is_none());
+}
+
+#[test]
+fn a_mod_menus_equipment_slots_show_the_guests_armour_and_off_hand() {
+    let mod_type: &'static crate::containers::ModMenuType =
+        Box::leak(Box::new(crate::containers::ModMenuType {
+            id: "test:charger",
+            slots: 2,
+            data_slots: 0,
+            results: vec![],
+            inputs: vec![],
+            links: None,
+            crafting: None,
+            player_equipment: true,
+        }));
+    let (mut hub, rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let k = (0, 64, 40);
+    world
+        .block_entities
+        .insert(k, crate::containers::BlockEntity::Chest(vec![None; 2]));
+    hub.guests.update(0, |g| {
+        g.armor[0] = Some(ItemStack::new("minecraft:diamond_helmet", 1));
+        g.armor[3] = Some(ItemStack::new("minecraft:diamond_boots", 1));
+        g.offhand = Some(ItemStack::new("minecraft:shield", 1));
+        g.menu = Some(super::super::menu::Menu {
+            window: 1,
+            kind: 2,
+            pos: Some(k),
+            slots: super::super::menu::Slots::Block(k),
+            size: 2,
+            state: 0,
+            sent: Vec::new(),
+            drag: None,
+            sent_data: Vec::new(),
+            hidden: Vec::new(),
+            mod_type: Some(mod_type),
+            registry_id: "test:charger".into(),
+            craft: None,
+            links: Vec::new(),
+            asks_still_valid: false,
+            block_entity_generation: None,
+        });
+    });
+    hub.resend_menu(hub.guests[0].conn, 1, &world);
+    assert_eq!(
+        hub.view_slot(0, &world, 38).as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(hub.view_slot(0, &world, 39), None);
+    assert_eq!(hub.view_slot(0, &world, 40), None);
+    assert_eq!(
+        hub.view_slot(0, &world, 41).as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        hub.view_slot(0, &world, 42).as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
+    // Snapshot sent all 43 slots and marked the inventory menu's armour & offhand as told.
+    assert!(rx.try_recv().is_ok());
+    let sent = &hub.guests[0].menu.as_ref().unwrap().sent;
+    assert_eq!(sent.len(), 43);
+    assert_eq!(hub.guests[0].menu.as_ref().unwrap().slot_count(), 43);
+    assert_eq!(
+        sent[38].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(
+        sent[41].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        sent[42].as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[5].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[8].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[45].as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
 }
 
 /// `ServerGamePacketListenerImpl.forceSendPlayerSupportBlocks`: a client that says it stands

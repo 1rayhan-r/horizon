@@ -153,6 +153,7 @@ impl Game<'_> {
         }
         let mut screen = screen;
         let mut owner = None;
+        let mut replaced = None;
         if self.screen_hooks_heard() {
             let decision = {
                 let current = self.screen_change_view(self.screen);
@@ -162,6 +163,7 @@ impl Game<'_> {
             match decision {
                 ScreenDecision::Keep => return,
                 ScreenDecision::ModScreen(mod_id) => {
+                    replaced = (screen != Screen::Playing && screen != Screen::Mod).then_some(screen);
                     screen = Screen::Mod;
                     owner = Some(mod_id);
                 }
@@ -175,6 +177,9 @@ impl Game<'_> {
             self.ui.options.discard_draw();
         }
         self.apply_screen_with_mod_book(screen, owner);
+        if owner.is_some() {
+            self.native_replaced_screen = replaced;
+        }
     }
     /// Whether a change of screen asks the screen hooks: a mod listens to
     /// `screen_opening` or `screen_closing`, on a client's own `Game` (not a
@@ -205,7 +210,11 @@ impl Game<'_> {
                 answer: ScreenOpening::ModScreen,
                 mod_id,
                 ..
-            }) if !self.mod_screen_blocked() => ScreenDecision::ModScreen(mod_id),
+            }) if !self.mod_screen_blocked()
+                && self.settings.file.bool("horizonAllowModScreenReplacement") =>
+            {
+                ScreenDecision::ModScreen(mod_id)
+            }
             _ => ScreenDecision::Open,
         }
     }
@@ -219,6 +228,10 @@ impl Game<'_> {
         if leaving_mod_screen {
             self.native_mod_screen = None;
             self.native_mod_screen_menu = None;
+            self.native_replaced_screen = None;
+        }
+        if screen != Screen::Mod && owner.is_none() {
+            self.native_replaced_screen = None;
         }
         if leaving_mod_screen || owner.is_some() {
             // The mod screen is removed, or a new mod screen takes
@@ -385,6 +398,7 @@ impl Game<'_> {
         match decision {
             ScreenDecision::Keep => return false,
             ScreenDecision::ModScreen(mod_id) => {
+                self.native_replaced_screen = None;
                 self.apply_screen(Screen::Mod, Some(mod_id));
                 self.screen_state.observed = self.observed_now();
                 return false;
@@ -720,6 +734,7 @@ pub(super) struct OpenNativeScreen {
     block: Option<String>,
     block_origin: Option<Pos>,
     screen: mod_api::Screen,
+    player_equipment: bool,
     slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
@@ -1027,7 +1042,7 @@ impl Game<'_> {
     }
 
     /// Only the inventory screen renders a server-opened container.
-    fn screen_menu_name(&self, screen: Screen) -> Option<&str> {
+    pub(super) fn screen_menu_name(&self, screen: Screen) -> Option<&str> {
         if screen == Screen::Inventory {
             self.remote_menu_type().filter(|menu| !menu.is_empty())
         } else {
@@ -1099,8 +1114,12 @@ impl Game<'_> {
         // left down, right down, left up sends no drag while right is still held.
         self.drag_button = pressed.then_some(button);
     }
-    pub(super) fn screen_mouse_dragged(&self, previous: (f32, f32)) -> ScreenMousePre {
-        if !self.screen_mouse_hooks_input() || self.cursor == previous {
+    pub(super) fn screen_mouse_dragged(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> ScreenMousePre {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
             return ScreenMousePre::NotFired;
         }
         let button = if self.pad_synthetic_input() {
@@ -1122,7 +1141,7 @@ impl Game<'_> {
             return ScreenMousePre::NotFired;
         };
         let button = super::glfw_button(button);
-        let delta = [self.cursor.0 - previous.0, self.cursor.1 - previous.1];
+        let delta = metrics.drag_delta(previous, self.cursor);
         let mut canceled = false;
         self.native_screen_mouse_dragged_pre(
             &screen,
@@ -1144,8 +1163,12 @@ impl Game<'_> {
     /// Cancel skips screen motion handlers; the cursor keeps its new
     /// position either way. Motion that passes also reaches the
     /// `screen_pointer_motion` listeners.
-    pub(super) fn screen_mouse_moved_canceled(&self, previous: (f32, f32)) -> bool {
-        if !self.screen_mouse_hooks_input() || self.cursor == previous {
+    pub(super) fn screen_mouse_moved_canceled(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> bool {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
             return false;
         }
         let held = if self.pad_synthetic_input() {
@@ -1162,7 +1185,7 @@ impl Game<'_> {
         let Some(screen) = self.screen_view_now() else {
             return false;
         };
-        let delta = [self.cursor.0 - previous.0, self.cursor.1 - previous.1];
+        let delta = metrics.drag_delta(previous, self.cursor);
         let modifiers = super::glfw_modifiers(self.modifiers);
         let mut canceled = false;
         self.native_screen_mouse_moved_pre(&screen, delta, modifiers, &mut canceled);
@@ -1798,7 +1821,7 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|p| p.entity_id == attacker)
         {
-            self.owner_damage_uuid()
+            self.acting_damage_uuid()
         } else {
             self.lan
                 .as_ref()
@@ -1808,12 +1831,8 @@ impl Game<'_> {
         Attack {
             attacker,
             held,
-            projectile: None,
-            projectile_is_arrow: false,
-            direct: None,
-            position: None,
-            projectile_weapon: None,
             player_uuid,
+            ..Default::default()
         }
     }
     /// [`Self::attack_of`] for the attacker a damage source names: the player, a mob, or (none)
@@ -1822,7 +1841,7 @@ impl Game<'_> {
         match attacker {
             Some(Who::Player) => {
                 let mut attack = self.attack_of(self.player.as_ref().map_or(0, |p| p.entity_id));
-                attack.player_uuid = self.owner_damage_uuid();
+                attack.player_uuid = self.acting_damage_uuid();
                 attack
             }
             Some(Who::Mob(id)) => self.attack_of(id as i32),
@@ -2233,7 +2252,13 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        b.neighbour_update(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+            update,
+        );
         true
     }
     /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
@@ -2251,7 +2276,12 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        b.neighbor_changed_at(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+        );
         true
     }
     pub(super) fn native_set_block(
@@ -2634,6 +2664,7 @@ impl Game<'_> {
                 self.pad_clear_focus();
                 self.native_mod_screen = None;
                 self.native_mod_screen_menu = None;
+                self.native_replaced_screen = None;
                 self.mod_screen_detached_menu = None;
                 return;
             }
@@ -2646,6 +2677,7 @@ impl Game<'_> {
         }
         self.native_mod_screen = None;
         self.native_mod_screen_menu = None;
+        self.native_replaced_screen = None;
         // Removed now (or never up): the detached menu drops with the
         // screen. Kept by a veto, the early return above leaves it up
         // until a later close removes the screen.
@@ -2897,7 +2929,7 @@ impl Game<'_> {
     }
     /// Whether a mod canceled the block the player's `ctx` would place
     /// (`entity_place`): nothing is previewed unless a mod listens.
-    pub(super) fn player_place_canceled(&mut self, ctx: &PlaceContext) -> bool {
+    pub(super) fn player_placement_canceled(&mut self, ctx: &PlaceContext) -> bool {
         if !mod_api::__private::listened(mod_api::HookId::EntityPlace) {
             return false;
         }
@@ -3572,22 +3604,40 @@ impl Game<'_> {
             .as_ref()
             .map(|s| (s.position[0], s.position[1]))
     }
-    /// The container slots the open mod screen shows (300.. ids).
+    /// The container slots the open mod screen shows (300.. ids), plus
+    /// 560..565 when the menu declares `player_equipment`.
     pub(super) fn native_screen_slots(&self) -> Option<Vec<usize>> {
         let s = self.shown_native_screen()?;
         let shown = s.screen.slots.iter().enumerate();
-        Some(
-            shown
-                .filter(|(_, p)| p.is_some())
-                .map(|(i, _)| 300 + i)
-                .collect(),
-        )
+        let mut out: Vec<usize> = shown
+            .filter(|(_, p)| p.is_some())
+            .map(|(i, _)| 300 + i)
+            .collect();
+        if s.player_equipment {
+            out.extend(560..565);
+        }
+        Some(out)
     }
     /// How many of those slots `native_screen_slots` lists, without building
     /// it (`Game::slot_count` asks every frame).
     pub(super) fn native_screen_slot_count(&self) -> Option<usize> {
         let s = self.shown_native_screen()?;
-        Some(s.screen.slots.iter().filter(|p| p.is_some()).count())
+        Some(
+            s.screen.slots.iter().filter(|p| p.is_some()).count()
+                + if s.player_equipment { 5 } else { 0 },
+        )
+    }
+    /// Top-left of the armour column on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_armor(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.armor_x, s.screen.armor_y))
+    }
+    /// Top-left of the off-hand slot on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_offhand(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.offhand_x, s.screen.offhand_y))
     }
     /// The first row of the player's inventory on the open mod screen.
     pub(super) fn native_screen_inventory_y(&self) -> Option<f32> {
@@ -3685,15 +3735,23 @@ impl Game<'_> {
             self.drop_unreturned_tick_contents(pos, taken);
         }
     }
-    /// Menu button `id` on the mod container at `pos` (`clickMenuButton`),
-    /// with the acting player's cursor stack (`carried`, read and written).
+    /// Menu button `id` on mod menu `menu` (`clickMenuButton`), with optional
+    /// block entity at `block_pos` (only for `Slots::Block`, never borrowed via
+    /// an optional `context.pos` on a blockless menu) and the acting player's
+    /// cursor stack (`carried`, read and written).
     pub(super) fn mod_menu_button(
         &mut self,
-        context: mod_api::item::menu::MenuButtonContext,
+        menu: &str,
+        block_pos: Option<Pos>,
+        context: mod_api::item::menu::MenuButtonClickContext,
         carried: &mut Option<ItemStack>,
+        valid: impl FnOnce(&Self) -> bool,
     ) {
-        let pos = (context.pos[0], context.pos[1], context.pos[2]);
-        if self.mod_menu_at(pos).is_none() {
+        let Some(pos) = block_pos else {
+            self.api_menu_button(menu, &context, None, carried, None, valid);
+            return;
+        };
+        if self.mod_menu_at(pos) != Some(menu) {
             return;
         }
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&pos) else {
@@ -3704,12 +3762,26 @@ impl Game<'_> {
         }
         let mut taken = std::mem::take(&mut **m);
         let items = taken.items.clone();
-        self.api_menu_button(&context, &mut taken, carried);
+        let legacy = mod_api::item::menu::MenuButtonContext {
+            player: context.player,
+            player_entity_id: context.player_entity_id,
+            pos: [pos.0, pos.1, pos.2],
+            id: context.id,
+        };
+        self.api_menu_button(
+            menu,
+            &context,
+            Some(&mut taken),
+            carried,
+            Some(&legacy),
+            valid,
+        );
         self.put_back_mod_block_entity(pos, taken, &items);
     }
     fn native_screen_cursor(&self, batch: &HudBatch) -> [f32; 2] {
         let (ox, oy) = self.inventory_origin(batch);
-        [self.cursor.0 - ox, self.cursor.1 - oy]
+        let (x, y) = self.cursor.input();
+        [x - ox, y - oy]
     }
     /// The cursor from the open mod screen's top left, with its block and
     /// data, for its press and tooltip hooks.
@@ -3739,12 +3811,13 @@ impl Game<'_> {
     }
     /// The open mod screen's tooltip under the cursor.
     pub(super) fn draw_native_screen_tooltip(&mut self, batch: &mut HudBatch) {
+        let (x, y) = self.cursor.pixel();
         let lines: Vec<(horizon_client::text::Text, u32)> = self
             .native_screen_tooltip_lines(batch)
             .into_iter()
             .map(|l| (horizon_client::text::Text::literal(l), u32::MAX))
             .collect();
-        self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+        self.draw_tooltip_lines(batch, &lines, x, y);
     }
     /// Options > Mods' rows for loaded code mods, after the content-only rows.
     pub(super) fn list_native_mods(&mut self) {
@@ -4150,11 +4223,10 @@ fn config_dir(game_dir: &Path) -> std::io::Result<PathBuf> {
 fn finite_params(params: [[f32; 4]; 8]) -> [[f32; 4]; 8] {
     params.map(|v| v.map(|x| if x.is_finite() { x } else { 0.0 }))
 }
-
 /// Whether `play_local_sound` takes this sound: a sound event's id (`sound_id`, as
 /// `native_play_sound` takes), a finite position, a volume and pitch at or above 0, a repeat
 /// gap that isn't negative, and a start a minute away at most.
-fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
+pub(in crate::game) fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
     sound_id(&sound.identifier)
         && sound
             .position
@@ -4165,6 +4237,7 @@ fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
         && sound.pitch.is_finite()
         && sound.pitch >= 0.0
         && sound.delay >= 0
+        && sound.effects.valid()
         && after <= 1200
 }
 
@@ -5676,6 +5749,7 @@ mod tests {
             block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
+            player_equipment: false,
             slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,

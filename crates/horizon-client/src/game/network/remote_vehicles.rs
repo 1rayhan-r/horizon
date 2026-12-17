@@ -107,7 +107,7 @@ impl Game<'_> {
     /// to what is behind. `attacking` keeps the special cases of each turn's own hit tests.
     pub(super) fn crosshair_entity(&self, attacking: bool) -> Option<EntityPick> {
         let (eye, dir) = self.aim()?;
-        let reach = self.entity_reach;
+        let reach = self.entity_interaction_range();
         let at = |d: f64, origin: Vec3| {
             [
                 eye[0] + dir[0] * d - origin.x,
@@ -212,7 +212,7 @@ impl Game<'_> {
                     Vec3::new(p.x - half, p.y, p.z - half),
                     Vec3::new(p.x + half, p.y + knot.height, p.z + half),
                 );
-                ray_box(eye, dir, self.entity_reach, bounds)
+                ray_box(eye, dir, self.entity_interaction_range(), bounds)
                     .map(|d| (id as i32, d, [p.x, p.y, p.z]))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -271,17 +271,17 @@ impl Game<'_> {
             let p = self.carts[i].position;
             hits.push((self.carts[i].id as i32, d, [p.x, p.y, p.z]));
         }
-        if let Some((tnt, distance)) = self.primed_tnt_hit(self.entity_reach) {
+        if let Some((tnt, distance)) = self.primed_tnt_hit(self.entity_interaction_range()) {
             let p = tnt.position;
             hits.push((tnt.id as i32, distance, [p.x, p.y, p.z]));
         }
-        if let Some((falling, distance)) = self.falling_block_hit(self.entity_reach) {
+        if let Some((falling, distance)) = self.falling_block_hit(self.entity_interaction_range()) {
             let p = falling.position;
             hits.push((falling.id as i32, distance, [p.x, p.y, p.z]));
         }
         // Interaction.isPickable: an invisible box the server clicks through
         // to its scripts, for both uses and attacks.
-        let reach = self.entity_reach;
+        let reach = self.entity_interaction_range();
         for (&id, i) in &self.interactions {
             if self.same_camera_vehicle_chain(id as u32) {
                 continue;
@@ -298,7 +298,7 @@ impl Game<'_> {
             // EndCrystal.isPickable: its 2 x 2 box, with the server's entity
             // id, not special_targets' local projectile target id.
             // Entity.interact passes on a crystal, so right clicks use the item.
-            let reach = self.entity_reach;
+            let reach = self.entity_interaction_range();
             for c in self
                 .crystals
                 .iter()
@@ -704,6 +704,75 @@ impl Game<'_> {
         ]
     }
 
+    /// `Entity.getRootVehicle` of this player: the vehicles from the one
+    /// it rides (`self.riding`) up to the root, direct vehicle first. A
+    /// mob's vehicle is its mount; any tracked kind's is the vehicle
+    /// `SetPassengers` seated it on.
+    fn riding_chain(&self) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut next = self.riding;
+        while let Some(id) = next {
+            if chain.contains(&id) {
+                break;
+            }
+            chain.push(id);
+            next = self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.extra.mount)
+                .or_else(|| {
+                    self.remote
+                        .as_ref()
+                        .and_then(|r| r.entities.get(&(id as i32)))
+                        .and_then(|t| t.vehicle)
+                });
+        }
+        chain
+    }
+
+    /// `Entity.isLocalInstanceAuthoritative` of the root of `chain`
+    /// (direct vehicle first), as the controlling-passenger recursion
+    /// resolves it (`Entity.isLocalClientAuthoritative`): each vehicle's
+    /// controller is the player (the direct vehicle: its mount or boat
+    /// checks) or the vehicle below it. Above the direct vehicle a mob's
+    /// controller is the mob below it when the fallback
+    /// `Mob.getControllingPassenger` gives one — it is this vehicle's
+    /// first passenger (`extra.rider`, from `SetPassengers`), this vehicle
+    /// not NoAI, the rider a mob not tagged `#non_controlling_rider` —
+    /// while a boat takes only a player as controller, so nothing above a
+    /// boat (or a boat above anything) qualifies.
+    fn root_vehicle_authoritative(&self, chain: &[u32]) -> bool {
+        let mut authoritative = true;
+        for (i, &id) in chain.iter().enumerate() {
+            let controller_is_player = i == 0;
+            if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
+                authoritative = if controller_is_player {
+                    self.drives(m)
+                } else {
+                    let rider = chain[i - 1];
+                    authoritative
+                        && !m.no_ai
+                        && m.extra.rider == Some(rider)
+                        && self.mobs.iter().find(|r| r.id == rider).is_some_and(|r| {
+                            !self
+                                .res
+                                .mob_data()
+                                .entity_has("minecraft:non_controlling_rider", &r.kind.id)
+                        })
+                };
+            } else if self.boats.iter().any(|b| b.id == id) {
+                authoritative = controller_is_player && self.controls_boat(id);
+            } else {
+                authoritative = false;
+            }
+            if !authoritative {
+                return false;
+            }
+        }
+        authoritative
+    }
+
     /// `ClientPacketListener.handleMoveVehicle`: the server put the boat or
     /// the mount the player drives back. The vehicle is snapped there
     /// (`absSnapTo`, which keeps its motion) unless it is already within
@@ -711,7 +780,18 @@ impl Game<'_> {
     /// is (`ServerboundMoveVehiclePacket.fromEntity`), outside its tick's own.
     pub(super) fn remote_move_vehicle(&mut self, position: [f64; 3], yaw: f32, pitch: f32) {
         let at = Vec3::new(position[0], position[1], position[2]);
-        let reply = if let Some(id) = self.driven_mount().map(|m| m.id) {
+        // `player.getRootVehicle()`: the correction names the root of the
+        // player's stack, and only answers when that root is this client's
+        // to move (`isLocalInstanceAuthoritative`).
+        let chain = self.riding_chain();
+        let Some(&root) = chain.last() else {
+            return;
+        };
+        if !self.root_vehicle_authoritative(&chain) {
+            return;
+        }
+        let reply = if self.mobs.iter().any(|m| m.id == root) {
+            let id = root;
             let i = self.mobs.iter().position(|m| m.id == id).unwrap();
             if self.correct_vehicle(id, self.mobs[i].position, at) {
                 let m = &mut self.mobs[i];
@@ -724,11 +804,7 @@ impl Game<'_> {
             let m = &self.mobs[i];
             self.vehicle_move(id, mount_move(m))
         } else {
-            let Some(i) = self
-                .riding
-                .filter(|&id| self.controls_boat(id))
-                .and_then(|id| self.boats.iter().position(|b| b.id == id))
-            else {
+            let Some(i) = self.boats.iter().position(|b| b.id == root) else {
                 return;
             };
             let b = &self.boats[i];

@@ -498,9 +498,13 @@ pub(crate) fn install_stack_hooks() {
 
 struct ApiSlot<'a> {
     engine: &'a mut dyn crate::menu::SlotView,
+    direction: mod_api::StackedOnOtherDirection,
     invalid: bool,
 }
 impl mod_api::item::menu::SlotView for ApiSlot<'_> {
+    fn stacking_direction(&self) -> mod_api::StackedOnOtherDirection {
+        self.direction
+    }
     fn item(&self) -> Option<ApiStack> {
         self.engine.item().and_then(|s| s.try_into_api().ok())
     }
@@ -512,6 +516,20 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
     }
     fn allow_modification(&self) -> bool {
         self.engine.allow_modification()
+    }
+    fn set(&mut self, stack: Option<ApiStack>) {
+        let value = match stack
+            .as_ref()
+            .map(|s| s.try_into_engine(self.engine.items()))
+            .transpose()
+        {
+            Ok(s) => s,
+            Err(_) => {
+                self.invalid = true;
+                return;
+            }
+        };
+        self.engine.set(value);
     }
     fn safe_insert(&mut self, stack: Option<ApiStack>, count: u32) -> Option<ApiStack> {
         let value = match stack
@@ -577,9 +595,32 @@ pub(crate) fn stacked_on_other(
     event: &mut crate::menu::StackedOnOther<'_>,
     canceled: &mut bool,
 ) {
-    if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
-        return;
-    }
+    let target_item: Option<std::sync::Arc<str>> = match event.direction {
+        mod_api::StackedOnOtherDirection::Event => {
+            if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            None
+        }
+        mod_api::StackedOnOtherDirection::CarriedOnOther => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.carried.0.as_ref().map(|s| s.item.clone()) else {
+                return;
+            };
+            Some(item)
+        }
+        mod_api::StackedOnOtherDirection::OtherStackedOnMe => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.clicked.item().map(|s| s.item) else {
+                return;
+            };
+            Some(item)
+        }
+    };
     let Ok(mut carried) = event.carried.0.try_into_api() else {
         return;
     };
@@ -590,6 +631,7 @@ pub(crate) fn stacked_on_other(
     let mut run = |clicked: &mut dyn crate::menu::SlotView| {
         let mut slot = ApiSlot {
             engine: clicked,
+            direction: event.direction,
             invalid: false,
         };
         let mut api = mod_api::item::menu::StackedOnOther {
@@ -603,11 +645,21 @@ pub(crate) fn stacked_on_other(
             clicked: &mut slot,
             cancellation_result,
         };
-        mod_api::dispatch_item_stacked_on_other(
-            &horizon_client_render::api_context::LoopReader(context).context(),
-            &mut api,
-            &mut candidate_canceled,
-        );
+        let reader = horizon_client_render::api_context::LoopReader(context);
+        let loop_ctx = reader.context();
+        match target_item.as_deref() {
+            None => mod_api::dispatch_item_stacked_on_other(
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+            Some(item) => mod_api::dispatch_item_stacked_on_other_part(
+                item,
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+        }
         cancellation_result = api.cancellation_result;
         if slot.invalid {
             return false;
@@ -1187,26 +1239,51 @@ impl super::Game<'_> {
 
     pub(in crate::game) fn api_menu_button(
         &mut self,
-        context: &mod_api::item::menu::MenuButtonContext,
-        entity: &mut crate::containers::ModBlockEntity,
+        menu: &str,
+        context: &mod_api::item::menu::MenuButtonClickContext,
+        entity: Option<&mut crate::containers::ModBlockEntity>,
         carried: &mut Option<EngineStack>,
+        legacy: Option<&mod_api::item::menu::MenuButtonContext>,
+        valid: impl FnOnce(&Self) -> bool,
     ) {
-        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButton)
-            && !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonValid)
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonClick)
+            && (legacy.is_none()
+                || (!mod_api::__private::has_part_hook(mod_api::HookId::MenuButton)
+                    && !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonValid)))
         {
             return;
         }
-        let (Ok(mut api), Ok(mut cursor)) = (entity.try_into_api(), carried.try_into_api()) else {
+        let Ok(mut cursor) = carried.try_into_api() else {
             return;
         };
-        let revision = api.revision();
+        let mut api_entity = match entity {
+            Some(entity) => {
+                let Ok(api) = entity.try_into_api() else {
+                    return;
+                };
+                let revision = api.revision();
+                Some((entity, api, revision))
+            }
+            None => None,
+        };
         let original = cursor.clone();
-        let mut cancel = false;
-        self.native_menu_button_valid(context, &mut api, &mut cancel);
-        if cancel {
+        if let (Some(context), Some((_, api, _))) = (legacy, api_entity.as_mut()) {
+            let mut cancel = false;
+            self.native_menu_button_valid(context, api, &mut cancel);
+            if cancel {
+                return;
+            }
+            self.native_menu_button(context, api, &mut cursor);
+        }
+        self.native_menu_button_click(
+            menu,
+            context,
+            api_entity.as_mut().map(|(_, api, _)| api),
+            &mut cursor,
+        );
+        if !valid(self) {
             return;
         }
-        self.native_menu_button(context, &mut api, &mut cursor);
         let cursor = if cursor == original {
             Ok(None)
         } else {
@@ -1215,15 +1292,26 @@ impl super::Game<'_> {
                 .map(Some)
                 .map_err(|_| BlockEntitySnapshotError::InvalidStack)
         };
-        if let Ok(Some(cursor)) = finish_block_entity_writeback(
-            entity,
-            &api,
-            revision,
-            self.items(),
-            "menu_button",
-            cursor,
-        ) {
-            *carried = cursor;
+        match api_entity {
+            Some((entity, api, revision)) => {
+                if let Ok(Some(cursor)) = finish_block_entity_writeback(
+                    entity,
+                    &api,
+                    revision,
+                    self.items(),
+                    "menu_button",
+                    cursor,
+                ) {
+                    *carried = cursor;
+                }
+            }
+            None => match cursor {
+                Ok(Some(cursor)) => *carried = cursor,
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("mod menu_button cursor write refused: {error:?}");
+                }
+            },
         }
     }
     pub(in crate::game) fn api_menu_quick_move(

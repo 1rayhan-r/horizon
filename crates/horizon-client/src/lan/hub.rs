@@ -138,6 +138,8 @@ pub struct BodyFlags {
     pub crouching: bool,
     /// `LivingEntity.isAutoSpinAttack`: Riptide's spin.
     pub spin_attack: bool,
+    /// Mod-held pose (`EntityRef::set_pose` with `hold = true`): takes precedence over desired pose.
+    pub held_pose: Option<crate::pose::Pose>,
     /// `Entity.isOnFire`.
     pub on_fire: bool,
     /// `Entity.isInvisible`: the invisibility effect.
@@ -1750,6 +1752,22 @@ impl Hub {
         }
     }
 
+    /// Resolve a placed guest by UUID across any level, preferring an online player, then a
+    /// fake player in `preferred_dimension`, then a placed fake player in another level.
+    pub fn holder_guest_any_level(&self, uuid: u128, preferred_dimension: &str) -> Option<&Guest> {
+        self.holder_guest(uuid, preferred_dimension).or_else(|| {
+            match self.guests.uuid_row_info(uuid)? {
+                (first, 1) => {
+                    let g = &self.guests[first];
+                    g.placed.then_some(g)
+                }
+                (first, _) => self.guests[first..]
+                    .iter()
+                    .find(|g| g.placed && g.uuid == uuid),
+            }
+        })
+    }
+
     /// Placed network players in join order.
     pub fn online_players(&self) -> impl Iterator<Item = &Guest> {
         self.guests
@@ -3249,6 +3267,7 @@ impl Hub {
             g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
             g.pending_move = None;
             g.movement_boundary = None;
+            g.clear_player_displacements();
             if let Some(p) = position {
                 g.position = p;
                 (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
@@ -3730,11 +3749,18 @@ impl Hub {
                     self.apply_last_seen(i, &c.last_seen, events);
                 }
                 S::ChatAck(c) => self.chat_ack(i, c.offset, events),
+                S::CustomPayload(p)
+                    if p.channel == horizon_protocol::player_displacement::CHANNEL =>
+                {
+                    self.guests
+                        .update(i, |g| g.acknowledge_player_displacement(&p.data));
+                }
                 S::AcceptTeleportation(_)
                 | S::PlayerLoaded(_)
                 | S::ChunkBatchReceived(_)
                 | S::ClientInformation(_)
                 | S::ClientTickEnd(_)
+                | S::DebugSubscriptionRequest(_)
                 | S::KeepAlive(_)
                 | S::PingRequest(_)
                 | S::Pong(_) => {
@@ -3946,6 +3972,9 @@ impl Hub {
 
     pub(super) fn remove_guest(&mut self, i: usize, reason: &str) -> Guest {
         let mut g = self.guests.remove(i);
+        // The connection's debug subscriptions die with it, as
+        // `ServerDebugSubscribers.tick` prunes a gone player's entries.
+        g.debug_subscriptions.clear();
         self.lan.shared.terrain.remove_player(g.conn);
         super::chunk_watch::unwatch_all(&mut self.chunk_watches, &mut g);
         if let Some(m) = g
@@ -5049,9 +5078,11 @@ impl Hub {
     ) -> EntityState {
         let (sneaking, sprinting, sleeping) = flags;
         let shared = shared_flags(sneaking, sprinting, &body);
-        // Player.getDesiredPose (and updatePlayerPose's crawl): sleeping,
-        // swimming, gliding, Riptide's spin, crouching.
-        let pose = if sleeping {
+        // Player.getDesiredPose (and updatePlayerPose's crawl): held pose first,
+        // then sleeping, swimming, gliding, Riptide's spin, crouching.
+        let pose = if let Some(held) = body.held_pose {
+            held.id()
+        } else if sleeping {
             2
         } else if body.swimming || body.crawling {
             3
@@ -5141,9 +5172,11 @@ impl Hub {
     ) {
         let (sneaking, sprinting, sleeping) = flags;
         let shared = shared_flags(sneaking, sprinting, &body);
-        // Player.getDesiredPose (and updatePlayerPose's crawl): sleeping,
-        // swimming, gliding, Riptide's spin, crouching.
-        let pose = if sleeping {
+        // Player.getDesiredPose (and updatePlayerPose's crawl): held pose first,
+        // then sleeping, swimming, gliding, Riptide's spin, crouching.
+        let pose = if let Some(held) = body.held_pose {
+            held.id()
+        } else if sleeping {
             2
         } else if body.swimming || body.crawling {
             3
@@ -6071,9 +6104,11 @@ impl Hub {
             });
         }
         // An action the game runs after this pass has a move queued behind it: the
-        // move waits for the next tick, but the arm swing the client sent right after
-        // the action is still handled with it, as vanilla handles both in this tick
-        // (the swing starts the attack strength again, #7817).
+        // move waits for the next tick, but what the client sent right after the
+        // action, before that move, is still handled with it, as vanilla handles
+        // every packet of the tick in order: the arm swing (it starts the attack
+        // strength again, #7817) and another drop (holding key.drop sends several a
+        // tick; each reads the same position and slot as the one before it, #24560).
         loop {
             if self.discard_closed_input(i) || self.holds_for_move(i) {
                 if self.pause_for_move(i, &mut credits, events) {
@@ -6084,7 +6119,14 @@ impl Hub {
             if *held
                 && !matches!(
                     self.guests[i].inbox.front(),
-                    Some(InboxItem::Packet(S::Punch(_), _) | InboxItem::Raw(_, _))
+                    Some(
+                        InboxItem::Packet(S::Punch(_), _)
+                            | InboxItem::Packet(
+                                S::PlayerAction(play::PlayerAction { action: 4 | 5, .. }),
+                                _
+                            )
+                            | InboxItem::Raw(_, _)
+                    )
                 )
             {
                 break;
@@ -6229,6 +6271,13 @@ impl Hub {
                 }
                 S::MovePlayerStatus(p) => {
                     self.move_player(i, None, None, p.flags, ctx, events);
+                }
+                S::CustomPayload(p)
+                    if p.channel == horizon_protocol::player_displacement::CHANNEL =>
+                {
+                    // The echo and ordinary movement arrive on the same play stream.
+                    self.guests
+                        .update(i, |g| g.acknowledge_player_displacement(&p.data));
                 }
                 S::CustomPayload(p)
                     if p.channel == horizon_protocol::passage_sync::CROSS_CHANNEL =>
@@ -6611,6 +6660,15 @@ impl Hub {
             self.kick(conn, invalid_movement());
             return;
         }
+        // A position sent before a server displacement was seen is still in the old
+        // coordinate frame. Rotation-only/status reports already use the current position.
+        if self.guests[i].displacement_expired(self.ticks) {
+            // A missing echo leaves the coordinate frame ambiguous. Resynchronize
+            // rather than applying the same translation to reports indefinitely.
+            self.resend_teleport(i, None);
+            return;
+        }
+        let pos = pos.map(|p| self.guests[i].rebase_player_position(p));
         if self.anticheat.is_some() {
             self.anticheat_moved(i, pos, rot, flags);
         }
@@ -6804,14 +6862,29 @@ impl Hub {
             }
         };
         let (wrongly, refusal, stands) = self.collide(i, to, ctx);
-        if wrongly {
+        // Walking and a displacement may not commute at a wall. An old-frame
+        // report that cannot be rebased legally must not move the server body,
+        // but a teleport for it would discard the client's newer prediction.
+        let stale_at_obstacle = refusal.is_some()
+            && refusal != Some(Cause::Gate)
+            && hearing == Hearing::Heard
+            && has_position
+            && self.guests[i].has_player_displacement();
+        if wrongly && !stale_at_obstacle {
             let line = format!("{} moved wrongly!", self.guests[i].name);
             events.push(HostEvent::Warn(line));
         }
         if let Some(cause) = refusal {
-            self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
-            self.note_pullback(i, cause, start, to, ctx);
-            self.resend_teleport(i, Some(start));
+            self.guests.update(i, |g| {
+                (g.yaw, g.pitch) = (yaw, pitch);
+                if stale_at_obstacle {
+                    g.head_yaw = yaw;
+                }
+            });
+            if !stale_at_obstacle {
+                self.note_pullback(i, cause, start, to, ctx);
+                self.resend_teleport(i, Some(start));
+            }
             return;
         }
         // The anticheat's `ground`: a claim of the ground with nothing to
@@ -7721,6 +7794,7 @@ impl Hub {
             }
             // PlayerList.respawn: into the level in place (the respawn level).
             g.dimension = self.config.dimension.as_str().into();
+            g.clear_player_displacements();
             // A new player: a mod's collision exclusions were the dead one's (arismoko/horizon#3717),
             // and so were the blocks told under its ground claims.
             g.collision_exclusions.clear();
@@ -7935,6 +8009,7 @@ impl Hub {
             super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
             g.dimension = self.config.dimension.as_str().into();
             g.level_entered = self.ticks;
+            g.clear_player_displacements();
             // A mod's collision exclusions were the old level's (arismoko/horizon#3717).
             g.collision_exclusions.clear();
             // A mod's weather and time for the player were the old level's.
@@ -8136,6 +8211,7 @@ pub fn guest_body(g: &Guest) -> BodyFlags {
         crawling: m.is_some_and(|m| m.pose == crate::pose::Pose::Swimming && !m.swimming),
         crouching: m.is_some_and(|m| m.pose == crate::pose::Pose::Crouching),
         spin_attack: m.is_some_and(|m| m.auto_spin_attack_ticks > 0),
+        held_pose: m.filter(|m| m.held_pose).map(|m| m.pose),
         on_fire: m.is_some_and(|m| m.fire_ticks > 0),
         // ServerPlayer.updateInvisibilityStatus: a spectator is always invisible.
         invisible: g.effects.get("invisibility").is_some() || g.spectator(),
@@ -9145,12 +9221,22 @@ mod guest_lookup_and_sync_hidden_tests {
             Some(0)
         );
         assert!(hub.holder_guest(55, "minecraft:overworld").is_none());
+        assert_eq!(
+            hub.holder_guest_any_level(55, "minecraft:overworld")
+                .map(|g| g.conn),
+            Some(0)
+        );
         // Single-row fast paths:
         assert_eq!(
             hub.holder_guest(56, "minecraft:the_end").map(|g| g.uuid),
             Some(56)
         );
         assert!(hub.holder_guest(56, "minecraft:overworld").is_none());
+        assert_eq!(
+            hub.holder_guest_any_level(56, "minecraft:overworld")
+                .map(|g| g.uuid),
+            Some(56)
+        );
         assert_eq!(
             hub.holder_guest(57, "minecraft:overworld").map(|g| g.conn),
             Some(12)
