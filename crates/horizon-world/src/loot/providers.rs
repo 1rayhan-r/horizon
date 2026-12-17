@@ -809,7 +809,7 @@ pub fn time_check_matches<R: RandomSource, H: ProviderHost<R>>(
         host,
         &c["value"],
         |_| Some(value as i32),
-        |host, bound| int_range_provider(host, place, bound),
+        |host, bound| int_range_provider(host, Some(place), bound),
     )
 }
 
