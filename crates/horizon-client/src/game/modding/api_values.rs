@@ -498,9 +498,13 @@ pub(crate) fn install_stack_hooks() {
 
 struct ApiSlot<'a> {
     engine: &'a mut dyn crate::menu::SlotView,
+    direction: mod_api::StackedOnOtherDirection,
     invalid: bool,
 }
 impl mod_api::item::menu::SlotView for ApiSlot<'_> {
+    fn stacking_direction(&self) -> mod_api::StackedOnOtherDirection {
+        self.direction
+    }
     fn item(&self) -> Option<ApiStack> {
         self.engine.item().and_then(|s| s.try_into_api().ok())
     }
@@ -512,6 +516,20 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
     }
     fn allow_modification(&self) -> bool {
         self.engine.allow_modification()
+    }
+    fn set(&mut self, stack: Option<ApiStack>) {
+        let value = match stack
+            .as_ref()
+            .map(|s| s.try_into_engine(self.engine.items()))
+            .transpose()
+        {
+            Ok(s) => s,
+            Err(_) => {
+                self.invalid = true;
+                return;
+            }
+        };
+        self.engine.set(value);
     }
     fn safe_insert(&mut self, stack: Option<ApiStack>, count: u32) -> Option<ApiStack> {
         let value = match stack
@@ -577,9 +595,32 @@ pub(crate) fn stacked_on_other(
     event: &mut crate::menu::StackedOnOther<'_>,
     canceled: &mut bool,
 ) {
-    if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
-        return;
-    }
+    let target_item: Option<std::sync::Arc<str>> = match event.direction {
+        mod_api::StackedOnOtherDirection::Event => {
+            if !mod_api::__private::listened(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            None
+        }
+        mod_api::StackedOnOtherDirection::CarriedOnOther => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.carried.0.as_ref().map(|s| s.item.clone()) else {
+                return;
+            };
+            Some(item)
+        }
+        mod_api::StackedOnOtherDirection::OtherStackedOnMe => {
+            if !mod_api::__private::has_part_hook(mod_api::HookId::ItemStackedOnOther) {
+                return;
+            }
+            let Some(item) = event.clicked.item().map(|s| s.item) else {
+                return;
+            };
+            Some(item)
+        }
+    };
     let Ok(mut carried) = event.carried.0.try_into_api() else {
         return;
     };
@@ -589,6 +630,7 @@ pub(crate) fn stacked_on_other(
     let mut run = |clicked: &mut dyn crate::menu::SlotView| {
         let mut slot = ApiSlot {
             engine: clicked,
+            direction: event.direction,
             invalid: false,
         };
         let mut api = mod_api::item::menu::StackedOnOther {
@@ -602,11 +644,21 @@ pub(crate) fn stacked_on_other(
             clicked: &mut slot,
             cancellation_result,
         };
-        mod_api::dispatch_item_stacked_on_other(
-            &horizon_client_render::api_context::LoopReader(context).context(),
-            &mut api,
-            &mut candidate_canceled,
-        );
+        let reader = horizon_client_render::api_context::LoopReader(context);
+        let loop_ctx = reader.context();
+        match target_item.as_deref() {
+            None => mod_api::dispatch_item_stacked_on_other(
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+            Some(item) => mod_api::dispatch_item_stacked_on_other_part(
+                item,
+                &loop_ctx,
+                &mut api,
+                &mut candidate_canceled,
+            ),
+        }
         cancellation_result = api.cancellation_result;
         if slot.invalid {
             return false;
@@ -1049,6 +1101,69 @@ mod brewed_boundary_tests {
     }
 }
 
+#[cfg(test)]
+mod anvil_craft_boundary_tests {
+    use super::*;
+    struct NoHost;
+    impl mod_api::Host for NoHost {}
+    mod_api::impl_host_areas!(NoHost);
+    impl mod_api::ServerHost for NoHost {}
+    mod_api::impl_server_host_areas!(NoHost);
+    struct Watch(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, i32)>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Watch {
+        fn anvil_craft_pre(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPreEvent<'_>,
+        ) -> mod_api::Flow {
+            self.0.lock().unwrap().push(("pre", event.craft.xp_cost));
+            mod_api::Flow::Continue
+        }
+        fn anvil_craft_post(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPostEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push(("post", event.craft.xp_cost));
+        }
+    }
+    #[test]
+    fn anvil_craft_pre_and_post_receive_the_converted_xp_cost() {
+        prepare_stack_boundary_tests();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "watch",
+                Box::new(Watch(seen.clone())),
+            )]
+            .into(),
+            || {
+                let craft = crate::menu::AnvilCraft {
+                    left: Some(EngineStack::new("minecraft:iron_sword", 1)),
+                    right: Some(EngineStack::new("minecraft:stick", 1)),
+                    output: EngineStack::new("minecraft:iron_sword", 1),
+                    xp_cost: 7,
+                }
+                .try_into_api()
+                .unwrap();
+                let mut cancel = false;
+                mod_api::dispatch_anvil_craft_pre(
+                    &mut NoHost,
+                    9,
+                    "Steve",
+                    [1, 64, 2],
+                    &craft,
+                    &mut cancel,
+                );
+                assert!(!cancel);
+                mod_api::dispatch_anvil_craft_post(&mut NoHost, 9, "Steve", [1, 64, 2], &craft);
+            },
+        );
+        assert_eq!(*seen.lock().unwrap(), [("pre", 7), ("post", 7)]);
+    }
+}
+
 impl super::Game<'_> {
     pub(in crate::game) fn api_block_entity_update_tag(
         pos: [i32; 3],
@@ -1122,7 +1237,9 @@ impl super::Game<'_> {
         entity: &mut crate::containers::ModBlockEntity,
         carried: &mut Option<EngineStack>,
     ) {
-        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButton) {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuButton)
+            && !mod_api::__private::has_part_hook(mod_api::HookId::MenuButtonValid)
+        {
             return;
         }
         let (Ok(mut api), Ok(mut cursor)) = (entity.try_into_api(), carried.try_into_api()) else {
@@ -1130,6 +1247,11 @@ impl super::Game<'_> {
         };
         let revision = api.revision();
         let original = cursor.clone();
+        let mut cancel = false;
+        self.native_menu_button_valid(context, &mut api, &mut cancel);
+        if cancel {
+            return;
+        }
         self.native_menu_button(context, &mut api, &mut cursor);
         let cursor = if cursor == original {
             Ok(None)
@@ -1951,6 +2073,29 @@ mod gui_draw_boundary_tests {
                 tex: [128, 64],
                 color: 0xAABBCCDD,
             },
+            D::PlayerFace {
+                uuid: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+                x: 71,
+                y: -72,
+                size: 16,
+                hat: true,
+                flip: true,
+                color: 0x80FF_CCAA,
+            },
+            D::Triangles(vec![[
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [1.0, 2.0],
+                    argb: 0xFFFF_0000,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [3.0, 4.0],
+                    argb: 0x8000_FF00,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [5.0, 6.0],
+                    argb: 0x4000_00FF,
+                },
+            ]]),
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());

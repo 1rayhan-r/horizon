@@ -363,6 +363,51 @@ fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32) {
     };
 }
 
+/// Where the entity stage's `entity_normal_map` and `entity_specular_map` read the shared atlas's
+/// LabPBR maps, in its group, for a pack that sets `[entity] entity_maps`.
+pub const ENTITY_NORMALS_BINDING: u32 = 82;
+pub const ENTITY_SPECULAR_BINDING: u32 = 83;
+
+/// The entity stage's LabPBR maps: the resource packs' `_n` and `_s` beside an entity's, item's or
+/// block's texture, as paged maps of the shared atlas (the renderer's `paged_maps.rs`, whose
+/// layout this reads: a header texel with the atlas's size, one with the value where no texture
+/// has a map, a table of the atlas's 16x16 pages, then the pages that hold a map).
+pub const ENTITY_MAPS: &str = "\
+@group(3) @binding(82) var horizon_entity_normals: texture_2d<f32>;
+@group(3) @binding(83) var horizon_entity_specular: texture_2d<f32>;
+fn horizon_entity_paged(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let w = i32(textureDimensions(t).x);
+    if w < 16 {
+        return textureLoad(t, vec2(0i), 0);
+    }
+    let h = vec4<i32>(round(textureLoad(t, vec2(0i), 0) * 255.0));
+    let size = max(vec2<i32>(h.x | (h.y << 8u), h.z | (h.w << 8u)), vec2(1i));
+    let texel = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2(0i), size - 1);
+    let pages = (size + 15) >> vec2(4u);
+    let entry = 2 + (texel.y >> 4u) * pages.x + (texel.x >> 4u);
+    let e = vec4<i32>(round(textureLoad(t, vec2(entry % w, entry / w), 0) * 255.0));
+    let k = e.x | (e.y << 8u) | (e.z << 16u);
+    if k == 0 {
+        return textureLoad(t, vec2(1i, 0i), 0);
+    }
+    let rows = ((2 + pages.x * pages.y + w - 1) / w + 15) & ~15;
+    let per_row = w >> 4u;
+    let page = vec2((k - 1) % per_row, (k - 1) / per_row) * 16 + vec2(0, rows);
+    return textureLoad(t, page + (texel & vec2(15)), 0);
+}
+// The resource packs' LabPBR normal map at `uv` (EntityInput.uv), one texel, nearest: rg the
+// normal's x and y in the texture's space (x along u, y down the texture; 0..1 for -1..1), b
+// ambient occlusion, a height. (0.5, 0.5, 1, 1) where the texture has none.
+fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_normals, uv);
+}
+// The LabPBR specular map at `uv` (r perceptual smoothness, g F0 or a metal's id, b porosity or
+// subsurface scattering, a emission, 1 none). (0, 0, 0, 0) where the texture has none.
+fn entity_specular_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_specular, uv);
+}
+";
+
 /// The entity prelude's `set_surface`, under `[entity] surface = true`.
 const ENTITY_SURFACE: &str = concat!(
     "\
@@ -1791,8 +1836,9 @@ impl StageKind {
     /// camera's block, the world's heights, skylight and ceiling), for a pack whose files name
     /// one of them (`names_world`). `optional`: the `Frame`'s optional trailing fields
     /// (`OptionalFrameFields`): the flash fields, when a file names either one, the nearest
-    /// bolt, when a file names it, the dynamic lights, when a file names either one, and the
-    /// boss bar field, when a file names `boss_battle`.
+    /// bolt, when a file names it, the dynamic lights, when a file names either one, the
+    /// boss bar field, when a file names `boss_battle`, the player state fields, when a file
+    /// names any field in that group, and the held item ids, when a file names `held_item`.
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
@@ -2224,19 +2270,16 @@ pub fn entry<'a>(
     }
 }
 
-/// The names in WGSL `text` outside its comments (block comments nest), each with its byte
-/// offset, in order.
-pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut names = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if text[at..].starts_with("//") {
-            at += text[at..].find('\n').unwrap_or(text.len() - at);
+/// Advance over whitespace and WGSL comments, including nested block comments.
+fn skip_trivia(text: &str, mut at: usize) -> usize {
+    while at < text.len() {
+        let rest = text[at..].trim_start();
+        at = text.len() - rest.len();
+        if rest.starts_with("//") {
+            at += text[at..].find(['\n', '\r']).unwrap_or(text.len() - at);
         } else if text[at..].starts_with("/*") {
             let mut depth = 0;
-            while at < bytes.len() {
+            while at < text.len() {
                 let (opens, closes) = (text[at..].starts_with("/*"), text[at..].starts_with("*/"));
                 depth += i32::from(opens) - i32::from(closes);
                 // A character of any width: `at` stays on a boundary.
@@ -2248,7 +2291,26 @@ pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
                     break;
                 }
             }
-        } else if word(bytes[at]) {
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// The names in WGSL `text` outside its comments (block comments nest), each with its byte
+/// offset, in order.
+pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        at = skip_trivia(text, at);
+        if at == bytes.len() {
+            break;
+        }
+        if word(bytes[at]) {
             let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
             names.push((at, &text[at..end]));
             at = end;
@@ -2555,10 +2617,36 @@ pub(crate) fn compose_traced(
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
     let world = names_world(pack);
-    let end_flash = files_name(pack, &["end_flash", "end_flash_direction"]);
-    let lightning = files_name(pack, &["lightning"]);
-    let dynamic_lights = files_name(pack, &["dynamic_lights", "dynamic_light_count"]);
-    let boss_battle = files_name(pack, &["boss_battle"]);
+    let optional = OptionalFrameFields {
+        end_flash: files_name(pack, &["end_flash", "end_flash_direction"]),
+        lightning: files_name(pack, &["lightning"]),
+        dynamic_lights: files_name(pack, &["dynamic_lights", "dynamic_light_count"]),
+        boss_battle: files_name(pack, &["boss_battle"]),
+        player: files_name(
+            pack,
+            &[
+                "health",
+                "max_health",
+                "food",
+                "air",
+                "armor",
+                "mood",
+                "is_hurt",
+                "is_burning",
+                "is_sneaking",
+                "is_sprinting",
+                "is_swimming",
+                "is_gliding",
+                "is_spectator",
+                "is_invisible",
+                "is_riding",
+                "is_on_ground",
+                "right_handed",
+                "first_person",
+            ],
+        ),
+        held_item: files_name(pack, &["held_item"]),
+    };
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
@@ -2580,12 +2668,7 @@ pub(crate) fn compose_traced(
         full_lightmap,
         jitter,
         world,
-        OptionalFrameFields {
-            end_flash,
-            lightning,
-            boss_battle,
-            dynamic_lights,
-        },
+        optional,
         lit,
         looks,
         lights,
@@ -2613,6 +2696,9 @@ pub(crate) fn compose_traced(
     }
     if kind == StageKind::Entity && pack.manifest.entity_surface {
         prelude += ENTITY_SURFACE;
+    }
+    if kind == StageKind::Entity && pack.manifest.entity_maps {
+        prelude += ENTITY_MAPS;
     }
     if let Some(stage) = stage {
         prelude += &kept_declarations(m, stage);
@@ -2642,9 +2728,67 @@ pub(crate) fn compose_traced(
     composed
 }
 
+/// Count calls to `set_surface` in WGSL `text`: occurrences followed by `(` (across whitespace
+/// and comments) and not immediately preceded by `fn`.
+fn count_set_surface_calls(text: &str) -> usize {
+    let idents = identifiers(text);
+    idents
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(at, name))| {
+            name == "set_surface"
+                && text[skip_trivia(text, at + name.len())..].starts_with('(')
+                && !i.checked_sub(1).is_some_and(|prev| {
+                    let (prev_at, prev_name) = idents[prev];
+                    prev_name == "fn" && skip_trivia(text, prev_at + prev_name.len()) == at
+                })
+        })
+        .count()
+}
+
 /// Whether a material stage's `source` (with its prelude) calls `set_surface` itself, and so
 /// needs the surface target, which a pack without it doesn't pay for.
 pub fn calls_set_surface(source: &str) -> bool {
-    let call = "set_surface(";
-    source.matches(call).count() > MATERIAL_HELPERS.matches(call).count()
+    count_set_surface_calls(source) > count_set_surface_calls(MATERIAL_HELPERS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_set_surface_ignores_fields_locals_and_definitions() {
+        let with_prelude = |body: &str| format!("{MATERIAL_HELPERS}\n{body}");
+
+        // Field and local accesses named `set_surface` must not trigger the surface target.
+        assert!(!calls_set_surface(&with_prelude(
+            "struct Flags { set_surface: f32 }\nfn m(flags: Flags) -> f32 { let set_surface = flags.set_surface; return set_surface; }"
+        )));
+        // Function definitions named `set_surface` must not trigger the surface target.
+        assert!(!calls_set_surface("fn set_surface(a: f32) {}"));
+        assert!(!calls_set_surface(
+            "fn /* note */ set_surface /* args */ (a: f32) {}"
+        ));
+        assert!(!calls_set_surface(&with_prelude(
+            "fn set_surface(a: f32) {}"
+        )));
+        // Commented-out calls must not trigger the surface target.
+        assert!(!calls_set_surface(&with_prelude(
+            "// set_surface(n, 0.5, 1.0);\n/* set_surface(n, 0.5, 1.0); */"
+        )));
+    }
+
+    #[test]
+    fn calls_set_surface_detects_spaced_and_commented_calls() {
+        let with_prelude = |body: &str| format!("{MATERIAL_HELPERS}\n{body}");
+
+        for call in [
+            "set_surface(n, 0.5, 1.0);",
+            "set_surface (n, 0.5, 1.0);",
+            "set_surface /* c */ (n, 0.5, 1.0);",
+            "set_surface /* outer /* nested */ */ // line\n(n, 0.5, 1.0);",
+        ] {
+            assert!(calls_set_surface(&with_prelude(call)), "{call}");
+        }
+    }
 }

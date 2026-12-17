@@ -11,8 +11,10 @@ fn kind() -> Kind {
         slots: 10,
         data_slots: 0,
         results: vec![8, 9],
+        inputs: Vec::new(),
         crafting: None,
         links: None,
+        player_equipment: false,
     })))
 }
 fn with_env(test: impl FnOnce(&Env)) {

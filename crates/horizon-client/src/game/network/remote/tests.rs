@@ -6,6 +6,152 @@ mod predicted_block_notice_tests {
 
 #[test]
 #[ignore = "daily"]
+fn vehicle_tick_groups_boat_pushes_and_preserves_the_drivers_codec() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "VehicleTick").unwrap();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.spawn_entity(9, 9, "minecraft:oak_boat", [1.5, 64.0, 0.5], [0.0; 3]);
+        game.boats
+            .push(Boat::new(9, "oak".into(), Vec3::new(1.5, 64.0, 0.5), 0.0));
+        let one_push = Vec3::new(-f64::from(0.05_f32), 0.0, 0.0);
+        assert_eq!(game.remote_pushes(true), Vec3::ZERO);
+        assert_eq!(game.remote_pushes(false), one_push);
+        let remote = game.remote.as_mut().unwrap();
+        remote.ticked_before_player.insert(9);
+        remote.first_passenger = true;
+        assert_eq!(game.remote_pushes(true), one_push);
+        assert_eq!(game.remote_pushes(false), Vec3::ZERO);
+        game.riding = Some(9);
+        assert_eq!(game.remote_pushes(true), Vec3::ZERO);
+        let step = || {
+            C::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
+                id: 9,
+                delta: Some(play::VecDelta::Linear([4096, 0, 0])),
+                rotation: None,
+                on_ground: true,
+            }))
+        };
+        game.handle_packet(step()).unwrap();
+        game.remote.as_mut().unwrap().first_passenger = false;
+        game.tick_remote_entities(true);
+        assert_eq!(
+            game.boats[0].position.x, 1.5,
+            "a driver update never replays"
+        );
+        game.handle_packet(step()).unwrap();
+        for _ in 0..3 {
+            game.tick_remote_entities(true);
+        }
+        assert_eq!(
+            game.boats[0].position.x, 3.5,
+            "both deltas advanced the codec"
+        );
+        assert!(game.remote_vehicle_packets().is_empty());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn vehicle_tick_missing_seat_still_collides_with_a_boat() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "MissingSeat").unwrap();
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.screen = Screen::Playing;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.boats
+            .push(Boat::new(9, "oak".into(), Vec3::new(0.5, 64.0, 1.625), 0.0));
+        let me = game.remote.as_ref().unwrap().entity_id;
+        game.remote_set_passengers(42, &[me]);
+        game.tick_local_player(Vec::new(), Vec3::new(0.0, 0.0, 0.6), 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert_eq!(game.riding, None);
+        assert!(player.collision.horizontal);
+        assert!((player.position.z - 0.6375).abs() < 1.0e-6);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn vehicle_tick_travels_before_seating_and_crouches_after_dismount() {
+    use super::*;
+    use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
+
+    with_client_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.screen = Screen::Playing;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let start = Vec3::new(1.5, 64.0, 1.5);
+        game.player = Some(PlayerMotion::new(game.motion, start).unwrap());
+        game.player.as_mut().unwrap().ground.on_ground = true;
+        game.boats.push(Boat::new(9, "oak".into(), start, 0.0));
+        game.riding = Some(9);
+        game.keys.insert(KeyCode::ShiftLeft);
+        game.keys.insert(KeyCode::KeyW);
+        game.tick_local_player(Vec::new(), Vec3::ZERO, 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert_eq!(player.position, game.player_boat_seat(0));
+        assert!(!player.ground.on_ground);
+        assert!(
+            player.velocity.z > 0.0 && player.velocity.y < 0.0,
+            "{:?}",
+            player.velocity
+        );
+        let seat = player.position;
+        // The look packet sent while seated must already say airborne.
+        let mut next_move = || loop {
+            let (id, body) = reader.recv().unwrap();
+            let packet = S::decode(id, &body).unwrap();
+            if matches!(
+                packet,
+                S::MovePlayerRot(_)
+                    | S::MovePlayerPos(_)
+                    | S::MovePlayerPosRot(_)
+                    | S::MovePlayerStatus(_)
+            ) {
+                break packet;
+            }
+        };
+        let S::MovePlayerRot(look) = next_move() else {
+            panic!("expected rider look");
+        };
+        assert_eq!(look.flags & 1, 0);
+        game.remote_set_passengers(9, &[]);
+        game.boats.clear();
+        game.keys.remove(&KeyCode::KeyW);
+        game.tick_local_player(Vec::new(), Vec3::ZERO, 7, None)
+            .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert!(player.local_crouching);
+        assert!(
+            player.position.z > seat.z,
+            "the passenger's motion survives dismount"
+        );
+        let (y, z, flags) = match next_move() {
+            S::MovePlayerPos(p) => (p.y, p.z, p.flags),
+            S::MovePlayerPosRot(p) => (p.y, p.z, p.flags),
+            _ => panic!("expected the dismount move, not a status or rotation packet"),
+        };
+        assert!(y < seat.y && z > seat.z);
+        assert_eq!(flags & 1, 0);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn menu_title_snapshot_tracks_open_replacement_and_close() {
     super::super::native_entity_refs::tests::with_client_game(|game| {
         let (client, _server) = horizon_protocol::connection::Pipe::pair();
@@ -1013,6 +1159,142 @@ fn a_mod_chat_line_shows_locally_and_sends_nothing() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn a_mods_tagged_chat_line_replaces_and_removes_on_the_windows_own_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::{
+        chat::{ChatAbilities, ChatVisibility},
+        crash::{ModCall, enter_native_mod},
+    };
+    use mod_api::prelude::NetworkClientHost;
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        game.ui.chat.clear();
+        // Hidden chat visibility still lets a client mod's own lines through.
+        game.ui.chat.set_abilities(
+            &game.gui.atlas.font,
+            ChatAbilities::new(ChatVisibility::Hidden),
+        );
+        let received_before = game.ui.chat.received;
+
+        // Outside a mod call: chat_line_tagged adds an untagged line; chat_remove_tagged returns 0.
+        NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("outside"))
+            .unwrap();
+        assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 0);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line(game, mod_api::Text::literal("untagged")).unwrap();
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("a 1"))
+                .unwrap();
+        }
+        {
+            let _b = enter_native_mod(ModCall {
+                id: "mod_b",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("b 1"))
+                .unwrap();
+        }
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "status", mod_api::Text::literal("a 2"))
+                .unwrap();
+        }
+
+        assert_eq!(
+            game.ui.chat.recent_lines(10),
+            ["b 1", "a 2", "untagged", "outside"]
+        );
+        assert_eq!(game.ui.chat.received - received_before, 5);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 1);
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "status"), 0);
+        }
+
+        assert_eq!(game.ui.chat.recent_lines(10), ["b 1", "untagged", "outside"]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mods_tagged_chat_line_replaces_and_removes_on_a_connections_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::crash::{ModCall, enter_native_mod};
+    use horizon_protocol::connection::Pipe;
+    use mod_api::prelude::NetworkClientHost;
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "TaggedChatTest").unwrap();
+        let received_before = game.ui.chat.received;
+        let remote_before = game.remote.as_ref().unwrap().chat_received;
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("LP 10"))
+                .unwrap();
+        }
+        {
+            let _b = enter_native_mod(ModCall {
+                id: "mod_b",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("B 1"))
+                .unwrap();
+        }
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            NetworkClientHost::chat_line_tagged(game, "altar", mod_api::Text::literal("LP 20"))
+                .unwrap();
+        }
+
+        assert_eq!(game.ui.chat.recent_lines(10), ["B 1", "LP 20"]);
+        assert_eq!(game.ui.chat.received - received_before, 3);
+        let remote = game.remote.as_ref().unwrap();
+        assert_eq!(remote.chat_received - remote_before, 3);
+        let recorded: Vec<_> = remote.chat.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(recorded, ["LP 10", "B 1", "LP 20"]);
+
+        {
+            let _a = enter_native_mod(ModCall {
+                id: "mod_a",
+                hook: "client_tick_post",
+                part: None,
+            });
+            assert_eq!(NetworkClientHost::chat_remove_tagged(game, "altar"), 1);
+        }
+        assert_eq!(game.ui.chat.recent_lines(10), ["B 1"]);
+    });
+}
+
 /// `ClientPacketListener.handleGameEvent`'s DEMO_EVENT: parameter 0 opens the
 /// demo intro popup, 103 adds the inventory help line with the player's own key.
 #[test]
@@ -1318,7 +1600,7 @@ fn client_menu_generation_changes_on_reused_window_ids() {
 #[test]
 fn client_menu_slot_mapping_covers_inventory_and_containers() {
     for (name, count, first, last) in [
-        ("inventory", 46, 200, 504),
+        ("inventory", 46, 200, 564),
         ("minecraft:crafting", 46, 200, 8),
         ("minecraft:generic_9x3", 63, 300, 8),
         ("minecraft:hopper", 41, 300, 8),
@@ -2491,7 +2773,10 @@ fn client_handles_reach_a_custom_level() {
         let mut registries = (*game.remote.as_ref().unwrap().registries).clone();
         let json = serde_json::json!({"min_y": 0, "height": 256,
             "coordinate_scale": 4.0, "ambient_light": 0.3,
-            "attributes": {"minecraft:gameplay/fast_lava": true}});
+            "attributes": {"minecraft:gameplay/fast_lava": true},
+            "horizon": {"sky": {
+                "hide_sun": true, "hide_moon": true, "hide_sunrise": true
+            }}});
         registries.registries.insert(
             "minecraft:dimension_type".into(),
             vec![(
@@ -2525,6 +2810,7 @@ fn client_handles_reach_a_custom_level() {
         assert_eq!(facts.coordinate_scale, 4.0);
         assert_eq!(facts.ambient_light, 0.3);
         assert!(facts.fast_lava);
+        assert!(facts.hide_sun && facts.hide_moon && facts.hide_sunrise);
         assert_eq!(game.dimension_type().coordinate_scale, 4.0);
         let overworld = LevelRef::new(level.epoch(), DimensionKey::OVERWORLD);
         assert_eq!(overworld.height(game), None);
@@ -5895,8 +6181,8 @@ fn the_creative_sync_covers_inventory_menu_slots_5_to_45_once_each() {
         let game_slot = Game::inventory_screen_slot("inventory", i32::from(slot)).unwrap();
         let expected = match game_slot {
             0..36 => &inventory[game_slot],
-            504 => &offhand,
-            500..504 => &armor[game_slot - 500],
+            564 => &offhand,
+            560..564 => &armor[game_slot - 560],
             _ => panic!("entry {i} went to game slot {game_slot}"),
         };
         assert_eq!(&stacks[i], expected, "entry {i}, menu slot {slot}");
@@ -5927,7 +6213,7 @@ fn a_server_slot_update_leaves_an_unsent_creative_click_to_be_sent() {
 #[test]
 fn every_inventory_menu_slot_is_a_game_slot_and_45_is_the_off_hand() {
     // InventoryMenu: result, 2x2 grid, armour, 27 + 9 inventory slots, then the off hand.
-    assert_eq!(Game::inventory_screen_slot("inventory", 45), Some(504));
+    assert_eq!(Game::inventory_screen_slot("inventory", 45), Some(564));
     let mut seen = std::collections::HashSet::new();
     for slot in 0..46 {
         let internal = Game::inventory_screen_slot("inventory", slot);
@@ -5947,7 +6233,7 @@ fn remote_clicks_find_slots_past_the_old_large_chest_cutoff() {
         ("minecraft:generic_9x5", 8, 80),
         ("minecraft:generic_9x4", 8, 71),
         ("minecraft:generic_9x3", 8, 62),
-        ("inventory", 504, 45),
+        ("inventory", 564, 45),
     ] {
         assert_eq!(
             Game::menu_slot_index(menu, internal),
@@ -5956,8 +6242,52 @@ fn remote_clicks_find_slots_past_the_old_large_chest_cutoff() {
         );
     }
     assert_eq!(Game::menu_slot_index("minecraft:generic_9x6", 354), None);
-    assert_eq!(Game::menu_slot_index("minecraft:generic_9x6", 504), None);
+    assert_eq!(Game::menu_slot_index("minecraft:generic_9x6", 564), None);
     assert_eq!(Game::menu_slot_index("unknown", 0), None);
+}
+
+#[test]
+fn a_mod_menus_equipment_slots_map_to_the_armour_and_off_hand() {
+    use horizon_client::containers::ModMenuType;
+    let plain = ModMenuType {
+        id: "test:plain",
+        slots: 2,
+        data_slots: 0,
+        results: vec![],
+        inputs: vec![],
+        crafting: None,
+        links: None,
+        player_equipment: false,
+    };
+    let equip = ModMenuType {
+        id: "test:charger",
+        player_equipment: true,
+        ..plain.clone()
+    };
+    assert_eq!(Game::mod_menu_screen_slot(&plain, 37), Some(8));
+    assert_eq!(Game::mod_menu_screen_slot(&plain, 38), None);
+    for (slot, screen) in [(38, 560), (39, 561), (40, 562), (41, 563), (42, 564)] {
+        assert_eq!(
+            Game::mod_menu_screen_slot(&equip, slot),
+            Some(screen),
+            "slot {slot}"
+        );
+    }
+    assert_eq!(Game::mod_menu_screen_slot(&equip, 43), None);
+
+    let full = ModMenuType {
+        slots: 256,
+        ..equip
+    };
+    for slot in 0..256 {
+        assert_eq!(Game::mod_menu_screen_slot(&full, slot), Some(300 + slot));
+    }
+    for slot in 0..5 {
+        assert_eq!(
+            Game::mod_menu_screen_slot(&full, 292 + slot),
+            Some(560 + slot)
+        );
+    }
 }
 
 /// `FireworkRocketItem.use` is SUCCESS while gliding: the main hand's
@@ -6697,6 +7027,98 @@ fn a_servers_player_gets_its_skin_with_chat_open_or_the_hud_hidden() {
                 "{screen:?}, hide_gui {hide_gui}: skin slots flush only once per frame"
             );
         }
+    });
+}
+
+/// `LivingEntity.updateUsingItem` draws the use crumbs for every living
+/// copy: a remote mob with a particle-bearing consumable in its hand (here
+/// a wandering trader eating at the emit tick) puffs item crumbs at its
+/// mouth, as a remote player does.
+#[test]
+#[ignore = "daily"]
+fn a_remote_mobs_use_draws_its_crumbs() {
+    use horizon_client::particles::ParticleType;
+    super::super::native_entity_refs::tests::with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "trader-client").unwrap();
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:wandering_trader")
+            .unwrap()
+            .clone();
+        let mut mob = horizon_client::mobs::Mob::new(
+            77,
+            kind,
+            horizon_core::geometry::Vec3::new(2.5, 64.0, 2.5),
+            0.0,
+        );
+        // An apple's 32-tick use at its 9th tick leaves 24 remaining:
+        // past the 21.875% threshold and on the every-4-ticks emit.
+        mob.extra.using_item = 9;
+        mob.extra.set_slot_stack(
+            horizon_items::equipment::MAINHAND,
+            Some(horizon_client::items::ItemStack::new("minecraft:apple", 1)),
+        );
+        game.mobs.push(mob);
+        game.particles.requested = Some(Vec::new());
+        game.tick_remote_entities(true);
+        let requested = game.particles.requested.as_ref().unwrap();
+        assert!(
+            requested
+                .iter()
+                .any(|(options, _, _)| options.ty == ParticleType::Item),
+            "{requested:?}"
+        );
+    });
+}
+
+/// The equipped stack's own consumable wins over the item default: an apple
+/// whose override sets `has_consume_particles=false` draws no crumbs at the
+/// emit tick, where the plain apple above does.
+#[test]
+#[ignore = "daily"]
+fn a_remote_mobs_use_with_particles_overridden_off_draws_no_crumbs() {
+    use horizon_client::particles::ParticleType;
+    super::super::native_entity_refs::tests::with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "trader-client").unwrap();
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:wandering_trader")
+            .unwrap()
+            .clone();
+        let mut mob = horizon_client::mobs::Mob::new(
+            77,
+            kind,
+            horizon_core::geometry::Vec3::new(2.5, 64.0, 2.5),
+            0.0,
+        );
+        mob.extra.using_item = 9;
+        let mut stack = horizon_client::items::ItemStack::new("minecraft:apple", 1);
+        stack.data_mut().set_other(
+            "minecraft:consumable",
+            Some(
+                horizon_core::nbt::parse_snbt(
+                    "{consume_seconds:1.6f,has_consume_particles:0b,on_consume_effects:[]}",
+                )
+                .unwrap()
+                .0,
+            ),
+        );
+        mob.extra
+            .set_slot_stack(horizon_items::equipment::MAINHAND, Some(stack));
+        game.mobs.push(mob);
+        game.particles.requested = Some(Vec::new());
+        game.tick_remote_entities(true);
+        let requested = game.particles.requested.as_ref().unwrap();
+        assert!(
+            !requested
+                .iter()
+                .any(|(options, _, _)| options.ty == ParticleType::Item),
+            "{requested:?}"
+        );
     });
 }
 

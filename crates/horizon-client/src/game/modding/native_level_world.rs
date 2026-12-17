@@ -37,6 +37,31 @@ fn weather_flags((rain, thunder): (f32, f32)) -> (bool, bool) {
     (rain > 0.2, thunder > 0.9)
 }
 
+/// `Level.isRainingAt(pos)` over a borrowed read-only world and its biomes/behaviours.
+/// Returns false when `pos` is not loaded or it is not raining; never loads a chunk.
+pub(super) fn is_raining_at_world(
+    world: &World,
+    facts: &horizon_client::blocks::BlockFacts,
+    biomes: &horizon_client::biome::Biomes,
+    behaviours: &horizon_world::level::Behaviours,
+    dimension: LevelDimension,
+    raining: bool,
+    pos: [i32; 3],
+) -> bool {
+    if !raining || !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+        return false;
+    }
+    let view = RainView {
+        world,
+        facts,
+        biomes,
+        dimension,
+        raining,
+        random: LegacyRandom::new(0),
+    };
+    behaviours.is_raining_at(&view, BlockPos::new(pos[0], pos[1], pos[2]))
+}
+
 /// A read-only view of one level's column for `Level.isRainingAt`, so a level parked
 /// while the server ticks another answers like the one in place.
 struct RainView<'a> {
@@ -102,13 +127,13 @@ impl Game<'_> {
         world: &World,
         dimension: Dim,
     ) -> (&horizon_client::environment::Environment, (f32, f32), i64) {
-        // A client of a server has the environment its server's type made for a mod's level.
+        // A client of a server has the environment its server's type made for this level.
         let environment = match self
             .remote
             .as_ref()
             .and_then(|r| r.level_environment.as_ref())
         {
-            Some(own) => own,
+            Some(own) => &own.base,
             None => match dimension {
                 Dim::Overworld => self.res.environment(),
                 Dim::Extra(_) => horizon_client::environment::Environment::for_level(
@@ -223,6 +248,9 @@ impl Game<'_> {
                 Skybox::Overworld => "overworld".to_owned(),
                 Skybox::End => "end".to_owned(),
             },
+            hide_sun: facts.hide_sun,
+            hide_moon: facts.hide_moon,
+            hide_sunrise: facts.hide_sunrise,
             cardinal_light: match facts.cardinal_light {
                 CardinalLight::Default => "default".to_owned(),
                 CardinalLight::Nether => "nether".to_owned(),
@@ -372,6 +400,7 @@ impl Game<'_> {
         }
         self.set_command_clock_time(&clock, time);
         self.command_clock_state(&clock).partial = 0.0;
+        self.note_clock_mutation();
         true
     }
     /// Every game rule the world has (`GameRules`) with its current value, by `minecraft:` id

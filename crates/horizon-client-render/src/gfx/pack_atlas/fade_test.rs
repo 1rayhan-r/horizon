@@ -18,16 +18,14 @@ impl Drop for ProbePack {
 #[test]
 fn terrain_fade_reaches_pack_pixels_through_real_instances() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("SKIP terrain fade GPU control: no adapter: {error}");
-            return;
-        }
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
     };
     eprintln!("terrain fade adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+    else {
+        return;
+    };
     let array = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -51,7 +49,7 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
     );
     std::fs::create_dir_all(folder.0.join("shaders")).unwrap();
     // The initializer, varying and integer output are independent probe code. The program reads
-    // `mc_chunkFade` unguarded: Horizon defines no `IRIS_FEATURE_*` (spec OQ-2).
+    // `mc_chunkFade` unguarded: Horizon defines no `IRIS_FEATURE_FADE_VARIABLE` (spec OQ-2).
     let vertex = "#version 330\nout vec4 observation;\n\
         float first = mc_chunkFade;\n\
         void main() {\n\
@@ -194,15 +192,9 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
 #[test]
 fn terrain_tier_reaches_pack_pixels() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("SKIP terrain tier GPU control: no adapter: {error}");
-            return;
-        }
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+        return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let array = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {

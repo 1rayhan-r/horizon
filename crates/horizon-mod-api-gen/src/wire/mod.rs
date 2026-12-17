@@ -72,6 +72,7 @@ pub(super) const IMPORTS: &[&str] = &[
     "EnchantmentDamageEffects",
     "PoiTypeExtensions",
     "VillagerProfessions",
+    "VillagerTypes",
     "LoadConditions",
     "CauldronFluidContents",
     "BlockAndTintGetter",
@@ -168,6 +169,8 @@ const EXPORTS: &[&str] = &[
     "PlaceProvider",
     "TooltipAppender",
     "CriterionTest",
+    // Registration sends the owner to the game, never back to another mod.
+    "CraftingRecipeHandlerV2",
 ];
 
 /// Every exported trait: [`EXPORTS`], then the handler traits `mod_api`'s capability keys name
@@ -364,7 +367,7 @@ pub(super) fn surface<'a>(
     surface_with_index(root, Index::new(root, included), None, None)
 }
 
-/// Half-open private record ranges first allocated while resolving native-only hooks.
+/// Half-open private record ranges first allocated while resolving exported hook methods.
 pub(super) type NativeHookRecords = std::collections::BTreeMap<String, Vec<(usize, usize)>>;
 
 /// Resolves the bound traits' methods from an existing [`Index`]. With `missing`, a listed
@@ -458,8 +461,7 @@ pub(super) fn surface_with_index<'a>(
             if native_only {
                 excused.push((*owner, name.clone()));
             }
-            let record_hook = native_only
-                && native_records.is_some()
+            let record_hook = native_records.is_some()
                 && exports().contains(owner)
                 && hooks.iter().any(|(_, hook_name)| hook_name == &name);
             let first_record = types.defs.len();
@@ -998,6 +1000,11 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     for dir in &dirs {
         walk(dir, &mut files)?;
     }
+    // Every `.rs` file the scan reads, individually: a directory entry would
+    // fingerprint the whole `src` trees recursively, docs and fixtures
+    // included. A new codec file arrives with an edit to its tracked `mod`
+    // parent.
+    let mut sources = files.clone();
     let mut keyed: Vec<(String, std::path::PathBuf)> = files
         .into_iter()
         .map(|path| {
@@ -1076,8 +1083,6 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     if found != 2 {
         return Err(format!("{NBT}: no `Tag::id` or `Limits::default` to hash"));
     }
-    // The directories, so a codec in a new file reruns the build script too.
-    let mut sources = dirs.to_vec();
     sources.push(nbt);
     Ok((hash, sources))
 }
@@ -1124,6 +1129,11 @@ mod tests {
         let with_shape = json(shape);
         assert_eq!(with_shape, json(&shape.replace("fn helper", "fn other")));
         assert_ne!(with_shape, json(&shape.replace("size", "width")));
+        // The reported sources are the files the scan reads, not the `src`
+        // directory roots, whose recursive fingerprint would subsume them.
+        let sources = super::codecs(&root).unwrap().1;
+        assert!(sources.contains(&wire.join("tag_tree.rs")), "{sources:?}");
+        assert!(sources.iter().all(|path| path.is_file()), "{sources:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 

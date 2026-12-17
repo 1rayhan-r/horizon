@@ -38,6 +38,52 @@ fn observed_overlay_id(overlays: &[(bool, &'static str)]) -> Option<&'static str
     overlays.iter().find_map(|(open, id)| open.then_some(*id))
 }
 
+fn subtree_has_handler(
+    tree: &horizon_client::command::Dispatcher,
+    start: usize,
+    handler: &str,
+) -> bool {
+    let mut stack = vec![start];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        let entry = &tree.nodes[node];
+        if entry.command == Some(handler) {
+            return true;
+        }
+        stack.extend(entry.children.iter().copied());
+    }
+    false
+}
+
+/// Whether `command` targets a registered client mod command whose permission level exceeds
+/// `registries.permission`: a player below that level neither completes nor runs it.
+pub(in crate::game) fn client_command_withheld_in(
+    tree: &horizon_client::command::Dispatcher,
+    registries: &mut horizon_client::command::Registries,
+    command: &str,
+) -> bool {
+    let level = registries.permission;
+    if level >= 4 || tree.parse(command, registries).executable().is_ok() {
+        return false;
+    }
+    registries.permission = 4;
+    let elevated = tree.parse(command, registries);
+    registries.permission = level;
+    if elevated
+        .executable()
+        .is_ok_and(|(_, id)| id == horizon_client::command::MOD_COMMAND)
+    {
+        return true;
+    }
+    elevated.context.nodes.iter().any(|&(node, _)| {
+        tree.nodes[node].permission > level
+            && subtree_has_handler(tree, node, horizon_client::command::MOD_COMMAND)
+    })
+}
+
 impl Game<'_> {
     fn modal_screen_id(&self) -> Option<&'static str> {
         observed_overlay_id(&[
@@ -135,7 +181,8 @@ impl Game<'_> {
     /// server's, not on a guest's behalf). Otherwise it is a plain assignment.
     fn screen_hooks_heard(&self) -> bool {
         (mod_api::__private::listened(mod_api::HookId::ScreenOpening)
-            || mod_api::__private::listened(mod_api::HookId::ScreenClosing))
+            || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
     }
@@ -349,8 +396,7 @@ impl Game<'_> {
         self.build_screen();
         // Told here, so the frame's `observe_screen` sees no change to announce.
         self.screen_state.observed = self.observed_now();
-        let none = self.screen_change_view(Screen::Playing);
-        self.native_screen_init_post(&screen_view_with_id(&none, id));
+        self.run_screen_init_post_id(id);
         true
     }
 
@@ -406,7 +452,7 @@ impl Game<'_> {
             return;
         };
         title.gated = gated;
-        let Some(mode) = title.take_requested() else {
+        let Some((mode, pending)) = title.take_requested() else {
             return;
         };
         let (current, id) = (title.mode.id(), mode.id());
@@ -420,15 +466,21 @@ impl Game<'_> {
             self.decide_screen(&from, &to, true)
         };
         if let ScreenDecision::Keep = decision {
+            // Vetoed: the requested screen drops, and so does its pending
+            // side effect — a Realms-create request it carried is restored
+            // to the form still on screen, nothing is started or removed.
+            if let Some(title) = self.title.as_mut() {
+                title.reject_requested(pending);
+            }
             return;
         }
         if let Some(title) = self.title.as_mut() {
-            title.mode = mode;
+            title.apply_requested(mode, pending);
+            title.clear_removed_children();
         }
         self.build_screen();
         self.screen_state.observed = self.observed_now();
-        let none = self.screen_change_view(Screen::Playing);
-        self.native_screen_init_post(&screen_view_with_id(&none, id));
+        self.run_screen_init_post_id(id);
     }
 
     /// Shows `title`, as `Minecraft.setScreen(new TitleScreen())` (or the
@@ -455,6 +507,7 @@ impl Game<'_> {
             self.title_change(None);
         }
         self.title = None;
+        self.screen_state.removed_children.clear();
         self.build_screen();
         self.screen_state.observed = self.observed_now();
     }
@@ -530,14 +583,75 @@ impl Game<'_> {
                 );
             }
             if let Some(new) = &current {
-                self.native_screen_init_post(&new.view());
+                self.run_screen_init_post(&new.view());
             }
         } else if let (Some(old), Some(new)) = (&self.screen_state.observed, &current)
             && old.rect != new.rect
         {
-            self.native_screen_init_post(&new.view());
+            self.run_screen_init_post(&new.view());
         }
         self.screen_state.observed = current;
+    }
+
+    /// Fires `screen_init_post` for an overlay or title screen `id` using the
+    /// full window as its view.
+    pub(super) fn run_screen_init_post_id(&mut self, id: &'static str) {
+        let observed = {
+            let none = self.screen_change_view(Screen::Playing);
+            self.observe_view(screen_view_with_id(&none, id))
+        };
+        self.run_screen_init_post(&observed.view());
+    }
+
+    /// Fires `screen_init_post` with the screen's built controls in
+    /// registration order, applying any removals until the next re-init.
+    pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.native_screen_init_post(screen);
+        if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
+            return;
+        }
+        let is_title = self
+            .title
+            .as_ref()
+            .is_some_and(|title| title.mode.id() == screen.id);
+        self.screen_state.removed_children.clear();
+        let [_, _, rw, rh] = screen.rect;
+        let (w, h) = if rw > 0.0 && rh > 0.0 {
+            (rw, rh)
+        } else {
+            self.screen_state.build.size()
+        };
+
+        let mut children = if let Some(title) = self.title.as_mut().filter(|_| is_title) {
+            title.clear_removed_children();
+            title.mods = self.settings.mods.installed.len();
+            title.init_children(w, h, &self.gui.atlas)
+        } else if screen.id == "paused" {
+            self.pause_init_children(w, h)
+        } else {
+            Vec::new()
+        };
+
+        let initial_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+        self.native_screen_init_post_v2(screen, &mut children);
+
+        if initial_ids.is_empty() {
+            return;
+        }
+        let kept: std::collections::HashSet<&str> =
+            children.iter().map(|c| c.id.as_str()).collect();
+        let removed: std::collections::HashSet<String> = initial_ids
+            .into_iter()
+            .filter(|id| !kept.contains(id.as_str()))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        if let Some(title) = self.title.as_mut().filter(|_| is_title) {
+            title.set_removed_children(removed);
+        } else if screen.id == "paused" {
+            self.screen_state.removed_children = removed;
+        }
     }
 }
 
@@ -604,21 +718,21 @@ pub(super) struct OpenNativeScreen {
     key: Pos,
     window: i32,
     block: Option<String>,
+    block_origin: Option<Pos>,
     screen: mod_api::Screen,
+    player_equipment: bool,
+    slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
 }
 
 impl OpenNativeScreen {
     /// The block the menu is of: where the server said, else the clicked
-    /// block its slots are under (a server without `horizon:menu_extra`).
+    /// block for a legacy server, independently of the slot storage key.
     fn pos(&self) -> Option<[i32; 3]> {
         match &self.extra {
             Some(extra) => extra.pos,
-            None if self.block.is_some() && self.key.0 != i32::MIN => {
-                Some([self.key.0, self.key.1, self.key.2])
-            }
-            None => None,
+            None => self.block_origin.map(|(x, y, z)| [x, y, z]),
         }
     }
     /// Data slot `id` of window `window`'s menu: false for another window's
@@ -652,85 +766,7 @@ pub struct NativePlayer {
     pub dimension: &'static str,
 }
 
-/// How the panel lays out a recipe of `native_panel_recipes`.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeRecipeLayout {
-    /// A crafting grid of `width` x `height` slots, an arrow and the result.
-    Grid,
-    /// One input over a flame, an arrow and the result (furnaces, smokers,
-    /// campfires).
-    Cooking,
-    /// One input, an arrow and the result (the stonecutter).
-    Single,
-    /// Template, base and addition, an arrow and the result.
-    Smithing,
-    /// A potion and an ingredient, an arrow and the result.
-    Brewing,
-}
-
-/// One result of a recipe the panel shows (`native_panel_recipes`): a slot
-/// cycling through `stacks`, one a second, and the chance in percent the recipe
-/// gives it (`Some(25.0)` draws "25%"); `None` gives it every time.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NativeRecipeResult {
-    pub(crate) stacks: Vec<mod_api::Stack>,
-    pub(crate) chance: Option<f32>,
-}
-
-/// A recipe the panel shows (`native_panel_recipes`). Each slot, and each
-/// result, cycles through its stacks, one a second; an empty slot shows
-/// nothing. A crafting recipe has one result and no chance.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NativeRecipeView {
-    pub(crate) layout: NativeRecipeLayout,
-    /// The grid's size (`Grid` only), at most 3 x 3; slots past it continue
-    /// in rows under it, 27 in all.
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) slots: Vec<Vec<mod_api::Stack>>,
-    /// Up to four, left to right after the arrow.
-    pub(crate) results: Vec<NativeRecipeResult>,
-    /// Fluids the recipe takes and gives, `amount` in millibuckets, each in
-    /// a well with its amount under it; at most eight each. A well shows the
-    /// fluid's client look (`data/<mod>/horizon/fluid/`: sprite and tint), a
-    /// flat square of vanilla's colour for water and lava and else grey when
-    /// the fluid has none.
-    pub(crate) fluid_inputs: Vec<FluidStack>,
-    pub(crate) fluid_outputs: Vec<FluidStack>,
-    /// A short line under the recipe (a cooking time), or "".
-    pub(crate) note: String,
-    /// The action button beside it: none, enabled, or shown greyed.
-    pub(crate) action: Option<bool>,
-}
-
-impl From<mod_api::RecipeView> for NativeRecipeView {
-    /// A recipe a mod shows through `RecipesClientHost::panel_recipes`, field for field.
-    fn from(view: mod_api::RecipeView) -> Self {
-        Self {
-            layout: match view.layout {
-                mod_api::RecipeLayout::Grid => NativeRecipeLayout::Grid,
-                mod_api::RecipeLayout::Cooking => NativeRecipeLayout::Cooking,
-                mod_api::RecipeLayout::Single => NativeRecipeLayout::Single,
-                mod_api::RecipeLayout::Smithing => NativeRecipeLayout::Smithing,
-                mod_api::RecipeLayout::Brewing => NativeRecipeLayout::Brewing,
-            },
-            width: view.width,
-            height: view.height,
-            slots: view.slots,
-            results: (view.results.into_iter())
-                .map(|r| NativeRecipeResult {
-                    stacks: r.stacks,
-                    chance: r.chance,
-                })
-                .collect(),
-            fluid_inputs: view.fluid_inputs,
-            fluid_outputs: view.fluid_outputs,
-            note: view.note,
-            action: view.action,
-        }
-    }
-}
+pub(crate) use recipe_view::{NativeRecipeLayout, NativeRecipeResult, NativeRecipeView};
 
 /// An item of [`NativeRecipes::items`], by its index there, with a count
 /// and the components it has beyond the item's own, in vanilla's item
@@ -900,10 +936,10 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
-        let held = self.toasts_held();
+        let blocked = self.toasts_held() || self.toast_slots_used() & 1 != 0;
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            (!held).then(|| title.take_pending_toast()).flatten()
+            (!blocked).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -1064,8 +1100,12 @@ impl Game<'_> {
         // left down, right down, left up sends no drag while right is still held.
         self.drag_button = pressed.then_some(button);
     }
-    pub(super) fn screen_mouse_dragged(&self, previous: (f32, f32)) -> ScreenMousePre {
-        if !self.screen_mouse_hooks_input() || self.cursor == previous {
+    pub(super) fn screen_mouse_dragged(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> ScreenMousePre {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
             return ScreenMousePre::NotFired;
         }
         let button = if self.pad_synthetic_input() {
@@ -1087,7 +1127,7 @@ impl Game<'_> {
             return ScreenMousePre::NotFired;
         };
         let button = super::glfw_button(button);
-        let delta = [self.cursor.0 - previous.0, self.cursor.1 - previous.1];
+        let delta = metrics.drag_delta(previous, self.cursor);
         let mut canceled = false;
         self.native_screen_mouse_dragged_pre(
             &screen,
@@ -1099,8 +1139,61 @@ impl Game<'_> {
         if canceled {
             ScreenMousePre::Canceled
         } else {
+            // The pointer-motion notification waits for the caller's
+            // container gate (`screen_pointer_motion_drag`), so a drag a
+            // container listener cancels notifies no observers.
             ScreenMousePre::Passed(ScreenMousePost::Drag { button, delta })
         }
+    }
+    /// Hover motion's Pre: no button held, same gates as the drag Pre.
+    /// Cancel skips screen motion handlers; the cursor keeps its new
+    /// position either way. Motion that passes also reaches the
+    /// `screen_pointer_motion` listeners.
+    pub(super) fn screen_mouse_moved_canceled(
+        &self,
+        previous: super::GuiPointer,
+        metrics: super::GuiMetrics,
+    ) -> bool {
+        if !self.screen_mouse_hooks_input() || self.cursor.position == previous.position {
+            return false;
+        }
+        let held = if self.pad_synthetic_input() {
+            self.pad.menu.held[0] || self.pad.menu.held[1]
+        } else {
+            // Any held button, not only the active drag button: a release
+            // clears `drag_button` while another button stays held, and
+            // that movement is not hover.
+            !self.physical_buttons.is_empty()
+        };
+        if held {
+            return false;
+        }
+        let Some(screen) = self.screen_view_now() else {
+            return false;
+        };
+        let delta = metrics.drag_delta(previous, self.cursor);
+        let modifiers = super::glfw_modifiers(self.modifiers);
+        let mut canceled = false;
+        self.native_screen_mouse_moved_pre(&screen, delta, modifiers, &mut canceled);
+        if !canceled {
+            self.native_screen_pointer_motion(&screen, delta, modifiers);
+        }
+        canceled
+    }
+    /// Notify `screen_pointer_motion` observers of a drag that passed both
+    /// the screen Pre and the container gate.
+    pub(super) fn screen_pointer_motion_drag(&self, post: &ScreenMousePost) {
+        let ScreenMousePost::Drag { delta, .. } = post else {
+            return;
+        };
+        let Some(screen) = self.screen_view_now() else {
+            return;
+        };
+        self.native_screen_pointer_motion(
+            &screen,
+            *delta,
+            super::glfw_modifiers(self.modifiers),
+        );
     }
     /// The Post of a mouse input whose Pre let it through, once the screen's
     /// own handling has run. The screen is the one open then (none, and no
@@ -1326,11 +1419,19 @@ impl Game<'_> {
         &mut self,
         packet: &horizon_protocol::packets::play::Clientbound,
     ) {
-        if !mod_api::__private::listened(mod_api::HookId::ClientPacket) {
+        let heard = mod_api::__private::listened(mod_api::HookId::ClientPacket);
+        let body = mod_api::__private::listened(mod_api::HookId::ClientPacketBody);
+        if !heard && !body {
             return;
         }
         let view = client_packet_view(packet);
-        self.native_client_packet(&view);
+        if heard {
+            self.native_client_packet(&view);
+        }
+        if body {
+            let mut bytes = body_after_id(&packet.encode());
+            self.native_client_packet_body(&view, &mut bytes);
+        }
     }
     /// Whether a mod cancelled `packet` on its way to the server (`client_packet_send`).
     /// Builds the packet's view only when a mod listens.
@@ -1338,11 +1439,20 @@ impl Game<'_> {
         &self,
         packet: &horizon_protocol::packets::play::Serverbound,
     ) -> bool {
-        if !mod_api::__private::listened(mod_api::HookId::ClientPacketSend) {
+        let heard = mod_api::__private::listened(mod_api::HookId::ClientPacketSend);
+        let body = mod_api::__private::listened(mod_api::HookId::ClientPacketSendBody);
+        if !heard && !body {
             return false;
         }
+        let view = serverbound_packet_view(packet);
         let mut canceled = false;
-        self.native_client_packet_send(&serverbound_packet_view(packet), &mut canceled);
+        if heard {
+            self.native_client_packet_send(&view, &mut canceled);
+        }
+        if body && !canceled {
+            let mut bytes = body_after_id(&packet.encode());
+            self.native_client_packet_send_body(&view, &mut bytes);
+        }
         canceled
     }
     /// The living entity an effect decision names: `Some(id)` a mob's
@@ -1465,6 +1575,32 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
     cancel
 }
 
+/// `native_living_death_protection` for the damage code: a non-hand protective item stack
+/// supplied after neither hand carried one, or `None` when no listener supplies a non-empty stack
+/// or any listener cancels.
+pub(super) fn death_protection(
+    level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+) -> Option<ItemStack> {
+    if !mod_api::__private::listened(mod_api::HookId::LivingDeathProtection) {
+        return None;
+    }
+    let (entity, kind, source) = hurt_server_args(hurting, level.attack());
+    let mut stack = None;
+    let mut cancel = false;
+    HitLevel::new(level).native_living_death_protection(
+        entity,
+        kind,
+        &source,
+        &mut stack,
+        &mut cancel,
+    );
+    if cancel {
+        return None;
+    }
+    stack.filter(|s| s.count > 0 && !s.item.is_empty())
+}
+
 /// The level a hit or a landing happens in, as its hooks' level host: its blocks, its random and its
 /// own attachments. Not `GameLevel`, which a hit can't build: a mob's hit lands in the mob
 /// tick, where the world is read by every mob and its random is lent out, and building one
@@ -1472,11 +1608,43 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
 pub(super) struct HitLevel<'a>(
     pub(super) DamageLevel<'a>,
     pub(super) Option<&'a mod_api::SweptEntity>,
+    pub(super) Option<horizon_client::health::LivingBody<'a>>,
+    pub(super) Option<horizon_client::health::LivingBody<'a>>,
 );
 
 impl<'a> HitLevel<'a> {
     pub(in crate::game) fn new(level: DamageLevel<'a>) -> Self {
-        Self(level, None)
+        Self(level, None, None, None)
+    }
+    pub(super) fn for_hit(
+        level: DamageLevel<'a>,
+        mob: Option<&'a horizon_client::mobs::Mob>,
+        causing_id: i32,
+    ) -> Self {
+        let victim = mob
+            .map(horizon_client::health::LivingBody::Mob)
+            .or_else(|| level.victim_body());
+        let causing = if causing_id != 0 {
+            victim
+                .filter(|body| body.entity_id() == causing_id)
+                .or_else(|| {
+                    level
+                        .causing_body()
+                        .filter(|body| body.entity_id() == causing_id)
+                })
+        } else {
+            None
+        };
+        Self(level, None, victim, causing)
+    }
+    pub(in crate::game) fn living_party(
+        &self,
+        party: mod_api::LivingParty,
+    ) -> Option<horizon_client::health::LivingBody<'a>> {
+        match party {
+            mod_api::LivingParty::Victim => self.2,
+            mod_api::LivingParty::Causing => self.3,
+        }
     }
 }
 
@@ -1504,7 +1672,7 @@ pub(super) fn invulnerability_check(
 /// `native_living_incoming_damage` for the damage code: whether it
 /// canceled the hit.
 pub(super) fn incoming_damage(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     victim: Victim,
     container: &mut DamageContainer,
@@ -1512,6 +1680,10 @@ pub(super) fn incoming_damage(
     if !mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage) {
         return false;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut canceled = false;
     let attack = level.attack();
@@ -1519,7 +1691,7 @@ pub(super) fn incoming_damage(
         return false;
     };
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_incoming_damage(
+    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_incoming_damage(
         mod_api::__private::LivingIncomingDamageCall {
             entity,
             kind,
@@ -1538,16 +1710,25 @@ pub(super) fn incoming_damage(
 
 /// `native_living_damage_pre` for the damage code.
 pub(super) fn damage_pre(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     container: &mut DamageContainer,
 ) {
     if !mod_api::__private::listened(mod_api::HookId::LivingDamagePre) {
         return;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_damage_pre(entity, kind, &source, &mut snapshot);
+    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_damage_pre(
+        entity,
+        kind,
+        &source,
+        &mut snapshot,
+    );
     *container = snapshot
         .try_into_engine(&())
         .expect("scalar damage snapshot");
@@ -1555,16 +1736,21 @@ pub(super) fn damage_pre(
 
 /// `native_living_damage_post` for the damage code.
 pub(super) fn damage_post(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     container: &DamageContainer,
 ) {
     if !mod_api::__private::listened(mod_api::HookId::LivingDamagePost) {
         return;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_damage_post(entity, kind, &source, &snapshot);
+    HitLevel::for_hit(level.reborrow(), mob, source.causing)
+        .native_living_damage_post(entity, kind, &source, &snapshot);
 }
 
 /// `native_living_shield_block` for the damage code. Its one
@@ -1706,6 +1892,7 @@ pub(super) const DAMAGE_HOOKS: DamageHooks = DamageHooks {
     post: Some(damage_post),
     knockback: Some(knockback),
     totem: Some(use_totem),
+    death_protection: Some(death_protection),
     shield: Some(shield_block),
     accepted: Some(living_death::capture_hit),
 };
@@ -1746,7 +1933,7 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
             // keeps the caller's collector and write list as they were (arismoko/horizon#2247's
             // rule: a mod's panic never breaks the model).
             let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                HitLevel(level.reborrow(), Some(swept)).native_entity_inside(
+                HitLevel(level.reborrow(), Some(swept), None, None).native_entity_inside(
                     crate::game::native_hooks::fire::EntityInsideCall {
                         dimension,
                         entity: contact.entity,
@@ -1828,8 +2015,9 @@ pub(super) fn level_sound_playable(at: [f64; 3], volume: f32, pitch: f32) -> boo
 }
 
 /// Whether a native mod's particles can be sent. Block particle types need
-/// a known state (`state_ok`), item particles a validated stack; trail and vibration
-/// aren't supported by the network dispatch. A mod's own type must be namespaced.
+/// a known state (`state_ok`); item, trail and vibration particles need the
+/// option fields the network dispatch encodes (a stack, a target, a
+/// destination). A mod's own type must be namespaced.
 pub(super) fn mod_particles_ok(
     options: &ParticleOptions,
     state: Option<BlockStateId>,
@@ -1964,7 +2152,8 @@ impl GameLevel<'_> {
     /// Queue particles in this authoritative level. A zero count sends one
     /// directional particle. The return value means accepted, not delivered.
     /// Block particle types require their block state; item, trail and
-    /// vibration particles are not supported by the current network dispatch.
+    /// vibration particles require their option fields (stack, target,
+    /// destination).
     /// `ParticleOptions::named("mymod:spark")` sends a mod's own type
     ///: Horizon clients draw it from the sprite
     /// set in the mod's `assets/<namespace>/particles/<path>.json`, a client
@@ -2053,7 +2242,13 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        b.neighbour_update(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+            update,
+        );
         true
     }
     /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
@@ -2071,7 +2266,12 @@ impl GameLevel<'_> {
             return false;
         }
         let b = self.behaviours;
-        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        b.neighbor_changed_at(
+            self,
+            ticks,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            b.block(source),
+        );
         true
     }
     pub(super) fn native_set_block(
@@ -2486,15 +2686,9 @@ impl Game<'_> {
         world: &horizon_client::world::World,
         pos: [i32; 3],
     ) -> Vec<[f64; 6]> {
-        self.block_collision_shape_in(world, pos)
-            .boxes()
-            .iter()
-            .map(|bounds| {
-                let min = bounds.min_position();
-                let max = bounds.max_position();
-                [min.x, min.y, min.z, max.x, max.y, max.z]
-            })
-            .collect()
+        crate::game::native_block_state_reads::voxel_shape_boxes(
+            &self.block_collision_shape_in(world, pos),
+        )
     }
     /// The window's width and height in physical pixels, independent of GUI
     /// scale; none on a server or when no window exists.
@@ -2923,6 +3117,9 @@ impl Game<'_> {
     }
     /// `entity_tame` for the pet at `index`, just tamed by its owner.
     pub(super) fn pet_tamed(&mut self, index: usize) {
+        if !mod_api::__private::listened(mod_api::HookId::EntityTame) {
+            return;
+        }
         let m = &self.mobs[index];
         let (entity, kind) = (m.id, mob_kind(m));
         let owner = m
@@ -3026,6 +3223,11 @@ impl Game<'_> {
         self.join_spawn_tags(from);
         // A mod can keep a mob out; it is then taken out and not told of.
         self.native_joins_flush(false, 0);
+        // One branch for the whole batch, before any kind string is built: with no
+        // `mob_spawned` listener the dispatch would only build nothing and return.
+        if !mod_api::__private::listened(mod_api::HookId::MobSpawned) {
+            return;
+        }
         for i in from..self.mobs.len() {
             let m = &self.mobs[i];
             let (kind, pos) = (mob_kind(m), [m.position.x, m.position.y, m.position.z]);
@@ -3034,8 +3236,15 @@ impl Game<'_> {
     }
     /// The acting player's blow killed mob `index`.
     pub(super) fn native_kill_event(&mut self, index: usize) {
-        let (entity, kind) = (self.mobs[index].id, mob_kind(&self.mobs[index]));
+        // Resolve the acting player first, listener or not: for the host this
+        // lazily creates `level.player_uuid`, which the kill's caller reads
+        // next (e.g. thorns' `remember_mob_player_credit`, a no-op while the
+        // UUID is still `None`). Only the kind string and dispatch are skipped.
         let player = self.native_acting_id();
+        if !mod_api::__private::listened(mod_api::HookId::MobKilled) {
+            return;
+        }
+        let (entity, kind) = (self.mobs[index].id, mob_kind(&self.mobs[index]));
         self.native_mob_killed(player, entity, &kind);
     }
     /// The acting player's hit landed on mob `index`, holding `stack`.
@@ -3135,55 +3344,108 @@ impl Game<'_> {
     ) -> Option<BlockEntity> {
         self.with_level(|_, level, _| level.new_block_entity_for_state(state))
     }
-    /// The containers of the mod blocks' block entities, by block state
-    /// (`native_block_entity_container`), checked.
-    pub(super) fn native_containers(&self) -> FxHashMap<u32, Arc<ModContainer>> {
+    /// The tables of the mod blocks' block entities of one kind, by block state: `table` of each
+    /// mod block, made once, shared by its states. A table naming a `facing` property (written
+    /// for the block facing north) is turned for each state by that property's value
+    /// (`machines::turned_faces`); a block whose states don't all give a direction there has
+    /// none, with a warning.
+    fn mod_tables_by_state<T>(
+        &self,
+        kind: &str,
+        mut table: impl FnMut(&str) -> Option<T>,
+        facing: impl Fn(&T) -> Option<&str>,
+        turn: impl Fn(&T, Direction) -> T,
+    ) -> FxHashMap<u32, Arc<T>> {
+        use crate::game::machines::dir_from_name;
         let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModContainer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
+        let mut states: FxHashMap<&str, Vec<(u32, &horizon_world::chunk::BlockProperties)>> =
+            FxHashMap::default();
         for i in 0..registry.len() as u32 {
             let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
                 continue;
             };
-            if state.name.starts_with("minecraft:") {
-                continue;
+            if !state.name.starts_with("minecraft:") {
+                let block = states.entry(state.name.as_str()).or_default();
+                block.push((i, &state.properties));
             }
-            let container = by_block.entry(state.name.clone()).or_insert_with(|| {
-                let mut container = None;
-                self.native_block_entity_container(&state.name, &mut container);
-                // A content mod's block names its menu in `block/<name>.json`;
-                // no native hook answers for it.
-                if container.is_none() {
-                    container = content_container(&state.name);
-                }
-                container
-                    .and_then(|c| checked_block_container(&state.name, c))
-                    .map(Arc::new)
-            });
-            if let Some(c) = container {
-                out.insert(i, Arc::clone(c));
+        }
+        let mut out = FxHashMap::default();
+        for (block, states) in states {
+            let Some(base) = table(block) else {
+                continue;
+            };
+            let Some(property) = facing(&base) else {
+                let base = Arc::new(base);
+                out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
+                continue;
+            };
+            let faced: Option<Vec<(u32, Direction)>> = states
+                .iter()
+                .map(|&(i, properties)| {
+                    let value = properties.get(property)?;
+                    Some((i, dir_from_name(value)?))
+                })
+                .collect();
+            let Some(faced) = faced else {
+                // Kept, unturned: refusing the declaration would also cost the block the game's
+                // own handling of what it stores, such as scattering its items when it is broken.
+                log::warn!(
+                    "mod block {kind} for {block} keep faces fixed to the world: they turn with \
+                     the property `{property}`, which not all of its states give as a direction",
+                );
+                let base = Arc::new(base);
+                out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
+                continue;
+            };
+            let mut turned: FxHashMap<Direction, Arc<T>> = FxHashMap::default();
+            for (i, toward) in faced {
+                let table = turned
+                    .entry(toward)
+                    .or_insert_with(|| Arc::new(turn(&base, toward)));
+                out.insert(i, Arc::clone(table));
             }
         }
         out
     }
+    /// The containers of the mod blocks' block entities, by block state
+    /// (`native_block_entity_container`), checked; turned by their `facing`.
+    pub(super) fn native_containers(&self) -> FxHashMap<u32, Arc<ModContainer>> {
+        self.mod_tables_by_state(
+            "item slots",
+            |block| {
+                let mut container = None;
+                self.native_block_entity_container(block, &mut container);
+                // A content mod's block names its menu in `block/<name>.json`;
+                // no native hook answers for it.
+                if container.is_none() {
+                    container = content_container(block);
+                }
+                container.and_then(|c| checked_block_container(block, c))
+            },
+            |c| c.facing.as_deref(),
+            |c, toward| ModContainer {
+                faces: crate::game::machines::turned_faces(&c.faces, toward),
+                ..c.clone()
+            },
+        )
+    }
     /// The fluid tanks of the mod blocks' block entities, by block state
-    /// (`native_block_entity_fluids`), checked as the containers are.
+    /// (`native_block_entity_fluids`), checked as the containers are; turned by their `facing`.
     pub(super) fn native_fluid_tables(&self) -> FxHashMap<u32, Arc<ModFluidTanks>> {
-        let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModFluidTanks>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
-        for i in 0..registry.len() as u32 {
-            let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
-                continue;
-            };
-            if state.name.starts_with("minecraft:") {
-                continue;
-            }
-            let tanks = by_block.entry(state.name.clone()).or_insert_with(|| {
+        self.mod_tables_by_state(
+            "fluid tanks",
+            |block| {
                 let mut fluids = None;
-                self.native_block_entity_fluids(&state.name, &mut fluids);
+                self.native_block_entity_fluids(block, &mut fluids);
                 fluids.map(|mut f| {
                     f.tanks.truncate(16);
+                    super::machines::native_fluids::check_filters(
+                        &mut f,
+                        self.native_tag_items(),
+                        |problem| {
+                            log::warn!("mod block {} fluid filters: {problem}", block);
+                        },
+                    );
                     // Clamped, not dropped: the face and fill lists name
                     // tanks by number, which must not shift.
                     for c in &mut f.tanks {
@@ -3193,42 +3455,38 @@ impl Game<'_> {
                     for list in f.faces.iter_mut().chain([&mut f.inputs, &mut f.outputs]) {
                         list.retain(|&t| t < n);
                     }
-                    Arc::new(f)
+                    f
                 })
-            });
-            if let Some(t) = tanks {
-                out.insert(i, Arc::clone(t));
-            }
-        }
-        out
+            },
+            |f| f.facing.as_deref(),
+            |f, toward| {
+                let mut turned = f.clone();
+                turned.faces = crate::game::machines::turned_faces(&f.faces, toward);
+                turned
+            },
+        )
     }
     /// The energy buffers of the mod blocks' block entities, by block state
-    /// (`native_block_entity_energy`), checked as the containers are.
+    /// (`native_block_entity_energy`), checked as the containers are; turned by their `facing`.
     pub(super) fn native_energy_tables(&self) -> FxHashMap<u32, Arc<ModEnergyBuffer>> {
-        let registry = self.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModEnergyBuffer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
-        for i in 0..registry.len() as u32 {
-            let Some(state) = registry.state(horizon_world::registry::BlockStateId(i)) else {
-                continue;
-            };
-            if state.name.starts_with("minecraft:") {
-                continue;
-            }
-            let buffer = by_block.entry(state.name.clone()).or_insert_with(|| {
+        self.mod_tables_by_state(
+            "energy faces",
+            |block| {
                 let mut energy = None;
-                self.native_block_entity_energy(&state.name, &mut energy);
+                self.native_block_entity_energy(block, &mut energy);
                 energy.filter(|e| e.capacity >= 1).map(|mut e| {
                     e.max_insert = e.max_insert.clamp(0, e.capacity);
                     e.max_extract = e.max_extract.clamp(0, e.capacity);
-                    Arc::new(e)
+                    e
                 })
-            });
-            if let Some(b) = buffer {
-                out.insert(i, Arc::clone(b));
-            }
-        }
-        out
+            },
+            |e| e.facing.as_deref(),
+            |e, toward| ModEnergyBuffer {
+                insert_faces: crate::game::machines::turned_faces(&e.insert_faces, toward),
+                extract_faces: crate::game::machines::turned_faces(&e.extract_faces, toward),
+                ..e.clone()
+            },
+        )
     }
     /// Whether a native mod's block `name` has a ticking block entity.
     pub(in crate::game) fn native_ticks(&self, name: &str) -> bool {
@@ -3330,27 +3588,44 @@ impl Game<'_> {
         let s = self.shown_native_screen()?;
         s.screen
             .slots
-            .get(slot)
-            .copied()
-            .flatten()
-            .map(|p| (p[0], p[1]))
+            .get(slot)?
+            .as_ref()
+            .map(|s| (s.position[0], s.position[1]))
     }
-    /// The container slots the open mod screen shows (300.. ids).
+    /// The container slots the open mod screen shows (300.. ids), plus
+    /// 560..565 when the menu declares `player_equipment`.
     pub(super) fn native_screen_slots(&self) -> Option<Vec<usize>> {
         let s = self.shown_native_screen()?;
         let shown = s.screen.slots.iter().enumerate();
-        Some(
-            shown
-                .filter(|(_, p)| p.is_some())
-                .map(|(i, _)| 300 + i)
-                .collect(),
-        )
+        let mut out: Vec<usize> = shown
+            .filter(|(_, p)| p.is_some())
+            .map(|(i, _)| 300 + i)
+            .collect();
+        if s.player_equipment {
+            out.extend(560..565);
+        }
+        Some(out)
     }
     /// How many of those slots `native_screen_slots` lists, without building
     /// it (`Game::slot_count` asks every frame).
     pub(super) fn native_screen_slot_count(&self) -> Option<usize> {
         let s = self.shown_native_screen()?;
-        Some(s.screen.slots.iter().filter(|p| p.is_some()).count())
+        Some(
+            s.screen.slots.iter().filter(|p| p.is_some()).count()
+                + if s.player_equipment { 5 } else { 0 },
+        )
+    }
+    /// Top-left of the armour column on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_armor(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.armor_x, s.screen.armor_y))
+    }
+    /// Top-left of the off-hand slot on the open mod screen, when the menu
+    /// declares `player_equipment`.
+    pub(super) fn native_screen_offhand(&self) -> Option<(f32, f32)> {
+        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
+        Some((s.screen.offhand_x, s.screen.offhand_y))
     }
     /// The first row of the player's inventory on the open mod screen.
     pub(super) fn native_screen_inventory_y(&self) -> Option<f32> {
@@ -3408,6 +3683,9 @@ impl Game<'_> {
         }
         if let Some(block) = &s.block {
             self.native_screen_draw(block, &s.data, batch, [ox, oy]);
+            self.native_screen_draw_v2(block, &s.data, batch, [ox, oy], s.pos());
+        } else if let Some(menu) = self.remote_menu_type() {
+            self.native_menu_screen_draw(menu, &s.data, batch, [ox, oy]);
         }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         if s.screen.own_labels {
@@ -3467,32 +3745,30 @@ impl Game<'_> {
         self.api_menu_button(&context, &mut taken, carried);
         self.put_back_mod_block_entity(pos, taken, &items);
     }
+    fn native_screen_cursor(&self, batch: &HudBatch) -> [f32; 2] {
+        let (ox, oy) = self.inventory_origin(batch);
+        let (x, y) = self.cursor.input();
+        [x - ox, y - oy]
+    }
     /// The cursor from the open mod screen's top left, with its block and
     /// data, for its press and tooltip hooks.
     fn native_screen_at(&self) -> Option<(String, Vec<i32>, [f32; 2])> {
         let s = self.shown_native_screen()?;
         let block = s.block.as_ref()?;
-        let r = self.renderer.as_ref()?;
-        let batch = HudBatch::new(
-            [r.config.width, r.config.height],
-            self.settings.gui_scale_inputs(),
-        );
-        let (ox, oy) = self.inventory_origin(&batch);
-        let at = [self.cursor.0 - ox, self.cursor.1 - oy];
+        let batch = self.batch_for_size()?;
+        let at = self.native_screen_cursor(&batch);
         Some((block.clone(), s.data.clone(), at))
     }
     /// A press on the open mod screen's own button (`native_screen_click`)
     /// goes to the server as a menu button click (true).
     pub(super) fn native_screen_press(&mut self, right: bool) -> bool {
-        if self.inventory_target().0.is_some() {
+        if self.mod_screen.is_none() {
             return false;
         }
-        let Some((block, data, at)) = self.native_screen_at() else {
+        let Some(batch) = self.batch_for_size() else {
             return false;
         };
-        let mut button = None;
-        self.native_screen_click(&block, &data, at, right, &mut button);
-        let Some(button) = button else {
+        let Some(button) = self.native_screen_button(&batch, right) else {
             return false;
         };
         // No menu open: the click still sounds.
@@ -3500,25 +3776,15 @@ impl Game<'_> {
         self.audio.play_button_click();
         true
     }
-    /// The open mod screen's tooltip under the cursor (`native_screen_tooltip`).
+    /// The open mod screen's tooltip under the cursor.
     pub(super) fn draw_native_screen_tooltip(&mut self, batch: &mut HudBatch) {
-        // Over no item: an empty slot still gets the mod's hint (which fuel it takes).
-        // A carried stack hides only slot tooltips, as AbstractContainerScreen's;
-        // the screen's other parts keep theirs, as a vanilla widget's tooltip does.
-        let slot = self.slot_at(batch, self.cursor.0, self.cursor.1);
-        if slot.is_some_and(|i| self.slot_view(i).is_some()) {
-            return;
-        }
-        let Some((block, data, at)) = self.native_screen_at() else {
-            return;
-        };
-        let mut lines = Vec::new();
-        self.native_screen_tooltip(&block, &data, at, &mut lines);
-        let lines: Vec<(horizon_client::text::Text, u32)> = lines
+        let (x, y) = self.cursor.pixel();
+        let lines: Vec<(horizon_client::text::Text, u32)> = self
+            .native_screen_tooltip_lines(batch)
             .into_iter()
             .map(|l| (horizon_client::text::Text::literal(l), u32::MAX))
             .collect();
-        self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+        self.draw_tooltip_lines(batch, &lines, x, y);
     }
     /// Options > Mods' rows for loaded code mods, after the content-only rows.
     pub(super) fn list_native_mods(&mut self) {
@@ -3662,13 +3928,39 @@ impl Game<'_> {
         }
     }
     /// A client mod's command (the `command` hook); a server never asks.
+    ///
+    /// A registered client command whose usage requires a higher permission level than the local
+    /// player's (`ui.registries.permission`) is withheld so it falls through to the server as an
+    /// unknown command would.
     pub(super) fn client_mod_command(&mut self, command: &str) -> bool {
         if self.lan_acting.is_some() {
+            return false;
+        }
+        if self.client_command_withheld(command) {
             return false;
         }
         let mut ran = false;
         self.native_command(command, &mut ran);
         ran
+    }
+
+    fn client_command_withheld(&mut self, command: &str) -> bool {
+        if self.ui.registries.permission >= 4 {
+            return false;
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            return client_command_withheld_in(&remote.chat_tree, &mut self.ui.registries, command);
+        }
+        if !mod_api::__private::listened(mod_api::HookId::RegisterClientCommands) {
+            return false;
+        }
+        // The tree `chat_tree_for(None)` kept when it was built for this connection's start,
+        // so a submission checks the level without re-asking the mods each time.
+        let tree = match &self.local_chat_tree {
+            Some(tree) => tree.clone(),
+            None => self.chat_tree_for(None),
+        };
+        client_command_withheld_in(&tree, &mut self.ui.registries, command)
     }
     /// The zoom in effect while playing (a native mod's); the spyglass's own
     /// view wins.
@@ -3838,6 +4130,7 @@ fn content_container(block: &str) -> Option<ModContainer> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         menu: Some(id.to_owned()),
+        facing: None,
     })
 }
 
@@ -3897,11 +4190,10 @@ fn config_dir(game_dir: &Path) -> std::io::Result<PathBuf> {
 fn finite_params(params: [[f32; 4]; 8]) -> [[f32; 4]; 8] {
     params.map(|v| v.map(|x| if x.is_finite() { x } else { 0.0 }))
 }
-
 /// Whether `play_local_sound` takes this sound: a sound event's id (`sound_id`, as
 /// `native_play_sound` takes), a finite position, a volume and pitch at or above 0, a repeat
 /// gap that isn't negative, and a start a minute away at most.
-fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
+pub(in crate::game) fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
     sound_id(&sound.identifier)
         && sound
             .position
@@ -3912,6 +4204,7 @@ fn local_sound_ok(sound: &SoundPlay, after: u32) -> bool {
         && sound.pitch.is_finite()
         && sound.pitch >= 0.0
         && sound.delay >= 0
+        && sound.effects.valid()
         && after <= 1200
 }
 
@@ -3999,6 +4292,14 @@ impl ModScreenPointer {
 /// world where it held it, and on a mod's screen whose mod still asks for it.
 pub(in crate::game) fn refocus_regrabs(held: bool, screen: Screen, mod_grab: bool) -> bool {
     held && (screen == Screen::Playing || (screen == Screen::Mod && mod_grab))
+}
+
+/// A play packet's bytes after its VarInt id, as `client_packet_body` and
+/// `client_packet_send_body` offer them: its encoding, read back and stripped.
+pub(in crate::game) fn body_after_id(encoded: &[u8]) -> Vec<u8> {
+    let mut reader = horizon_protocol::buf::Reader::new(encoded);
+    let _ = reader.varint();
+    reader.rest().to_vec()
 }
 
 fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
@@ -4129,6 +4430,7 @@ mod tests {
             257,
             0,
             Vec::new(),
+            Vec::new(),
             None,
             None,
         )]));
@@ -4138,6 +4440,14 @@ mod tests {
             super::mod_menu("ruby:large_menu"),
             Some(("ruby:large_menu", 257))
         );
+    }
+
+    #[test]
+    fn body_after_id_strips_the_varint_id() {
+        assert_eq!(super::body_after_id(&[5, 1, 2, 3]), [1, 2, 3]);
+        // A two-byte VarInt id, as a high packet id encodes.
+        assert_eq!(super::body_after_id(&[0x80, 0x01, 9]), [9]);
+        assert_eq!(super::body_after_id(&[7]), Vec::<u8>::new());
     }
 
     #[test]
@@ -4208,6 +4518,10 @@ mod tests {
                 ),
                 (5, 10, 1, false)
             );
+            assert_eq!(
+                sharpness.description,
+                mod_api::Text::translate("enchantment.minecraft.sharpness", Vec::new())
+            );
             let binding = all
                 .iter()
                 .find(|e| e.id == "minecraft:binding_curse")
@@ -4241,12 +4555,17 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_servers_synced_enchantment_reaches_the_registry_reads() {
-        use crate::game::{execution_role::ExecutionRole, game_tests::tests::server_game};
+        super::super::native_entity_refs::tests::with_game(assert_synced_enchantment_reads);
+    }
+
+    fn assert_synced_enchantment_reads(game: &mut super::Game<'_>) {
+        use crate::game::execution_role::ExecutionRole;
         use horizon_protocol::connection::Pipe;
+        use horizon_protocol::packets::configuration::{
+            RegistryData, RegistryEntry, RegistryTags, TagEntry, UpdateTags,
+        };
         use std::sync::Arc;
 
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "EnchantReadTest").unwrap();
@@ -4278,7 +4597,45 @@ mod tests {
             (drill.max_level, drill.weight, drill.anvil_cost, drill.curse),
             (3, 3, 4, false)
         );
+        assert_eq!(drill.description, mod_api::Text::literal("Drill"));
+        let sharpness = all.iter().find(|e| e.id == "minecraft:sharpness").unwrap();
+        assert_eq!(
+            sharpness.description,
+            mod_api::Text::translate("enchantment.minecraft.sharpness", Vec::new())
+        );
         assert_eq!(game.enchantment_min_cost("fixture:drill", 2), Some(18));
+        let pickaxe = mod_api::__private::item_key("minecraft:diamond_pickaxe").unwrap();
+        assert!(game.enchantment_supports("fixture:drill", pickaxe));
+
+        // The local table doesn't know the server's curse tag. Both its initial
+        // membership and a later replacement use the server's registry order.
+        Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).add(RegistryData {
+            registry: "minecraft:enchantment".into(),
+            entries: vec![
+                RegistryEntry {
+                    id: "minecraft:sharpness".into(),
+                    data: None,
+                },
+                RegistryEntry {
+                    id: "fixture:drill".into(),
+                    data: None,
+                },
+            ],
+        });
+        for (ids, expected) in [(vec![1], true), (vec![], false)] {
+            Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).add_tags(&UpdateTags {
+                registries: vec![RegistryTags {
+                    registry: "minecraft:enchantment".into(),
+                    tags: vec![TagEntry {
+                        name: "minecraft:curse".into(),
+                        ids,
+                    }],
+                }],
+            });
+            let updated = game.enchantments();
+            let drill = updated.iter().find(|e| e.id == "fixture:drill").unwrap();
+            assert_eq!(drill.curse, expected);
+        }
     }
     #[test]
     #[ignore = "daily"]
@@ -5010,6 +5367,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(game.screen_hovered_item(), None);
+        assert_eq!(game.screen_hovered_stack(), None);
     }
 
     /// A mod's own screen opens only over the world, never over another
@@ -5355,8 +5713,11 @@ mod tests {
             layout_revision: 0,
             key: (0, 0, 0),
             window: 4,
+            block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
+            player_equipment: false,
+            slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,
         };
@@ -5839,6 +6200,7 @@ pub(super) mod particle_count_tests {
             health: 5,
             air: 300,
             following: None,
+            size_answer: None,
         }
     }
 

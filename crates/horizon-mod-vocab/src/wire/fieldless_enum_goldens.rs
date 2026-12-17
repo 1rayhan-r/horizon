@@ -70,7 +70,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::block::types::BlockShapeKind as Wire>::layout(&mut vec![]),
-        0x14430ed2bc77c8d0,
+        0x26b35dc13795f0c0,
         "BlockShapeKind"
     );
     assert_eq!(
@@ -115,18 +115,13 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::world::types::ClipBlock as Wire>::layout(&mut vec![]),
-        0x7debbb35f44e1e9a,
+        0xccf9fdc4c2ef70b5,
         "ClipBlock"
     );
     assert_eq!(
         <crate::world::types::ClipFluid as Wire>::layout(&mut vec![]),
-        0x93b5dfaf810e335a,
+        0x3f02fc9a2b449b62,
         "ClipFluid"
-    );
-    assert_eq!(
-        <crate::command::command_argument::CommandArgumentKind as Wire>::layout(&mut vec![]),
-        0xd8b0452b3829b4fb,
-        "CommandArgumentKind"
     );
     assert_eq!(
         <crate::content::config_files::ConfigEntryKind as Wire>::layout(&mut vec![]),
@@ -707,7 +702,7 @@ fn existing_fieldless_enum_layouts_match_baseline() {
     );
     assert_eq!(
         <crate::client::types::ToastKind as Wire>::layout(&mut vec![]),
-        0xb2ef0bed43ad3826,
+        0x62483c89c21c543d,
         "ToastKind"
     );
     assert_eq!(

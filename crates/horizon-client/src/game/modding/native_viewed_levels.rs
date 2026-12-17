@@ -4,7 +4,9 @@
 //! `block_state`, `clip`, `collision_boxes` and `has_collisions` read its world (`viewed_worlds`),
 //! as do the reads built on `level_block_state`: `block`, `block_property` and the both-sided
 //! fluid reads (`fluid_shape`, `fluid_height`, `fluid_height_for_camera`,
-//! `fluid_can_be_replaced_with`). A read never writes and never loads a column: a column the
+//! `fluid_can_be_replaced_with`), and the chunk reads (`chunk`, `level_loaded_chunks`,
+//! `chunk_sections`, `chunk_heightmap`, `chunk_sections_with_block`). A read never writes and
+//! never loads a column: a column the
 //! world does not hold is None. The handle answers None from the server's close of the level,
 //! and from a Login, a Respawn or a new configuration phase, which drop every viewed world. A
 //! `LevelRef` names a level and the client level's epoch, not one open of the view: a close and
@@ -83,8 +85,8 @@ mod tests {
     use horizon_protocol::packets::play::{self, Clientbound as C};
     use horizon_world::registry::BlockStateId;
     use mod_api::{
-        BlockFace, BlockState, BlockUpdateFlags, ClipBlock, ClipFluid, Host, LevelRef,
-        LevelWriteError,
+        BlockFace, BlockState, BlockUpdateFlags, ClipBlock, ClipError, ClipFluid, ClipOutcome,
+        CollisionContext, Host, LevelRef, LevelWriteError,
     };
 
     const NETHER: &str = "minecraft:the_nether";
@@ -194,8 +196,84 @@ mod tests {
         assert_eq!(state(&game, own, POCKET), Some(1));
         assert_eq!(state(&game, viewed, [3, 71, 5]), Some(1));
         assert_eq!(state(&game, viewed, [3, 80, 5]), Some(0));
+        // `state_is_suffocating`: a constant answer reads on a viewed level, but a shulker
+        // box needs its animation state, which a viewed level does not maintain, so it is
+        // None there rather than a guessed closed box; the player's own level (no block
+        // entity at `POCKET`) counts it closed.
+        let stone = api(1);
+        let shulker: BlockState = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:shulker_box")
+            .unwrap()
+            .try_into_api()
+            .unwrap();
+        assert_eq!(viewed.state_is_suffocating(&game, stone, POCKET), Some(true));
+        assert_eq!(viewed.state_is_suffocating(&game, shulker, POCKET), None);
+        assert_eq!(own.state_is_suffocating(&game, shulker, POCKET), Some(true));
         // A level the server did not open has no handle.
         assert_eq!(game.level("minecraft:the_end"), None);
+    }
+
+    /// The chunk reads see the level a client shows and one it views: the handles and sections
+    /// a server mod reads answer from each world's own chunks, and a column neither holds is
+    /// None.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_reads_the_chunks_of_the_level_it_shows_and_one_it_views() {
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        let (own, viewed) = viewing(&mut game);
+        let own_chunk = game.chunk(own, [0, 0]).unwrap();
+        let viewed_chunk = game.chunk(viewed, [0, 0]).unwrap();
+        assert_eq!(game.chunk(own, [1, 0]), None);
+        assert_eq!(game.chunk(viewed, [1, 0]), None);
+        assert_eq!(
+            game.level_loaded_chunks(viewed).unwrap(),
+            vec![viewed_chunk]
+        );
+        let block = |sections: &[mod_api::SectionData], pos: [i32; 3]| -> String {
+            let section = sections.iter().find(|s| s.y == pos[1] >> 4).unwrap();
+            let index = (((pos[1] & 15) << 8) | ((pos[2] & 15) << 4) | (pos[0] & 15)) as usize;
+            section.block_palette[usize::from(section.blocks[index])].clone()
+        };
+        let own_sections = own_chunk.sections(&game).unwrap();
+        let viewed_sections = viewed_chunk.sections(&game).unwrap();
+        // The pocket: the player's own level has stone there, the viewed one air; just above it,
+        // the other way round.
+        assert_eq!(block(&own_sections, POCKET), "minecraft:stone");
+        assert_eq!(block(&viewed_sections, POCKET), "minecraft:air");
+        let above = [POCKET[0], POCKET[1] + 1, POCKET[2]];
+        assert_eq!(block(&own_sections, above), "minecraft:air");
+        assert_eq!(block(&viewed_sections, above), "minecraft:stone");
+        // The viewed column (0, 0) is stone up to 79, so its motion-blocking height is 80; the
+        // player's own column there is all air and reads the build floor.
+        assert_eq!(
+            game.chunk_heightmap(viewed_chunk, mod_api::Heightmap::MotionBlocking)
+                .unwrap()[0],
+            80
+        );
+        assert_eq!(
+            game.chunk_heightmap(own_chunk, mod_api::Heightmap::MotionBlocking)
+                .unwrap()[0],
+            -64
+        );
+        // Nine stone sections in the viewed column, y -4 to 4; one pocket in the player's own.
+        let stone = game
+            .block_state_id("minecraft:stone")
+            .unwrap()
+            .try_into_api()
+            .unwrap()
+            .block();
+        assert_eq!(
+            game.chunk_sections_with_block(viewed_chunk, stone).unwrap(),
+            (-4..=4).collect::<Vec<i32>>()
+        );
+        assert_eq!(
+            game.chunk_sections_with_block(own_chunk, stone).unwrap(),
+            vec![4]
+        );
     }
 
     /// A ray down onto the viewed level's stone hits its top, while the same ray in the
@@ -208,14 +286,35 @@ mod tests {
         let (own, viewed) = viewing(&mut game);
         let (from, to) = ([8.5, 90.5, 8.5], [8.5, 75.5, 8.5]);
         for mode in [ClipBlock::Collider, ClipBlock::Outline] {
-            let hit = viewed.clip(&game, from, to, mode, ClipFluid::None).unwrap();
+            let ClipOutcome::Hit(hit) = viewed
+                .clip_typed(
+                    &game,
+                    from,
+                    to,
+                    mode,
+                    ClipFluid::None,
+                    CollisionContext::Empty,
+                )
+                .unwrap()
+            else {
+                panic!("expected clip hit");
+            };
             assert!(!hit.miss);
             assert_eq!(hit.block, [8, 79, 8]);
             assert_eq!(hit.face, BlockFace::Up);
             assert_eq!(hit.location, [8.5, 80.0, 8.5]);
             assert!(!hit.inside && !hit.world_border);
-            let miss = own.clip(&game, from, to, mode, ClipFluid::None).unwrap();
-            assert!(miss.miss);
+            assert_eq!(
+                own.clip_typed(
+                    &game,
+                    from,
+                    to,
+                    mode,
+                    ClipFluid::None,
+                    CollisionContext::Empty
+                ),
+                Ok(ClipOutcome::Miss)
+            );
         }
     }
 
@@ -247,18 +346,19 @@ mod tests {
         let mut game = client(&mut resources);
         let (_, viewed) = viewing(&mut game);
         assert_eq!(state(&game, viewed, [20, 70, 5]), None);
-        // Through the air above the stone: a miss inside column 0, None once into column 1.
+        // Through the air above the stone: a miss inside column 0, Unloaded once into column 1.
         let ray = |to: f64| {
-            viewed.clip(
+            viewed.clip_typed(
                 &game,
                 [8.5, 85.5, 8.5],
                 [to, 85.5, 8.5],
                 ClipBlock::Collider,
                 ClipFluid::None,
+                CollisionContext::Empty,
             )
         };
-        assert!(ray(15.5).unwrap().miss);
-        assert_eq!(ray(24.5), None);
+        assert_eq!(ray(15.5), Ok(ClipOutcome::Miss));
+        assert_eq!(ray(24.5), Ok(ClipOutcome::Unloaded { at: [16, 85, 8] }));
         let inside = [8.0, 85.0, 8.0, 9.0, 86.0, 9.0];
         assert_eq!(viewed.collision_boxes(&game, inside), Some(vec![]));
         let across = [15.0, 85.0, 8.0, 17.0, 86.0, 9.0];
@@ -310,14 +410,15 @@ mod tests {
         .unwrap();
         assert_eq!(game.level(NETHER), None);
         assert_eq!(state(&game, viewed, [3, 71, 5]), None);
-        let ray = viewed.clip(
+        let ray = viewed.clip_typed(
             &game,
             [8.5, 90.5, 8.5],
             [8.5, 75.5, 8.5],
             ClipBlock::Collider,
             ClipFluid::None,
+            CollisionContext::Empty,
         );
-        assert_eq!(ray, None);
+        assert_eq!(ray, Err(ClipError::StaleLevel));
         // The same-level Respawn retains the epoch, but not the previous world's blocks.
         game.handle_packet(open(1, NETHER)).unwrap();
         game.handle_packet(run(1, &[layered(0, 0, 0)])).unwrap();

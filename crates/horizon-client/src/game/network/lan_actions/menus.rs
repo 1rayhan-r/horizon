@@ -1,14 +1,14 @@
 use super::*;
 
 impl Game<'_> {
-    /// Whether the mods let the guest open the menu `kind` (`native_container_opened`),
-    /// heard with the guest's state swapped in. Asked before the menu that
-    /// was open closes.
+    /// Whether the mods let the guest open the menu `kind`. Both opening hooks
+    /// run with the guest's state swapped in, before the previous menu closes.
     pub(in crate::game) fn guest_may_open(
         &mut self,
         conn: u32,
         kind: &str,
         pos: Option<[i32; 3]>,
+        is_ender: bool,
     ) -> bool {
         let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return true;
@@ -18,8 +18,13 @@ impl Game<'_> {
         }
         let (uuid, name) = (guest.uuid, guest.name.clone());
         let mut cancel = false;
-        let mut hook =
-            |game: &mut Self| game.native_container_opened(uuid, &name, kind, pos, &mut cancel);
+        let mut hook = |game: &mut Self| {
+            game.native_container_opened(uuid, &name, kind, pos, &mut cancel);
+            if !cancel {
+                let menu_owner = is_ender.then_some(name.as_str());
+                game.native_container_opening(uuid, &name, kind, pos, menu_owner, &mut cancel);
+            }
+        };
         // The guest whose turn it is is in place already.
         if self.lan_acting == Some(conn) {
             hook(self);
@@ -211,7 +216,12 @@ impl Game<'_> {
             return MenuOpen::Refused;
         }
         // The mods may stop the menu; the click is spent.
-        if !self.guest_may_open(conn, menu, Some([pos.0, pos.1, pos.2])) {
+        if !self.guest_may_open(
+            conn,
+            menu,
+            Some([pos.0, pos.1, pos.2]),
+            matches!(slots, Slots::Ender),
+        ) {
             return MenuOpen::Cancelled;
         }
         let mut cancel = false;
@@ -282,6 +292,7 @@ impl Game<'_> {
         };
         host.hub
             .open_container(conn, menu, mod_type, title, pos, slots, items, extra);
+        host.hub.set_menu_block_entity_generation(conn, generation);
         if !hidden.is_empty() {
             host.hub.hide_menu_slots(conn, hidden);
         }
@@ -353,7 +364,7 @@ impl Game<'_> {
                 }),
             );
         }
-        if spectator_pending || !self.guest_may_open(conn, menu, None) {
+        if spectator_pending || !self.guest_may_open(conn, menu, None, false) {
             let viewed = self.lan.as_ref().is_some_and(|host| {
                 host.hub
                     .guests
@@ -552,7 +563,7 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g))
+            .filter(|g| host.hub.here(g) && !self.player_tick_canceled(g.conn))
             .filter(|g| {
                 (g.dead && super::super::native_menus::open_menu_of(host, g.conn).is_some())
                     || !self.container_menu_valid(g)
@@ -573,11 +584,24 @@ impl Game<'_> {
         g.menu.as_ref().is_none_or(|m| {
             m.slots.valid(&self.world)
                 && m.still_valid(&host.hub.loop_context, &self.world, g)
+                && !self.ender_chest_missing(m)
                 && !m.pos.is_some_and(|k| {
                     k.1 == crate::game::minecarts::CART_KEY_Y
                         && !self.chest_vehicle_still_valid(k.2, g)
                 })
         })
+    }
+
+    /// A physical ender chest menu opened with no recorded block-entity
+    /// generation falls back to checking that the block is still an ender chest.
+    fn ender_chest_missing(&self, m: &horizon_client::lan::menu::Menu) -> bool {
+        if m.slots != Slots::Ender || m.block_entity_generation.is_some() {
+            return false;
+        }
+        let Some(k) = m.pos.filter(|k| k.1 != crate::game::minecarts::CART_KEY_Y) else {
+            return false;
+        };
+        &*self.res.facts().get(self.world.block(k.0, k.1, k.2)).name != "minecraft:ender_chest"
     }
 
     /// `AbstractContainerMenu.stillValid` of whatever menu the guest has open

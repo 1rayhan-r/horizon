@@ -363,6 +363,160 @@ impl SidedLevel for super::native_hooks::HitLevel<'_> {
     }
 }
 
+impl SidedLevel for super::native_hooks::SoundView<'_> {
+    fn client_side(&self) -> bool {
+        self.0.client_side
+    }
+}
+
+super::native_tags::impl_tags!(super::native_hooks::SoundView<'_>, level, level.0.items);
+
+impl mod_api::LevelHost for super::native_hooks::SoundView<'_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if self.0.api_level != Some(fields.level) {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        if self.0.world.block_entities.generation(&key) != Some(fields.generation) {
+            return Some(
+                self.0
+                    .world
+                    .block_entities
+                    .broken(&key, fields.generation)?
+                    .data
+                    .clone(),
+            );
+        }
+        let entity = self.0.world.block_entities.get(&key)?;
+        let facts = self.0.facts?;
+        let name = &facts.get(self.0.world.block(x, y, z)).name;
+        super::native_block_entity_refs::save_without_metadata(self.0.world, key, entity, name)
+    }
+    fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
+        super::native_block_states::parse(self.0.block_registries?, self.0.registry, name)?
+            .try_into_api()
+            .ok()
+    }
+    fn block_state_default(&self, block: mod_api::BlockKey) -> Option<mod_api::BlockState> {
+        super::api_values::default_state(block)?.try_into_api().ok()
+    }
+    fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
+        self.0.world.block(x, y, z).try_into_api().ok()
+    }
+    fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
+        self.0
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(|s| &*s.name)
+    }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        super::native_hooks::state_property(self.0.registry, state.try_into_engine(&()).ok()?, key)
+    }
+    fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
+        self.0
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(super::native_block_states::serialize)
+    }
+    fn min_y(&self) -> i32 {
+        self.0.world.shape.min_y
+    }
+    fn height(&self) -> i32 {
+        self.0.world.shape.height
+    }
+    fn block_in_tag(&self, block: mod_api::BlockKey, tag: &str) -> Option<bool> {
+        self.0.items?;
+        super::native_world_read::block_in_tag(block, tag)
+    }
+    fn tags(&self) -> &dyn mod_api::Tags {
+        self
+    }
+    fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
+        if !self.0.world.is_loaded_at(x, y, z) {
+            return None;
+        }
+        let state = self.0.world.block(x, y, z);
+        if let Some(behaviours) = self.0.behaviours {
+            super::native_world_read::state_fluid(behaviours, self.0.registry, state)
+        } else if let Some(fluids) = self.0.fluid_tables {
+            self.0.registry.state(state)?;
+            super::native_world_read::api_fluid_state(fluids.fluid(state))
+        } else {
+            None
+        }
+    }
+    fn state_fluid_state(&self, state: mod_api::BlockState) -> Option<mod_api::FluidState> {
+        let state = state.try_into_engine(&()).ok()?;
+        if let Some(behaviours) = self.0.behaviours {
+            super::native_world_read::state_fluid(behaviours, self.0.registry, state)
+        } else if let Some(fluids) = self.0.fluid_tables {
+            self.0.registry.state(state)?;
+            super::native_world_read::api_fluid_state(fluids.fluid(state))
+        } else {
+            None
+        }
+    }
+    fn fluid_in_tag(&self, fluid: &str, tag: &str) -> Option<bool> {
+        Some(super::native_world_read::fluid_in_tag(
+            self.0.items?,
+            fluid,
+            tag,
+        ))
+    }
+    fn state_with_property(
+        &self,
+        state: mod_api::BlockState,
+        key: &str,
+        value: &str,
+    ) -> Option<mod_api::BlockState> {
+        super::native_hooks::with_property(
+            self.0.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+            value,
+        )?
+        .try_into_api()
+        .ok()
+    }
+    fn brightness(&self, layer: mod_api::LightLayer, pos: [i32; 3]) -> i32 {
+        super::native_level_refs::world_brightness(self.0.world, layer, pos)
+    }
+    fn raw_brightness(&self, pos: [i32; 3], sky_darken: i32) -> i32 {
+        self.brightness(mod_api::LightLayer::Block, pos)
+            .max(self.brightness(mod_api::LightLayer::Sky, pos) - sky_darken)
+    }
+    fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.0.world.is_loaded_at(x, y, z)
+    }
+    fn is_raining_at(&self, pos: [i32; 3]) -> bool {
+        let (Some(facts), Some(biomes), Some(behaviours)) =
+            (self.0.facts, self.0.biomes, self.0.behaviours)
+        else {
+            return false;
+        };
+        super::native_level_world::is_raining_at_world(
+            self.0.world,
+            facts,
+            biomes,
+            behaviours,
+            self.0.dimension,
+            self.0.raining,
+            pos,
+        )
+    }
+    fn enabled_features(&self) -> mod_api::FeatureFlags {
+        mod_api::FeatureFlags::new(
+            self.0
+                .enabled_features
+                .map(std::sync::Arc::clone)
+                .unwrap_or_else(|| std::sync::Arc::from([])),
+        )
+    }
+}
+
 pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
     if level.client_side() {
         mod_api::LevelSide::Client(level)
@@ -372,6 +526,23 @@ pub(super) fn level_side(level: &impl SidedLevel) -> mod_api::LevelSide<'_> {
 }
 
 impl mod_api::LevelHost for super::GameLevel<'_> {
+    fn face_sturdy(
+        &self,
+        pos: [i32; 3],
+        face: mod_api::BlockFace,
+        support: mod_api::SupportType,
+    ) -> Option<bool> {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        super::native_entity_refs::face_sturdy_in(
+            self.world,
+            self.behaviours,
+            self.collision,
+            state,
+            pos,
+            face,
+            support,
+        )
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let fields = entity.fields();
@@ -523,10 +694,11 @@ impl mod_api::LevelRandomHost for super::GameLevel<'_> {
         self
     }
     fn random(&mut self) -> Option<mod_api::LegacyRandom> {
-        self.native_level_random().cloned()
+        Some(self.native_level_random().clone())
     }
     fn set_random(&mut self, random: mod_api::LegacyRandom) -> bool {
-        self.native_level_random().map(|r| *r = random).is_some()
+        *self.native_level_random() = random;
+        true
     }
 }
 
@@ -611,9 +783,124 @@ impl mod_api::AttachmentHost for super::native_hooks::HitLevel<'_> {
         let _ = access;
         self.0.attachments(holder)
     }
+    fn read_only_attachments(&self, holder: mod_api::Holder) -> Option<&mod_api::Attachments> {
+        static EMPTY: std::sync::OnceLock<mod_api::Attachments> = std::sync::OnceLock::new();
+        if self.0.client_side() {
+            return None;
+        }
+        for party in [mod_api::LivingParty::Victim, mod_api::LivingParty::Causing] {
+            if let Some(body) = self.living_party(party)
+                && body.holder() == holder
+            {
+                if let Some(map) = body.attachments() {
+                    return Some(map);
+                }
+                if let mod_api::Holder::Entity(id) = holder {
+                    return Some(
+                        self.0
+                            .entity_attachments()
+                            .and_then(|maps| maps.get(&id))
+                            .unwrap_or_else(|| EMPTY.get_or_init(mod_api::Attachments::default)),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
+impl mod_api::LivingReads for super::native_hooks::HitLevel<'_> {
+    fn living_view_entity(&self, party: mod_api::LivingParty) -> mod_api::EntityRef {
+        let id = self.living_view_id(party);
+        let epoch = self.0.epoch().unwrap_or(mod_api::WorldEpoch::new(0));
+        mod_api::EntityRef::new(epoch, id)
+    }
+    fn living_view_id(&self, party: mod_api::LivingParty) -> u32 {
+        self.living_party(party)
+            .map_or(0, |body| body.entity_id() as u32)
+    }
+    fn living_view_kind(&self, party: mod_api::LivingParty) -> Option<mod_api::EntityTypeKey> {
+        let body = self.living_party(party)?;
+        mod_api::__private::resolved_entity_type_key(body.kind_name())
+    }
+    fn living_view_holder(&self, party: mod_api::LivingParty) -> mod_api::Holder {
+        self.living_party(party)
+            .map_or(mod_api::Holder::Entity(0), |body| body.holder())
+    }
+    fn living_view_health(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_health(self.living_party(party)?)
+    }
+    fn living_view_absorption(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_absorption(self.living_party(party)?)
+    }
+    fn living_view_max_health(&self, party: mod_api::LivingParty) -> Option<f32> {
+        super::native_living_body::body_max_health(self.living_party(party)?, self.0.attributes())
+    }
+    fn living_view_effect(
+        &self,
+        party: mod_api::LivingParty,
+        effect: mod_api::EffectKey,
+    ) -> Option<mod_api::ActiveEffect> {
+        super::native_living_body::body_effect(self.living_party(party)?, effect)
+    }
+    fn living_view_effects(
+        &self,
+        party: mod_api::LivingParty,
+    ) -> Option<Vec<mod_api::ActiveEffect>> {
+        super::native_living_body::body_effects(self.living_party(party)?)
+    }
+    fn living_view_potion_affected(
+        &self,
+        party: mod_api::LivingParty,
+        effect: mod_api::EffectKey,
+    ) -> bool {
+        self.living_party(party)
+            .is_some_and(|body| super::native_living_body::body_potion_affected(body, effect))
+    }
+    fn living_view_attribute_value(&self, party: mod_api::LivingParty, id: &str) -> Option<f64> {
+        super::native_living_body::body_attribute(
+            self.living_party(party)?,
+            self.0.attributes(),
+            id,
+            horizon_world::attribute_map::ValueKind::Computed,
+        )
+    }
+    fn living_view_with_hand_item(
+        &self,
+        party: mod_api::LivingParty,
+        hand: mod_api::Hand,
+        read: &mut dyn FnMut(Option<&mod_api::ItemStack>),
+    ) {
+        let stack = self
+            .living_party(party)
+            .and_then(|body| super::native_living_body::body_hand_item(body, hand))
+            .map(|stack| {
+                stack
+                    .try_into_api()
+                    .expect("live hand item converts to API")
+            });
+        read(stack.as_ref());
+    }
+    fn living_view_no_ai(&self, party: mod_api::LivingParty) -> Option<bool> {
+        super::native_living_body::body_no_ai(self.living_party(party)?)
+    }
+}
+
+impl mod_api::HitHost for super::native_hooks::HitLevel<'_> {
+    fn victim(&self) -> Option<mod_api::LivingView<'_>> {
+        self.living_party(mod_api::LivingParty::Victim)
+            .map(|_| mod_api::LivingView::new(self, mod_api::LivingParty::Victim))
+    }
+    fn causing(&self) -> Option<mod_api::LivingView<'_>> {
+        self.living_party(mod_api::LivingParty::Causing)
+            .map(|_| mod_api::LivingView::new(self, mod_api::LivingParty::Causing))
+    }
 }
 
 impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
+    fn hit_host(&self) -> Option<&dyn mod_api::HitHost> {
+        Some(self)
+    }
     fn is_client_side(&self) -> bool {
         self.0.client_side()
     }
@@ -624,12 +911,9 @@ impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
         self
     }
     fn random(&mut self) -> Option<mod_api::LegacyRandom> {
-        (!self.0.client_side()).then(|| mod_api::LegacyRandom::clone(self.0.random()))
+        Some(mod_api::LegacyRandom::clone(self.0.random()))
     }
     fn set_random(&mut self, random: mod_api::LegacyRandom) -> bool {
-        if self.0.client_side() {
-            return false;
-        }
         **self.0.random() = random;
         true
     }
@@ -1006,6 +1290,7 @@ mod attachment_membership_tests {
                 width: 1,
                 height: 1,
                 check_interval: 0,
+                size_answer: None,
             });
             game.persist.removals.push(Target::Painting(420));
             assert_eq!(

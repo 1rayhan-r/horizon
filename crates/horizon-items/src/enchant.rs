@@ -158,6 +158,8 @@ pub struct Enchantment {
     pub description: String,
     /// `description`'s translation key (`enchantment.minecraft.<name>`).
     pub description_key: String,
+    /// The parsed `description` component (`Enchantment.description`) as the definition wrote it.
+    pub description_text: Text,
     pub max_level: u32,
     /// `EnchantmentDefinition.min_level` (1 when the file leaves it out).
     pub min_level: u32,
@@ -393,6 +395,14 @@ fn parse_provider(v: &Value, tags: &HashMap<String, Vec<Arc<str>>>) -> Option<En
     }
 }
 
+fn description_component(id: &str, description: &Value) -> Text {
+    if description.is_null() {
+        Text::literal(id.trim_start_matches("minecraft:").replace('_', " "))
+    } else {
+        horizon_client_core::scoreboard::comp_text(description)
+    }
+}
+
 /// One registry entry from its definition (`Enchantment.DIRECT_CODEC`).
 fn parse_entry(
     id: &str,
@@ -432,19 +442,22 @@ fn parse_entry(
             .collect(),
     };
     let key = v["description"]["translate"].as_str().unwrap_or("");
+    let description_text = description_component(id, &v["description"]);
+    let description = lang.get(key).cloned().unwrap_or_else(|| {
+        // A data pack's entry may name itself with a literal component
+        // rather than a translation key.
+        if key.is_empty() && !v["description"].is_null() {
+            description_text.plain()
+        } else {
+            id.trim_start_matches("minecraft:").replace('_', " ")
+        }
+    });
     Ok(Enchantment {
         native_post_attack,
         id: Arc::from(id),
-        description: lang.get(key).cloned().unwrap_or_else(|| {
-            // A data pack's entry may name itself with a literal component
-            // rather than a translation key.
-            if key.is_empty() && !v["description"].is_null() {
-                horizon_client_core::scoreboard::comp_text(&v["description"]).plain()
-            } else {
-                id.trim_start_matches("minecraft:").replace('_', " ")
-            }
-        }),
+        description,
         description_key: key.to_owned(),
+        description_text,
         max_level: v["max_level"].as_u64().unwrap_or(1) as u32,
         min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
         weight: v["weight"].as_u64().unwrap_or(1) as u32,
@@ -489,30 +502,12 @@ impl Enchantments {
         defaults: &horizon_world::item_defaults::ItemDefaults,
     ) -> crate::Result<Self> {
         let data = root.join("data/minecraft");
-        let mut raw_tags = read_tag_dir(&data, "enchantment", overlay);
         let namespaces = other_namespaces(root);
-        // Mods' own enchantment tags (`data/<ns>/tags/enchantment/`): an
-        // `exclusive_set` or a tag of the mod's enchantments.
-        for ns in &namespaces {
-            let dir = root.join("data").join(ns);
-            for (id, values) in read_tag_dir_in(&dir, ns, "enchantment", overlay) {
-                raw_tags.insert(id, values);
-            }
-        }
-        for (id, files) in overlay.tag_kind("enchantment") {
-            for bytes in files {
-                let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                    continue;
-                };
-                raw_tags.entry(id.clone()).or_default().push(&v);
-            }
-        }
-        // The enchantments are a data-driven registry: only the `#tag`
-        // references are checked, not the elements.
-        let tags: HashMap<String, Vec<Arc<str>>> = TagLayers::resolve_all(raw_tags, |_| true)
-            .into_iter()
-            .map(|(id, members)| (id, members.into_iter().map(Arc::from).collect()))
-            .collect();
+        let tags: HashMap<String, Vec<Arc<str>>> =
+            crate::items::load_tag_lists(root, "enchantment", overlay)?
+                .into_iter()
+                .map(|(id, members)| (id, members.into_iter().map(Arc::from).collect()))
+                .collect();
         let unordered = |raw| {
             TagLayers::resolve_all(raw, |_| true)
                 .into_iter()
@@ -736,6 +731,14 @@ impl Enchantments {
     }
     pub fn in_tag(&self, name: &str, id: &str) -> bool {
         self.tag(name).iter().any(|e| &**e == id)
+    }
+    /// `EnchantmentHelper.hasTag`: whether any enchantment on the stack is
+    /// in the (data-driven) tag.
+    pub fn has_tag(&self, stack: &ItemStack, name: &str) -> bool {
+        stack
+            .all_enchantments()
+            .iter()
+            .any(|(e, _)| self.in_tag(name, e))
     }
     pub fn is_curse(&self, id: &str) -> bool {
         self.in_tag("minecraft:curse", id)
@@ -1804,6 +1807,49 @@ pub mod tests {
     }
 
     #[test]
+    fn parse_entry_retains_description_component() {
+        let literal_def = json!({
+            "description": {"text": "Drill", "color": "gold"},
+            "max_level": 3,
+            "supported_items": "minecraft:diamond_pickaxe",
+            "weight": 1,
+            "min_cost": {"base": 1, "per_level_above_first": 0},
+            "max_cost": {"base": 1, "per_level_above_first": 0},
+            "anvil_cost": 1,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let translated_def = json!({
+            "description": {"translate": "enchantment.example.frost"},
+            "max_level": 2,
+            "supported_items": "minecraft:diamond_sword",
+            "weight": 1,
+            "min_cost": {"base": 1, "per_level_above_first": 0},
+            "max_cost": {"base": 1, "per_level_above_first": 0},
+            "anvil_cost": 1,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let table = sample()
+            .with_entries([
+                ("fixture:drill", &literal_def),
+                ("fixture:frost", &translated_def),
+            ])
+            .unwrap()
+            .unwrap();
+        let drill = table.get("fixture:drill").unwrap();
+        assert_eq!(drill.description, "Drill");
+        assert_eq!(drill.description_text.plain(), "Drill");
+        assert_eq!(drill.description_text.component()["color"], json!("gold"));
+        let frost = table.get("fixture:frost").unwrap();
+        assert_eq!(frost.description_key, "enchantment.example.frost");
+        assert_eq!(
+            frost.description_text.component()["translate"],
+            json!("enchantment.example.frost")
+        );
+    }
+
+    #[test]
     fn legacy_value_types_remain_noops() {
         for kind in ["minecraft:exponential", "minecraft:unknown", "add", ""] {
             let node = DamageValueEffect::resolve(&json!({"type":kind}), &[]).unwrap();
@@ -2269,6 +2315,7 @@ pub mod tests {
                 id: Arc::from(*id),
                 description: id.trim_start_matches("minecraft:").into(),
                 description_key: v["description"]["translate"].as_str().unwrap_or("").into(),
+                description_text: description_component(id, &v["description"]),
                 max_level: v["max_level"].as_u64().unwrap() as u32,
                 min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
                 weight: v["weight"].as_u64().unwrap() as u32,
@@ -2820,6 +2867,7 @@ mod ignite_tests {
             id: Arc::from("minecraft:fire_aspect"),
             description: "fire_aspect".into(),
             description_key: String::new(),
+            description_text: Text::literal("fire_aspect"),
             max_level: 2,
             min_level: 1,
             weight: 2,
@@ -2851,6 +2899,7 @@ mod ignite_tests {
             id: Arc::from(id),
             description: id.into(),
             description_key: String::new(),
+            description_text: Text::literal(id),
             max_level,
             min_level,
             weight: 1,

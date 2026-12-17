@@ -34,9 +34,7 @@ pub(super) const MAX_MOUNT_COLUMNS: usize = 85;
 /// slots only `if (inventoryColumns > 0)`) and an absurd count held to
 /// [`MAX_MOUNT_COLUMNS`].
 pub(super) fn remote_mount_columns(columns: i32) -> usize {
-    usize::try_from(columns)
-        .unwrap_or(0)
-        .min(MAX_MOUNT_COLUMNS)
+    usize::try_from(columns).unwrap_or(0).min(MAX_MOUNT_COLUMNS)
 }
 
 /// `AbstractHorse.getInventoryColumns`: five for a donkey's or mule's chest,
@@ -450,7 +448,7 @@ impl Game<'_> {
             [r.config.width, r.config.height],
             self.settings.gui_scale_inputs(),
         );
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return true;
         };
         let shift = self.has_shift_down();
@@ -542,15 +540,19 @@ impl Game<'_> {
             batch.sprite(atlas, "gui/sprites/container/slot", ox + 7.0, oy + 35.0);
         }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-        if open.show_saddle && open.saddle.is_none() {
-            batch.sprite(
-                atlas,
-                "gui/sprites/container/slot/saddle",
-                ox + 8.0,
-                oy + 18.0,
-            );
+        // A slot's empty icon (`Slot.getNoItemIcon`) goes where its slot is.
+        let shown =
+            |slot: usize| (!self.screen_slot_hidden(slot)).then(|| self.slot_position(slot));
+        if open.show_saddle
+            && open.saddle.is_none()
+            && let Some((sx, sy)) = shown(SADDLE)
+        {
+            batch.sprite(atlas, "gui/sprites/container/slot/saddle", ox + sx, oy + sy);
         }
-        if open.show_armor && open.armor.is_none() {
+        if open.show_armor
+            && open.armor.is_none()
+            && let Some((sx, sy)) = shown(ARMOR)
+        {
             let sprite = if llama::is_llama(open.species) {
                 "gui/sprites/container/slot/llama_armor"
             } else if nautilus::is_nautilus(open.species) {
@@ -558,7 +560,7 @@ impl Game<'_> {
             } else {
                 "gui/sprites/container/slot/horse_armor"
             };
-            batch.sprite(atlas, sprite, ox + 8.0, oy + 36.0);
+            batch.sprite(atlas, sprite, ox + sx, oy + sy);
         }
         let grey = rgba(64, 64, 64, 255);
         let title = match self.mobs.iter().find(|m| m.id == open.mob) {
@@ -602,9 +604,10 @@ impl Game<'_> {
         size: f32,
         offset_y: f32,
     ) {
+        let cursor = self.cursor.pixel();
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        let x_angle = ((cx - self.cursor.0) / 40.0).atan();
-        let y_angle = ((cy - self.cursor.1) / 40.0).atan();
+        let x_angle = ((cx - cursor.0) / 40.0).atan();
+        let y_angle = ((cy - cursor.1) / 40.0).atan();
         let mut m = mob.clone();
         m.previous = m.position;
         m.body_yaw = 180.0 + x_angle * 20.0;
@@ -620,6 +623,7 @@ impl Game<'_> {
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let mut verts = Vec::new();
         let worn = self.mob_armor_layers(&m);
+        let _model_posed = self.mod_model_posed_scope(false);
         // A screen preview: custom entity model animations see is_in_gui = 1.
         horizon_client::mobs::cem_anim::in_gui(|| {
             horizon_client::mobs::render::render_with(

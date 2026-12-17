@@ -8,7 +8,7 @@ A `BlockState` is an API-owned value pairing a `BlockKey` with a block-local can
 | `destroy_speed(state) -> Option<f32>` | `BlockBehaviour.Properties.destroyTime` (`getDestroySpeed`): stone 1.5, -1 unbreakable |
 | `sound(state) -> Option<BlockSoundType>` | `BlockState.getSoundType()`: volume, pitch and the break, step, place, hit and fall events |
 | `has_block_entity(state) -> Option<bool>` | `BlockState.hasBlockEntity()` |
-| `block_entity_type(state) -> Option<String>` | The block entity type id a placed block of this state gets (`minecraft:chest`, `minecraft:barrel`, `minecraft:sign`), the factory placement uses; None with no block entity |
+| `block_entity_type(state) -> Option<String>` | The block entity type id a placed block of this state gets (`minecraft:chest`, `minecraft:barrel`, `minecraft:sign`), the factory placement uses; for a mod's block, the type the mod declared for it; None with no block entity |
 | `map_color(state) -> Option<u8>` | `BlockState.getMapColor`: the `MapColor.id` a map item colours a column by, 0 for none |
 | `map_color_rgba(packed) -> Option<[u8; 4]>` | `MapColor.getColorFromPackedId`: shaded RGBA bytes for a packed map pixel (0 and undefined IDs are `[0, 0, 0, 0]`) |
 | `light_emission(state) -> Option<u8>` | `BlockState.getLightEmission()`: glowstone 15 (a `dynamic_light` block's parts may answer otherwise at a position) |
@@ -22,10 +22,13 @@ A `BlockState` is an API-owned value pairing a `BlockKey` with a block-local can
 | `is_fire(state) -> Option<bool>` | `BlockTags.FIRE`: `minecraft:fire` and `minecraft:soul_fire` yes, air no |
 | `requires_correct_tool(state) -> Option<bool>` | `BlockState.requiresCorrectToolForDrops()`: obsidian yes, dirt no |
 | `is_correct_tool_for_drops(state, stack) -> Option<bool>` | `ItemStack.isCorrectToolForDrops(state)`: a wooden pickaxe for stone, not for obsidian |
+| `block_class(state, class) -> Option<bool>` | `block instanceof ...`, read from the exported block-behaviour tables (`BlockClass::Fallable` covers falling blocks, brushable blocks, pointed dripstone, and mod blocks inheriting their templates) |
 | `poi_type(state) -> Option<Identifier>` | `PoiTypes.forState(state)`: the POI type a state belongs to (`minecraft:home` for a bed head, `minecraft:meeting` for a bell, `minecraft:librarian` for a lectern), including states mods add via `extend_poi_types`; None when unclassified |
 | `states_of(block) -> Option<BlockStateRange>` | `StateDefinition.getPossibleStates`, as owned values in canonical local-ordinal order |
 | `definition(block)` | Property names and legal serialized values |
 | `matches(state, block, constraints)` | Partial property match with typed invalid-property and invalid-value errors |
+| `rotated(state, pos, rotation) -> Option<BlockState>` | `BlockState.rotate`, as a structure template turns a state it places at `pos`: facings, axes, stair and rail shapes, a sign's 16-step `rotation`, fence and wall sides; a mod block's `rotate` parts are asked, and a mod block without them turns as the vanilla block it was declared from |
+| `mirrored(state, pos, mirror) -> Option<BlockState>` | `BlockState.mirror`, as a structure template mirrors a state it places at `pos`; a mod block's `mirror` parts are asked, and a mod block without them mirrors as the vanilla block it was declared from |
 
 Use `StateConstraint` for each partial constraint; `StateMatchError` identifies an invalid property or value by index. `StateProperty` describes a property's legal values. These types are shared by state-definition services.
 

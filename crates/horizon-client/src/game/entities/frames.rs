@@ -367,14 +367,20 @@ impl Game<'_> {
             // `applyComponentsFromItemStack` sets `CUSTOM_NAME`.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
             random: horizon_core::random::EntityRandom::own(horizon_client::random_source::entity()),
+            size_answer: None,
         };
         // `EntityType.createDefaultStackConfig`: the item's `custom_data`, then its
         // `entity_data` merged over the frame (`TypedEntityData.loadInto`), before
         // `survives` runs on the configured frame.
         let kind = frame.kind();
         let own = horizon_client::entity_nbt::item_frame_to_nbt(&frame, [0; 4], None);
-        let configured =
-            horizon_client::block_entity_item::stack_configured_entity(stack, kind, &own);
+        let configured = horizon_client::block_entity_item::stack_configured_entity_by(
+            stack,
+            world_items!(self).get(&stack.item),
+            kind,
+            &own,
+            false,
+        );
         if let Some(mut loaded) =
             horizon_client::entity_nbt::item_frame_from_nbt(&configured, frame.id)
         {
@@ -418,16 +424,18 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64)> = None;
         for (i, f) in self.item_frames.iter().enumerate() {
-            let mut canceled = false;
-            self.native_client_targeting(
-                if f.glow {
-                    "glow_item_frame"
-                } else {
-                    "item_frame"
-                },
-                f.id as i32,
-                &mut canceled,
-            );
+            let mut canceled = self.same_camera_vehicle_chain(f.id);
+            if !canceled {
+                self.native_client_targeting(
+                    if f.glow {
+                        "glow_item_frame"
+                    } else {
+                        "item_frame"
+                    },
+                    f.id as i32,
+                    &mut canceled,
+                );
+            }
             if canceled {
                 continue;
             }
@@ -551,6 +559,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_frame(i)
+    }
+
+    pub(super) fn strike_frame(&mut self, i: usize) -> bool {
         // Quarantine keeps a held stack in the frame.
         if (self.item_frames[i].item.as_ref()).is_some_and(|stack| self.quarantine_holds(stack)) {
             return true;
@@ -886,13 +898,46 @@ impl Game<'_> {
     }
     /// BlockAttachedEntity.tick for frames.
     pub(super) fn tick_item_frames(&mut self) {
+        self.native_item_frame_sizes();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
-        let mut i = 0;
-        while i < self.item_frames.len() {
+        let mut round = self.native_tick_round();
+        let ids: Vec<u32> = self.item_frames.iter().map(|f| f.id).collect();
+        let mut hint = 0;
+        for id in ids {
+            let Some(i) = (if self.item_frames.get(hint).is_some_and(|f| f.id == id) {
+                Some(hint)
+            } else {
+                self.item_frames.iter().position(|f| f.id == id)
+            }) else {
+                continue;
+            };
+            hint = i + 1;
             let at = center(&self.item_frames[i]);
             if !ticking(at[0].floor() as i32, at[2].floor() as i32) {
-                i += 1;
+                continue;
+            }
+            let kind = self.item_frames[i].kind();
+            if !self.native_tick_pre_one(&mut round, id, kind) {
+                continue;
+            }
+            // The hook had `&mut self`: find the frame again by id.
+            let Some(i) = (if self.item_frames.get(i).is_some_and(|f| f.id == id) {
+                Some(i)
+            } else {
+                self.item_frames.iter().position(|f| f.id == id)
+            }) else {
+                continue;
+            };
+            hint = i + 1;
+            // A Pre hook may have discarded this frame: removal is only
+            // queued, so it is still listed. A discard promises no loot,
+            // so skip its tick body and Post and leave it for the sweep.
+            if self
+                .persist
+                .removals
+                .contains(&super::commands::Target::Frame(id))
+            {
                 continue;
             }
             self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
@@ -900,7 +945,10 @@ impl Game<'_> {
                 let mut f = self.item_frames[i].clone();
                 if !self.frame_survives(&f) && !self.hanging_break_cancelled(f.kind(), f.pos, false)
                 {
-                    self.item_frames.remove(i);
+                    if let Some(rm) = self.item_frames.iter().position(|g| g.id == id) {
+                        self.item_frames.remove(rm);
+                        hint = rm;
+                    }
                     // BlockAttachedEntity.tick discards without a death event.
                     self.audio
                         .play(&sound(&f, "break"), Some(center(&f)), 1.0, 1.0);
@@ -914,7 +962,11 @@ impl Game<'_> {
                     continue;
                 }
             }
-            i += 1;
+            if self.item_frames.get(i).is_some_and(|f| f.id == id)
+                || self.item_frames.iter().any(|f| f.id == id)
+            {
+                self.native_tick_post_one(&round, id, kind);
+            }
         }
     }
     /// ItemFrameRenderer: the frame model, then the item half size on its face.
@@ -1015,6 +1067,7 @@ impl Game<'_> {
                         yaw: visual_rotation_y_degrees(f),
                         pitch,
                         living: None,
+                        item: None,
                         values: Default::default(),
                     }
                     .into();
@@ -1460,6 +1513,7 @@ mod map_limit_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         }
     }
     /// A map whose `count` frame markers all count toward the limit.
@@ -1539,6 +1593,7 @@ mod game_event_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         }
     }
     fn at(id: u32) -> Option<InteractTarget> {

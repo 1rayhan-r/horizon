@@ -2,7 +2,7 @@
 
 use super::{api_values::TryIntoApi, native_guest_turn_tests::with_guests};
 use horizon_core::nbt::parse_snbt;
-use mod_api::{Host, ItemStack, PlayerDataRefusal, prelude::*};
+use mod_api::{Host, Identifier, ItemStack, PlayerDataRefusal, prelude::*};
 
 fn api_item(game: &super::Game<'_>, snbt: &str) -> Option<ItemStack> {
     let host: &dyn Host = game;
@@ -100,6 +100,111 @@ fn item_from_snbt_refuses_what_is_not_one_item_compound() {
     });
 }
 
+/// A stack written with `item_to_snbt` reads back to the same stack with `item_from_snbt`,
+/// and is the compound `ItemStack.CODEC` saves for it.
+#[test]
+#[ignore = "daily"]
+fn item_to_snbt_reads_back_to_the_same_stack() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        for snbt in [
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":5,"minecraft:enchantments":{"minecraft:sharpness":3},"minecraft:custom_name":"Blade","minecraft:lore":["one","two"],"minecraft:custom_data":{husksync:{v:1b}}}}"#,
+            r#"{id:"minecraft:stone",count:64}"#,
+            r#"{id:"stone",count:99}"#,
+            r#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:strong_healing"}}}"#,
+            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:{raw:"Log"},author:"guest13",pages:[{raw:"one"}]}}}"#,
+            r#"{id:"minecraft:shield",count:1,components:{"!minecraft:max_damage":{}}}"#,
+        ] {
+            let stack = host.item_from_snbt(snbt).unwrap_or_else(|| panic!("{snbt}"));
+            let written = host.item_to_snbt(&stack).unwrap_or_else(|| panic!("{snbt}"));
+            assert_eq!(host.item_from_snbt(&written).as_ref(), Some(&stack), "{written}");
+            let engine = game.item_from_snbt(snbt).unwrap();
+            assert_eq!(
+                parse_snbt(&written).unwrap().0,
+                horizon_items::item_nbt::item_to_nbt_with_items(&engine, game.items()),
+                "{written}"
+            );
+            assert_eq!(host.item_to_snbt(&host.item_from_snbt(&written).unwrap()), Some(written));
+        }
+    });
+}
+
+/// `item_to_snbt` writes nothing for a stack the codec does not write or this world cannot
+/// read back: air, an item the world lacks, and a count outside 1 to 99.
+#[test]
+#[ignore = "daily"]
+fn item_to_snbt_refuses_what_cannot_be_read_back() {
+    with_guests(|game| {
+        let stone = game.item_from_snbt(r#"{id:"minecraft:stone"}"#).unwrap();
+        let with = |item: &str, count: u32| {
+            let mut stack = stone.clone();
+            stack.item = item.into();
+            stack.count = count;
+            game.item_to_snbt(&stack)
+        };
+        assert!(with("minecraft:stone", 1).is_some());
+        assert!(with("minecraft:stone", 99).is_some());
+        assert_eq!(with("minecraft:stone", 0), None);
+        assert_eq!(with("minecraft:stone", 100), None);
+        assert_eq!(with("minecraft:air", 1), None);
+        assert_eq!(with("nomod:thing", 1), None);
+    });
+}
+
+/// `item_to_snbt` writes nothing when its text would not read back to the same item: numbers
+/// SNBT has no literal for (at any depth), text over 2 MiB, and nesting past 512 levels.
+#[test]
+#[ignore = "daily"]
+fn item_to_snbt_refuses_components_its_text_cannot_carry() {
+    use horizon_core::nbt::{JavaString, Tag};
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        let written = |value: Tag| {
+            let mut stack = api_item(game, r#"{id:"minecraft:stone"}"#).unwrap();
+            let data = Tag::compound([("x", value)]);
+            stack
+                .set_components([(JavaString::from("minecraft:custom_data"), data)].into())
+                .unwrap();
+            let text = host.item_to_snbt(&stack)?;
+            assert_eq!(host.item_from_snbt(&text), Some(stack), "reads back");
+            Some(text.len())
+        };
+        let float = |v: f32| Tag::Float(v.to_bits());
+        let double = |v: f64| Tag::Double(v.to_bits());
+        for value in [
+            float(1.5),
+            float(f32::MAX),
+            double(f64::MIN_POSITIVE),
+            Tag::String("Infinityf".into()),
+        ] {
+            assert!(written(value.clone()).is_some(), "{value:?}");
+        }
+        for value in [
+            float(f32::INFINITY),
+            float(f32::NEG_INFINITY),
+            float(f32::NAN),
+            float(-0.0),
+            double(f64::INFINITY),
+            double(f64::NAN),
+            double(-0.0),
+            Tag::String(JavaString(vec![0xD800])),
+            Tag::List(vec![Tag::compound([("deep", float(f32::INFINITY))])]),
+        ] {
+            assert_eq!(written(value.clone()), None, "{value:?}");
+        }
+
+        let text = |len: usize| Tag::String("a".repeat(len).as_str().into());
+        let max = 2 * 1024 * 1024;
+        let around = written(text(0)).unwrap();
+        assert_eq!(written(text(max - around)), Some(max), "2 MiB is written");
+        assert_eq!(written(text(max - around + 1)), None, "one byte more is not");
+
+        let nested = |levels: usize| (0..levels).fold(Tag::Int(0), |tag, _| Tag::List(vec![tag]));
+        assert!(written(nested(8)).is_some());
+        assert_eq!(written(nested(600)), None, "nested past 512 levels");
+    });
+}
+
 /// A given stack goes into the inventory where it fits, components and all; the rest is
 /// thrown for the player alone, with no pickup delay.
 #[test]
@@ -171,5 +276,133 @@ fn a_dead_player_is_given_nothing() {
         assert_eq!(b.give_stack(game, rock), Err(PlayerDataRefusal::Dead));
         assert_eq!(b.inventory_slots(game), Some(Vec::new()));
         assert_eq!(game.dropped.len(), before);
+    });
+}
+
+/// `item_to_snbt` writes the compound `item_from_snbt` reads back to the same stack, and
+/// refuses air.
+#[test]
+#[ignore = "daily"]
+fn item_to_snbt_reads_back_through_item_from_snbt() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        let stone = host
+            .item_key(&Identifier::parse("minecraft:stone").unwrap())
+            .unwrap();
+        let stack = ItemStack::new(stone, 64).unwrap();
+        let snbt = host.item_to_snbt(&stack).expect("stone writes");
+        // A compound's keys come out in the tag's own order: check the entries, not their order.
+        assert!(snbt.contains(r#"id:"minecraft:stone""#) && snbt.contains("count:64"));
+        assert_eq!(host.item_from_snbt(&snbt), Some(stack));
+        let air = host
+            .item_key(&Identifier::parse("minecraft:air").unwrap())
+            .unwrap();
+        assert!(
+            host.item_to_snbt(&ItemStack::new(air, 1).unwrap())
+                .is_none()
+        );
+    });
+}
+
+/// `item_ids` lists every item the registry holds, once each, and finds the vanilla ones.
+#[test]
+#[ignore = "daily"]
+fn item_ids_lists_every_registered_item() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        let ids = host.item_ids();
+        assert_eq!(ids.len(), game.item_keys().len());
+        let stone = Identifier::parse("minecraft:stone").unwrap();
+        assert!(ids.contains(&stone));
+        assert!(host.item_key(&stone).is_some());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_json_roundtrips_plain_component_and_empty_stacks() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        assert_eq!(host.item_to_json(None).unwrap(), "{}");
+        assert_eq!(host.item_from_json("{}").unwrap(), None);
+
+        let plain = host
+            .item_from_json(r#"{"id":"stone","count":16}"#)
+            .unwrap()
+            .unwrap();
+        let plain_json: serde_json::Value =
+            serde_json::from_str(&host.item_to_json(Some(&plain)).unwrap()).unwrap();
+        assert_eq!(
+            plain_json,
+            serde_json::json!({"id": "minecraft:stone", "count": 16})
+        );
+
+        let sword_json = serde_json::json!({
+            "id": "minecraft:diamond_sword",
+            "count": 1,
+            "components": {
+                "minecraft:damage": 5,
+                "minecraft:enchantments": {
+                    "minecraft:sharpness": 3
+                },
+                "minecraft:custom_name": {
+                    "text": "Blade",
+                    "italic": false
+                },
+                "minecraft:minimum_attack_charge": 0.5,
+                "!minecraft:max_damage": {}
+            }
+        });
+        let sword = host
+            .item_from_json(&sword_json.to_string())
+            .unwrap()
+            .unwrap();
+        let encoded: serde_json::Value =
+            serde_json::from_str(&host.item_to_json(Some(&sword)).unwrap()).unwrap();
+        assert_eq!(encoded, sword_json);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_json_decode_errors_name_the_failing_field() {
+    with_guests(|game| {
+        let host: &dyn Host = game;
+        assert!(matches!(
+            host.item_from_json("{"),
+            Err(mod_api::ItemJsonError::InvalidJson { .. })
+        ));
+        assert_eq!(
+            host.item_from_json(r#"{"count":1}"#).unwrap_err().field(),
+            Some("id")
+        );
+        assert_eq!(
+            host.item_from_json(r#"{"id":"nomod:missing"}"#)
+                .unwrap_err()
+                .field(),
+            Some("id")
+        );
+        assert_eq!(
+            host.item_from_json(r#"{"id":"minecraft:stone","count":100}"#)
+                .unwrap_err()
+                .field(),
+            Some("count")
+        );
+        assert_eq!(
+            host.item_from_json(
+                r#"{"id":"minecraft:stone","components":{"minecraft:damage":true}}"#
+            )
+            .unwrap_err()
+            .field(),
+            Some("components.minecraft:damage")
+        );
+        assert_eq!(
+            host.item_from_json(
+                r#"{"id":"minecraft:stone","components":{"!minecraft:damage":true}}"#
+            )
+            .unwrap_err()
+            .field(),
+            Some("components.!minecraft:damage")
+        );
     });
 }

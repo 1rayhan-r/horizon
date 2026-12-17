@@ -1349,6 +1349,13 @@ what a mod draws there shows in that frame. Draw contexts remain the API-typed d
   of view and the view bob, no jitter), the camera, the entity atlas and the quad index buffer. The hand's depth isn't
   kept: draw its quads into a depth of your own. A motion blur can match the hand's quads with last frame's for the
   swing, attack, equip and bob motion, and blur the picture with the hand in it.
+- `world_clouds(clouds)`: a mod's clouds draw here, in the open world pass where the vanilla clouds would
+  (after translucent terrain, before weather), replacing them. `WorldClouds` holds the device and queue, the open
+  pass to draw into (its colour format and size, the world's reversed depth), both camera matrices, the camera,
+  the frame's `WorldLook`, and the vanilla cloud layer's height, colour, game time and partial tick. While a mixin
+  replaces it the vanilla cloud mesh is neither built nor drawn. Not called on the title screen, when a shader
+  pack draws the clouds, under the OIT composite (the vanilla clouds draw there), or when the dimension or the
+  Clouds option has no clouds. The pass's state is restored after the call, as after any mod stage draw.
 - `render_needs(needs)`: set `entity_spans` to have the entity geometry split into runs by entity without a
   shader pack (each run's id is stable from frame to frame: a hash of the entity type's name, a block entity's state),
   and `world_depth` to keep the world pass's depth when nothing else needs it. Set what you need and leave the rest:
@@ -1432,11 +1439,17 @@ start and again after each resource reload, and a server builds one when it star
 mods and again on each `/reload`, so a reload captures fresh settings. A LAN or dedicated server's hub holds the server's
 current one, so its Tab list and chat names, and the clicks of its players, see it too.
 
-`item_stacked_on_other(context, event, canceled)` is NeoForge's `ItemStackedOnOtherEvent`, fired inside a pickup click on
-either side. The event no longer carries a side: `context.side()` says it. `player_name_format(context, username,
-displayname)` and `player_tab_list_name_format(context, player, name, display_name)` format a player's name for chat and
-commands (both sides) and for the Tab list (server). All three are contract version `2`: a mod written for `1` takes the
-context as a new first argument of the `Hooks` method, and reads the side from it instead of `event.side`.
+`item_stacked_on_other(context, event, canceled)` runs on either side of a pickup click. In contract version `3`,
+`event.direction()` identifies the global `Hooks` event (`Event`), the carried item's `ItemPart` (`CarriedOnOther`)
+or the clicked item's `ItemPart` (`OtherStackedOnMe`). The global event runs first. Each part runs before its item's
+vanilla bundle override, carried before clicked. `Flow::Cancel` skips the remaining overrides: set `cancellation_result`
+to `true` to handle the click, or leave it `false` for plain pickup. `clicked.set` replaces the stack without `safe_take`'s
+take effects.
+
+`player_name_format(context, username, displayname)` and `player_tab_list_name_format(context, player, name, display_name)`
+format a player's name for chat and commands (both sides) and for the Tab list (server). Both are contract version `2`.
+Since version `2`, all three hooks take the context as their first argument and read the side from `context.side()`
+instead of `event.side`.
 
 `ingredient_test(context, kind, data, stack, accept)` is the match-time half of a mod's own ingredient kind: it runs when recipe matching tests a concrete stack against the kind, with `accept` already true. `context` is the loop context of the side that matches: the server's for the server's crafting grids, furnaces, stations and recipe tables, the client's for the client's own grid prediction, recipe book and ghost recipes. It fires inside recipe matching, so it takes no `Host` (a deferred call would reorder matching). Matching passes the context explicitly from the game or menu environment that holds it; there is no global. A mod reads an ingredient with `Ingredient::test(host, stack)` (`&dyn Host`, as handle reads do): the game answers with its own loop context, a mod never builds one, and the old `test(stack)` is gone. `Ingredient` is plain data. `ingredient` (load, `DataLoadContext`) and `ingredient_test` stay separate hooks and the load path is unchanged. Contract version `2`: a mod written for `1` takes the context as a new first argument of the `Hooks` method. With no listener the cost is one `listened` branch per test; the context is one pointer, with no allocation. Recipe matching tests every slot change on both sides (per tick for a furnace) and on each click.
 
@@ -1821,8 +1834,8 @@ still go on each event or registrar.
 - `native_screen_exclusion()` answers the rectangles (`[x, y, width, height]`, GUI pixels) the open screen keeps clear for the things drawn beside its window: the recipe book's panel, the creative tab rows above and below the window, and the active effects right of the inventory, then every rectangle a mod added in `screen_exclusion_areas(screen, areas)` (a side panel, a button column; a mod that draws over a screen reports where). Compute it once per screen layout and cache it, not per frame: the rectangles move only when the window, the recipe book or the effects change. A mod that lays out panels of its own, as a recipe viewer does, shrinks its rows and columns around them. Empty and non-finite rectangles are dropped. Empty with no screen up. Vanilla has no counterpart; NeoForge recipe viewers take the same from their own API (EMI's `EmiExclusionArea`, JEI's `IGuiContainerHandler.getGuiExtraAreas`). Client-side.
 
 - `native_item_burn_time(item)` answers the item's cooking-fuel burn time in ticks (`FuelValues.burnDuration`: its `cooking_fuel` component, the data pack's context int provider resolved), None where it is no fuel. `native_item_compost_chance(item)` answers the chance the item raises a composter's level (its `compostable` component's layers provider resolved; the `compostables` data map), None where it is not compostable. A mod cannot resolve either from the item's default component, which holds only the provider's name. Client-side, API next.
-- `native_screen_hovered_item()` answers the id of the item in the slot under the pointer on the open container screen (`AbstractContainerScreen.getHoveredSlot()`'s stack), None over no slot, an empty one, or with no window. A recipe viewer reads it for its look-up keys. Client-side, API next.
-- `menu.slot_boxes(host)` (`menu_slot_boxes`) answers the open inventory screen's slot rectangles (`[x, y, width, height]`, GUI pixels) in menu slot order: `AbstractContainerScreen.leftPos`/`topPos` plus each `Slot.x`/`Slot.y`, 16 by 16, so a mod that highlights or searches slots in `screen_render_post` draws where vanilla's own slot highlight does. `None` entries are slots the screen does not show; the whole answer is `None` for a stale menu, another screen, or an inventory covered by the recipe book. Client-side.
+- `native_screen_hovered_item()` answers the id of the item in the slot under the pointer on the open container or creative screen (`AbstractContainerScreen.getHoveredSlot()`'s stack), and `screen_hovered_stack()` answers the full `ItemStack` (components included, covering container screens, the creative inventory tab, and the creative item/search tabs' scrolled catalog slots), None over no slot, an empty one, the creative trash slot, or with no window. A recipe viewer reads them for its look-up keys. Client-side.
+- `menu.slot_boxes(host)` (`menu_slot_boxes`) answers the open inventory or creative screen's slot rectangles (`[x, y, width, height]`, GUI pixels) in menu slot order: `AbstractContainerScreen.leftPos`/`topPos` plus each `Slot.x`/`Slot.y`, 16 by 16, so a mod that highlights or searches slots in `screen_render_post` draws where vanilla's own slot highlight does. On the creative screen, answers for `InventoryMenu`'s 46 slots at the selected tab's positions (armour, main, hotbar and offhand on the inventory tab; hotbar only on item and search tabs). `None` entries are slots the screen does not show; the whole answer is `None` for a stale menu, another screen, or an inventory covered by the recipe book. Client-side.
 
 - `modify_default_components(context, item, components)`, in `horizon-world`'s `item_defaults.rs`: an item's default
   components in `items.json`'s form, for any item, vanilla's included (NeoForge's `ModifyDefaultComponentsEvent`). Insert
@@ -2367,7 +2380,7 @@ registration path.
 - Items a mod's own recipe type takes in a station slot. `recipe_property_sets(context, additions)` is asked once per load, after the recipes are resolved, with the `DataLoadContext` of the load that owns them (`origin()` `ServerDataLoad` on a server, `ClientPreload` on a client's own load), and again after `/reload`. Push one `RecipePropertyAddition::new(set, items)` per set to add to (`minecraft:furnace_input`, `blast_furnace_input`, `smoker_input`, `campfire_input`, `smithing_template`, `smithing_base`, `smithing_addition`, `brewing_input`, `brewing_reagent`); the vanilla recipes' items stay in. The furnace shift-click, the smithing and brewing slots and the set a client is sent read the one answer, so the client predicts what the server accepts. A new key in the listener's manifest-owned namespaces creates a custom set, synchronized to clients alongside vanilla sets. Later listeners may extend an existing set. `Host::mod_recipe_property_contains` and the same `LoopContext` query take the set key and an `ItemKey`; a mod menu's `menu_slot_rules` reads that generation for both server acceptance and client prediction. These queries cover mod-created sets only, returning false for unknown or vanilla keys. Invalid keys, new foreign keys, unknown vanilla keys and air are logged and skipped; an item the registry does not know is ignored. The answer must be the same every time.
 
 - The in-world HUD's two moments, as NeoForge's `RenderGuiEvent.Pre` and `.Post`: `render_gui_pre(host, event)` runs once a frame in a world, before any vanilla HUD layer, and a mod that returns `Flow::Cancel` hides the whole HUD as F1 does (no layer, no `gui_layer_pre` or `gui_layer_post`, no `render_gui_post`, no chat or toasts); it is not heard under F1 or while a server dialog or the connection screen covers the window. `render_gui_post(host, draw, corners)` is the old `hud` hook, unchanged: it draws after the minimap, so a mod that implemented `hud` implements `render_gui_post`. Client side; a frame with no listener costs one branch each.
-- Lowering the frame rate limit: `framerate_limit(focused, minimized, in_world, limit)` is asked each frame with the limit Horizon is about to use (Max Framerate after the inactivity throttle and Battery Mode, 260 for unlimited), whether the window has focus, whether it is minimised and whether a world is open. A mod may lower `limit`, for example to throttle a window in the background as Dynamic FPS does; Horizon keeps the lower of its own limit and the mod's and ignores values below 1.
+- Frame rate limit: version 2 of `framerate_limit(focused, minimized, in_world, limit)` is asked once per frame before rendering with the limit Horizon is about to use (Max Framerate after the inactivity throttle and Battery Mode, 260 for unlimited), whether the window has focus, whether it is minimised and whether a world is open. A mod may replace `limit` to lower it or raise it above Horizon's throttles (up to 260, unlimited; values above 260 count as 260), or set `0` to skip rendering and presenting the frame (the loop still paces at 10 fps so ticks and input continue). Values below `0` keep Horizon's limit. Named injections request `hook_version = 2`.
 - The camera type F5 cycles to: `camera_type_cycle(host, event)` runs when `key.togglePerspective` cycles the window's
   camera type (`Minecraft.handleKeybinds`), with `previous` and vanilla's `next` (first person, third person behind, third
   person in front); a mod may set `next` to skip or keep a type, and the camera entity's post effect follows the answer.
@@ -2938,6 +2951,17 @@ registration path.
   Checked `/`-separated paths refuse traversal, backslashes and symbolic links; another mod's files, missing calling-mod context, oversize files and unavailable operations receive typed refusals.
   `list(&folder, after, limit)` returns lexicographically ordered names strictly after the cursor, at most `limit` entries; start with `None`, continue with the last name, and stop on an empty page.
   `ConfigPath::root()` lists the mod's own root; `limit` must be 1 through `CONFIG_LIST_MAX` (1024), otherwise `InvalidPage` ([config and bulk storage](../how-to/mod-settings.md)).
+
+- The shared HUD status layout through `hud_status_layout`: once per visible HUD frame, before the
+  vehicle-health, player-health and contextual-info layers, `facts` reports the local game-mode, riding,
+  vehicle-health, jump, experience and waypoint state, and `layout` starts with vanilla's decisions. A
+  listener may move the vehicle rows with `vehicle_health_offset`, keep food visible while a vehicle
+  health row is present, choose the vehicle-heart count used to place air bubbles, choose the contextual
+  bar, and independently gate the numeric experience level. The default leaves vanilla unchanged;
+  `jump_charging` is the active positive jump scale, while `vanilla_contextual_bar` preserves vanilla's
+  charging-or-cooldown priority. The hook does not run while the HUD is hidden. `health_hud` remains a
+  complete replacement for the player's armour, hearts, food and air draw list, so a replacement list
+  is not rewritten by this layout hook.
 
 - The player-health HUD rows through `health_hud`: every frame the HUD draws them, the
   hook hears the layout's inputs (`HealthInputs`) and the screen's GUI size, and a mod that answers with

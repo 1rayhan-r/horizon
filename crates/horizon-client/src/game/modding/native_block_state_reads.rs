@@ -4,8 +4,22 @@
 use super::Game;
 use super::native_server::PlayerRead;
 use horizon_client::items::ItemStack;
+use horizon_core::geometry::VoxelShape;
 use horizon_world::registry::BlockStateId;
-use mod_api::{Identifier, PlayerRef};
+use mod_api::{BlockLanding, Identifier, LevelRef, PathType, PlayerRef, StateCollision};
+
+/// Convert a [`VoxelShape`] into block-local `[min_x, min_y, min_z, max_x, max_y, max_z]` boxes.
+pub(in crate::game) fn voxel_shape_boxes(shape: &VoxelShape) -> Vec<[f64; 6]> {
+    shape
+        .boxes()
+        .iter()
+        .map(|bounds| {
+            let min = bounds.min_position();
+            let max = bounds.max_position();
+            [min.x, min.y, min.z, max.x, max.y, max.z]
+        })
+        .collect()
+}
 
 impl Game<'_> {
     /// `BlockState.getLightEmission()`. None for an unknown state.
@@ -17,6 +31,36 @@ impl Game<'_> {
     pub(super) fn block_state_friction(&self, state: BlockStateId) -> Option<f32> {
         self.pack.assets.registry.state(state)?;
         Some(self.res.facts().get(state).friction)
+    }
+    /// `BlockState.getCollisionShape(level, pos, CollisionContext.empty())` classified as fixed,
+    /// contextual, or positional. None for an unknown state.
+    pub(super) fn block_state_collision(&self, state: BlockStateId) -> Option<StateCollision> {
+        self.pack.assets.registry.state(state)?;
+        let Some(shape) = self.collision.empty_context_shape(state).ok()? else {
+            return Some(StateCollision::Positional);
+        };
+        let boxes = voxel_shape_boxes(&shape);
+        Some(if self.collision.has_context_rule(state) {
+            StateCollision::Contextual(boxes)
+        } else {
+            StateCollision::Fixed(boxes)
+        })
+    }
+    /// Static landing properties from `BlockBehaviour.Properties` (`bounceRestitution` and
+    /// `fallDistanceReduction`). None for an unknown state.
+    pub(super) fn block_state_landing(&self, state: BlockStateId) -> Option<BlockLanding> {
+        self.pack.assets.registry.state(state)?;
+        let coefficients = self.motion.blocks.get(state).ok()?.coefficients;
+        Some(BlockLanding::new(
+            coefficients.bounce_restitution,
+            coefficients.fall_distance_reduction,
+        ))
+    }
+    /// `WalkNodeEvaluator.getPathTypeFromState` (state-only, after state-only `isPathfindable`
+    /// parts). None until world resources finish loading or for an unknown state.
+    pub(super) fn block_state_path_type(&self, state: BlockStateId) -> Option<PathType> {
+        self.pack.assets.registry.state(state)?;
+        Some(self.res.rest.get()?.mob_data.path_type(state))
     }
     /// `Block.getSpeedFactor()`. None for an unknown state.
     pub(super) fn block_state_speed_factor(&self, state: BlockStateId) -> Option<f32> {
@@ -91,6 +135,81 @@ impl Game<'_> {
         self.pack.assets.registry.state(state)?;
         let name = &self.res.facts().get(state).name;
         Some(self.items().correct_for_drops(Some(stack), name))
+    }
+    /// `BlockState.getLightDampening()`. None for an unknown state.
+    pub(super) fn block_state_light_dampening(&self, state: BlockStateId) -> Option<u8> {
+        self.pack.assets.registry.state(state)?;
+        Some(self.res.facts().get(state).dampening)
+    }
+    /// `BlockState.isSuffocating` for the state alone (without a level position). None for an
+    /// unknown state or when the answer depends on a position or block entity.
+    pub(super) fn block_state_is_suffocating(&self, state: BlockStateId) -> Option<bool> {
+        self.pack.assets.registry.state(state)?;
+        self.mob_suffocation().constant(state)
+    }
+    /// `BlockState.isValidSpawn` for `state` and `entity_type`. None for an unknown state or an
+    /// entity type with no spawn species.
+    pub(super) fn block_state_is_valid_spawn(
+        &self,
+        state: BlockStateId,
+        entity_type: &str,
+    ) -> Option<bool> {
+        self.pack.assets.registry.state(state)?;
+        let species = horizon_client::mobs::spawn_rules::species_of_vanilla_id(entity_type)
+            .or_else(|| self.res.mob_types().get(entity_type).map(|t| t.species))?;
+        Some(horizon_client::mobs::spawn_rules::is_valid_spawn_on(
+            species,
+            self.res.facts(),
+            self.res.mob_data(),
+            state,
+        ))
+    }
+    /// `BlockState.isSuffocating(level, pos)` for a supplied `state` at `pos` (which need not
+    /// be the block stored there). Reads active and parked server levels and the client's
+    /// current or viewed level, never loads chunks. On a viewed level, whose shulker
+    /// animation state is not maintained (its block events change nothing yet), an answer
+    /// that needs a position or block entity is None rather than a guessed closed box;
+    /// constant answers still read. None for an unloaded or out-of-height position, a stale
+    /// handle, an unknown state, or a collision query error.
+    pub(super) fn level_state_is_suffocating(
+        &self,
+        level: LevelRef,
+        state: BlockStateId,
+        pos: [i32; 3],
+    ) -> Option<bool> {
+        self.pack.assets.registry.state(state)?;
+        let world = self.native_level_view_world(level)?;
+        if !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let suffocation = self.mob_suffocation();
+        let viewed = !self.is_logical_server()
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.logged_in && level.dimension() != remote.level_key);
+        if viewed && suffocation.constant(state).is_none() {
+            return None;
+        }
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world,
+            binding: suffocation.collisions(),
+            subject: None,
+        };
+        suffocation.is_suffocating(&mut scene, state, pos).ok()
+    }
+    /// Whether `state`'s block belongs to `class` (`block instanceof ...`), read from the game's
+    /// exported block-behaviour tables. None for an unknown state.
+    pub(super) fn block_state_block_class(
+        &self,
+        state: BlockStateId,
+        class: mod_api::BlockClass,
+    ) -> Option<bool> {
+        self.pack.assets.registry.state(state)?;
+        Some(block_matches_class(
+            self.res.behaviours().data(state),
+            class,
+        ))
     }
     /// `PoiTypes.forState(state)`: the POI type identifier `state` belongs to,
     /// including states mods added via `extend_poi_types` and custom profession
@@ -171,12 +290,24 @@ impl Game<'_> {
     }
 }
 
+fn block_matches_class(
+    block: &horizon_world::level::data::BlockData,
+    class: mod_api::BlockClass,
+) -> bool {
+    match class {
+        mod_api::BlockClass::Fallable => {
+            block.implements(horizon_world::level::classes::Interface::Fallable)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::native_guest_turn_tests::with_guests;
     use crate::game::api_values::TryIntoApi;
     use horizon_client::items::ItemStack;
-    use mod_api::{BlockState, HostBlockStates};
+    use mod_api::{BlockClass, BlockState, HostBlockStates};
 
     /// Each read answers from vanilla's tables for a block whose answer is known.
     #[test]
@@ -283,6 +414,37 @@ mod tests {
                 facts.is_correct_tool_for_drops(obsidian, &wooden),
                 Some(false)
             );
+            for fallable in [
+                "minecraft:sand",
+                "minecraft:red_sand",
+                "minecraft:gravel",
+                "minecraft:red_concrete_powder",
+                "minecraft:anvil",
+                "minecraft:chipped_anvil",
+                "minecraft:damaged_anvil",
+                "minecraft:dragon_egg",
+                "minecraft:suspicious_sand",
+                "minecraft:suspicious_gravel",
+                "minecraft:pointed_dripstone",
+            ] {
+                assert_eq!(
+                    facts.block_class(state(fallable), BlockClass::Fallable),
+                    Some(true),
+                    "{fallable} should be Fallable"
+                );
+            }
+            for non_fallable in [
+                "minecraft:stone",
+                "minecraft:air",
+                "minecraft:dirt",
+                "minecraft:red_concrete",
+            ] {
+                assert_eq!(
+                    facts.block_class(state(non_fallable), BlockClass::Fallable),
+                    Some(false),
+                    "{non_fallable} should not be Fallable"
+                );
+            }
             assert_eq!(
                 facts.push_reaction(stone),
                 Some(mod_api::PushReaction::PushPull)
@@ -296,6 +458,55 @@ mod tests {
                 Some(1.0)
             );
             assert_eq!(facts.enchant_power_bonus(stone), Some(0.0));
+
+            // Light dampening: stone 15, water and leaves 1, glass and air 0.
+            let water = state("minecraft:water");
+            let leaves = state("minecraft:oak_leaves");
+            let air = state("minecraft:air");
+            assert_eq!(facts.light_dampening(stone), Some(15));
+            assert_eq!(facts.light_dampening(water), Some(1));
+            assert_eq!(facts.light_dampening(leaves), Some(1));
+            assert_eq!(facts.light_dampening(glass), Some(0));
+            assert_eq!(facts.light_dampening(air), Some(0));
+
+            // Constant suffocation: stone and mud yes, glass/leaves/moving piston no,
+            // shulker box needs a position so None.
+            let mud = state("minecraft:mud");
+            let moving_piston = state("minecraft:moving_piston");
+            let shulker = state("minecraft:shulker_box");
+            let piston_retracted = state("minecraft:piston");
+            assert_eq!(facts.is_suffocating(stone), Some(true));
+            assert_eq!(facts.is_suffocating(mud), Some(true));
+            assert_eq!(facts.is_suffocating(glass), Some(false));
+            assert_eq!(facts.is_suffocating(leaves), Some(false));
+            assert_eq!(facts.is_suffocating(moving_piston), Some(false));
+            assert_eq!(facts.is_suffocating(piston_retracted), Some(true));
+            assert_eq!(facts.is_suffocating(shulker), None);
+
+            // Spawn validity: stone yes, slab/glowstone no, leaves for ocelot/parrot,
+            // ice for polar bear, magma for fire-immune mobs, non-mob entity None.
+            let slab = state("minecraft:stone_slab");
+            let magma = state("minecraft:magma_block");
+            assert_eq!(facts.is_valid_spawn(stone, "minecraft:zombie"), Some(true));
+            assert_eq!(facts.is_valid_spawn(slab, "minecraft:zombie"), Some(false));
+            assert_eq!(
+                facts.is_valid_spawn(glowstone, "minecraft:zombie"),
+                Some(false)
+            );
+            assert_eq!(facts.is_valid_spawn(leaves, "minecraft:ocelot"), Some(true));
+            assert_eq!(facts.is_valid_spawn(leaves, "minecraft:parrot"), Some(true));
+            assert_eq!(
+                facts.is_valid_spawn(leaves, "minecraft:zombie"),
+                Some(false)
+            );
+            assert_eq!(
+                facts.is_valid_spawn(ice, "minecraft:polar_bear"),
+                Some(true)
+            );
+            assert_eq!(facts.is_valid_spawn(ice, "minecraft:zombie"), Some(false));
+            assert_eq!(facts.is_valid_spawn(magma, "minecraft:blaze"), Some(true));
+            assert_eq!(facts.is_valid_spawn(magma, "minecraft:zombie"), Some(false));
+            assert_eq!(facts.is_valid_spawn(stone, "minecraft:arrow"), None);
 
             // Guest 12's hand: empty harvests dirt but not stone; a wooden pickaxe stone too.
             let player = game.player(12).unwrap();
@@ -374,6 +585,213 @@ mod tests {
             assert_eq!(level.is_redstone_conductor(game, [6, 64, 5]), Some(false));
             // A chunk the level doesn't hold has no block to read.
             assert_eq!(level.is_redstone_conductor(game, [500, 64, 5]), None);
+
+            // `LevelRef::state_is_suffocating`: tests a supplied state (not the stored block) at
+            // a level position, consulting the shulker box block entity there when needed.
+            use horizon_client::block_entity_anim::{Shulker, ShulkerStatus};
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let stone = state("minecraft:stone");
+            let glass = state("minecraft:glass");
+            let shulker = state("minecraft:shulker_box");
+            let pos = [7, 64, 5];
+
+            // State-only read of a shulker box stays None (needs a position).
+            assert_eq!(game.block_states().is_suffocating(shulker), None);
+
+            // Supplied states over an air cell, without modifying the world.
+            assert_eq!(level.state_is_suffocating(game, stone, pos), Some(true));
+            assert_eq!(level.state_is_suffocating(game, glass, pos), Some(false));
+            // No shulker block entity at `pos` counts as closed (`Blocks.shulkerBox`).
+            assert_eq!(level.state_is_suffocating(game, shulker, pos), Some(true));
+
+            // With a shulker box block entity at `pos`, only Closed suffocates; stone ignores it.
+            for status in [
+                ShulkerStatus::Closed,
+                ShulkerStatus::Opening,
+                ShulkerStatus::Opened,
+                ShulkerStatus::Closing,
+            ] {
+                game.world.shulkers.insert(
+                    pos,
+                    Shulker {
+                        status,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    level.state_is_suffocating(game, shulker, pos),
+                    Some(status == ShulkerStatus::Closed),
+                );
+                assert_eq!(level.state_is_suffocating(game, stone, pos), Some(true));
+            }
+            // Adjacent loaded cell with no shulker box block entity still counts as closed.
+            assert_eq!(
+                level.state_is_suffocating(game, shulker, [8, 64, 5]),
+                Some(true)
+            );
+            // Unloaded chunk and out-of-height positions return None.
+            assert_eq!(level.state_is_suffocating(game, stone, [500, 64, 5]), None);
+            assert_eq!(level.state_is_suffocating(game, stone, [7, 1000, 5]), None);
+        });
+    }
+
+    /// `BlockStates::collision` classifies fixed, contextual and positional shapes and answers
+    /// `None` for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_collision_classifies_fixed_contextual_and_positional() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(
+                facts.collision(stone),
+                Some(mod_api::StateCollision::Fixed(vec![[
+                    0.0, 0.0, 0.0, 1.0, 1.0, 1.0
+                ]]))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:air")),
+                Some(mod_api::StateCollision::Fixed(Vec::new()))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:stone_slab")),
+                Some(mod_api::StateCollision::Fixed(vec![[
+                    0.0, 0.0, 0.0, 1.0, 0.5, 1.0
+                ]]))
+            );
+            match facts.collision(state("minecraft:oak_fence")) {
+                Some(mod_api::StateCollision::Fixed(boxes)) => {
+                    assert!(!boxes.is_empty());
+                    assert!(boxes.iter().any(|b| b[4] == 1.5));
+                }
+                other => panic!("expected fixed fence collision, got {other:?}"),
+            }
+            match facts.collision(state("minecraft:scaffolding")) {
+                Some(mod_api::StateCollision::Contextual(boxes)) => {
+                    assert!(!boxes.is_empty());
+                }
+                other => panic!("expected contextual scaffolding collision, got {other:?}"),
+            }
+            assert_eq!(
+                facts.collision(state("minecraft:powder_snow")),
+                Some(mod_api::StateCollision::Contextual(Vec::new()))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:water")),
+                Some(mod_api::StateCollision::Contextual(Vec::new()))
+            );
+            for positional in [
+                "minecraft:bamboo",
+                "minecraft:pointed_dripstone",
+                "minecraft:shulker_box",
+                "minecraft:moving_piston",
+            ] {
+                assert_eq!(
+                    facts.collision(state(positional)),
+                    Some(mod_api::StateCollision::Positional),
+                    "expected positional collision for {positional}"
+                );
+            }
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.collision(unknown), None);
+        });
+    }
+
+    /// `BlockStates::landing` reads vanilla's static `BlockBehaviour.Properties` landing values
+    /// and answers `None` for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_landing_reads_static_properties() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(
+                facts.landing(stone),
+                Some(mod_api::BlockLanding::new(0.0, 0.0))
+            );
+            // Hay bale reduces fall damage via `HayBlock.fallOn`, not `Properties`.
+            assert_eq!(
+                facts.landing(state("minecraft:hay_block")),
+                Some(mod_api::BlockLanding::new(0.0, 0.0))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:slime_block")),
+                Some(mod_api::BlockLanding::new(1.0, 0.0))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:red_bed")),
+                Some(mod_api::BlockLanding::new(0.75, 0.5))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:shelf_mushroom")),
+                Some(mod_api::BlockLanding::new(0.75, 0.5))
+            );
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.landing(unknown), None);
+        });
+    }
+
+    /// `BlockStates::path_type` reads vanilla's static per-state `PathType` and answers `None`
+    /// for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_path_type_reads_static_classification() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(facts.path_type(stone), Some(mod_api::PathType::Blocked));
+            assert_eq!(
+                facts.path_type(state("minecraft:air")),
+                Some(mod_api::PathType::Open)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:oak_leaves")),
+                Some(mod_api::PathType::Leaves)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:oak_fence")),
+                Some(mod_api::PathType::Fence)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:water")),
+                Some(mod_api::PathType::Water)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:lava")),
+                Some(mod_api::PathType::Lava)
+            );
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.path_type(unknown), None);
         });
     }
 

@@ -18,8 +18,10 @@ fn actual_game_stage_refuses_nested_frame_and_mutated_actor() {
             slots: 3,
             data_slots: 0,
             results: vec![2],
+            inputs: Vec::new(),
             crafting: None,
             links: None,
+            player_equipment: false,
         }));
         let mut block = ModBlockEntity::new("review:block".into(), Default::default());
         block.items = vec![
@@ -60,6 +62,7 @@ fn actual_game_stage_refuses_nested_frame_and_mutated_actor() {
                 craft: None,
                 links: vec![],
                 asks_still_valid: false,
+                block_entity_generation: None,
             });
         });
         let before = game.mod_book_menu_snapshot(12, 1, "review:menu").unwrap();

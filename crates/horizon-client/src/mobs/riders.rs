@@ -246,9 +246,8 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
 }
 /// `Vec3.yRot(-yaw)` of an attachment point.
 fn rotated([x, y, z]: [f64; 3], yaw: f32) -> [f64; 3] {
-    let a = -f64::from(yaw).to_radians();
-    let (sin, cos) = (a.sin(), a.cos());
-    [x * cos + z * sin, y, z * cos - x * sin]
+    let v = Vec3::new(x, y, z).rotate_y(-yaw * trig::DEG_TO_RAD);
+    [v.x, v.y, v.z]
 }
 /// `Entity.positionRider`: the vehicle's position plus its rotated passenger
 /// attachment, less the rider's own vehicle attachment.
@@ -260,7 +259,7 @@ pub fn seat(attachment: [f64; 3], rider_offset: f64, at: Vec3, yaw: f32) -> Vec3
 /// `EntitySelector.notRiding(mob)`: whether the player the mobs see is the
 /// mob's rider, through any chain of vehicles (`isPassenger`).
 pub fn player_rides(m: &Mob, w: &MobWorld) -> bool {
-    let mut up = w.player.as_ref().and_then(|p| p.riding_vehicle);
+    let mut up = w.selected_player().and_then(|p| p.riding_vehicle);
     while let Some(id) = up {
         if id == m.id {
             return true;
@@ -719,11 +718,17 @@ pub fn drive(m: &mut Mob, w: &MobWorld) {
     let Some((seen, t)) = rider.and_then(|r| {
         r.target
             .and_then(|target| w.target_info(target))
-            .filter(|t| t.alive && !(t.is_player && t.creative))
             .map(|t| (r, t))
     }) else {
         return;
     };
+    if t.is_player && !t.can_be_seen_as_enemy {
+        m.nav_stop();
+        return;
+    }
+    if !t.alive || (t.is_player && t.creative) {
+        return;
+    }
     m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
     let close =
         ranged(seen.species) && m.distance_sqr(t.position) < RANGED_DISTANCE * RANGED_DISTANCE;
@@ -1244,6 +1249,11 @@ mod tests {
         // Facing west (yaw 90), behind is to the east.
         let [x, _, z] = rotated(behind, 90.0);
         assert!((x - 0.0625).abs() < 1e-9 && z.abs() < 1e-9);
+        // 26.3 Vec3.yRot at a non-cardinal yaw.
+        assert_eq!(
+            seat(behind, 0.0, Vec3::ZERO, 37.42),
+            Vec3::new(0.037977829575538635, 2.2625, -0.04963439330458641)
+        );
     }
     fn of(id: u32, species: Species) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();

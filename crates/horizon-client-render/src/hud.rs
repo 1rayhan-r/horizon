@@ -23,6 +23,7 @@ mod clip_corner;
 pub mod decode_cache;
 pub mod dynamic_textures;
 mod gui_sprite;
+pub use gui_sprite::gui_id;
 #[cfg(test)]
 mod material_name_tests;
 mod menu_pictures;
@@ -30,6 +31,8 @@ mod model_reducing;
 mod pack_text;
 pub mod pictures;
 pub(crate) mod sprite_modifiers;
+mod tint;
+pub use tint::{multiply_abgr, rgba};
 
 /// A sprite's atlas region, and its size in GUI pixels: the size of the
 /// default resources' texture of that name, whatever the resolution of the
@@ -124,6 +127,10 @@ pub struct HudAtlas {
     pub width: u32,
     pub height: u32,
     pub sprites: HashMap<String, Rect>,
+    /// GUI sprites published by `minecraft:gui` (`assets/minecraft/atlases/gui.json`, including
+    /// mod sprite sources), keyed by canonical GUI id (`container/slot`, `mymod:panel`): `Some`
+    /// for a live sprite, `None` for one removed by a filter/`Remove` or whose origin failed.
+    pub gui_sprites: HashMap<String, Option<Rect>>,
     /// The controller art filtered to the size a view at GUI scale 1 shows it, by the
     /// sprite it belongs to: the packed art is twice the
     /// drawn size, so scale 2 samples it whole while scale 1 would halve it again and
@@ -982,106 +989,6 @@ fn walked_minecraft_texture(name: &str) -> bool {
         .any(|folder| name.starts_with(folder) && name.as_bytes().get(folder.len()) == Some(&b'/'))
 }
 
-/// Sprites the atlas definitions (`atlases/*.json`) add beyond the texture
-/// files already packed: generated ones (`paletted_permutations` such as the
-/// armour trim sprites, `unstitch` regions) and files listed under another id,
-/// such as other namespaces' item textures; and the animated ones' names.
-fn atlas_sprites(root: &ResourceSource, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<String>) {
-    use crate::atlas_sources::{self, SpriteOrigin, unasked};
-    let have: std::collections::HashSet<&str> = packed.iter().map(|i| i.0.as_str()).collect();
-    let textures = atlas_sources::list_textures(root);
-    // Each new name with its origins in the atlases' order: the first that
-    // loads is the sprite. They load at once (a content pack's atlases list
-    // tens of thousands of files), and come out in the order a load of one
-    // after another would give.
-    let mut names: Vec<(String, Vec<(usize, SpriteOrigin)>)> = Vec::new();
-    let mut slots = std::collections::HashMap::new();
-    let mut order = 0;
-    for (atlas, sources) in atlas_sources::atlases(root) {
-        // The other atlases' renamed files (GUI sprites, particles...) are
-        // looked up by their texture paths here.
-        let item_models = atlas == "minecraft:blocks" || atlas == "minecraft:items";
-        for (id, origin) in atlas_sources::list(&sources, &textures, &mut unasked) {
-            if !item_models && matches!(origin, SpriteOrigin::File(_)) {
-                continue;
-            }
-            let name = id.strip_prefix("minecraft:").unwrap_or(&id).to_owned();
-            if have.contains(name.as_str()) {
-                continue;
-            }
-            // A file under a walked folder is packed under its own name already:
-            // only a renamed one is new. Other namespaces' files (content mods)
-            // are never in those folders, nor are extra directories a pack adds
-            // to the blocks atlas (`custom/...`).
-            if let SpriteOrigin::File(texture) = &origin
-                && texture.strip_prefix("minecraft:") == Some(name.as_str())
-                && walked_minecraft_texture(name.as_str())
-            {
-                continue;
-            }
-            let slot = *slots.entry(name.clone()).or_insert_with(|| {
-                names.push((name, Vec::new()));
-                names.len() - 1
-            });
-            names[slot].1.push((order, origin));
-            order += 1;
-        }
-    }
-    let load = |texture: &str, directory: &str| {
-        decode_resource(root, &atlas_sources::texture_resource(texture, directory)).ok()
-    };
-    let first = |(name, origins): &(String, Vec<(usize, SpriteOrigin)>)| {
-        origins.iter().find_map(|(order, origin)| {
-            let mut animated = false;
-            let image = match origin {
-                SpriteOrigin::File(texture) => {
-                    // Its path under `textures/` in any namespace (a server
-                    // pack's `lobby:item/...` as well as vanilla's).
-                    let file = atlas_sources::texture_resource(texture, "textures");
-                    decode_resource(root, &file).ok().map(|image| {
-                        // Animated strips keep their first frame and animate, like the
-                        // packed files, under any folder: vanilla animates every sprite of
-                        // these atlases (a server pack's `wynn/...` as well as `item/...`).
-                        // A still texture is the whole image (`SpriteResourceLoader`: the frame
-                        // size is the image's without an animation section), so a 64x32 item
-                        // texture keeps its right half.
-                        let mcmeta = root.read_to_string(&format!("{file}.mcmeta")).ok();
-                        let animation = animation_of(mcmeta.as_deref());
-                        animated = animation.is_some();
-                        if animated {
-                            first_frame(image, animation.as_ref())
-                        } else {
-                            image
-                        }
-                    })
-                }
-                generated => atlas_sources::generate(generated, &load),
-            };
-            let (w, h, pixels) = image?;
-            let gui = is_gui_sprite(name)
-                || matches!(origin, SpriteOrigin::File(texture) if is_gui_sprite(texture));
-            if gui && !gui_sprite_fits_atlas(w, h, false) {
-                log::warn!("skipped GUI atlas sprite {name}: {w}x{h} cannot fit the shared atlas");
-                return None;
-            }
-            Some((*order, (name.clone(), w, h, pixels), animated))
-        })
-    };
-    let mut out: Vec<_> = crate::par::par_map(&names, first)
-        .into_iter()
-        .flatten()
-        .collect();
-    out.sort_unstable_by_key(|(order, ..)| *order);
-    let animated = out
-        .iter()
-        .filter(|(.., animated)| *animated)
-        .map(|(_, image, _)| image.0.clone())
-        .collect();
-    (
-        out.into_iter().map(|(_, image, _)| image).collect(),
-        animated,
-    )
-}
 /// `MissingTextureAtlasSprite`: what a sprite the atlas lacks draws as.
 pub const MISSING_SPRITE: &str = "horizon/missing";
 
@@ -1388,6 +1295,7 @@ impl HudAtlas {
             width: 1,
             height: 1,
             sprites: HashMap::new(),
+            gui_sprites: HashMap::new(),
             at_scale_one: HashMap::new(),
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
@@ -1465,6 +1373,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            gui_sprites: HashMap::new(),
             at_scale_one: HashMap::new(),
             translucent: HashSet::new(),
             flags: HashMap::new(),
@@ -1584,9 +1493,10 @@ impl HudAtlas {
             .into_iter()
             .filter(|namespace| namespace != "minecraft")
         {
-            for folder in ["entity", "mob_effect", "particle", "gui"] {
+            for folder in ["entity", "mob_effect", "particle", "gui", "painting"] {
                 if ((folder == "entity" || folder == "mob_effect") && folders.contains(&folder))
                     || (folder == "particle" && folders.contains(&"particle"))
+                    || (folder == "painting" && folders.contains(&"painting"))
                     || (folder == "gui" && full)
                 {
                     walk(
@@ -1843,6 +1753,7 @@ impl HudAtlas {
         let mut flags = HashMap::new();
         let mut gui_sizes = HashMap::new();
         let mut animated: Vec<String> = Vec::new();
+        let mut animated_sources: HashMap<String, String> = HashMap::new();
         let mut images: Vec<PackedImage> = Vec::with_capacity(decoded.len());
         let mut maps: HashMap<String, Box<Maps>> = HashMap::new();
         let mut default_gui_animations = HashSet::new();
@@ -1865,10 +1776,13 @@ impl HudAtlas {
             images.push(image);
         }
         let mut cit_names = HashSet::new();
+        let mut gui_sprite_keys = HashMap::new();
         if full {
-            let (more, more_animated) = atlas_sprites(root, &images);
-            images.extend(more);
-            animated.extend(more_animated);
+            let more = gui_sprite::atlas_sprites(root, &images, true);
+            images.extend(more.images);
+            animated.extend(more.animated);
+            animated_sources = more.animated_sources;
+            gui_sprite_keys = more.gui_sprites;
             // A generated sprite keeps the generation the pack resolved over as
             // its logical size, as a walked file's gui_size does: the pack's
             // own hi-res source (a paletted permutation's palette, a renamed
@@ -1881,8 +1795,8 @@ impl HudAtlas {
                 Some(defaults)
             };
             if let Some(generation) = generation {
-                let (default_generated, _) = atlas_sprites(generation, &[]);
-                for (name, w, h, _) in default_generated {
+                let default_generated = gui_sprite::atlas_sprites(generation, &[], false);
+                for (name, w, h, _) in default_generated.images {
                     gui_sizes.entry(name).or_insert((w, h));
                 }
             }
@@ -2092,10 +2006,13 @@ impl HudAtlas {
                 continue;
             };
             // Another namespace's sprite is named with it (`lobby:item/...`).
-            let id = if name.contains(':') {
-                name.clone()
+            let source_name = animated_sources
+                .get(&name)
+                .map_or(name.as_str(), String::as_str);
+            let id = if source_name.contains(':') {
+                source_name.to_owned()
             } else {
-                format!("minecraft:{name}")
+                format!("minecraft:{source_name}")
             };
             let loader = if default_gui_animations.contains(&name) {
                 let Some(shadow) = shadow else { continue };
@@ -2156,6 +2073,15 @@ impl HudAtlas {
             (glyph_region, height - glyph_region),
             white,
         );
+        let gui_sprites: HashMap<String, Option<Rect>> = gui_sprite_keys
+            .into_iter()
+            .map(|(gui_id, packed_key)| {
+                (
+                    gui_id,
+                    packed_key.and_then(|key| sprites.get(&key).copied()),
+                )
+            })
+            .collect();
         Ok(Self {
             pictures: std::sync::Mutex::new(pictures::Cache::new(root, defaults)),
             revision: Self::next_revision(),
@@ -2166,6 +2092,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            gui_sprites,
             at_scale_one,
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
@@ -2220,6 +2147,11 @@ pub struct HudVertex {
     /// The `GLINT_TEXTURING` UV into the repeating glint texture, unused
     /// unless `uv.x >= 2`.
     pub glint_uv: [f32; 2],
+    /// Packed ABGR tint for CIT glint vertices (`hud/tint.rs`): the layer's
+    /// texture slot stays in `color`'s red channel and its intensity in alpha,
+    /// so the RGB tint `fs_cit_glint` multiplies by rides here instead.
+    /// `u32::MAX` (opaque white) leaves the layer's colour unchanged.
+    pub cit_tint: u32,
     /// Zero for ordinary vertices, one for native HUD text, two and up for pack font pages.
     /// Pack pages use `glint_uv` for their UV and keep `uv` for native drawing.
     pub text: u32,
@@ -2519,9 +2451,6 @@ fn intersects_scissor(q: &[HudVertex; 6], [x0, y0, x1, y1]: [f32; 4]) -> bool {
     }
     lo[0].max(x0) < hi[0].min(x1) && lo[1].max(y0) < hi[1].min(y1)
 }
-pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32
-}
 /// What [`HudBatch::clip_since`] keeps of quad `q` inside `x0, y0, x1, y1`, appended to `out`.
 fn clip_quad(q: [HudVertex; 6], [x0, y0, x1, y1]: [f32; 4], out: &mut Vec<HudVertex>) {
     // A quad wholly inside keeps all of itself. One wholly outside keeps nothing. Only a quad
@@ -2654,6 +2583,28 @@ impl HudBatch {
         self.inline_profiles.clear();
         self.stock_hotbar_origin = None;
     }
+    /// Appends `other`'s geometry after this batch's: its vertex ranges are rebased, and its
+    /// scene passes take identities after this batch's own, so two scenes that happen to be
+    /// pass 0 in both batches stay apart.
+    pub fn append(&mut self, other: &mut HudBatch) {
+        let base = self.vertices.len() as u32;
+        let pass = self.next_scene_pass;
+        let mut passes = other.next_scene_pass;
+        for (range, blend) in &mut other.blends {
+            range.start += base;
+            range.end += base;
+            if let Blend::DepthScene { pass: at, .. } = blend {
+                passes = passes.max(*at + 1);
+                *at += pass;
+            }
+        }
+        self.next_scene_pass = pass + passes;
+        self.blends.append(&mut other.blends);
+        self.vertices.append(&mut other.vertices);
+        self.patches.append(&mut other.patches);
+        self.pictures.append(&mut other.pictures);
+        self.inline_profiles.append(&mut other.inline_profiles);
+    }
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
         self.blend_since(start, Blend::Invert);
@@ -2742,6 +2693,7 @@ impl HudBatch {
                 color: color[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2761,6 +2713,7 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2781,6 +2734,7 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: glint_uv[i],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2793,6 +2747,7 @@ impl HudBatch {
                 color,
                 depth: p[i][2],
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2837,6 +2792,7 @@ impl HudBatch {
                 color: u32::MAX,
                 depth: p[i][2],
                 glint_uv: glint_uv[i],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -3110,14 +3066,27 @@ impl HudBatch {
         &mut self,
         atlas: &HudAtlas,
         name: &str,
+        rect: [f32; 4],
+        tw: f32,
+        th: f32,
+    ) {
+        self.sprite_region_tinted(atlas, name, rect, tw, th, u32::MAX);
+    }
+
+    /// [`Self::sprite_region`] tinted with `color`.
+    pub fn sprite_region_tinted(
+        &mut self,
+        atlas: &HudAtlas,
+        name: &str,
         [x, y, w, h]: [f32; 4],
         tw: f32,
         th: f32,
+        color: u32,
     ) {
         if let Some(mut r) = atlas.sprites.get(name).copied() {
             r.u1 = r.u0 + (r.u1 - r.u0) * w / tw;
             r.v1 = r.v0 + (r.v1 - r.v0) * h / th;
-            self.rect_uv(x, y, w, h, r, u32::MAX);
+            self.rect_uv(x, y, w, h, r, color);
         }
     }
     /// `GuiGraphicsExtractor.fill`: a solid rectangle on `RenderPipelines.GUI`.
@@ -3215,6 +3184,7 @@ impl HudBatch {
                 color: c[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -4208,8 +4178,7 @@ impl HudRenderer {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let attributes =
-            wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2];
+        let attributes = wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2,5=>Uint32];
         // `depth`: which comparison to use, and whether the run writes depth.
         let create = |label, blend, fragment_entry, depth: Option<_>| {
             let desc = wgpu::RenderPipelineDescriptor {
@@ -4824,6 +4793,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_appended_batch_keeps_its_scenes_apart() {
+        let clip = [0, 0, 64, 64];
+        let scene = |pass| Blend::DepthScene {
+            clip,
+            pass,
+            overlay: None,
+        };
+        let mut hud = HudBatch::scratch([64, 64]);
+        hud.next_scene_pass = 2;
+        hud.blends.push((0..1, scene(0)));
+        hud.blends.push((1..2, scene(1)));
+        let mut draw = HudBatch::scratch([64, 64]);
+        draw.blends.push((0..1, scene(0)));
+        hud.append(&mut draw);
+        let passes: Vec<u32> = hud
+            .blends
+            .iter()
+            .filter_map(|(_, blend)| match blend {
+                Blend::DepthScene { pass, .. } => Some(*pass),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(passes, [0, 1, 2]);
+        // The counter moves on, so a scene drawn after the merge is distinct too.
+        assert_eq!(hud.next_scene_pass, 3);
+    }
+    #[test]
     fn scratch_batch_ignores_view_settings() {
         let batch = HudBatch::scratch([960, 720]);
         let expected = horizon_client_input::window::GuiSize::new([960, 720], 0, false);
@@ -5254,6 +5250,7 @@ mod tests {
             color,
             depth: 0.0,
             glint_uv: [0.0, 0.0],
+            cit_tint: u32::MAX,
             text: 0,
         };
         for case in 0..80 {
@@ -5344,6 +5341,7 @@ mod tests {
             color: 1,
             depth: 0.0,
             glint_uv: [0.0, 0.0],
+            cit_tint: u32::MAX,
             text: 0,
         };
         let fill = || {

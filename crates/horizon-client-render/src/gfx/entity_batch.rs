@@ -86,6 +86,10 @@ pub const TRANSLUCENT_PARTICLE_OVERLAY: u32 = 15;
 pub const TRANSLUCENT_ITEM_OVERLAY: u32 = 32;
 /// A translucent item with an enchantment glint.
 pub const TRANSLUCENT_GLINT_ITEM_OVERLAY: u32 = 33;
+/// A translucent item with an enchantment glint whose caller faded it (`item_tinted`):
+/// the glint still adds its shimmer, but the output alpha is the vertex alpha, with no
+/// glint-strength floor (overlay 33's `glint_over` would stop the fade at that floor).
+pub const FADED_GLINT_ITEM_OVERLAY: u32 = 46;
 /// The overlay of text in `Font.DisplayMode.POLYGON_OFFSET` (text displays):
 /// drawn like an ordinary entity, pulled toward the camera.
 pub const TEXT_POLYGON_OFFSET_OVERLAY: u32 = 35;
@@ -131,8 +135,8 @@ pub(super) fn ordinary_vertices_at_cuts(
     walked
 }
 
-const OVERLAY_MATERIAL: [u8; 45] = {
-    let mut table = [0u8; 45];
+const OVERLAY_MATERIAL: [u8; 47] = {
+    let mut table = [0u8; 47];
     table[11] = 2;
     table[12] = 3;
     table[WATER_MASK_OVERLAY as usize] = 4;
@@ -140,6 +144,7 @@ const OVERLAY_MATERIAL: [u8; 45] = {
     table[TRANSLUCENT_PARTICLE_OVERLAY as usize] = 7;
     table[TRANSLUCENT_ITEM_OVERLAY as usize] = 8;
     table[TRANSLUCENT_GLINT_ITEM_OVERLAY as usize] = 8;
+    table[FADED_GLINT_ITEM_OVERLAY as usize] = 8;
     table[ENERGY_SWIRL_OVERLAY as usize] = 5;
     table[TEXT_POLYGON_OFFSET_OVERLAY as usize] = 1;
     table[WORLD_TEXT_OVERLAY as usize] = 11;
@@ -224,6 +229,8 @@ pub(super) struct EntityBatch {
     pub(super) particle_room: [(u32, u32); 2],
     /// The last `update`'s `oit`.
     oit: bool,
+    /// Where the last `update` put the first-person hand's vertices in `combined`.
+    hand: std::ops::Range<usize>,
 }
 
 impl EntityBatch {
@@ -427,6 +434,7 @@ impl EntityBatch {
                 }
             }
         }
+        self.hand = self.combined.len()..self.combined.len() + hand.len();
         self.combined.extend_from_slice(hand);
         self.combined.extend_from_slice(see_through);
         let oit_first: usize = counts[..9].iter().sum();
@@ -436,6 +444,28 @@ impl EntityBatch {
         self.oit = oit;
         self.tag_kinds(&counts);
         counts.map(|count| count as u32)
+    }
+
+    /// After `update`: the hand's quads take its kind, for the entity stage that lights them, and
+    /// the `[[entity_materials]]` ids of `marks` (first vertex in the hand, id; rising): each
+    /// up to the next.
+    pub(super) fn stage_hand(&mut self, marks: &[(u32, u32)]) {
+        let bits = super::native_entity::kind_bits(super::native_entity::EntityKind::Hand);
+        for vertex in &mut self.combined[self.hand.clone()] {
+            vertex.layer |= bits;
+        }
+        if marks.iter().all(|&(_, id)| id == 0) {
+            return;
+        }
+        let quads = self.combined.len() / 4;
+        self.quad_ids.resize(self.quad_ids.len().max(quads), 0);
+        let ends = marks.iter().skip(1).map(|&(at, _)| at as usize);
+        for (&(at, id), end) in marks.iter().zip(ends.chain([self.hand.len()])) {
+            let (start, end) = (self.hand.start + at as usize, self.hand.start + end);
+            if let Some(ids) = self.quad_ids.get_mut(start / 4..end.min(self.hand.end) / 4) {
+                ids.fill(id);
+            }
+        }
     }
 
     /// Writes `quads`' vertices into the room the last `update` left for the GPU
@@ -651,6 +681,27 @@ fn ordinary_vertices_before(vertices: &[Vertex], cut: u32, oit: bool) -> u32 {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    /// The staged hand's quads take the hand's kind, and each held item's id up to the next
+    /// mark (the arm after it 0), beside quads of the batch before it that have none.
+    #[test]
+    fn the_hand_takes_its_items_ids() {
+        use bytemuck::Zeroable;
+        let mut batch = EntityBatch {
+            combined: vec![Vertex::zeroed(); 4 * 5],
+            hand: 4..20,
+            ..Default::default()
+        };
+        batch.stage_hand(&[(0, 0), (4, 7), (12, 0)]);
+        assert_eq!(batch.quad_ids, [0, 0, 7, 7, 0]);
+        let kind = super::super::native_entity::KIND_SHIFT;
+        assert!(batch.combined[4..].iter().all(|v| v.layer >> kind == 4));
+        assert!(batch.combined[..4].iter().all(|v| v.layer == 0));
+        // An arm alone leaves the ids as they were.
+        batch.quad_ids.clear();
+        batch.stage_hand(&[(0, 0)]);
+        assert!(batch.quad_ids.is_empty());
+    }
 
     #[test]
     fn ordinary_cuts_skip_shadows_and_text() {
@@ -972,7 +1023,9 @@ mod tests {
                 ENERGY_SWIRL_OVERLAY => 5,
                 SHADOW_OVERLAY => 6,
                 TRANSLUCENT_PARTICLE_OVERLAY => 7,
-                TRANSLUCENT_ITEM_OVERLAY | TRANSLUCENT_GLINT_ITEM_OVERLAY => 8,
+                TRANSLUCENT_ITEM_OVERLAY
+                | TRANSLUCENT_GLINT_ITEM_OVERLAY
+                | FADED_GLINT_ITEM_OVERLAY => 8,
                 _ => 0,
             }
         };

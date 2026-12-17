@@ -455,6 +455,11 @@ impl NativePack {
             terrain.pbr,
             terrain.linear,
         )?;
+        // The shared atlas's LabPBR maps, for a pack that sets `[entity] entity_maps`: only
+        // then does every stage's layout bind them.
+        if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
+            frame.set_entity_maps(device, queue, terrain.entity_maps);
+        }
         let sun_path_rotation = report.sky.as_ref().map_or(0.0, |s| {
             chosen_sun_path_rotation(s, &report.manifest.options, constants)
         });
@@ -527,7 +532,7 @@ impl NativePack {
                         normals: &frame.pbr[0],
                     })
                 });
-                NativeShadow::new(
+                let mut shadow = NativeShadow::new(
                     device,
                     terrain,
                     &frame,
@@ -535,7 +540,9 @@ impl NativePack {
                     vertex,
                     constants,
                     grid,
-                )
+                )?;
+                shadow.entities = option_on(constants, s.entities_option.as_ref());
+                Ok::<_, String>(shadow)
             })
             .transpose()?;
         // The mirror is drawn for a material that reads it, while `[reflection] option` is on.
@@ -646,7 +653,8 @@ impl NativePack {
                 let kept = StageReads::new(device, manifest, listed, &frame);
                 let shape = super::native_post::trace::TraceShape::of(terrain, false, None);
                 let stage = (stage, kept, &shape);
-                NativeEntity::new(device, format, groups, &frame, stage, constants, manifest)
+                let formats = [format, terrain.overlay];
+                NativeEntity::new(device, formats, groups, &frame, stage, constants, manifest)
             })
             .transpose()?;
         check_cancelled(cancel)?;
@@ -881,6 +889,7 @@ impl NativePack {
         let engine_resolve = !self.post.chain() && !self.frame.linear;
         Capabilities {
             shadow: self.shadow.is_some(),
+            entity_shadow: self.shadow.as_ref().is_some_and(|s| s.entities),
             reflection: self.frame.reflects,
             // GPU culling doesn't list the sections `[displacement]`'s grid takes quads from.
             displacement: self.displacement.is_some(),
@@ -1193,8 +1202,7 @@ file = \"material.wgsl\"
     fn sixteen_post_outputs_are_refused_by_a_device_with_sixteen_textures_a_stage() {
         use horizon_shader_api::{MANIFEST, Pack, check};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let mut manifest =
@@ -1213,15 +1221,19 @@ file = \"material.wgsl\"
         let build = |limit: u32| {
             let mut limits = adapter.limits();
             if limits.max_sampled_textures_per_shader_stage < limit {
+                crate::gfx::test_gpu::skip_or_fail(format_args!(
+                    "requires {limit} sampled textures per stage"
+                ));
                 return None;
             }
             limits.max_sampled_textures_per_shader_stage = limit;
-            let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            let (device, queue) = crate::gfx::test_gpu::request_device(
+                &adapter,
+                &wgpu::DeviceDescriptor {
                     required_limits: limits,
                     ..Default::default()
-                }))
-                .ok()?;
+                },
+            )?;
             let (globals, empty) = terrain_layouts(&device);
             let shape = terrain_shape(&globals, &empty);
             Some(
@@ -1250,7 +1262,7 @@ file = \"material.wgsl\"
         // test threads at once deadlocked NVIDIA's driver (#5238). The lock keeps this one alone.
         // CI's `WGPU_BACKEND=dx12` keeps GPU tests off Mesa's software drivers (ci.yml); honour it.
         if wgpu::Backends::from_env().is_some_and(|b| !b.contains(wgpu::Backends::GL)) {
-            eprintln!("skipped: WGPU_BACKEND leaves out OpenGL");
+            crate::gfx::test_gpu::skip_or_fail("WGPU_BACKEND leaves out OpenGL");
             return;
         }
         let _gpu = crate::gfx::test_gpu::lock();
@@ -1258,16 +1270,16 @@ file = \"material.wgsl\"
         desc.backends = wgpu::Backends::GL;
         let instance = wgpu::Instance::new(desc);
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipped: no OpenGL adapter");
+            crate::gfx::test_gpu::skip_or_fail("no OpenGL adapter");
             return;
         };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipped: no OpenGL device");
+            },
+        ) else {
             return;
         };
         eprintln!("OpenGL: {}", adapter.get_info().name);
@@ -1315,15 +1327,18 @@ file = \"material.wgsl\"
     #[test]
     fn a_pack_tells_the_renderer_what_it_draws_in_its_place() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let does = |stages: &str| {
             let shape = terrain_shape(&globals, &empty);
@@ -1407,20 +1422,24 @@ file = \"material.wgsl\"
     }
 
     /// `[sky] moon = false` reaches the renderer as `hides_moon`, and the celestial pass then
-    /// draws the sun's quad without the moon's; the same sky without the key keeps both.
+    /// draws the sun's quad without the moon's; the same sky without the key keeps both. A
+    /// dimension's mod-owned visibility flags are applied by the outer renderer fallback.
     #[test]
     fn a_pack_sky_without_minecraft_s_moon_leaves_it_out_of_the_celestial_pass() {
         use crate::mesher::{LOW, VERY_BRIGHT, Vertex};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let (globals, empty) = terrain_layouts(&device);
         let quad = |tier: u8| {
             let mut v: Vertex = bytemuck::Zeroable::zeroed();
@@ -1446,6 +1465,145 @@ file = \"material.wgsl\"
         };
         assert_eq!(drawn("moon = false\n"), (true, 0..6));
         assert_eq!(drawn(""), (false, 0..12));
+    }
+
+    /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
+    /// beside it too (every stage's layout binds the two maps), with the maps and without, on
+    /// a device with room for them: the sky stage's layout binds the terrain's 10 sampled
+    /// textures and the frame's 9 beside the two maps, 21 in all, so a device with 16 a stage
+    /// refuses the pack with its error instead of panicking, as the sky's own 19 do in
+    /// `a_pack_the_backend_refuses_is_an_error_not_a_panic`.
+    #[test]
+    fn a_pack_whose_entities_read_the_atlas_maps_builds() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let report = || {
+            let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
+                            [sky]\nfile = \"sky.wgsl\"\n[material]\nfile = \"material.wgsl\"\n\
+                            [entity]\nfile = \"entity.wgsl\"\nentity_maps = true\n";
+            let files = [
+                (MANIFEST, manifest),
+                (
+                    "sky.wgsl",
+                    "fn sky(input: SkyInput) -> vec4<f32> { return input.color; }\n",
+                ),
+                (
+                    "material.wgsl",
+                    "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n",
+                ),
+                (
+                    "entity.wgsl",
+                    "fn entity(input: EntityInput) -> Surface {\n    \
+                     let n = entity_normal_map(input.uv);\n    \
+                     return Surface(vec4<f32>(input.albedo.rgb * n.b, entity_specular_map(input.uv).a));\n}\n",
+                ),
+            ]
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .into();
+            check(&Pack::from_files(files).unwrap()).unwrap()
+        };
+        // Whether the pack builds (its terrain and entity layers made), without the maps and
+        // with them, on a device capped at `limit` sampled textures a stage; `None` where the
+        // adapter cannot expose that many.
+        let build = |limit: u32| -> Option<[bool; 2]> {
+            let mut limits = adapter.limits();
+            if limits.max_sampled_textures_per_shader_stage < limit {
+                return None;
+            }
+            limits.max_sampled_textures_per_shader_stage = limit;
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    ..Default::default()
+                }))
+                .ok()?;
+            let (globals, empty) = terrain_layouts(&device);
+            let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries,
+                })
+            };
+            let entities = layout(&super::super::native_entity::entity_entries());
+            let retained = layout(&[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }]);
+            // A 16x16 atlas whose one texture has a normal map, as `set_shared_material_maps`
+            // uploads.
+            let built = crate::paged_maps::build(
+                (16, 16),
+                &[crate::paged_maps::SpriteMaps {
+                    rect: [0, 0, 16, 16],
+                    maps: [Some(vec![200; 16 * 16 * 4]), None],
+                }],
+                2048,
+            );
+            let map = built[0].as_ref().unwrap();
+            let normals = device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: map.width,
+                        height: map.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &map.pixels,
+            );
+            let mut built = [false; 2];
+            for (slot, maps) in [[None, None], [Some(&normals), None]].iter().enumerate() {
+                let report = report();
+                assert!(report.stages.iter().any(|s| s.entity_maps()));
+                let shape = TerrainShape {
+                    entities: &entities,
+                    retained_entities: &retained,
+                    entity_maps: *maps,
+                    ..terrain_shape(&globals, &empty)
+                };
+                built[slot] =
+                    NativePack::new(&device, &queue, &shape, report, &[], Default::default())
+                        .map(|(pack, _labels)| {
+                            pack.terrain_layers().is_some() && pack.entity_layers().is_some()
+                        })
+                        .unwrap_or(false);
+            }
+            Some(built)
+        };
+        if let Some(built) = build(16) {
+            assert_eq!(
+                built,
+                [false, false],
+                "a device with 16 textures a stage refuses the pack"
+            );
+        }
+        let full = adapter.limits().max_sampled_textures_per_shader_stage;
+        if full >= 21 {
+            assert_eq!(
+                build(full).expect("the adapter exposes its own limit"),
+                [true, true],
+                "a device with room for 21 textures a stage builds the pack"
+            );
+        }
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
@@ -1547,6 +1705,7 @@ file = \"material.wgsl\"
             sprite_views: &[],
             format: wgpu::TextureFormat::Rgba8Unorm,
             linear: false,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -1554,29 +1713,23 @@ file = \"material.wgsl\"
             retained_entities: empty,
             weather_groups: [empty, empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
             mesh: None,
         }
     }
 
     fn limited_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("skipping native pack GPU test: no adapter");
-            return None;
-        };
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let mut limits = adapter.limits();
         limits.max_sampled_textures_per_shader_stage = 16;
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: limits,
                 ..Default::default()
-            }))
-        else {
-            eprintln!("skipping native pack GPU test: no device");
-            return None;
-        };
-        Some((device, queue))
+            },
+        )
     }
 
     fn test_pack(
@@ -1667,6 +1820,99 @@ file = \"material.wgsl\"
         NativePack::new(device, queue, &terrain, report, &[], Default::default())
     }
 
+    /// `[shadow] entities_option`: while its option is 0 the pack's shadow map takes the terrain
+    /// alone and entities keep their round shadows (`Capabilities::entity_shadow`); on, or
+    /// without the key, entities cast. The map itself is drawn either way.
+    #[test]
+    fn a_packs_option_turns_the_entities_in_its_shadow_map_off() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (globals, empty) = terrain_layouts(&device);
+        let pbr = [0, 1].map(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let entities = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &super::super::entity_binding_entries(),
+        });
+        // The retained block entities' place (the renderer's static entity group 1).
+        let retained = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shape = TerrainShape {
+            pbr: Some(&pbr),
+            entities: &entities,
+            retained_entities: &retained,
+            ..terrain_shape(&globals, &empty)
+        };
+        let mob_shadows = "[[options]]\nid = \"mob_shadows\"\nname = \"Mob shadows\"\n\
+                           type = \"bool\"\ndefault = true\n";
+        // Without the key the option would be unused, which the check refuses: the pack then
+        // has none.
+        let built = |shadow: &str, constants: &[(String, f64)]| {
+            let options = if shadow.is_empty() { "" } else { mob_shadows };
+            let report = pack(&format!(
+                "[material]\nfile = \"material.wgsl\"\n[shadow]\n{shadow}{options}"
+            ));
+            let (pack, _) = NativePack::new(
+                &device,
+                &queue,
+                &shape,
+                report,
+                constants,
+                Default::default(),
+            )
+            .unwrap();
+            let caps = pack.capabilities();
+            (caps.shadow, caps.entity_shadow)
+        };
+        let keyed = "entities_option = \"mob_shadows\"\n";
+        let off = [("mob_shadows".to_owned(), 0.0)];
+        let on = [("mob_shadows".to_owned(), 1.0)];
+        assert_eq!(
+            built(keyed, &off),
+            (true, false),
+            "option off: terrain only"
+        );
+        assert_eq!(built(keyed, &on), (true, true), "option on: entities cast");
+        assert_eq!(built(keyed, &[]), (true, true), "the option's default, on");
+        assert_eq!(
+            built("", &off),
+            (true, true),
+            "without the key: entities cast"
+        );
+    }
+
     /// A pack whose terrain takes the quads' looks (`TerrainShape::looks`): its material,
     /// shadow and `[displacement]` grid pipelines build with the looks' group, and its material
     /// and shadow terrain draw with a page's looks bound, all under wgpu's validation.
@@ -1679,14 +1925,18 @@ file = \"material.wgsl\"
         };
         // The adapter's own limits, as the game asks for: a sky and terrain take more sampled
         // textures than the defaults' 16.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         let flags = adapter.get_downlevel_capabilities().flags;
         if !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
-            eprintln!("no vertex storage: skipped");
+            crate::gfx::test_gpu::skip_or_fail(format_args!("no vertex storage"));
             return;
         }
         let (globals, empty) = terrain_layouts(&device);
@@ -1715,10 +1965,27 @@ file = \"material.wgsl\"
             label: None,
             entries: &super::super::entity_binding_entries(),
         });
+        // And the retained block entities' draw, their place (the renderer's static entity
+        // group 1).
+        let retained = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let shape = TerrainShape {
             pbr: Some(&pbr),
+            entity_maps: [None, None],
             looks: Some(&looks),
             entities: &entities,
+            retained_entities: &retained,
             ..terrain_shape(&globals, &empty)
         };
         let report = pack("[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n");
@@ -1870,14 +2137,19 @@ file = \"material.wgsl\"
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         if !(adapter.get_downlevel_capabilities().flags)
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
         {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks VERTEX_STORAGE");
             return;
         }
         let (globals, empty) = terrain_layouts(&device);
@@ -2165,6 +2437,7 @@ file = \"material.wgsl\"
             sprite_views: &views,
             format: wgpu::TextureFormat::Rgba16Float,
             linear: true,
+            overlay: wgpu::TextureFormat::Rgba8Unorm,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -2172,6 +2445,7 @@ file = \"material.wgsl\"
             retained_entities: &retained,
             weather_groups: [&empty, &empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
             mesh: None,
         };

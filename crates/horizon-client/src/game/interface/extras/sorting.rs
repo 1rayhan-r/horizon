@@ -47,7 +47,7 @@ impl Game<'_> {
         let container: Vec<usize> = self
             .slots()
             .into_iter()
-            .filter(|s| (300..500).contains(s))
+            .filter(|s| (300..560).contains(s))
             .collect();
         if chest_like && !container.is_empty() {
             buttons.push(((160.0, 5.0), container));
@@ -61,7 +61,7 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         for ((x, y), _) in self.sort_buttons() {
             let (x, y) = (ox + x, oy + y);
-            let (cx, cy) = self.cursor;
+            let (cx, cy) = self.cursor.input();
             let hovered = cx >= x && cx < x + SORT_BUTTON && cy >= y && cy < y + SORT_BUTTON;
             let face = if hovered {
                 rgba(220, 220, 220, 255)
@@ -93,7 +93,7 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         );
         let (ox, oy) = self.inventory_origin(&batch);
-        let (cx, cy) = self.cursor;
+        let (cx, cy) = self.cursor.input();
         let hit = self.sort_buttons().into_iter().find(|((x, y), _)| {
             let (x, y) = (ox + x, oy + y);
             cx >= x && cx < x + SORT_BUTTON && cy >= y && cy < y + SORT_BUTTON
