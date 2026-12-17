@@ -1076,7 +1076,11 @@ fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version
         (_, Some(api), _) => format!("{} {}.", p.name, other_shader_api(api)),
         (_, None, Some(why)) => format!("{}: {why}.", p.name),
         (Some(r), None, None) => format!("{} was taken down: {}", p.name, r.reason),
-        (None, None, None) => format!("{} has no version for {GAME} to install.", p.name),
+        (None, None, None) => trf(
+            "{mod} has no version for {game} to install.",
+            &[("mod", &p.name), ("game", GAME)],
+        )
+        .to_string(),
     })
 }
 
@@ -1328,7 +1332,11 @@ fn install_version_with_jars(
         return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
     }
     if !v.targets(&p.kind, GAME) {
-        return Err(format!("{} has no version for {GAME} to install.", p.name));
+        return Err(trf(
+            "{mod} has no version for {game} to install.",
+            &[("mod", &p.name), ("game", GAME)],
+        )
+        .to_string());
     }
     let native = p.kind == index::Kind::NativeMod;
     let relative = match native {

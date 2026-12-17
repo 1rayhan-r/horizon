@@ -1299,6 +1299,7 @@
 "{mods} were made for {made_for}, which is newer than {build}. Details are in the build log.": "{mods} 是为 {made_for} 制作的，比 {build} 更新。详情见构建日志。",
 "The game will be built without them; they stay installed.": "游戏将不使用它们进行构建；它们仍保持安装。",
   "{mod} depends on the crate {crate}, so the game builds from source": "{mod} 依赖 crate {crate}，因此游戏将从源码构建",
+  "{mod} has no version for {game} to install.": "{mod} 没有适用于 {game} 的版本可供安装。",
   "{mod} is a native mod. Native mods are native code that runs inside your game, with your rights: like any program you install, they can read and change your files. Allow them only if you trust their authors.": "{mod} 是原生模组。原生模组是在游戏内以你的权限运行的原生代码：与你安装的任何程序一样，它们可以读取和修改你的文件。请仅在信任作者时允许。",
 "{mod} isn't compatible with {build}.": "{mod} 与 {build} 不兼容。",
 "Made for {made_for}, which is newer than {build}. One thing {mod} uses changed there; details are in the build log.": "为 {made_for} 制作，比 {build} 更新。{mod} 使用的一处内容在那里已更改；详情见构建日志。",
