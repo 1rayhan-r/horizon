@@ -1059,10 +1059,6 @@ impl SpawnState {
         I::Item: std::borrow::Borrow<Counted<'a>>,
     {
         let mut state = Self::uncounted_in(spawnable_chunks, players, buffers);
-        // The last chunk asked about and whether it is loaded: the counted
-        // entities of a chunk tend to stand together, and the answer for a
-        // chunk does not change while the state is built.
-        let mut loaded: Option<((i32, i32), bool)> = None;
         for e in entities {
             let e = e.borrow();
             if e.is_mob && e.persistent || e.category == Category::Misc {
@@ -1070,15 +1066,7 @@ impl SpawnState {
             }
             let [x, y, z] = e.block;
             let chunk = (x >> 4, z >> 4);
-            let is_loaded = match loaded {
-                Some((asked, answer)) if asked == chunk => answer,
-                _ => {
-                    let answer = chunk_loaded(chunk.0, chunk.1);
-                    loaded = Some((chunk, answer));
-                    answer
-                }
-            };
-            if !is_loaded {
+            if !chunk_loaded(chunk.0, chunk.1) {
                 continue;
             }
             if let Some(cost) = l.spawn_cost(e.entity, x, y, z) {

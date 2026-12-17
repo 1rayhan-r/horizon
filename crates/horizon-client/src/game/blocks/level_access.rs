@@ -1020,7 +1020,6 @@ impl LevelAccess for GameLevel<'_> {
         let clock = |name: &str| {
             self.clock_times
                 .iter()
-                .rev()
                 .find(|(n, _)| *n == name)
                 .map(|&(_, total)| total)
                 .unwrap_or(0)
