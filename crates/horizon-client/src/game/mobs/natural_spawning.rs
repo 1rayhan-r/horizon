@@ -1746,7 +1746,8 @@ impl<'a> Game<'a> {
     /// then its general rows, each under its type's category. A general row is no `Mob`, so
     /// it is never persistent and adds to no player's local cap, as vanilla's own non-mob
     /// entities; a `Misc` one is skipped by the count itself.
-    #[cfg(test)]
+    // Keep this entry point available to native mods; gameplay uses the iterator.
+    #[allow(dead_code)]
     pub(super) fn natural_counted(&self) -> Vec<Counted<'_>> {
         self.natural_counted_iter().collect()
     }
