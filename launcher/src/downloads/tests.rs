@@ -926,7 +926,9 @@ async fn single_stream_verifies_from_streaming_digest_without_readback() {
 
 #[tokio::test]
 async fn cancelled_single_stream_keeps_partial_and_resumes_without_refetching() {
-    let body = data(16 << 10);
+    // Keep the fixture larger than the default 128 KiB writer buffer so the
+    // cancellation poll can observe a genuinely partial transfer.
+    let body = data(256 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
     let dir = tempfile::tempdir().unwrap();
     let engine = Downloader::new(config()).unwrap();
