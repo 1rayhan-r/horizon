@@ -5120,6 +5120,7 @@ mod tests {
             ],
             biome: "minecraft:plains".into(),
             structure_overrides: None,
+            structure_candidates: None,
             features: false,
             lakes: false,
         };

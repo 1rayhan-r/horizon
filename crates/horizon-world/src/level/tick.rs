@@ -1257,7 +1257,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if self.raw_brightness(pos, 0) >= 13 {
             return false;
         }
-        self.can_support_center(below, Direction::Up)
+        self.signals().can_support_center(below, Direction::Up)
     }
     fn mushroom_offset(&mut self, pos: BlockPos) -> BlockPos {
         let x = self.rand_int(3) - 1;

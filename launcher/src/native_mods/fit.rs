@@ -8,7 +8,7 @@
 //!
 //! People read "made for" (a mod's pin) and "fits"; builds by their Nightly names; and items as
 //! what they are ("the hook `player_logged_in`"), never surface ids or hashes.
-use super::{LeftOut, Route, Why, api, prebuilt, sdk_cache};
+use super::{api, prebuilt, sdk_cache, LeftOut, Route, Why};
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::mod_surface;
 use mod_surface::uses::{self, Change, Fit, ItemKind, Misfit, UsesTable};

@@ -5,9 +5,9 @@
 //! manifest), and files the index says were taken down are refused and turned off. The index itself is the one
 //! Horizon's signed registry list pins ([`list`]).
 use super::{
-    FileRef, GAME, Kind, Project, Query, SearchPage, Source, SourceId, Version,
     details::{Details, GitHub, Link},
-    download, installed, java,
+    download, installed, java, FileRef, Kind, Project, Query, SearchPage, Source, SourceId,
+    Version, GAME,
 };
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::index::{self, Index, Trust};
