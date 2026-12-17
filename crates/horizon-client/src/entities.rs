@@ -2551,6 +2551,37 @@ impl ArmorStand {
         }
         changed
     }
+    /// Whether `tick_effects` would change anything this tick: a finite
+    /// effect counts down, a spent one (0, or a loaded negative other than
+    /// -1) drops, and an infinite one still counts its hidden chain down.
+    /// An infinite effect only wakes the stand for periodic work or a
+    /// hidden chain that has time left to count down.
+    pub fn effects_will_tick(&self) -> bool {
+        fn chain_will_tick(effect: &crate::effects::EffectInstance) -> bool {
+            (effect.duration != -1 && effect.duration != 0 && effect.duration != i32::MIN)
+                || effect.hidden.as_deref().is_some_and(chain_will_tick)
+        }
+        self.effects.iter().any(|e| {
+            e.duration != -1
+                || match e.id {
+                    "minecraft:regeneration" => {
+                        self.health > 0.0
+                            && self.age % 50i32.wrapping_shr(e.amplifier as u32).max(1) == 0
+                    }
+                    "minecraft:instant_health" => self.health > 0.0 && self.age >= 1,
+                    "minecraft:absorption" => self.absorption_amount <= 0.0,
+                    _ => {
+                        e.registry_index.is_some()
+                            && horizon_client_core::potions::is_mod_effect(e.id)
+                    }
+                }
+                || self
+                    .effect_chains
+                    .iter()
+                    .find(|h| h.id == e.id)
+                    .is_some_and(chain_will_tick)
+        })
+    }
     /// `LivingEntity.tickEffects` for a stand, as `mobs::ai::tick_effects`
     /// runs it for a mob: each effect's periodic application first (with the
     /// duration it entered the tick with as the count, `age` for an infinite
@@ -2717,44 +2748,15 @@ impl ArmorStand {
         }
     }
     /// `LivingEntity.addEffect` for a stand: the incoming instance updates
-    /// the active one by vanilla's comparison. (Mobs keep a weaker beaten
-    /// instance as a hidden chain; stands model no chain, so it is dropped.)
+    /// the active one by vanilla's comparison, as in
+    /// [`Self::add_effect_instance`].
     pub fn add_effect(
         &mut self,
         effect: &'static str,
         incoming: crate::effects::EffectInstance,
     ) -> bool {
         let effect = horizon_client_core::potions::namespaced(effect);
-        let index = self.effects.iter().position(|e| e.id == effect);
-        let (active, changed) = if let Some(i) = index {
-            let stored = &self.effects[i];
-            let mut active = crate::effects::EffectInstance {
-                id: stored.id,
-                registry_index: stored.registry_index,
-                duration: stored.duration,
-                amplifier: stored.amplifier,
-                ambient: false,
-                visible: !self.hidden_effects.contains(&effect),
-                show_icon: stored.show_icon,
-                client_blend: (false, false),
-                hidden: None,
-            };
-            let changed = active.update(&incoming);
-            (active, changed)
-        } else {
-            (incoming.clone(), true)
-        };
-        let stored = crate::mobs::StoredEffect::from_instance(effect, &active);
-        if let Some(i) = index {
-            self.effects[i] = stored;
-        } else {
-            self.effects.push(stored);
-        }
-        self.hidden_effects.retain(|h| *h != effect);
-        if !active.visible {
-            self.hidden_effects.push(effect);
-        }
-        changed
+        self.add_effect_instance(effect, incoming)
     }
     /// The cells [`Self::on_pos_legacy`] answers one of, whatever `tall` says: the supporting
     /// block and the cell 0.2 below the feet in its column, or the cell the feet are in.
@@ -6033,9 +6035,11 @@ mod stand_effect_tests {
         stand.health = 10.0;
         stand.age = 49;
         stand.add_effect_with("minecraft:regeneration", -1, 0, false, true);
+        assert!(!stand.effects_will_tick());
         stand.tick_effects(20.0);
         assert_eq!(stand.health, 10.0, "no heal at tick count 49");
         stand.age = 50;
+        assert!(stand.effects_will_tick());
         stand.tick_effects(20.0);
         assert_eq!(stand.health, 11.0, "healed at tick count 50");
     }
@@ -6120,6 +6124,45 @@ mod stand_effect_tests {
             stand.effects.is_empty() && stand.effect_chains.is_empty(),
             "the spent effect and its hidden chain drop together"
         );
+    }
+
+    /// The stand tick's counters gate: an infinite effect with no hidden
+    /// chain ticking behind it changes nothing, so the stand stays
+    /// untouched; a finite hidden chain behind an infinite effect, a
+    /// finite effect and a spent effect (which `tick_effects` drops) all
+    /// still wake it.
+    #[test]
+    fn effects_will_tick_only_when_tick_effects_would_change_something() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        assert!(stand.add_effect_with("minecraft:glowing", -1, 0, false, true));
+        assert!(!stand.effects_will_tick());
+        stand
+            .effect_chains
+            .push(crate::effects::EffectInstance::new(
+                "minecraft:glowing",
+                100,
+                0,
+            ));
+        assert!(stand.effects_will_tick());
+        stand.effect_chains[0].duration = 0;
+        assert!(!stand.effects_will_tick());
+
+        let mut finite = ArmorStand::new(2, Vec3::ZERO, 0.0);
+        assert!(finite.add_effect_with("minecraft:speed", 100, 0, false, true));
+        assert!(finite.effects_will_tick());
+
+        let mut spent = ArmorStand::new(3, Vec3::ZERO, 0.0);
+        assert!(spent.add_effect_with("minecraft:speed", 0, 0, false, true));
+        assert!(spent.effects_will_tick());
+
+        let mut absorption = ArmorStand::new(4, Vec3::ZERO, 0.0);
+        assert!(absorption.add_effect_with("minecraft:absorption", -1, 0, false, true));
+        assert!(
+            absorption.effects_will_tick(),
+            "depleted absorption must drop"
+        );
+        absorption.absorption_amount = 4.0;
+        assert!(!absorption.effects_will_tick());
     }
 }
 #[cfg(test)]

@@ -1445,7 +1445,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
-                || !a.effects.is_empty()
+                || a.effects_will_tick()
             {
                 // The max health a healing effect clamps to this tick:
                 // `LivingEntity.getMaxHealth()` off the stand's live map
@@ -1510,7 +1510,7 @@ impl Game<'_> {
                 // effects (regeneration and instant health heal it; the
                 // hurting periodics are refused by its hurtServer) and
                 // counts them down (and drops the spent ones).
-                if !a.effects.is_empty() {
+                if a.effects_will_tick() {
                     a.tick_effects(max_health);
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
