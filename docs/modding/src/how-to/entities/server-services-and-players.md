@@ -130,7 +130,11 @@ on it.
 To change a skin, `player.set_profile_property(host, "textures", value, signature)` sets the
 `textures` property (Mojang's base64 value and its signature). Other players see it once
 `player.refresh(host)` sends the player to them again; the player's own client keeps its current
-skin until they change level or join again. A property set this way is published and returned by
+skin until they change level or join again, unless the mod calls `player.apply_skin(host)` instead:
+it sends the player to the others again (as `player.refresh`) and sends the player's own client its
+own player-list entry again, so their own view shows the new skin without a rejoin. It returns
+`false` for a stale or unavailable player, a fake player, or a player not yet placed in a level (a
+login still under way). A property set this way is published and returned by
 `profile_by_uuid` and `profile_by_name`; `player.profile(host)` keeps returning the properties the
 player logged in with. The `player_login_profile` hook below does this before the login success
 instead, so the player's own client gets the skin at once and no refresh is needed.
@@ -381,6 +385,19 @@ where `entity_push` adds to it, and the client moves by it from its next tick. I
 unchanged, for a stale or unavailable player, a displaced outer player or a component that is not finite.
 `entity_set_velocity` refuses players.
 
+`entity.move_self(host, [dx, dy, dz])` moves an entity immediately, in blocks, through the collision sweep,
+step-up and ground check (`Entity.move(SELF)`, `WorldOnly`). Use this for a conveyor or moving platform, not
+`set_velocity` or a teleport. A player's own walking and look remain independent; this does not dismount
+or rotate a rider. A valid move stopped by a wall returns `true`; a stale handle, canceled move, invalid
+destination or unsupported body returns `false`.
+
+Use it in the entity's active server level. A connected player must be loaded and using a Horizon client
+that negotiated additive movement; vanilla and older Horizon clients are refused before anything moves.
+Players sleeping, spectating through another entity, riding, or waiting for a teleport or level arrival
+are not moved. Independently simulated mobs, armor stands, dropped items, orbs, falling blocks, TNT,
+projectiles, fireworks, tridents and empty vehicles can move; occupied vehicles, attached and
+unsimulated entities cannot.
+
 ## Player rules and sleep
 
 Reads accept `Host`; writes accept `ServerHost`.
@@ -537,6 +554,7 @@ For mods that copy or edit a player whole (a player-data sync, `/invsee`, `/ende
 | `drop_selected(host, whole_stack)` | `Player.drop(true)` as the drop key does: the selected stack thrown from the eyes, one item or all of it when `whole_stack`. Returns `true` when a stack was thrown; `false` for an empty hand, a spectator, a stack a held item's part or a listener keeps, a client, and a stale or dead handle, with nothing thrown. Nothing is predicted client side, so the next inventory sync shows the removal. |
 | `persistent_data(host)` / `set_persistent_data(host, data)` | The compound mods keep on a player (NeoForge's `getPersistentData`), saved with the player under `NeoForgeData`; an empty compound removes it. It is never sent to a client and a change raises no notification. On a death respawn and on the first exit from the End only its `PlayerPersisted` sub-compound is carried over, whatever its type, and every other key is lost; dimension changes, later End exits and teleports keep all of it. Refuses with `Stale`, `Client`, `Dead` and `TooDeep` (data 512 levels deep or more in the player's file). For ports; new mods use attachments. |
 | `host.item_from_snbt(snbt)` | The stack an SNBT item compound stands for, read as a saved item is: `{id:"minecraft:stone",count:3,components:{...}}` (`count` 1 when missing). Returns `None` for text that is not one compound (anything but whitespace after it included), a `count` outside 1 to 99 (refused, not clamped), air and an item the world lacks. It also refuses text over 2 MiB or nested past 512 levels: that is this API's own safety bound, the one place it differs from vanilla, whose SNBT parser has no size or depth limit (deep text overflows its stack); the figures are binary NBT's limits, taken so mod-supplied text cannot overflow the parser. |
+| `host.item_to_snbt(&stack)` | The stack written as an SNBT item compound, as a saved item is and `Tag.toString` prints it; `item_from_snbt` reads it back to the same stack. Components the item has by default are left out. Returns `None` for air, an item the world lacks, a `count` outside 1 to 99, and components SNBT text cannot carry: an infinity, NaN or negative zero, text over 2 MiB, or nesting past 512 levels. |
 
 A stack in an inventory slot, the ender chest or `give_stack` keeps all its components. Mods that move inventories between servers can write back a stack read from a slot unchanged. `item_from_snbt` does not apply the item's stack or damage limits, so its result can still be refused on write with `Err(Stack(StackWriteError))`.
 
@@ -648,6 +666,12 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+
+`level.world_uid(host)` is a stable UUID (`u128`) of a level, made when first asked and kept in `uid.dat` in the level's
+folder, so a mod can key its data by it across restarts. `host.pre_login_permission_level(uuid)` gives the permission level
+(0 to 4) a UUID holds or will get, for a `player_login` handler that has no `PlayerRef` yet; it returns `None` on a
+client and where no server is open to players.
+
 `host.create_offline_player_data(uuid, name)` writes a fresh file for a UUID that never joined, so the writes above have
 something to edit: empty inventory and ender chest, full health and food, the world's default game mode, the Overworld at
 the world spawn and `bukkit.lastKnownName` set to `name`. It refuses with `OfflinePlayerDataRefusal::Exists` when a file

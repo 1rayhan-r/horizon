@@ -85,13 +85,8 @@ impl Game<'_> {
             }
             WindowEvent::CursorMoved { position, .. } if active => {
                 // Keep the pointer current for the returning screen without moving its widgets.
-                if let Some(r) = &self.renderer {
-                    let scale = HudBatch::new(
-                        [r.config.width, r.config.height],
-                        self.settings.gui_scale_inputs(),
-                    )
-                    .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(*position);
                 }
                 true
             }
@@ -460,6 +455,7 @@ impl Game<'_> {
         // This frame's draw has not answered yet; pacing falls back to asking (see
         // `frame_limit_answer`) only for a frame that never draws.
         self.framerate_limit_answer = None;
+        self.apply_pending_mod_link();
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -655,6 +651,7 @@ impl ApplicationHandler for Game<'_> {
         drop(window_step);
         match self.new_renderer(window.clone()) {
             Ok(r) => {
+                self.dynamic_textures.set_max_side(r.max_texture_side());
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
                 self.apply_first_launch_preset();
@@ -928,7 +925,9 @@ mod tests {
                     .unwrap();
                 assert!(!(game as &dyn ClientHost).preview_loading_overlay(PREVIEW_MS));
                 game.render_with(|renderer, frame| {
-                    assert_eq!(frame.hud.vertices[0].color, BACKGROUND);
+                    // The reload fades in over Options, unlike the opaque preview.
+                    assert_ne!(frame.hud.vertices[0].color, BACKGROUND);
+                    assert!(frame.hud.vertices.iter().any(|v| v.color == 0x272c_732c));
                     renderer.render(frame)
                 })
                 .unwrap();

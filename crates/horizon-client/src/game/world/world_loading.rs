@@ -10,6 +10,8 @@ pub(super) struct WorldRequest {
     pub seed: Option<i64>,
     pub creative: bool,
     pub create: Option<horizon_client::title::WorldOptions>,
+    /// First-run dedicated pack configuration, before the first level.dat exists.
+    pub initial_packs: Option<horizon_client::datapack::InitialPackSelection>,
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
     /// The account the world opens under, for an integrated server
     /// (`IntegratedServer.getSingleplayerProfile`): its name and UUID.
@@ -64,6 +66,7 @@ impl WorldRequest {
             seed,
             creative,
             create: create.cloned(),
+            initial_packs: None,
             rule_registry,
             owner: None,
         })
@@ -130,6 +133,7 @@ impl WorldRequest {
             seed,
             creative,
             create,
+            initial_packs,
             rule_registry,
             owner,
         } = self;
@@ -275,6 +279,10 @@ impl WorldRequest {
                 .copy_with_features(&level.enabled_features)
                 .by_name();
         }
+        if created && let Some(packs) = initial_packs {
+            level.data_packs = Some((packs.enabled, packs.disabled));
+            level.enabled_features = packs.features.into();
+        }
         // Worlds made without the Create New World screen (--world, the
         // control socket) take its default: commands on for Creative only.
         if created {
@@ -338,6 +346,7 @@ impl WorldRequest {
             &save_root,
             &options.resources,
             res.biomes(),
+            &level.enabled_features,
             &pack.additional_data,
             level.world_gen_settings.as_ref(),
         );
@@ -844,20 +853,20 @@ fn world_worldgen_overrides(
 
 use super::world_gen_snapshot::{resolve_world_gen_snapshot, worldgen_overrides_with_selection};
 
-/// Resolve level shapes and sea levels using the same snapshot as terrain generation.
+/// Resolve level shapes and sea levels using the same snapshot as terrain generation:
+/// their dimension types, the world's enabled packs' stems, then saved preset/editor
+/// stems, over vanilla's. A refused type keeps the vanilla shape, with a warning.
 pub(super) fn level_shapes(
     world_root: &std::path::Path,
     resources: &std::path::Path,
     biomes: &horizon_client::biome::Biomes,
+    enabled_features: &[String],
     additional: &[Arc<horizon_client::datapack::DataPack>],
     gen_settings: Option<&horizon_core::nbt::Tag>,
 ) -> horizon_client::chunk::LevelShapes {
     let packs = super::pack_finders::data_repository(world_root, resources, additional);
-    let enabled_features = horizon_client::save::Level::read(world_root)
-        .map(|l| l.enabled_features)
-        .unwrap_or_default();
     let saved = horizon_client::save::data_pack_selection(world_root);
-    let enabled = horizon_client::datapack::enabled_ids(saved.as_ref(), &packs, &enabled_features);
+    let enabled = horizon_client::datapack::enabled_ids(saved.as_ref(), &packs, enabled_features);
     let enabled: Vec<_> = enabled
         .iter()
         .filter_map(|id| packs.iter().find(|p| &p.id == id))
@@ -1050,15 +1059,16 @@ fn set_level_types(
     #[cfg(test)]
     let _facts_lock = dimension_facts_test_lock();
     use horizon_core::LevelKey;
-    let levels = [
+    let levels: Vec<&str> = [
         "minecraft:overworld",
         "minecraft:the_nether",
         "minecraft:the_end",
     ]
     .into_iter()
-    .chain(shapes.extra.iter().map(|level| level.id));
+    .chain(shapes.extra.iter().map(|level| level.id))
+    .collect();
     let mut facts = Vec::new();
-    for level in levels {
+    for level in &levels {
         match overrides.level_facts(level) {
             Some(Ok(found)) => facts.extend(LevelKey::parse(level).ok().map(|key| (key, found))),
             Some(Err(why)) => log::warn!(
@@ -1068,15 +1078,16 @@ fn set_level_types(
         }
     }
     horizon_world::dimension_type::DimensionFacts::set_levels(facts);
-    // The attributes and timelines (the sky, fog and cloud over the day) of the levels a mod or a
-    // pack added.
-    let attributes = shapes
-        .extra
+    // The attributes and timelines (the sky, fog and cloud over the day) of every level whose
+    // dimension type a mod or a pack changed, the built-in three included: a pack that permits
+    // respawn anchors in the Overworld sets them in that type's attributes, and gameplay reads
+    // this table through `Environment::for_level` like it reads the facts above.
+    let attributes = levels
         .iter()
         .filter_map(|level| {
-            let (_, json) = overrides.level_type_json(level.id)?;
+            let (_, json) = overrides.level_type_json(level)?;
             let named = json.get("attributes").is_some() || json.get("timelines").is_some();
-            named.then(|| (level.id.to_owned(), json))
+            named.then(|| (level.to_string(), json))
         })
         .collect();
     horizon_client::environment::Environment::set_level_attributes(attributes);
@@ -1340,7 +1351,7 @@ pub(super) fn make_streaming(
         .is_some_and(|s| s.features || s.lakes);
     // A generator that cannot be built (a layer block the registry lacks, a level shorter
     // than the noise) leaves the world on its flat ground, as it was before.
-    let flat_vanilla = flat_settings.and_then(|settings| {
+    let flat_vanilla = if let Some(settings) = flat_settings {
         let overrides = world_worldgen_overrides(
             world_root,
             &options.resources,
@@ -1359,12 +1370,17 @@ pub(super) fn make_streaming(
                 terrain.add_mod_signs(res.facts());
                 Some(Arc::new(terrain))
             }
+            Err(e) if automatic_structures && settings.structure_candidates.is_some() => {
+                return Err(e);
+            }
             Err(e) => {
                 log::warn!("Horizon: the superflat structures and features are unavailable: {e}");
                 None
             }
         }
-    });
+    } else {
+        None
+    };
     // The sea level the level's rules and the mods read is the one its generator builds with
     // (`ChunkGenerator.getSeaLevel`), so a pack's noise settings or a superflat world are seen:
     // the superflat generators' default is -63 (`FlatLevelSource.getSeaLevel`), registered only
@@ -1784,6 +1800,7 @@ mod tests {
                 seed: Some(1),
                 creative: true,
                 create: Some(create.clone()),
+                initial_packs: None,
                 rule_registry: registry.clone(),
             };
             assert!(Arc::ptr_eq(
@@ -2209,6 +2226,7 @@ mod tests {
                     seed: Some(12345),
                     creative: true,
                     create: Some(create),
+                    initial_packs: None,
                     rule_registry: Level::default().rule_registry,
                 };
                 game.load_world(request).unwrap();
@@ -2296,6 +2314,7 @@ mod tests {
                             seed: Some(12345),
                             creative: true,
                             create: None,
+                            initial_packs: None,
                             rule_registry: Level::default().rule_registry,
                         };
                         game.load_world(request).unwrap();
@@ -2410,6 +2429,7 @@ mod tests {
             seed: Some(7),
             creative: false,
             create: Some(create),
+            initial_packs: None,
             owner: None,
             rule_registry: Level::default().rule_registry,
         };
@@ -2522,6 +2542,7 @@ mod unused_feature_startup_tests {
                 seed: Some(259),
                 creative: false,
                 create: None,
+                initial_packs: None,
                 owner: None,
                 rule_registry: Level::default().rule_registry,
             };
@@ -2637,6 +2658,7 @@ mod unused_feature_preservation_tests {
             seed: Some(259),
             creative: false,
             create: None,
+            initial_packs: None,
             owner: None,
             rule_registry: Level::default().rule_registry,
         };

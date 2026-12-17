@@ -157,7 +157,14 @@ impl Game<'_> {
                     self.swing_arm();
                     return Ok(true);
                 }
-                block_answer = self.use_redstone_ore(hit.pos, held.as_ref())?;
+                block_answer = self.use_redstone_ore(
+                    hit.pos,
+                    hit.face,
+                    hit.point,
+                    hit.inside,
+                    self.keys.held(Mapping::Sneak),
+                    held.as_ref(),
+                )?;
                 match self.use_respawn_anchor(hit.pos, held.as_ref())? {
                     respawn_anchor::AnchorUse::Charged => {
                         self.swing_arm();
@@ -645,7 +652,7 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let outcome = if self.player_place_canceled(&ctx) {
+        let outcome = if self.player_placement_canceled(&ctx) {
             PlaceOutcome::Failed
         } else {
             self.sculk_prepare();
