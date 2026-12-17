@@ -916,7 +916,7 @@ pub use predicates::{load_predicates, load_providers};
 mod providers;
 pub use providers::{
     ProviderHost, entity_scores_matches, environment_attribute_matches, eval_float_provider,
-    eval_int_provider, float_range_matches, int_range_matches, time_check_matches,
+    eval_int_provider, float_value_check_matches, int_value_check_matches, time_check_matches,
     weather_check_matches,
 };
 
@@ -2160,7 +2160,7 @@ impl<R: RandomSource> Context<'_, R> {
                 }
                 // TimeCheck.test reads the named clock's total ticks.
                 "minecraft:time_check" => {
-                    time_check_matches(c, current_native_loot_place().as_deref())
+                    time_check_matches(self, c, current_native_loot_place().as_deref())
                 }
                 // EntityHasScoreCondition.test reads the target entity's
                 // scoreboard holder in the roll's level.
@@ -2173,14 +2173,12 @@ impl<R: RandomSource> Context<'_, R> {
                 // IntValueCheck.test: the range (`test`) of the provider's int.
                 "minecraft:int_value_check" if !c["test"].is_null() => {
                     let place = current_native_loot_place();
-                    eval_int_provider(self, place.as_deref(), &c["value"])
-                        .is_some_and(|x| int_range_matches(&c["test"], x))
+                    int_value_check_matches(self, c, place.as_deref())
                 }
                 // FloatValueCheck.test: the range (`test`) of the provider's float.
                 "minecraft:float_value_check" if !c["test"].is_null() => {
                     let place = current_native_loot_place();
-                    eval_float_provider(self, place.as_deref(), &c["value"])
-                        .is_some_and(|x| float_range_matches(&c["test"], x))
+                    float_value_check_matches(self, c, place.as_deref())
                 }
                 // EnvironmentAttributeCheck.test compares the level's sampled
                 // attribute value for equality.

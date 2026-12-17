@@ -773,7 +773,11 @@ pub fn weather_check_matches(c: &Value, place: Option<&LootPlace>) -> bool {
 /// place has not met), reduced by `period` when one is given, cast to an int
 /// and tested against `value`. A captured place with no clocks fails, as does
 /// a zero period (vanilla's `%` throws there).
-pub fn time_check_matches(c: &Value, place: Option<&LootPlace>) -> bool {
+pub fn time_check_matches<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    c: &Value,
+    place: Option<&LootPlace>,
+) -> bool {
     let Some(place) = place else { return false };
     let Some(clock) = c["clock"].as_str() else {
         return false;
@@ -798,7 +802,15 @@ pub fn time_check_matches(c: &Value, place: Option<&LootPlace>) -> bool {
             Some(period) => total % period,
         },
     };
-    int_range_matches(&c["value"], value as i32)
+    let Some(_read) = enter_read() else {
+        return false;
+    };
+    provider_range_matches(
+        host,
+        &c["value"],
+        |_| Some(value as i32),
+        |host, bound| int_range_provider(host, place, bound),
+    )
 }
 
 /// `EntityHasScoreCondition.test`: the target entity's holder must carry a
@@ -858,49 +870,82 @@ pub fn environment_attribute_matches(c: &Value, place: Option<&LootPlace>) -> bo
     }
 }
 
-/// `IntRangePredicate.test` of a provider's int (an exact value, or
-/// inclusive `min`/`max`). Strict, unlike the legacy `int_bounds` its
-/// neighbouring predicates read: a bound that is present must be an integer
-/// `min`/`max`, so `{"min":"8"}` fails instead of reading as no minimum.
-/// Genuinely omitted bounds stay optional.
-pub fn int_range_matches(range: &Value, value: i32) -> bool {
-    match range {
-        Value::Number(n) => n.as_i64() == Some(i64::from(value)),
-        Value::Object(bounds) => {
-            let well_formed = bounds.iter().all(|(key, bound)| {
-                matches!(key.as_str(), "min" | "max") && bound.as_i64().is_some()
-            });
-            well_formed
-                && bounds
-                    .get("min")
-                    .and_then(Value::as_i64)
-                    .is_none_or(|min| i64::from(value) >= min)
-                && bounds
-                    .get("max")
-                    .and_then(Value::as_i64)
-                    .is_none_or(|max| i64::from(value) <= max)
+/// Vanilla's provider ranges decode a provider point first, or a line
+/// with optional bounds. For a line, sample the subject first, then the
+/// minimum, and only sample the maximum if the minimum passed.
+fn provider_range_matches<H, T: PartialOrd>(
+    host: &mut H,
+    range: &Value,
+    subject: impl FnOnce(&mut H) -> Option<T>,
+    eval: impl Fn(&mut H, &Value) -> Option<T>,
+) -> bool {
+    if let Some(line) = range.as_object()
+        && !line.contains_key("type")
+    {
+        if !line.keys().all(|key| matches!(key.as_str(), "min" | "max")) {
+            return false;
         }
-        _ => false,
+        if line.is_empty() {
+            return true;
+        }
+        let Some(subject) = subject(host) else {
+            return false;
+        };
+        return line
+            .get("min")
+            .is_none_or(|v| eval(host, v).is_some_and(|x| subject >= x))
+            && line
+                .get("max")
+                .is_none_or(|v| eval(host, v).is_some_and(|x| subject <= x));
     }
+    let Some(subject) = subject(host) else {
+        return false;
+    };
+    eval(host, range).is_some_and(|point| subject == point)
 }
 
-/// `FloatRangePredicate.test` of a provider's float: an exact value compares
-/// as an `f32` (the codec's), bounds inclusively.
-pub fn float_range_matches(range: &Value, value: f32) -> bool {
-    match range {
-        Value::Number(n) => n.as_f64().is_some_and(|x| x as f32 == value),
-        Value::Object(bounds) => {
-            let bound = |k: &str| bounds.get(k).and_then(Value::as_f64).map(|x| x as f32);
-            // A bound that is present but not a number is not a range.
-            let malformed = ["min", "max"]
-                .iter()
-                .any(|k| bounds.get(*k).is_some_and(|b| !b.is_number()));
-            !malformed
-                && bound("min").is_none_or(|min| value >= min)
-                && bound("max").is_none_or(|max| value <= max)
-        }
-        _ => false,
+fn int_range_provider<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    place: Option<&LootPlace>,
+    provider: &Value,
+) -> Option<i32> {
+    // Keep the integer range codec strict for literal points and bounds.
+    if provider.is_number() {
+        return i32::try_from(provider.as_i64()?).ok();
     }
+    eval_int_provider(host, place, provider)
+}
+
+pub fn int_value_check_matches<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    c: &Value,
+    place: Option<&LootPlace>,
+) -> bool {
+    let Some(_read) = enter_read() else {
+        return false;
+    };
+    provider_range_matches(
+        host,
+        &c["test"],
+        |host| eval_int_provider(host, place, &c["value"]),
+        |host, bound| int_range_provider(host, place, bound),
+    )
+}
+
+pub fn float_value_check_matches<R: RandomSource, H: ProviderHost<R>>(
+    host: &mut H,
+    c: &Value,
+    place: Option<&LootPlace>,
+) -> bool {
+    let Some(_read) = enter_read() else {
+        return false;
+    };
+    provider_range_matches(
+        host,
+        &c["test"],
+        |host| eval_float_provider(host, place, &c["value"]),
+        |host, bound| eval_float_provider(host, place, bound),
+    )
 }
 
 #[cfg(test)]
@@ -1089,16 +1134,55 @@ mod tests {
         assert_eq!(stub.int(&uniform), fresh.int(&uniform));
     }
 
+    #[test]
+    fn provider_points_bounds_and_short_circuit_order() {
+        let mut stub = Stub::new();
+        stub.ints.insert("demo:seven".into(), json!(7));
+        assert!(int_value_check_matches(
+            &mut stub,
+            &json!({"value":7,"test":"demo:seven"}),
+            None
+        ));
+        assert!(float_value_check_matches(
+            &mut stub,
+            &json!({"value":1.5,"test":{"min":{"type":"constant","value":1.5},"max":2.0}}),
+            None
+        ));
+        let mut sampled = Vec::new();
+        assert!(!provider_range_matches(
+            &mut sampled,
+            &json!({"min": 8,"max": 9}),
+            |samples| {
+                samples.push(7);
+                Some(7)
+            },
+            |samples, bound| {
+                let x = bound.as_i64()?;
+                samples.push(x);
+                Some(x)
+            },
+        ));
+        assert_eq!(sampled, [7, 8]);
+        assert!(provider_range_matches(
+            &mut sampled,
+            &json!({}),
+            |_| -> Option<i64> { panic!("unbounded check sampled the subject") },
+            |_, _| unreachable!(),
+        ));
+    }
+
     /// Malformed range bounds fail instead of reading as absent, an
     /// unrepresentable uniform width fails instead of overflowing, and a
     /// binomial past the work budget fails closed.
     #[test]
     fn strict_ranges_and_bounded_provider_work() {
-        assert!(!int_range_matches(&json!({"min": "8"}), 7));
-        assert!(int_range_matches(&json!({"min": 8}), 9));
-        assert!(int_range_matches(&json!({"max": 8}), 7));
-        assert!(!int_range_matches(&json!(8), 7));
         let mut stub = Stub::new();
+        let mut int_check =
+            |test| int_value_check_matches(&mut stub, &json!({"value":7,"test":test}), None);
+        assert!(!int_check(json!({"min": "8"})));
+        assert!(int_check(json!({"min": 7})));
+        assert!(int_check(json!({"max": 8})));
+        assert!(!int_check(json!(8)));
         let wide = json!({"type": "minecraft:uniform",
             "min": {"type": "minecraft:constant", "value": 0},
             "max": {"type": "minecraft:constant", "value": i32::MAX}});

@@ -2818,10 +2818,11 @@ impl<R: RandomSource> LootContext<'_, R> {
                 c,
                 horizon_world::loot::current_native_loot_place().as_deref(),
             ),
-            "minecraft:time_check" => horizon_world::loot::time_check_matches(
-                c,
-                horizon_world::loot::current_native_loot_place().as_deref(),
-            ),
+            "minecraft:time_check" => {
+                let place = horizon_world::loot::current_native_loot_place();
+                let mut host = ProviderHostAdapter { ctx: self, random };
+                horizon_world::loot::time_check_matches(&mut host, c, place.as_deref())
+            }
             "minecraft:environment_attribute_check" => {
                 horizon_world::loot::environment_attribute_matches(
                     c,
@@ -2854,14 +2855,12 @@ impl<R: RandomSource> LootContext<'_, R> {
             "minecraft:int_value_check" if !c["test"].is_null() => {
                 let place = horizon_world::loot::current_native_loot_place();
                 let mut host = ProviderHostAdapter { ctx: self, random };
-                horizon_world::loot::eval_int_provider(&mut host, place.as_deref(), &c["value"])
-                    .is_some_and(|x| horizon_world::loot::int_range_matches(&c["test"], x))
+                horizon_world::loot::int_value_check_matches(&mut host, c, place.as_deref())
             }
             "minecraft:float_value_check" if !c["test"].is_null() => {
                 let place = horizon_world::loot::current_native_loot_place();
                 let mut host = ProviderHostAdapter { ctx: self, random };
-                horizon_world::loot::eval_float_provider(&mut host, place.as_deref(), &c["value"])
-                    .is_some_and(|x| horizon_world::loot::float_range_matches(&c["test"], x))
+                horizon_world::loot::float_value_check_matches(&mut host, c, place.as_deref())
             }
             // A command's block-loot roll binds its own reader. Every other
             // roll reads the place the game captured around it (a broken
