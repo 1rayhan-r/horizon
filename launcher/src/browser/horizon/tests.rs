@@ -398,7 +398,10 @@ fn companions_group_under_their_primary_card() {
     );
     let body = details_body(&index, index.project("coords_hud").unwrap());
     assert!(body.contains("## Components"), "{body}");
-    assert!(body.contains("Soft Glow (shader) 1.0.0 for 26.3"), "{body}");
+    assert!(
+        body.contains(&format!("Soft Glow (shader) 1.0.0 for {GAME}")),
+        "{body}"
+    );
     let body = details_body(&index, index.project("glow").unwrap());
     assert!(body.starts_with("Part of Coordinates HUD."), "{body}");
     // A group stays listed while any member supports the game: with the

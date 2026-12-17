@@ -1594,13 +1594,9 @@ impl SoundEngine {
             return PlayResult::NotStarted;
         }
         let instance = &self.instances[&id];
-        if instance.event.is_none() {
+        let Some(sound) = instance.sound.clone() else {
             return PlayResult::NotStarted;
-        }
-        let sound = instance.sound.clone().unwrap_or_else(Sound::empty);
-        if sound.sentinel != Sentinel::None {
-            return PlayResult::NotStarted;
-        }
+        };
         let Some((base_volume, base_pitch, effects)) = self.playback_parameters(id, true) else {
             return PlayResult::NotStarted;
         };
