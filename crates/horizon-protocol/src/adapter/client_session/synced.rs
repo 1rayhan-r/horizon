@@ -80,6 +80,7 @@ fn stand_in(registry: &str, entry: &str) -> Option<&'static str> {
     Some(match (registry, entry) {
         (BIOMES, "minecraft:dappled_forest") => "minecraft:forest",
         (BIOMES, "minecraft:pale_garden") => "minecraft:dark_forest",
+        (BIOMES, "minecraft:ice_caves") => "minecraft:dripstone_caves",
         (BIOMES, "minecraft:sulfur_caves") => "minecraft:dripstone_caves",
         (BIOMES, _) => "minecraft:plains",
         (DAMAGE_TYPE, _) => "minecraft:generic",
@@ -876,5 +877,36 @@ mod tests {
         let mut none = regs();
         tags(ServerVersion::V1_21_1, &IdMaps::new(), &mut none);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn ice_caves_leaves_a_26_3_clients_biomes_and_the_ids_after_it_move_down() {
+        let biomes = [
+            "minecraft:badlands",
+            "minecraft:dripstone_caves",
+            "minecraft:ice_caves",
+            "minecraft:the_void",
+        ];
+        let (out, name, map) = registry_data(ServerVersion::V26_3, &registry(BIOMES, &biomes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, BIOMES);
+        let sent = configuration::RegistryData::read(&mut Reader::new(&out)).unwrap();
+        let names: Vec<&str> = sent.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "minecraft:badlands",
+                "minecraft:dripstone_caves",
+                "minecraft:the_void"
+            ]
+        );
+        assert_eq!(map.down, [0, 1, 1, 2]);
+        assert_eq!(map.up, [0, 1, 3]);
+        assert!(
+            registry_data(ServerVersion::Current, &registry(BIOMES, &biomes))
+                .unwrap()
+                .is_none()
+        );
     }
 }
