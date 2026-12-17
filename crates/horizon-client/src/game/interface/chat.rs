@@ -9,8 +9,7 @@ mod suggestion_completion_tests;
 use super::{Game, Screen};
 use horizon_client::{
     chat::{
-        Chat, ChatAbilities, ChatAction, ChatQol, ChatScreen, ChatSource, ChatVisibility,
-        Commands,
+        Chat, ChatAbilities, ChatAction, ChatQol, ChatScreen, ChatSource, ChatVisibility, Commands,
         QUEUE_EXPAND_ID, SYSTEM_INDICATOR, normalize_chat_message,
     },
     command::{
@@ -954,6 +953,21 @@ impl Game<'_> {
         // After the export: its damage type entry brings vanilla's tags, which the ids join.
         self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
+        // EntitySelectorParser uses the keyed registry in preference to
+        // the flat list. Keep the export's tags and vanilla ids in both views.
+        let catalog = super::general::general_type_catalog();
+        if catalog.len() != 0 {
+            let keyed = reg
+                .by_registry
+                .entry("minecraft:entity_type".into())
+                .or_default();
+            reg.entity_types.extend(keyed.ids.iter().cloned());
+            reg.entity_types
+                .extend((0..catalog.len()).map(|slot| catalog.key(slot).to_owned()));
+            reg.entity_types.sort_unstable();
+            reg.entity_types.dedup();
+            keyed.ids.clone_from(&reg.entity_types);
+        }
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
         for (_, name) in horizon_protocol::item::custom::entries() {
@@ -969,6 +983,40 @@ impl Game<'_> {
             .filter(|(_, m)| m.show)
             .map(|(k, _)| k.clone())
             .collect();
+        if let Some(tables) = &self.world_tables {
+            let bound = &tables.bound;
+            for &kind in horizon_client::lan::data::world::KINDS {
+                let ids = bound
+                    .files
+                    .entries(kind)
+                    .map(|(id, _)| id.to_owned())
+                    .collect();
+                reg.by_registry
+                    .entry(format!("minecraft:{kind}"))
+                    .or_default()
+                    .ids = ids;
+            }
+            reg.clocks
+                .clone_from(&reg.by_registry["minecraft:world_clock"].ids);
+            reg.timelines
+                .clone_from(&reg.by_registry["minecraft:timeline"].ids);
+            reg.time_markers = bound
+                .markers
+                .values()
+                .flatten()
+                .filter(|(_, marker)| marker.show)
+                .map(|(id, _)| id.clone())
+                .collect();
+            reg.time_markers.sort();
+            reg.time_markers.dedup();
+            self.ui.markers = bound
+                .markers
+                .get(OVERWORLD_CLOCK)
+                .into_iter()
+                .flatten()
+                .map(|(name, marker)| (name.clone(), *marker))
+                .collect();
+        }
         self.sync_enchantment_registries();
         if self.remote.is_none() {
             self.ui.registries.selector_tokens = super::native_entity_selectors::selector_tokens();
@@ -1087,6 +1135,12 @@ impl Game<'_> {
     /// draft (`ChatComponent.createScreen`), which draws grey italic until it
     /// is edited.
     pub(super) fn begin_chat_screen(&mut self, initial: &str, is_draft: bool) {
+        self.begin_chat_screen_inner(initial, is_draft, false);
+    }
+    pub(super) fn begin_chat_screen_direct(&mut self, initial: &str, is_draft: bool) {
+        self.begin_chat_screen_inner(initial, is_draft, true);
+    }
+    fn begin_chat_screen_inner(&mut self, initial: &str, is_draft: bool, direct: bool) {
         if self.player.is_none() {
             return;
         }
@@ -1115,7 +1169,11 @@ impl Game<'_> {
         screen.auto_suggestions = self.settings.auto_suggestions;
         self.ui.chat_screen = Some(screen);
         self.ui.chat_opened = Some(std::time::Instant::now());
-        self.set_screen(Screen::Chat);
+        if direct {
+            self.apply_screen_with_mod_book(Screen::Chat, None);
+        } else {
+            self.set_screen(Screen::Chat);
+        }
         self.keys.clear();
         self.left = false;
         self.right = false;
@@ -1709,7 +1767,10 @@ impl Game<'_> {
             return;
         }
         if self.settings.chat_links_prompt {
-            self.open_screen_overlay("link_prompt", |game| game.link_prompt = Some(url));
+            self.open_screen_overlay("link_prompt", |game| {
+                game.keys.clear();
+                game.link_prompt = Some(url);
+            });
         } else {
             super::packs::open_uri(&url);
         }
@@ -1751,7 +1812,7 @@ impl Game<'_> {
         });
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
-        horizon_client::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
+        horizon_client::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.player.is_some());
         let labels = [
             Text::translate("gui.yes", &[]),
             Text::translate("chat.copy", &[]),
@@ -1761,12 +1822,15 @@ impl Game<'_> {
         layout.declare_no(2);
         layout.draw(batch, atlas, self.cursor.pixel(), &labels);
     }
-    /// The prompt's answer: the link opens on yes; either way the chat is back.
+    /// The prompt's answer: the link opens on yes; either way the screen underneath is back.
     pub(super) fn answer_link_prompt(&mut self, yes: bool) {
         if let Some(url) = self.link_prompt.take()
             && yes
         {
             super::packs::open_uri(&url);
+        }
+        if self.screen == Screen::Playing && !self.screen_over_playing() && self.player.is_some() {
+            self.capture(true);
         }
     }
     pub(super) fn link_prompt_click(&mut self) {
@@ -2107,6 +2171,7 @@ impl Game<'_> {
     /// WORLD_CLOCK element and tick ticks them all) when `advance_time` allows
     /// it: each at its own rate, unless paused. The active clock's total is World.day_time.
     pub(super) fn advance_clock(&mut self) {
+        self.sky_darken_memo.set(None);
         if !self
             .ui
             .rules
@@ -2231,6 +2296,7 @@ impl Game<'_> {
     /// publication to each audience, partial resets included — the jump threshold
     /// in `sync_world` alone would swallow a reset whose total barely moved.
     pub(in crate::game) fn note_clock_mutation(&mut self) {
+        self.sky_darken_memo.set(None);
         self.sync_hub_clocks();
         if let Some(host) = self.lan.as_mut() {
             host.hub.clock_revision = host.hub.clock_revision.wrapping_add(1);
@@ -2393,7 +2459,7 @@ impl Game<'_> {
             }
         }
         // The world opens with its test instances (`Registries.TEST_INSTANCE`).
-        self.snapshot_test_defs();
+        self.snapshot_test_defs()?;
         self.sync_rules();
         self.carrier_world_opened()
     }

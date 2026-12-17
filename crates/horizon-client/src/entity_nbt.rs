@@ -3202,6 +3202,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         previous: position,
         velocity: motion(tag),
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         // Entity.load: getDoubleOr, any number widened.
@@ -3318,6 +3319,7 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         value: tag.get("Value").and_then(int_value).unwrap_or(0) as i16 as i32,
         age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         count,
         ticks: 0,
         health: number(tag.get("Health")).unwrap_or(5) as i32,
@@ -4322,6 +4324,10 @@ fn normalize_pitch(pitch: f32) -> f32 {
 pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
+    // Entity.load sets yaw/head yaw from Rotation without writing yBodyRot,
+    // so a freshly loaded stand starts with zero current body yaw.
+    a.body_yaw = 0.0;
+    a.previous_body_yaw = 0.0;
     a.pitch = normalize_pitch(rot[1]);
     a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
@@ -4835,7 +4841,7 @@ fn restore_axolotl_memories(m: &mut Mob, tag: &Tag) {
 /// `Axolotl.Variant` names, by id.
 pub const AXOLOTL_VARIANTS: [&str; 5] = ["lucy", "wild", "gold", "cyan", "blue"];
 /// `Salmon.Variant` names, by id.
-const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
+pub(crate) const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
 /// `TropicalFish.Pattern` names in enum order: the six small patterns, then
 /// the six large ones (the order of `extra.variant`).
 pub const TROPICAL_PATTERNS: [&str; 12] = [

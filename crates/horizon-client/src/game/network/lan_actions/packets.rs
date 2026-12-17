@@ -231,7 +231,12 @@ impl Game<'_> {
                         return;
                     };
                     host.hub.ack(conn, a.sequence);
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                    let context = &host.hub.loop_context;
+                    if !host
+                        .hub
+                        .guests
+                        .update(gi, |g| g.may_reach_block(context, a.pos))
+                    {
                         return;
                     }
                     // Past the reach check, above the build limit
@@ -360,7 +365,12 @@ impl Game<'_> {
                         return;
                     };
                     host.hub.ack(conn, a.sequence);
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                    let context = &host.hub.loop_context;
+                    if !host
+                        .hub
+                        .guests
+                        .update(gi, |g| g.may_reach_block(context, a.pos))
+                    {
                         return;
                     }
                     if a.pos[1] > self.world.shape.max_y() - 1 {
@@ -383,9 +393,18 @@ impl Game<'_> {
                     // untouched: `handleBlockBreakAction`'s maxY branch.
                     let above_limit = a.pos[1] > self.world.shape.max_y() - 1;
                     let outcome = {
+                        let context = &host.hub.loop_context;
                         let play = host.play.entry(conn).or_default();
                         host.hub.guests.update(gi, |g| {
-                            apply_dig_end_action(g, play, a.action, a.pos, a.sequence, above_limit)
+                            apply_dig_end_action(
+                                context,
+                                g,
+                                play,
+                                a.action,
+                                a.pos,
+                                a.sequence,
+                                above_limit,
+                            )
                         })
                     };
                     match outcome {
@@ -1246,6 +1265,15 @@ impl Game<'_> {
                 self.guest_try_suggestions(conn);
             }
             S::PlaceRecipe(p) => self.lan_place_recipe(conn, &p),
+            // handleDebugSubscriptionRequest: the requested set replaces the
+            // connection's; the permission gate applies when emitters read
+            // it (ServerPlayer.debugSubscriptions), not here.
+            S::DebugSubscriptionRequest(p) => {
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                host.hub.request_debug_subscriptions(conn, &p.subscriptions);
+            }
             // handleClientCommand: PERFORM_RESPAWN after the poem leaves the End
             // (the next server tick sends the player on).
             S::ClientCommand(c) if c.action == 0 && won_game => {
@@ -1275,15 +1303,7 @@ impl Game<'_> {
                     if !g.world.loaded(p.pos[0], p.pos[2]) {
                         return None;
                     }
-                    let eye = g.eye_position()?;
-                    let d2: f64 = (0..3)
-                        .map(|a| {
-                            let lo = f64::from(p.pos[a]);
-                            (eye[a] - eye[a].clamp(lo, lo + 1.0)).powi(2)
-                        })
-                        .sum();
-                    let range = g.reach() + 1.0;
-                    if d2 >= range * range {
+                    if !g.within_block_interaction_range(p.pos, 1.0) {
                         return None;
                     }
                     // The block's item, a part's in its place, then the block
@@ -1564,6 +1584,7 @@ enum DigEndAction {
 ///   instead: the block is sent back and the active dig is left untouched. An ABORT from
 ///   out of reach is never corrected; it still ends the dig in progress.
 fn apply_dig_end_action(
+    context: &horizon_world::native_load_context::LoopContext,
     guest: &mut horizon_client::lan::guest::Guest,
     play: &mut GuestPlay,
     action: i32,
@@ -1576,7 +1597,7 @@ fn apply_dig_end_action(
     }
     match action {
         3 => {
-            if !guest.may_reach_block(pos) {
+            if !guest.may_reach_block(context, pos) {
                 return DigEndAction::Ignored;
             }
             if above_limit {
@@ -1586,7 +1607,7 @@ fn apply_dig_end_action(
         }
         2 => {
             let digging = play.digging.is_some();
-            let in_reach = guest.may_reach_block(pos);
+            let in_reach = guest.may_reach_block(context, pos);
             if in_reach && above_limit {
                 return DigEndAction::Corrected;
             }

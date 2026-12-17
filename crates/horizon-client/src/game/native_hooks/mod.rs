@@ -20,7 +20,7 @@ use super::native_data_maps::DataMapType;
 use super::{
     Game, GameLevel, LevelDimension, Screen,
     execution_role::{self, ExecutionRole},
-    mod_api_host,
+    mod_api_host::{self, LevelView},
     native_block_entity_draw::BlockEntityDraw,
     native_configs::ConfigFile,
     native_mob_draw::{MobRender, PlayerRender},
@@ -72,6 +72,7 @@ use horizon_core::{
 };
 use horizon_world::level::{BonemealCheck, PlaceContext};
 use mod_api::CommandSource;
+use mod_api::CreativeTabEdit;
 use mod_api::ExportState;
 use mod_api::GameMode;
 use mod_api::GameTests;

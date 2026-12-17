@@ -70,6 +70,7 @@ impl Game<'_> {
         }
         self.draw_pack_prompt(batch);
         self.draw_code_of_conduct(batch);
+        self.apply_pending_mod_link();
         self.draw_link_prompt(batch);
         self.draw_command_prompt(batch);
         // The ToastManager draws over every screen, the title and the
@@ -204,6 +205,20 @@ impl Game<'_> {
             let drawn = self.draw_screen_with_pre_hook(batch);
             if drawn {
                 self.draw_debug_options(batch);
+            }
+            self.draw_screen_with_post_hook(batch);
+            self.draw_toasts(batch, false);
+            self.draw_tutorial_toasts(batch, false);
+            self.draw_pack_toasts(batch, false);
+            self.draw_music_toast(batch, false);
+            return;
+        }
+        if self.screen == Screen::Mod && self.title.is_some() {
+            // A mod's screen replaces the title; no level HUD is behind it.
+            let drawn = self.draw_screen_with_pre_hook(batch);
+            if drawn {
+                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             self.draw_screen_with_post_hook(batch);
             self.draw_toasts(batch, false);
@@ -409,7 +424,7 @@ impl Game<'_> {
             // before any of the affected HUD layers draw.
             let has_experience = !self.creative && !spectator;
             let jumpable_vehicle = !spectator && self.jumpable_mount();
-            let has_waypoints = self.waypoints.has_waypoints();
+            let has_waypoints = self.has_waypoints();
             let experience_recent = self.experience_recent();
             let vanilla_contextual_bar = hud_layout::ContextualBar::next(
                 has_waypoints,
@@ -671,7 +686,7 @@ impl Game<'_> {
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             Screen::GameModeSwitcher => self.draw_gamemode_switcher(batch),
-            Screen::EmoteWheel => self.draw_emote_wheel(batch),
+            Screen::Overlay(_) => self.draw_overlay(batch),
             Screen::Dead => self.draw_death_screen(batch),
             Screen::Stats => self.draw_stats(batch),
             Screen::Advancements => self.draw_advancements(batch),

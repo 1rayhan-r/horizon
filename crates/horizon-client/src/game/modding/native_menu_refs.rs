@@ -24,9 +24,16 @@ impl Game<'_> {
     /// A drag expands to one complete quick-craft gesture.
     /// Refuses stale menus, invalid slots/hotbar indices, spectators, non-client hosts,
     /// the creative inventory screen and empty batches without changing items.
+    /// The live local inventory menu (window 0) also clicks while playing.
     /// True means submitted, not accepted by the server: its corrections win.
     pub(super) fn menu_click(&mut self, menu: MenuRef, clicks: &[MenuClick]) -> bool {
-        if self.is_logical_server() || self.screen == super::Screen::Creative || self.spectator() {
+        let open = self.menu_screen_present()
+            || (self.screen == super::Screen::Playing && menu.fields().window == 0);
+        if self.is_logical_server()
+            || self.screen == super::Screen::Creative
+            || self.spectator()
+            || !open
+        {
             return false;
         }
         let Some(name) = self.native_client_menu_name(menu) else {
@@ -42,17 +49,22 @@ impl Game<'_> {
     /// (`AbstractContainerScreen.onClose`, `LocalPlayer.closeContainer`): the
     /// server is told (`ContainerClose`) and the screen goes. Refuses stale
     /// menus, non-client hosts and a menu whose screen is not open, such as
-    /// the inventory menu while playing.
+    /// the inventory menu while playing. True means the container close was
+    /// committed/sent; the screen transition itself can still be kept by a
+    /// `screen_opening` `Cancel`.
     pub(super) fn menu_close(&mut self, menu: MenuRef) -> bool {
         if self.is_logical_server()
-            || self.screen != super::Screen::Inventory
+            || !self.menu_screen_present()
             || self.native_client_menu_name(menu).is_none()
         {
             return false;
         }
         self.close_container();
+        self.native_replaced_screen = None;
         self.set_screen(super::Screen::Playing);
-        self.capture(true);
+        if self.screen == super::Screen::Playing {
+            self.capture(true);
+        }
         true
     }
 
@@ -156,8 +168,14 @@ impl Game<'_> {
             && self.remote_button_click(button)
     }
 
-    fn container_screen_visible(&self) -> bool {
+    fn menu_screen_present(&self) -> bool {
         self.screen == super::Screen::Inventory
+            || (self.screen == super::Screen::Mod
+                && self.native_replaced_screen == Some(super::Screen::Inventory))
+    }
+
+    fn container_screen_visible(&self) -> bool {
+        self.menu_screen_present()
             && self
                 .remote
                 .as_ref()
@@ -172,12 +190,68 @@ impl Game<'_> {
     }
 
     pub(super) fn menu_hovered_slot(&self, menu: MenuRef) -> Option<usize> {
+        if self.screen != super::Screen::Inventory {
+            return None;
+        }
         let renderer = self.renderer.as_ref()?;
         let batch = super::HudBatch::new(
             [renderer.config.width, renderer.config.height],
             self.settings.gui_scale_inputs(),
         );
         self.inventory_menu_hovered_slot(menu, &batch)
+    }
+
+    pub(super) fn menu_inventory_type(&self, menu: MenuRef) -> Option<String> {
+        if self.screen != super::Screen::Inventory || self.station.is_some() || self.mount_active()
+        {
+            return None;
+        }
+        self.native_client_menu_name(menu).map(str::to_owned)
+    }
+
+    pub(super) fn menu_creative_order(&self, menu: MenuRef, stack: &ItemStack) -> Option<usize> {
+        self.native_client_menu_name(menu)?;
+        self.creative_screen.order_of(stack)
+    }
+
+    pub(super) fn menu_stack_limit(&self, menu: MenuRef, stack: &ItemStack) -> Option<u32> {
+        self.native_client_menu_name(menu)?;
+        Some(self.max_stack(stack))
+    }
+
+    pub(super) fn menu_quick_craft_slot_count(&self, menu: MenuRef) -> Option<usize> {
+        if self.is_logical_server()
+            || self.screen == super::Screen::Creative
+            || self.native_client_menu_name(menu).is_none()
+        {
+            return None;
+        }
+        Some(self.inv_drag.as_ref().map_or(0, |(_, slots)| slots.len()))
+    }
+
+    pub(super) fn menu_quick_move_landing(
+        &mut self,
+        menu: MenuRef,
+        slot: usize,
+    ) -> Option<Vec<usize>> {
+        let name = self.native_client_menu_name(menu)?;
+        let source = Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
+        let mut landing = None;
+        self.menu_session(|model, env, to_menu| {
+            landing = Some(model.quick_move_landing(env, to_menu(source)?));
+            Some(false)
+        });
+        landing
+    }
+
+    pub(super) fn menu_cancel_quick_craft(&mut self, menu: MenuRef) -> bool {
+        if self.is_logical_server()
+            || self.screen == super::Screen::Creative
+            || self.native_client_menu_name(menu).is_none()
+        {
+            return false;
+        }
+        cancel_inventory_drag(&mut self.inv_drag, &mut self.inv_clicks)
     }
 
     fn inventory_menu_hovered_slot(&self, menu: MenuRef, batch: &super::HudBatch) -> Option<usize> {
@@ -311,7 +385,7 @@ impl Game<'_> {
         (host.hub.holder_guest(guest.uuid, self.dim.id())?.conn == guest.conn).then_some(())?;
         (guest.menu_generation == menu.fields().generation).then_some(())?;
         if let Some(open) = &guest.menu {
-            (open.window == menu.fields().window && open.hidden.is_empty()).then_some(guest)
+            (open.window == menu.fields().window).then_some(guest)
         } else {
             let play = host.play.get(&guest.conn);
             let menus = host.menus.get(&guest.conn);
@@ -449,6 +523,9 @@ impl Game<'_> {
                 _ => None,
             };
         }
+        if open.hidden.contains(&slot) {
+            return None;
+        }
         Some(match open.slots.backing(world, slot)? {
             SlotBacking::Block(pos, n) if pos.1 == VEHICLE_KEY_Y => MenuSlotBacking::Entity {
                 entity: EntityRef::new(level.epoch(), pos.2 as u32),
@@ -510,6 +587,14 @@ impl Game<'_> {
             Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
             self.container_screen_visible().then_some(())?;
             return self.inventory_menu_slot_holds(name, slot, stack);
+        }
+        if let Some(MenuSlotBacking::Place(place)) = self.menu_slot_backing(menu, slot)
+            && place.is_result()
+        {
+            return Some(0);
+        }
+        if self.menu_slot_take_only(menu, slot) {
+            return Some(0);
         }
         let rules = self.native_menu_rules(menu, slot)?;
         Some(rules.slot_holds(&self.menu_env(), slot, stack))
@@ -627,6 +712,14 @@ impl Game<'_> {
         Some(had)
     }
 }
+fn cancel_inventory_drag(
+    drag: &mut Option<(i32, Vec<usize>)>,
+    clicks: &mut horizon_client::container_screen::Clicks,
+) -> bool {
+    *clicks = Default::default();
+    drag.take().is_some()
+}
+
 fn client_click_ops(
     menu: &str,
     clicks: &[MenuClick],
@@ -1043,6 +1136,71 @@ mod tests {
             assert_eq!(game.menu_slot_holds(chest, 0, &stone), Some(16));
             assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), None);
             assert_eq!(game.menu_slot_holds(inventory, 0, &stone), None);
+        });
+    }
+
+    #[test]
+    fn cancelling_left_drag_allows_immediate_right_click_outside() {
+        use horizon_client::container_screen::{Button, Clicks, Release, Target};
+        let mut clicks = Clicks::default();
+        clicks.press(&Target::Slot(9), Button::Left, false, false, false);
+        let mut drag = Some((0, vec![9]));
+        assert!(cancel_inventory_drag(&mut drag, &mut clicks));
+        assert!(drag.is_none());
+        let outside = Target::<usize>::Outside;
+        clicks.press(&outside, Button::Right, false, false, false);
+        assert_eq!(
+            clicks.release(&outside, Button::Right, false, false, false, false),
+            Release::Click(Input::Pickup)
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn quick_craft_slot_count_and_cancel_cover_takeover_split_and_next_click() {
+        use super::super::{Screen, native_entity_refs::tests::with_client_game};
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::geometry::Vec3;
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "QuickCraftTest").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.screen = Screen::Inventory;
+            let menu = game.screen_menu().unwrap();
+            assert_eq!(game.menu_quick_craft_slot_count(menu), Some(0));
+            assert!(!game.menu_cancel_quick_craft(menu));
+
+            // Single-slot drag: mod sees count 1 and can cancel cleanly.
+            use horizon_client::container_screen::{Button, Release, Target};
+            game.inv_clicks
+                .press(&Target::Slot(9), Button::Left, false, false, false);
+            game.inv_drag = Some((0, vec![9]));
+            assert_eq!(game.menu_quick_craft_slot_count(menu), Some(1));
+            assert!(game.menu_cancel_quick_craft(menu));
+            assert_eq!(game.menu_quick_craft_slot_count(menu), Some(0));
+            assert!(!game.menu_cancel_quick_craft(menu));
+
+            let outside = Target::<usize>::Outside;
+            game.inv_clicks
+                .press(&outside, Button::Right, false, false, false);
+            assert_eq!(
+                game.inv_clicks
+                    .release(&outside, Button::Right, false, false, false, false),
+                Release::Click(Input::Pickup)
+            );
+
+            // Multi-slot split drag: mod sees count > 1 and leaves it alone.
+            game.inv_drag = Some((0, vec![9, 10]));
+            assert_eq!(game.menu_quick_craft_slot_count(menu), Some(2));
+
+            // Creative screen rejects both read and cancel.
+            game.screen = Screen::Creative;
+            assert_eq!(game.menu_quick_craft_slot_count(menu), None);
+            assert!(!game.menu_cancel_quick_craft(menu));
         });
     }
 

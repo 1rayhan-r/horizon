@@ -590,7 +590,7 @@ impl Goal for Charge {
         let amount = m.attrs.attack_damage;
         cx.events.push(match who {
             Who::Player => {
-                cx.w.route_player_event(MobEvent::AttackPlayer(amount, from))
+                cx.w.route_player_event(MobEvent::AttackPlayer(amount, from, m.id))
             }
             Who::Mob(id) => MobEvent::AttackMob {
                 target: id,
@@ -651,20 +651,6 @@ pub fn model(m: &Mob) -> &'static str {
         (false, true, _) if m.kind.layer("nautilus_baby#main").is_some() => "nautilus_baby#main",
         _ => "nautilus#main",
     }
-}
-/// The `NAUTILUS_BODY` equipment texture of a nautilus armour item.
-pub fn armor_texture(item: &str) -> Option<std::borrow::Cow<'static, str>> {
-    let material = item
-        .strip_prefix("minecraft:")?
-        .strip_suffix("_nautilus_armor")?;
-    Some(match material {
-        "copper" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/copper"),
-        "iron" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/iron"),
-        "golden" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/gold"),
-        "diamond" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/diamond"),
-        "netherite" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/netherite"),
-        other => std::borrow::Cow::Owned(format!("entity/equipment/nautilus_body/{other}")),
-    })
 }
 /// `NautilusModel.setupAnim` (and `ZombieNautilusCoralModel`'s corals,
 /// hidden under armour).

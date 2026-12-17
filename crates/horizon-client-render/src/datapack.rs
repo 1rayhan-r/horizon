@@ -808,57 +808,70 @@ pub const MOB_VARIANT_KINDS: [&str; 12] = [
     "cat_sound_variant",
     "wolf_sound_variant",
 ];
-/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read:
-/// `recipe/`, `recipe_filter/`, `loot_table/`, `advancement/`, `trade_set/`,
-/// `villager_trade/`, `dialog/`, `damage_type/`, `dimension_type/`, `data_maps/`,
-/// `painting_variant/`, `banner_pattern/`, enchantments and their providers,
-/// songs, instruments,
-/// predicates, item modifiers, trim materials and patterns, context int/float
-/// providers, the mob variant
-/// registries (`wolf_variant/`, `pig_sound_variant/`...), or `tags/<sub>/`,
-/// where the id keeps the sub path so a nested tag kind stays addressable.
+const CONTENT_KINDS: &[&str] = &[
+    "advancement",
+    "banner_pattern",
+    "block_transformer",
+    "chat_type",
+    "context_float_provider",
+    "context_int_provider",
+    "damage_type",
+    "data_maps",
+    "decorated_pot_pattern",
+    "dialog",
+    "dimension_type",
+    "enchantment",
+    "enchantment_provider",
+    "instrument",
+    "item_modifier",
+    "jukebox_song",
+    "loot_table",
+    "painting_variant",
+    "predicate",
+    "recipe",
+    "recipe_filter",
+    "sulfur_cube_archetype",
+    "test_environment",
+    "test_instance",
+    "timeline",
+    "trade_set",
+    "trial_spawner",
+    "trim_material",
+    "trim_pattern",
+    "villager_trade",
+    "world_clock",
+];
+
+/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read (entries in
+/// [`CONTENT_KINDS`], [`MOB_VARIANT_KINDS`], and `tags/<sub>/`, where the id
+/// keeps the sub path so a nested tag kind stays addressable).
 fn content_id(file: &str) -> Option<String> {
     let rest = file.strip_prefix("data/")?;
     let (ns, rest) = rest.split_once('/')?;
     let (kind, rest) = rest.split_once('/')?;
-    let kind = match kind {
-        "recipe"
-        | "recipe_filter"
-        | "loot_table"
-        | "advancement"
-        | "trade_set"
-        | "villager_trade"
-        | "dialog"
-        | "damage_type"
-        | "dimension_type"
-        | "data_maps"
-        | "enchantment"
-        | "enchantment_provider"
-        | "jukebox_song"
-        | "instrument"
-        | "predicate"
-        | "item_modifier"
-        | "context_int_provider"
-        | "context_float_provider"
-        | "painting_variant"
-        | "banner_pattern"
-        | "trim_material"
-        | "trim_pattern" => kind,
-        kind if MOB_VARIANT_KINDS.contains(&kind) => kind,
-        // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
-        // test:sub/mytag`), the whole path after the namespace, so nested
-        // registries keep their directory (`TagLoader`'s id shape).
-        "tags" => {
-            return Some(format!("tags/{ns}:{}", rest.strip_suffix(".json")?));
-        }
-        _ => return None,
-    };
-    Some(format!("{kind}/{ns}:{}", rest.strip_suffix(".json")?))
+    if kind == "worldgen" {
+        let path = rest
+            .strip_prefix("block_state_provider/")?
+            .strip_suffix(".json")?;
+        return Some(format!("worldgen/block_state_provider/{ns}:{path}"));
+    }
+    // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
+    // test:sub/mytag`), the whole path after the namespace, so nested
+    // registries keep their directory (`TagLoader`'s id shape).
+    if kind == "tags" {
+        return Some(format!("tags/{ns}:{}", rest.strip_suffix(".json")?));
+    }
+    let path = rest.strip_suffix(".json")?;
+    (CONTENT_KINDS.contains(&kind) || MOB_VARIANT_KINDS.contains(&kind))
+        .then(|| format!("{kind}/{ns}:{path}"))
 }
 /// Whether `filter` hides the file a [`DataStore::files`] key names:
 /// `<kind>/<ns>:<path>` is `data/<ns>/<kind>/<path>.json`, tags included
 /// (`tags/<ns>:<registry>/<path>`).
 pub fn hides_content(filter: &PackFilter, key: &str) -> bool {
+    if let Some(id) = key.strip_prefix("worldgen/block_state_provider/") {
+        return filter.hides_resource("worldgen/block_state_provider", id, ".json");
+    }
     key.split_once('/')
         .is_some_and(|(kind, id)| filter.hides_resource(kind, id, ".json"))
 }
@@ -987,37 +1000,20 @@ impl DataStore {
             // listed by both kinds: handle every file once.
             let mut seen = std::collections::BTreeSet::new();
             let builtin = pack.id == "vanilla";
-            let kinds = [
-                "advancement",
-                "banner_pattern",
-                "context_float_provider",
-                "context_int_provider",
-                "damage_type",
-                "data_maps",
-                "dialog",
-                "dimension_type",
-                "enchantment",
-                "enchantment_provider",
-                "function",
-                "instrument",
-                "item_modifier",
-                "jukebox_song",
-                "loot_table",
-                "painting_variant",
-                "predicate",
-                "recipe",
-                "recipe_filter",
-                "slot_source",
-                "tags",
-                "trade_set",
-                "trim_material",
-                "trim_pattern",
-                "villager_trade",
-            ];
             // `list_kinds` walks them in name order.
-            let mut kinds: Vec<&str> = kinds.into_iter().chain(MOB_VARIANT_KINDS).collect();
-            kinds.sort_unstable();
-            for f in pack.list_kinds(&kinds) {
+            let mut load_kinds: Vec<&str> = CONTENT_KINDS
+                .iter()
+                .copied()
+                .chain(MOB_VARIANT_KINDS)
+                .chain([
+                    "function",
+                    "slot_source",
+                    "tags",
+                    "worldgen/block_state_provider",
+                ])
+                .collect();
+            load_kinds.sort_unstable();
+            for f in pack.list_kinds(&load_kinds) {
                 if !seen.insert(f.clone()) {
                     continue;
                 }
