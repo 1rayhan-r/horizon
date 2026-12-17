@@ -736,15 +736,13 @@ impl Game<'_> {
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
                     let pos = mobs[i].position;
                     let sampled = if resuming {
-                        if horizon_threads::work::sampling() {
-                            horizon_threads::work::set_chunk(
-                                horizon_core::jmath::floor_i32(pos.x) >> 4,
-                                horizon_core::jmath::floor_i32(pos.z) >> 4,
-                            );
-                            horizon_threads::work::set_entity(horizon_threads::work::entity_id(
-                                &mobs[i].kind.id,
-                            ));
-                        }
+                        horizon_threads::work::set_chunk(
+                            horizon_core::jmath::floor_i32(pos.x) >> 4,
+                            horizon_core::jmath::floor_i32(pos.z) >> 4,
+                        );
+                        horizon_threads::work::set_entity(horizon_threads::work::entity_id(
+                            &mobs[i].kind.id,
+                        ));
                         resume_sampled.take()
                     } else {
                         super::super::tick_profile::start_mob(&mobs[i].kind, pos)
