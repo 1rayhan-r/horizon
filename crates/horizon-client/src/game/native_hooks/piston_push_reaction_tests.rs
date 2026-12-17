@@ -460,7 +460,6 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
     let case = std::env::var(FLAG).unwrap();
     let popped = case == "popped";
     let carry = case.ends_with("-carry");
-    let moves = carry && case != "immovable-carry";
     let reaction = if case == "immovable-carry" {
         PushReaction::Immoveable
     } else if popped {
@@ -472,6 +471,9 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
     } else {
         PushReaction::Push
     };
+    // In-line Push carries this live chest without consulting the carry hook.
+    let push_only = reaction == PushReaction::Push;
+    let moves = push_only || (carry && case != "immovable-carry");
     let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mods: Mods = vec![ModEntry::new(
         "payload",
@@ -565,7 +567,7 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
                 );
                 assert!(game.world.block_entities.get(&(3, 64, 2)).is_none());
             } else {
-                if case == "immovable-carry" {
+                if push_only || case == "immovable-carry" {
                     assert_eq!(asks.load(Ordering::Relaxed), 0);
                 } else {
                     assert!(asks.load(Ordering::Relaxed) > 0);
