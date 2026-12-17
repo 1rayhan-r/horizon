@@ -747,3 +747,26 @@ fn rung2_blockers_classify_each_reachable_blocker_once() {
         ProgramExportReason::NeedsContext
     );
 }
+
+#[test]
+fn rung2_leaves_26_4_upscale_on_the_cpu() {
+    let mut graph = DensityGraph::new();
+    let input = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let root = graph
+        .insert(GraphNode::Upscale {
+            input,
+            axes: [UpscaleAxis {
+                mode: UpscaleMode::NearestNeighbor,
+                cell_size: 2,
+            }; 3],
+        })
+        .unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let blocker = compiler.try_export_rung2(root).unwrap_err();
+    assert_eq!(blocker.node_kind, "Upscale");
+    assert_eq!(blocker.reason, ProgramExportReason::NeedsContext);
+    let blockers = compiler.rung2_blockers(root);
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].node_kind, "Upscale");
+    assert_eq!(blockers[0].reason, ProgramExportReason::NeedsContext);
+}

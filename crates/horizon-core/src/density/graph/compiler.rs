@@ -83,6 +83,7 @@ fn graph_node_name(node: &GraphNode) -> &'static str {
         GraphNode::Slice { .. } => "Slice",
         GraphNode::Cache(_) => "Cache",
         GraphNode::Interpolated { .. } => "Interpolated",
+        GraphNode::Upscale { .. } => "Upscale",
         GraphNode::Surface { .. } => "Surface",
         GraphNode::IntervalSelect { .. } => "IntervalSelect",
         GraphNode::DistanceToPoint { .. } => "DistanceToPoint",
@@ -112,6 +113,7 @@ fn rung2_blocker(node: &GraphNode) -> Option<ProgramExportError> {
         | GraphNode::BlendDensity(_)
         | GraphNode::Slice { .. }
         | GraphNode::Interpolated { .. }
+        | GraphNode::Upscale { .. }
         | GraphNode::Surface { .. } => NeedsContext,
         GraphNode::Spline(_)
         | GraphNode::Gradient { .. }
