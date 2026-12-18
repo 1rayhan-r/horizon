@@ -598,6 +598,26 @@ pub(super) fn load_integrated_user_cache(dir: &std::path::Path) {
         log_from("main", "WARN", &warning);
     }
     install_user_cache(cache);
+    // A legacy mob owner's name converts over this cache first
+    // (`convertMobOwnerIfNecessary`): a name known only from an earlier
+    // session's file converts to its cached UUID, not the offline one.
+    horizon_client::save::install_legacy_owner_cache(user_cache_legacy_owner_uuid);
+}
+
+/// The installed user cache's player by legacy owner name (any case),
+/// while their entry hasn't expired: the cache check of
+/// `convertMobOwnerIfNecessary` (`Services.nameToIdCache().get`).
+pub(crate) fn user_cache_legacy_owner_uuid(name: &str) -> Option<u128> {
+    let guard = USER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|cache| user_cache_legacy_owner_uuid_in(cache, name))
+}
+
+fn user_cache_legacy_owner_uuid_in(cache: &UserCache, name: &str) -> Option<u128> {
+    cache.find_by_name(name).map(|user| user.id)
 }
 
 /// The integrated server stopped: its cache goes with it, so the next
@@ -628,10 +648,11 @@ pub(super) fn cached_user_by_name(name: &str) -> Option<NameAndId> {
 /// invalid one, on an online-mode server is nobody. Installed at startup
 /// (`install_legacy_owner_resolver`); single player resolves no name
 /// through here and takes its session's known players first, then the
-/// offline player, as vanilla's cache-then-singleplayer branches (the
-/// integrated usercache.json and the profile lookup are gaps there:
-/// `rest-019`). The caller has already taken a UUID spelling, as vanilla's
-/// codec read takes it first.
+/// installed user cache (the integrated usercache.json,
+/// `user_cache_legacy_owner_uuid`), then the offline player, as vanilla's
+/// cache-then-singleplayer branches (the profile lookup on a cache miss
+/// is still a gap there: `rest-019`). The caller has already taken a
+/// UUID spelling, as vanilla's codec read takes it first.
 pub(crate) fn legacy_mob_owner_uuid(name: &str) -> Option<u128> {
     let mut guard = USER_CACHE
         .lock()
@@ -641,9 +662,7 @@ pub(crate) fn legacy_mob_owner_uuid(name: &str) -> Option<u128> {
         // No cache is installed before the dedicated server starts it: the
         // offline player of the lower-cased name, as the resolver's
         // unknown-profile answer.
-        None => Some(horizon_protocol::crypto::offline_uuid(
-            &name.to_lowercase(),
-        )),
+        None => Some(horizon_protocol::crypto::offline_uuid(&name.to_lowercase())),
     }
 }
 
@@ -1128,7 +1147,9 @@ fn load_entities() {
                 false,
                 horizon_client::mobs::villager::lobotomy::DEFAULT_INTERVAL,
             );
-            horizon_client::mobs::spawn_tuning::configure_spawn_limits(mod_api::SpawnLimits::VANILLA);
+            horizon_client::mobs::spawn_tuning::configure_spawn_limits(
+                mod_api::SpawnLimits::VANILLA,
+            );
             horizon_client::mobs::spawn_tuning::configure_despawn_ranges(None, None);
         }
     }
@@ -1667,6 +1688,22 @@ pub(super) const SLOW_TICK_MS: f32 = 250.0;
 const OVERLOAD_WARNING_INTERVAL: Duration = Duration::from_secs(15);
 /// server.properties' line for `server.toml`'s `admin_feedback_to_ops` (horizon-server writes it).
 const ADMIN_FEEDBACK_PROPERTY: &str = "horizon-admin-feedback-to-ops";
+/// Optional 64-bit salt mixed into placed-feature decoration seeding (`0` / unset = vanilla).
+const FEATURE_SEED_SALT_PROPERTY: &str = "horizon-feature-seed-salt";
+
+fn parse_feature_seed_salt(raw: Option<&str>) -> std::result::Result<i64, &'static str> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map(|v| v as i64)
+            .map_err(|_| "invalid hex 64-bit integer");
+    }
+    text.parse::<i64>()
+        .or_else(|_| text.parse::<u64>().map(|v| v as i64))
+        .map_err(|_| "invalid 64-bit integer")
+}
 
 /// The saved stems use qualified registry ids, like `LevelStem.CODEC`'s output.
 fn preset_dimensions(json: &str) -> Result<Tag> {
@@ -1828,7 +1865,10 @@ mod preset_dimensions_tests {
             .cloned();
         assert_eq!(overrides, id("villages"));
         assert_eq!(
-            text("minecraft:flat_single", &["settings", "structure_overrides"]),
+            text(
+                "minecraft:flat_single",
+                &["settings", "structure_overrides"]
+            ),
             id("villages")
         );
         assert_eq!(
@@ -1839,10 +1879,8 @@ mod preset_dimensions_tests {
 
     #[test]
     fn higher_pack_filter_hides_lower_world_preset() {
-        let dir = std::env::temp_dir().join(format!(
-            "hz-dedicated-preset-filter-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hz-dedicated-preset-filter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let write = |pack: &str, rel: &str, text: &str| {
             let path = dir.join("datapacks").join(pack).join(rel);
@@ -1898,7 +1936,8 @@ mod preset_dimensions_tests {
             r#"{"dimensions":{}}"#,
         );
         let packs = horizon_client::datapack::discover(&dir);
-        let selection = super::initial_dedicated_packs(&dir, &packs, &["vanilla".into()], &[], true);
+        let selection =
+            super::initial_dedicated_packs(&dir, &packs, &["vanilla".into()], &[], true);
         assert_eq!(selection.enabled, ["vanilla"]);
         assert_eq!(selection.disabled, ["file/fixture"]);
         assert_eq!(selection.features, ["minecraft:vanilla"]);
@@ -2620,6 +2659,19 @@ impl Game<'_> {
         // `max-world-size` limits every level's border (`MinecraftServer.createLevels`): set before
         // the world's levels read their borders.
         self.levels.set_absolute_max_size(props.max_world_size);
+        let feature_seed_salt = parse_feature_seed_salt(props.raw.get(FEATURE_SEED_SALT_PROPERTY))
+            .map_err(|why| {
+                format!(
+                    "{FEATURE_SEED_SALT_PROPERTY}: {why}; use a decimal or 0x-prefixed hexadecimal 64-bit integer, or remove the line"
+                )
+            })?;
+        self.levels.set_feature_seed_salt(feature_seed_salt);
+        if feature_seed_salt != 0 {
+            log(
+                "INFO",
+                "Feature decoration seed salting enabled (horizon-feature-seed-salt)",
+            );
+        }
         // The registries the server sends are read on a helper thread while the world prepares, as
         // single player's server thread does (`integrated::serve`): they need only the item data.
         // `adopt` keeps them only for a world without data packs of its own.
@@ -2632,7 +2684,8 @@ impl Game<'_> {
             game_mode == 1,
             None,
             Arc::new(crate::game::api_values::game_rule_registry()),
-        )?;
+        )?
+        .with_feature_seed_salt(feature_seed_salt);
         request.initial_packs = initial_packs;
         let prepared = self.prepare_world_and_rules(request)?;
         *startup_began = true;
@@ -2868,6 +2921,8 @@ impl Game<'_> {
         let anticheat = load_anticheat();
         let anticheat_on = anticheat.enabled;
         let chat_filter = load_chat_filter();
+        // The server's rule, kept on the server side: the window's own PvP option stays the
+        // player's and is never overwritten by server.toml.
         self.set_pvp_legacy_rules(load_combat());
         self.exploits = load_exploits();
         self.read_runtime_level_cap(|key| props.raw.get(key));
@@ -4062,56 +4117,6 @@ impl Game<'_> {
         self.server_lists_changed();
     }
 
-    /// The anticheat bans a player (`HostEvent::Ban`): `banned-players.json` gets it as `/ban` adds it,
-    /// with the anticheat as its source, and the player is sent away with the ban's message.
-    pub(super) fn anticheat_ban(&mut self, uuid: u128, name: &str, reason: &str) {
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let hub = &mut host.hub;
-        let Some(lists) = &self.server_lists else {
-            // No ban list to add to: the anticheat's kick, so a flagged cheater still doesn't stay.
-            log(
-                "WARN",
-                &format!("Can't ban {name} ({reason}): no ban list; kicked"),
-            );
-            let check = reason
-                .strip_prefix("Horizon anticheat: ")
-                .and_then(horizon_anticheat::Check::from_name);
-            let conns: Vec<u32> = hub
-                .guests
-                .iter()
-                .filter(|g| g.uuid == uuid)
-                .map(|g| g.conn)
-                .collect();
-            for conn in conns {
-                hub.anticheat_kick(conn, check);
-            }
-            return;
-        };
-        let user = NameAndId {
-            id: uuid,
-            name: name.to_owned(),
-        };
-        lists.lock().unwrap().bans.add(BanEntry::new(
-            user,
-            Some("Horizon anticheat".into()),
-            None,
-            Some(reason.to_owned()),
-        ));
-        log("INFO", &format!("Banned {name}: {reason}"));
-        let conns: Vec<u32> = hub
-            .guests
-            .iter()
-            .filter(|g| g.uuid == uuid)
-            .map(|g| g.conn)
-            .collect();
-        for conn in conns {
-            hub.kick(conn, translatable("multiplayer.disconnect.banned", &[]));
-        }
-        events::record("ban", name, uuid, serde_json::json!({ "reason": reason }));
-    }
-
     /// Kicks the player `uuid` wherever the server holds them: here, or in the region that holds them, which a
     /// task asks at its next tick (region_players.rs).
     pub(super) fn kick_uuid(&mut self, uuid: u128, reason: Tag) {
@@ -4476,8 +4481,8 @@ mod tests {
     /// even offline, and on an online-mode server an unanswered name is
     /// nobody.
     #[test]
-    fn a_legacy_owner_name_on_an_offline_dedicated_server_converts_to_the_lowercased_offline_player(
-    ) {
+    fn a_legacy_owner_name_on_an_offline_dedicated_server_converts_to_the_lowercased_offline_player()
+     {
         let dir = std::env::temp_dir().join(format!(
             "horizon-legacy-owner-offline-{}",
             std::process::id()
@@ -4510,10 +4515,41 @@ mod tests {
         assert_eq!(cache.find_by_name("steve").unwrap().id, profile.id);
         // Online mode, nobody answers: nobody, and nothing cached.
         cache.resolve_offline_users = false;
-        assert!(
-            super::legacy_mob_owner_uuid_with(&mut cache, "NobodyHere", |_| None).is_none()
-        );
+        assert!(super::legacy_mob_owner_uuid_with(&mut cache, "NobodyHere", |_| None).is_none());
         assert!(cache.find_by_name("nobodyhere").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The integrated server's user cache answers a legacy owner name
+    /// (`convertMobOwnerIfNecessary`'s cache check) over the
+    /// usercache.json loaded at world open: a live entry, in any case.
+    /// An expired entry or an unknown name misses, and single player
+    /// then takes its offline branch.
+    #[test]
+    fn a_legacy_owner_name_in_the_user_cache_converts_to_the_cached_uuid() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-legacy-owner-usercache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("usercache.json"),
+            r#"[{"uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","name":"CachedOwner","expiresOn":"2099-01-01 00:00:00 +0000"},
+                {"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"ExpiredOwner","expiresOn":"2000-01-01 00:00:00 +0000"}]"#,
+        )
+        .unwrap();
+        let (cache, warnings) = super::UserCache::load(dir.join("usercache.json"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let cached = 0x6169_9b2e_d327_4a01_9f1e_0ea8_c3f0_6bc6u128;
+        for owner in ["CachedOwner", "cachedowner", "CACHEDOWNER"] {
+            assert_eq!(
+                super::user_cache_legacy_owner_uuid_in(&cache, owner),
+                Some(cached),
+                "{owner}"
+            );
+        }
+        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "ExpiredOwner"), None);
+        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "NobodyHere"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4704,7 +4740,7 @@ mod tests {
 
     #[test]
     fn entering_unpopulated_dimension_keeps_dedicated_streaming_radius_disabled_with_overworld_guests()
-    {
+     {
         let (mut hub, _rx_near, _rx_far) =
             crate::game::lan_particles::tests::test_hub("ded-radius", Vec::new(), None);
         let radius_for = |hub: &horizon_client::lan::hub::Hub| {
@@ -5099,10 +5135,7 @@ mod tests {
     #[test]
     fn a_bypass_player_is_not_kicked_as_unlisted() {
         use super::{Lists, NameAndId};
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-kick-bypass-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("horizon-kick-bypass-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let lists = Lists {
             ops: super::OpList::new(dir.join("ops.json")),
@@ -5126,7 +5159,10 @@ mod tests {
             name: "Plain".into(),
         };
         assert!(lists.whitelisted(&bridge), "login admits by bypass");
-        assert!(lists.listed_for_kick(&bridge), "the kick spares the same player");
+        assert!(
+            lists.listed_for_kick(&bridge),
+            "the kick spares the same player"
+        );
         assert!(!lists.whitelisted(&plain));
         assert!(!lists.listed_for_kick(&plain));
         let _ = fs::remove_dir_all(&dir);
@@ -5138,10 +5174,8 @@ mod tests {
     #[ignore = "daily"]
     fn enforce_whitelist_kick_spares_bypass_guests() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            let dir = std::env::temp_dir().join(format!(
-                "horizon-kick-bypass-path-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("horizon-kick-bypass-path-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let lists = super::Lists {
                 ops: super::OpList::new(dir.join("ops.json")),
@@ -6057,5 +6091,22 @@ mod force_upgrade_tests {
             error.to_string().contains("native Horizon chunk storage"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn feature_seed_salt_property_parses_decimal_hex_and_rejects_garbage() {
+        use super::parse_feature_seed_salt;
+        assert_eq!(parse_feature_seed_salt(None), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("   ")), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("-42")), Ok(-42));
+        assert_eq!(
+            parse_feature_seed_salt(Some("0x5A17BEEF12345678")),
+            Ok(0x5A17_BEEF_1234_5678_u64 as i64)
+        );
+        assert_eq!(
+            parse_feature_seed_salt(Some("18446744073709551615")),
+            Ok(-1)
+        );
+        assert!(parse_feature_seed_salt(Some("not-a-salt")).is_err());
     }
 }

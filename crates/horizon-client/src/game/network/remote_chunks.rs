@@ -5,8 +5,8 @@
 use super::Game;
 use horizon_client::{
     chunk::{
-        BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy, known_block_state,
-        known_blocks_only, shared_generation,
+        BIOME_STRATEGY, Chunk, ColumnLayout, FullLight, Light, NibbleRows, Section, block_strategy,
+        known_block_state, known_blocks_only, shared_generation,
     },
     streaming::Streaming,
 };
@@ -208,10 +208,8 @@ fn uniform_nibble_layer(slice: &[u8]) -> Option<u8> {
 }
 
 #[inline]
-fn copy_nibble_layer(slice: &[u8]) -> Box<[u8; 2048]> {
-    let mut out = Box::new([0u8; 2048]);
-    out.copy_from_slice(slice);
-    out
+fn copy_nibble_layer(slice: &[u8]) -> NibbleRows {
+    NibbleRows::from_layer(slice.try_into().expect("a 2048-byte layer"))
 }
 
 #[inline]
@@ -231,16 +229,6 @@ fn unpack_bottom_row(slice: &[u8], above: &mut [u8; 256]) -> Option<u8> {
 #[inline]
 fn nibble_slice(slice: &[u8], i: usize) -> u8 {
     (slice[i >> 1] >> ((i & 1) << 2)) & 15
-}
-
-fn combine_sky_and_block(sky: &[u8], block: &[u8]) -> Box<[u8; 4096]> {
-    let mut out = Box::new([0u8; 4096]);
-    let (pairs, _) = out.as_chunks_mut::<2>();
-    for (pair, (&s, &b)) in pairs.iter_mut().zip(sky.iter().zip(block)) {
-        pair[0] = ((s & 0x0F) << 4) | (b & 0x0F);
-        pair[1] = (s & 0xF0) | (b >> 4);
-    }
-    out
 }
 
 /// Map wire ids to local biome ids when a recording lacks registry data.
@@ -477,7 +465,10 @@ impl ChunkFormat {
                         }
                         (None, None) => {
                             above_uniform = unpack_bottom_row(sl, &mut above);
-                            Light::Full(combine_sky_and_block(sl, bl))
+                            Light::Full(Box::new(FullLight {
+                                sky: copy_nibble_layer(sl),
+                                block: copy_nibble_layer(bl),
+                            }))
                         }
                     }
                 }
@@ -885,6 +876,13 @@ pub(super) struct ChunkDecoder {
 
 impl ChunkDecoder {
     pub(super) fn new() -> Self {
+        Self::with_poll(horizon_threads::RELEASE_POLL, None)
+    }
+
+    fn with_poll(
+        poll: std::time::Duration,
+        on_release: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> Self {
         let (finished, done) = mpsc::channel();
         let queue = Arc::new((
             Mutex::new(DecoderQueue {
@@ -902,11 +900,13 @@ impl ChunkDecoder {
             let queue = Arc::clone(&queue);
             let finished = finished.clone();
             let alive = Arc::clone(&workers_alive);
+            let on_release = on_release.clone();
             let builder = std::thread::Builder::new()
                 .name(format!("Chunk decoder {i}"))
                 .spawn(move || {
                     horizon_threads::chunk_decoder_current();
                     let mut scratch = DecodeScratch::default();
+                    let mut release_seen = horizon_threads::release_seen();
                     'worker: loop {
                         let job = {
                             let mut q = match queue.0.lock() {
@@ -920,10 +920,25 @@ impl ChunkDecoder {
                                 if let Some(job) = q.jobs.pop_front() {
                                     break job;
                                 }
-                                q = match queue.1.wait(q) {
-                                    Ok(guard) => guard,
+                                let (next, wait) = match queue.1.wait_timeout(q, poll) {
+                                    Ok(res) => res,
                                     Err(_) => break 'worker,
                                 };
+                                q = next;
+                                if wait.timed_out()
+                                    && horizon_threads::release_asked(&mut release_seen)
+                                {
+                                    drop(q);
+                                    scratch.sections = Vec::new();
+                                    horizon_threads::release_free_memory();
+                                    if let Some(hook) = &on_release {
+                                        hook(scratch.sections.capacity());
+                                    }
+                                    q = match queue.0.lock() {
+                                        Ok(q) => q,
+                                        Err(_) => break 'worker,
+                                    };
+                                }
                             }
                         };
                         let result =
@@ -955,6 +970,13 @@ impl ChunkDecoder {
                             .is_err()
                         {
                             break;
+                        }
+                        if horizon_threads::release_asked(&mut release_seen) {
+                            scratch.sections = Vec::new();
+                            horizon_threads::release_free_memory();
+                            if let Some(hook) = &on_release {
+                                hook(scratch.sections.capacity());
+                            }
                         }
                     }
                     alive.fetch_sub(1, Ordering::Relaxed);
@@ -1685,5 +1707,53 @@ mod tests {
             assert_eq!(a.0.as_deref(), b.0);
             assert_eq!(a.1.as_deref(), b.1);
         }
+    }
+
+    #[test]
+    fn idle_decoder_worker_releases_scratch_and_heap_on_release_everywhere() {
+        use std::time::{Duration, Instant};
+
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
+        let observed = Arc::new((Mutex::new(Vec::<usize>::new()), Condvar::new()));
+        let hook_state = Arc::clone(&observed);
+        let decoder = ChunkDecoder::with_poll(
+            Duration::from_millis(10),
+            Some(Arc::new(move |scratch_cap| {
+                let mut caps = hook_state.0.lock().unwrap();
+                caps.push(scratch_cap);
+                hook_state.1.notify_all();
+            })),
+        );
+        let workers = decoder.workers_alive.load(Ordering::Relaxed);
+        assert!(workers > 0);
+
+        for x in 0..workers as i32 {
+            assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
+        }
+        for _ in 0..workers {
+            assert!(matches!(decoder.next(Ingress::Tick), Next::Ready(_)));
+        }
+
+        // Clear any earlier release ask noticed while decoding, then ask while idle.
+        std::thread::sleep(Duration::from_millis(30));
+        observed.0.lock().unwrap().clear();
+
+        horizon_threads::release_everywhere();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut caps = observed.0.lock().unwrap();
+        while caps.len() < workers {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "idle ChunkDecoder workers did not answer release_everywhere in time ({}/{})",
+                caps.len(),
+                workers
+            );
+            let (next, _) = observed.1.wait_timeout(caps, remaining).unwrap();
+            caps = next;
+        }
+        assert!(caps.iter().all(|&cap| cap == 0));
     }
 }

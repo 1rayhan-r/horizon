@@ -872,6 +872,62 @@ fn a_cached_owner_name_converts_to_the_cached_uuid_before_offline() {
     assert!(wolf.extra.tame);
 }
 
+/// The UUID `file_cached_owner` answers for its one name: the entry an
+/// earlier session left in usercache.json.
+const FILE_CACHED_OWNER: u128 = 0x6169_9b2e_d327_4a01_9f1e_0ea8_c3f0_6bc6;
+
+/// A usercache.json by name, as `UserCache::find_by_name` compares them
+/// (lower-cased): its one live entry, and nobody else.
+fn file_cached_owner(name: &str) -> Option<u128> {
+    (name.to_lowercase() == "filecachemike").then_some(FILE_CACHED_OWNER)
+}
+
+fn no_legacy_owner_cache(_name: &str) -> Option<u128> {
+    None
+}
+
+/// `convertMobOwnerIfNecessary` checks the name-to-id cache before its
+/// singleplayer branch, and the integrated server's cache is the
+/// usercache.json loaded at world open: a name known only there (nobody
+/// joined under it this session) converts to the cached UUID, in any
+/// case. A name a player did join under this session stands ahead of
+/// the file's entry for it, as vanilla adds the join to that same cache.
+#[test]
+fn a_usercache_owner_name_converts_to_the_cached_uuid_before_offline() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = crate::mobs::Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    let load = |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    };
+    crate::save::install_legacy_owner_cache(file_cached_owner);
+    for owner in ["FileCacheMike", "filecachemike"] {
+        let wolf = load(owner);
+        assert_eq!(
+            wolf.extra.owner,
+            Some(crate::lan::playerdata::uuid_ints(FILE_CACHED_OWNER)),
+            "{owner}"
+        );
+        assert!(wolf.extra.tame, "{owner}");
+    }
+    let joined = 0x853c_80ef_3c37_49fd_aa49_938b_674a_dae6u128;
+    crate::save::note_known_player("FileCacheMike", joined);
+    let wolf = load("FileCacheMike");
+    assert_eq!(
+        wolf.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(joined))
+    );
+    assert!(wolf.extra.tame);
+    crate::save::install_legacy_owner_cache(no_legacy_owner_cache);
+}
+
 /// `AbstractHorse.readAdditionalSaveData` reads `Owner` with
 /// `EntityReference.readWithOldOwnerConversion`, like a tamable's: a legacy
 /// player name converts (here to the offline player, with no dedicated
@@ -918,6 +974,68 @@ fn a_horses_legacy_owner_name_converts_and_a_cleared_owner_stays_cleared() {
         None,
         "a cleared owner writes no key, over the loaded compound too"
     );
+}
+
+/// `NeutralMob.readPersistentAngerSaveData` is shared by every `NeutralMob`
+/// that keeps its anger in `Extra`: `anger_end_time` by `getLong` wins;
+/// absent, the legacy `AngerTime` by `getInt` is ticks remaining, settled
+/// into an end time by `setTimeToRemainAngry` at the level clock; both
+/// absent, -1. Every numeric tag converts by `intValue` (a double floors).
+#[test]
+fn a_neutral_mobs_legacy_anger_time_becomes_remaining_ticks() {
+    for (species, id) in [
+        (crate::mobs::Species::Wolf, "minecraft:wolf"),
+        (crate::mobs::Species::IronGolem, "minecraft:iron_golem"),
+        (crate::mobs::Species::PolarBear, "minecraft:polar_bear"),
+        (crate::mobs::Species::Enderman, "minecraft:enderman"),
+        (
+            crate::mobs::Species::ZombifiedPiglin,
+            "minecraft:zombified_piglin",
+        ),
+    ] {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = id.into();
+        ty.species = species;
+        let types = [(id.into(), kind)].into();
+        let load = |extra: Vec<(&str, Tag)>| {
+            let mut fields = vec![("id", string(id)), ("Pos", doubles(&[4.5, 220.0, 4.5]))];
+            fields.extend(extra);
+            mob_from_nbt(&Tag::compound(fields), &types, 1, None).unwrap()
+        };
+        let mut m = load(vec![("AngerTime", Tag::Int(600))]);
+        assert_eq!(m.extra.anger_end, -1, "{id}: unsettled until a clock");
+        assert_eq!(m.extra.anger_time, Some(600), "{id}");
+        // Any numeric tag, by `intValue`: a long narrows, a double floors.
+        assert_eq!(
+            load(vec![("AngerTime", Tag::Long(600))]).extra.anger_time,
+            Some(600),
+            "{id}"
+        );
+        assert_eq!(
+            load(vec![("AngerTime", Tag::Double(600.9_f64.to_bits()))])
+                .extra
+                .anger_time,
+            Some(600),
+            "{id}"
+        );
+        // Settled at game time 1000, the anger ends 600 ticks later, once.
+        crate::mobs::finish_load_anger(&mut m, 1000);
+        assert_eq!(m.extra.anger_end, 1600, "{id}");
+        assert_eq!(m.extra.anger_time, None, "{id}");
+        crate::mobs::finish_load_anger(&mut m, 2000);
+        assert_eq!(m.extra.anger_end, 1600, "{id}: no double settle");
+        // Both present: `anger_end_time` wins. Neither: -1, as vanilla.
+        let m = load(vec![
+            ("anger_end_time", Tag::Long(42)),
+            ("AngerTime", Tag::Int(600)),
+        ]);
+        assert_eq!(m.extra.anger_end, 42, "{id}");
+        assert_eq!(m.extra.anger_time, None, "{id}");
+        let m = load(vec![]);
+        assert_eq!(m.extra.anger_end, -1, "{id}");
+        assert_eq!(m.extra.anger_time, None, "{id}");
+    }
 }
 
 /// `Wolf` and `Cat` read `CollarColor` with `DyeColor.LEGACY_ID_CODEC`: a
