@@ -49,6 +49,71 @@ fn tail_writes_follow_the_selected_bulk_sampler() {
 }
 
 #[test]
+fn shifted_noise_bulk_keeps_x_major_coordinates_across_batches() {
+    let volume = DensityVolume::new([4, 7, 3], [-17, -64, 32], [4, 1, 2]).unwrap();
+    let mut context = SamplerContext::default();
+    for shift_y in [
+        None,
+        Some(Arc::new(GradientSampler::new(
+            Axis::Z,
+            TilingMode::ClampToEdge,
+            32,
+            36,
+            -0.25,
+            0.25,
+        )) as Arc<dyn DensitySampler>),
+    ] {
+        let sampler = ShiftedNoiseSampler {
+            source: NoiseSampler {
+                noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(123))),
+                xz_scale: 0.125,
+                y_scale: 0.25,
+            },
+            shift_x: Arc::new(GradientSampler::new(
+                Axis::Z,
+                TilingMode::ClampToEdge,
+                32,
+                36,
+                -0.5,
+                0.5,
+            )),
+            shift_y,
+            shift_z: Arc::new(GradientSampler::new(
+                Axis::X,
+                TilingMode::ClampToEdge,
+                -17,
+                -5,
+                -0.75,
+                0.75,
+            )),
+        };
+        let mut bulk = vec![17.0; volume.size() + 1];
+        sampler
+            .sample_volume(&mut context, &mut bulk, volume)
+            .unwrap();
+        for x in 0..4 {
+            for z in 0..3 {
+                for y in 0..7 {
+                    let index = volume.index([x, y, z]).unwrap();
+                    let position = [
+                        volume.coordinate(0, x),
+                        volume.coordinate(1, y),
+                        volume.coordinate(2, z),
+                    ];
+                    let expected = sampler.sample_value(&mut context, position).unwrap();
+                    assert_eq!(
+                        bulk[index].to_bits(),
+                        expected.to_bits(),
+                        "cell {position:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(bulk[volume.size()], 17.0);
+    }
+}
+
+#[test]
 fn invalid_buffer_is_rejected_before_child_evaluation() {
     let volume = DensityVolume::new([1, 2, 1], [0; 3], [1; 3]).unwrap();
     let mut context = SamplerContext::default();

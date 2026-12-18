@@ -747,10 +747,11 @@ impl ShiftedNoiseSampler {
         let mut batch_start = 0;
         let mut batch_len = 0;
         let mut index = 0;
-        for z_i in 0..sz {
-            let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
-            for x_i in 0..sx {
-                let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+        // The shift buffers and output share 26.4's X-major layout.
+        for x_i in 0..sx {
+            let base_x = f64::from(volume.coordinate(0, x_i)) * xz_scale;
+            for z_i in 0..sz {
+                let base_z = f64::from(volume.coordinate(2, z_i)) * xz_scale;
                 for y_i in 0..sy {
                     xs[batch_len] = base_x + f64::from(buffer[index]);
                     let mut y = f64::from(volume.coordinate(1, y_i)) * y_scale;
