@@ -146,7 +146,7 @@ impl ItemEnv for Env {
     }
     fn bundle_fullness(&self, _stack: &StackView, components: &Components) -> f32 {
         // `BundleItem.getFullnessDisplay`: the typed bundle contents weight
-        // (`BundleContents.getWeight`), capped at a full bundle -- the same
+        // (`BundleContents.getWeight`), unclamped -- the same
         // answer the client host gives. A nested bundle weighs its contents
         // plus 1/16 (an empty one 1/16, through its prototype default), a
         // beehive carrying bees weighs a full 1, the rest 1 / max stack size,
@@ -201,7 +201,7 @@ impl ItemEnv for Env {
         else {
             return 0.0;
         };
-        (contents_weight(&self.prototypes, items) as f32).min(1.0)
+        contents_weight(&self.prototypes, items) as f32
     }
 }
 

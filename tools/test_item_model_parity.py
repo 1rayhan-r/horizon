@@ -223,6 +223,7 @@ def definitions():
     put('range_cycle_bad', ranges('use_cycle', [(0, model)], period=0))
     put('range_crossbow', ranges('crossbow/pull', [(0, model), (0.5, other)]))
     put('range_fullness', ranges('bundle/fullness', [(0, model), (0.5, other)]))
+    put('range_fullness_high', ranges('bundle/fullness', [(0, model), (1.5, other)]))
     put('range_time', ranges('time', [(0, model)], source='daytime'))
     put('range_compass', ranges('compass', [(0, model)], target='spawn'))
     put('range_compass_bad', ranges('compass', [(0, model)], target='moon'))
@@ -381,6 +382,7 @@ def definition_cases(rows):
         cases.append({'id': f'd{len(cases)}', 'item': 'minecraft:bundle', 'count': 1, 'context': 'gui',
                       'components': {'minecraft:bundle_contents': contents,
                                      'minecraft:item_model': 'horizon:range_fullness'}})
+        cases.append({**cases[-1], 'id': f'd{len(cases)}', 'components': {**cases[-1]['components'], 'minecraft:item_model': 'horizon:range_fullness_high'}})
     return cases
 
 

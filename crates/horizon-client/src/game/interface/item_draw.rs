@@ -244,9 +244,10 @@ impl ItemEnv for Env<'_, '_> {
             .filter_map(horizon_client::item_data::stack_from_hover)
             .collect();
         // Overweight (vanilla-invalid) contents are refused by the checked
-        // weight arithmetic; the display saturates them to a full bundle.
+        // weight arithmetic; the display saturates them to a full bundle. A valid overfull
+        // bundle keeps its real weight (vanilla's property is unclamped).
         horizon_client::bundle::Contents::from_items(self.game.items(), inside)
-            .map_or(1.0, |contents| contents.weight_fraction().min(1.0))
+            .map_or(1.0, |contents| contents.weight_fraction())
     }
     fn has_shift_down(&self) -> bool {
         self.game.has_shift_down()
@@ -1512,11 +1513,11 @@ mod tests {
 
     /// `BundleItem.getFullnessDisplay` over `BundleContents.weight`: a beehive
     /// with bees is full (1), a nested bundle weighs its contents plus 1/16,
-    /// an empty nested bundle still weighs 1/16, and an overfull bundle caps
-    /// at 1 -- none of which a flat count/max sum sees.
+    /// an empty nested bundle still weighs 1/16, and an overfull bundle keeps
+    /// its weight (2 for two bee-filled beehives) -- none of which a flat count/max sum sees.
     #[test]
     #[ignore = "daily"]
-    fn bundle_fullness_weighs_bees_nested_bundles_and_caps_at_full() {
+    fn bundle_fullness_weighs_bees_nested_bundles_and_overfull() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let env = Env { game };
             let stack = StackView::new("minecraft:bundle", 1);
@@ -1558,8 +1559,8 @@ mod tests {
             );
             assert_eq!(
                 fullness(json!([beehive, beehive])),
-                1.0,
-                "overfull caps at 1"
+                2.0,
+                "overfull stays unclamped"
             );
         });
     }
