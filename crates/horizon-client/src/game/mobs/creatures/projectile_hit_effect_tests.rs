@@ -148,27 +148,34 @@ fn install_hit_effects(game: &mut Game<'_>) -> std::path::PathBuf {
     game.world_root = root.clone();
     let stack = game.reload_datapacks(false, &[]).unwrap();
     let resources = game.options.resources.clone();
-    game.world_tables = game.stage_world_tables(&stack, false, &resources).unwrap().0;
-    assert!(game
-        .stations()
-        .enchantments
-        .get("testhit:flame_on_hit")
-        .is_some());
-    assert!(game
-        .stations()
-        .enchantments
-        .get("testhit:storm_on_block")
-        .is_some());
-    assert!(game
-        .stations()
-        .enchantments
-        .get("testhit:flame_on_hit_located")
-        .is_some());
-    assert!(game
-        .stations()
-        .enchantments
-        .get("testhit:storm_on_block_located")
-        .is_some());
+    game.world_tables = game
+        .stage_world_tables(&stack, false, &resources)
+        .unwrap()
+        .0;
+    assert!(
+        game.stations()
+            .enchantments
+            .get("testhit:flame_on_hit")
+            .is_some()
+    );
+    assert!(
+        game.stations()
+            .enchantments
+            .get("testhit:storm_on_block")
+            .is_some()
+    );
+    assert!(
+        game.stations()
+            .enchantments
+            .get("testhit:flame_on_hit_located")
+            .is_some()
+    );
+    assert!(
+        game.stations()
+            .enchantments
+            .get("testhit:storm_on_block_located")
+            .is_some()
+    );
     root
 }
 
@@ -198,9 +205,9 @@ fn pig(game: &mut Game<'_>, n: i32, x: f64, z: f64) -> u32 {
 fn an_arrow_that_hurts_a_mob_leaves_an_arrow_stuck_in_it() {
     with_game(|game| {
         let victim = pig(game, 1, 4.5, 4.5);
-        assert!(game.run_command(
-            "summon arrow 4.5 200.5 2.5 {UUID:[I;131,0,0,9],Motion:[0d,0d,2d]}",
-        ));
+        assert!(
+            game.run_command("summon arrow 4.5 200.5 2.5 {UUID:[I;131,0,0,9],Motion:[0d,0d,2d]}",)
+        );
         game.tick_projectiles().unwrap();
         let mob = game.mobs.iter().find(|m| m.id == victim).unwrap();
         assert!(mob.health < 10.0, "the arrow hurt the pig: {}", mob.health);
@@ -219,15 +226,9 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
         let plain = pig(game, 3, 8.5, 4.5);
         let outside = pig(game, 4, 8.5, 8.5);
         for (victim, weapon) in [
-            (
-                lit,
-                bow_with(Some(("testhit:flame_on_hit_located", 1))),
-            ),
+            (lit, bow_with(Some(("testhit:flame_on_hit_located", 1)))),
             (plain, bow_with(None)),
-            (
-                outside,
-                bow_with(Some(("testhit:flame_on_hit_located", 1))),
-            ),
+            (outside, bow_with(Some(("testhit:flame_on_hit_located", 1)))),
         ] {
             let mut arrow = Projectile::new(
                 ProjectileKind::Arrow {
@@ -239,7 +240,12 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
                 Some(Who::Player),
             );
             arrow.arrow.as_mut().unwrap().fired_from_weapon = Some(weapon);
-            game.shot_post_attack(&arrow, Who::Mob(victim), "minecraft:arrow", "minecraft:arrow");
+            game.shot_post_attack(
+                &arrow,
+                Who::Mob(victim),
+                "minecraft:arrow",
+                "minecraft:arrow",
+            );
         }
         let fire = |id| game.mobs.iter().find(|m| m.id == id).unwrap().fire_ticks;
         assert_eq!(fire(lit), 80, "4 seconds of fire from the bow's effect");
@@ -249,12 +255,6 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
             0,
             "the location-gated effect does not fire outside its bound"
         );
-        std::fs::remove_dir_all(root).unwrap();
-    });
-}
-
-/// `hitBlockEnchantmentEffects`: a datapack hit-block effect on the firing
-/// weapon runs at the clamped hit location; a plain weapon's does not.
         game.creative = false;
         let mut trident = ItemStack::new("minecraft:trident", 1);
         trident.data_mut().enchantments = vec![("testhit:flame_on_hit".into(), 1)];
@@ -267,6 +267,12 @@ fn a_projectile_runs_its_weapons_post_attack_effects_on_the_victim() {
             game.projectile_weapon_post_attack(owner, &trident, Who::Player, direct, direct);
             assert_eq!(game.player.as_ref().unwrap().fire_ticks > 0, burns);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    });
+}
+
+/// `hitBlockEnchantmentEffects`: a datapack hit-block effect on the firing
+/// weapon runs at the clamped hit location; a plain weapon's does not.
 #[test]
 #[ignore = "daily"]
 fn a_stuck_arrow_runs_its_weapons_hit_block_effects() {
