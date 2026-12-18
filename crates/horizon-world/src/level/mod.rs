@@ -1593,6 +1593,25 @@ impl Behaviours {
     ) -> io::Result<Self> {
         data::load_with_gameplay(registry, resources_dir, behaviour, gameplay)
     }
+    /// [`Self::load`] with the collision shapes the game's collision registry
+    /// already resolved from `cached-collision.nbt`.
+    pub fn load_with_shapes(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_shapes(registry, resources_dir, shapes)
+    }
+    /// [`Self::load_with_gameplay`] with the collision shapes already resolved.
+    pub fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        behaviour: &serde_json::Value,
+        gameplay: &[G],
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_gameplay_and_shapes(registry, resources_dir, behaviour, gameplay, shapes)
+    }
 
     pub fn load_with_behaviour_json(
         registry: &BlockRegistry,
@@ -2208,6 +2227,10 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `ScaffoldingBlockItem.updatePlacementContext` stepped out of bounds
+    /// above the build limit during this placement, so vanilla would have
+    /// told the placing server player (`sendBuildLimitMessage`).
+    pub scaffolding_too_high: bool,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2257,6 +2280,7 @@ impl Behaviours {
             ticks,
             signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
+            scaffolding_too_high: false,
         }
     }
 }

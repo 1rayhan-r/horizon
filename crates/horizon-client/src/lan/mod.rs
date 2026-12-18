@@ -2243,10 +2243,11 @@ mod tests {
         mod_platform::testing::with_mods(mods, || {
             let stop = Arc::new(AtomicBool::new(false));
             let (shared, stopped) = (lan.shared.clone(), stop.clone());
-            let accept = mod_platform::testing::inherit_mods(move |listener: &TcpListener| {
-                accept_loop(listener.try_clone().unwrap(), shared.clone(), &stopped);
+            // Move the bound listener as in listen_on. A clone can block in accept on Windows.
+            let accept = mod_platform::testing::inherit_mods(move |_: &()| {
+                accept_loop(listener, shared, &stopped);
             });
-            let worker = spawn_accept(move || accept(&listener)).unwrap();
+            let worker = spawn_accept(move || accept(&())).unwrap();
             // The legacy ping's one byte, which an accepted connection answers.
             let ping = || {
                 let mut socket = TcpStream::connect(address).unwrap();
@@ -2491,8 +2492,10 @@ mod tests {
         let _v4 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (_, peer) = listener.accept().unwrap();
         assert_eq!(super::canonical(peer).ip().to_string(), "127.0.0.1");
-        if TcpListener::bind("[::1]:0").is_err() {
-            eprintln!("skipped: no IPv6 loopback");
+        // The listener is IPv4 only where the test loopback is set (the CI data run) or the dual-stack
+        // socket could not be made, and an IPv6 peer is then refused as it should be.
+        if listener.local_addr().unwrap().is_ipv4() || TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipped: no dual-stack listener or IPv6 loopback");
             return;
         }
         let _v6 = TcpStream::connect(("::1", port)).expect("an IPv6 player gets in");

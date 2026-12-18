@@ -1607,8 +1607,7 @@ impl Game<'_> {
         let ticking = self.entity_ticking_area();
         for (m, &climbing) in self.mobs.iter_mut().zip(climbing.iter()) {
             m.on_climbable = climbing;
-            m.entity_ticking =
-                ticking(m.position.x.floor() as i32, m.position.z.floor() as i32);
+            m.entity_ticking = ticking(m.position.x.floor() as i32, m.position.z.floor() as i32);
         }
         self.creatures.climb_buf = climbing;
         let mut snapshot = std::mem::take(&mut self.creatures.seen_buf);
@@ -3322,11 +3321,10 @@ impl Game<'_> {
                         // The bounds its `ExplosionSource` carried (the mob
                         // itself may be out of the list by now); a source
                         // found among the mobs still standing lends its own.
-                        let source_bounds = self
-                            .combat
-                            .explosion_source_bounds
-                            .take()
-                            .or_else(|| self.mobs.iter().find(|m| m.id == id).map(|m| m.bounds()));
+                        let source_bounds =
+                            self.combat.explosion_source_bounds.take().or_else(|| {
+                                self.mobs.iter().find(|m| m.id == id).map(|m| m.bounds())
+                            });
                         source = source.with_event(crate::game::sculk::BlastEventSource {
                             exploding: noted,
                             source_bounds,
@@ -5917,11 +5915,7 @@ impl Game<'_> {
             && let Some(m) = self.mobs.iter().find(|m| m.id == id)
         {
             let victim = self.mob_entity(m);
-            let direct = horizon_client::advancements::EntityView {
-                kind: kind.into(),
-                position: [p.position.x, p.position.y, p.position.z],
-                ..Default::default()
-            };
+            let direct = self.projectile_view(kind, p.position, |g| g.projectile_nbt(p));
             self.player_hit(&victim, "minecraft:thrown", Some(direct), amount);
         }
     }
@@ -6582,7 +6576,7 @@ impl Game<'_> {
         if let Hit::Block { pos, face, .. } = hit
             && face != [0; 3]
         {
-            self.target_block_hit(&ProjectileHitter::of(p), pos, at, face);
+            self.target_block_hit(&ProjectileHitter::of(p), Some(p), pos, at, face);
         }
         if let Hit::Entity {
             who: Who::Mob(id),
@@ -6933,16 +6927,13 @@ impl Game<'_> {
                                 let spectral = p.arrow.as_ref().is_some_and(|a| {
                                     &*a.pickup_item.item == "minecraft:spectral_arrow"
                                 });
-                                let direct = horizon_client::advancements::EntityView {
-                                    kind: if spectral {
-                                        "minecraft:spectral_arrow"
-                                    } else {
-                                        "minecraft:arrow"
-                                    }
-                                    .into(),
-                                    position: [p.position.x, p.position.y, p.position.z],
-                                    ..Default::default()
+                                let kind = if spectral {
+                                    "minecraft:spectral_arrow"
+                                } else {
+                                    "minecraft:arrow"
                                 };
+                                let direct =
+                                    self.projectile_view(kind, p.position, |g| g.projectile_nbt(p));
                                 self.player_hit(&victim, "minecraft:arrow", Some(direct), amount);
                             }
                             // AbstractArrow.onHitEntity: a piercing arrow adds what it
@@ -7338,10 +7329,7 @@ impl Game<'_> {
                                 .iter()
                                 .find(|g| {
                                     (own_id != 0 && g.entity_id == own_id)
-                                        || host
-                                            .hub
-                                            .singleplayer_owner
-                                            .is_some_and(|o| o == g.uuid)
+                                        || host.hub.singleplayer_owner.is_some_and(|o| o == g.uuid)
                                 })
                                 .map(|g| g.conn)
                         {
@@ -12612,6 +12600,9 @@ mod shulker_bullet_impact_tests;
 
 #[cfg(test)]
 mod loaded_arrow_shot_tests;
+
+#[cfg(test)]
+mod projectile_nbt_predicate_tests;
 
 #[cfg(test)]
 mod loaded_mob_arrow_permission_tests {
