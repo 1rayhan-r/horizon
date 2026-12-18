@@ -475,14 +475,17 @@ impl Game<'_> {
                         let _ = host.hub.update_guest(conn, |g| g.riptide_charge.take());
                     }
                     let used = self.lan.as_ref().and_then(|host| {
-                        host.play.get(&conn).and_then(|play| play.using).and_then(|(slot, _)| {
-                            let guest = &host.hub.guests[gi];
-                            if slot == crate::game::shield::OFFHAND_SLOT {
-                                guest.offhand.clone()
-                            } else {
-                                guest.inventory[slot].clone()
-                            }
-                        })
+                        host.play
+                            .get(&conn)
+                            .and_then(|play| play.using)
+                            .and_then(|(slot, _)| {
+                                let guest = &host.hub.guests[gi];
+                                if slot == crate::game::shield::OFFHAND_SLOT {
+                                    guest.offhand.clone()
+                                } else {
+                                    guest.inventory[slot].clone()
+                                }
+                            })
                     });
                     self.as_guest(conn, |g| match used {
                         Some(stack) => g.stop_using_item(&stack),
