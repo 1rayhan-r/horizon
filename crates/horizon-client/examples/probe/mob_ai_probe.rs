@@ -356,11 +356,32 @@ fn summon_golem(
     let index = mobs.len() + born.len();
     let p = mobs[a].position;
     let start = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
-    let golem = villager::summon_golem(w, start, level_random, |random, at, yaw| {
-        let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
-    });
+    // `isUnobstructed`'s population as the probe sees it: the snapshot's
+    // not-removed mobs and a non-spectator player.
+    let mut blockers: Vec<_> = w
+        .others
+        .iter()
+        .filter(|s| !s.removed)
+        .map(|s| s.bounds)
+        .collect();
+    if let Some(player) = &w.player
+        && !player.spectator
+    {
+        blockers.push(player.bounds);
+    }
+    let golem = villager::summon_golem(
+        w,
+        start,
+        &blockers,
+        kind.width as f32,
+        kind.height as f32,
+        level_random,
+        |random, at, yaw| {
+            let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
+            villager::finalize_summoned_golem(&mut m, random);
+            m
+        },
+    );
     let Some(mut golem) = golem else {
         return;
     };
@@ -391,7 +412,7 @@ fn villager_events(
     };
     let mut i = from;
     while i < events.len() {
-        match events[i] {
+        match events[i].clone() {
             MobEvent::VillagerMeet { mob, other } => {
                 events.remove(i);
                 if let (Some(a), Some(b)) = (index(mobs, mob), index(mobs, other)) {
@@ -636,7 +657,7 @@ fn print_heart(
 /// The damage of a mob's direct hit on the player (others count as none).
 fn player_damage(e: &MobEvent) -> f32 {
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -664,7 +685,7 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
         return false;
     };
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -1269,6 +1290,10 @@ pub fn main() -> horizon_client::Result<()> {
                     teams: Default::default(),
                     professions: horizon_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
+                    behaviours: None,
+                    block_registries: None,
+                    enabled_features: None,
+                    api_level: None,
                     world: &world,
                     registry,
                     facts: &facts,

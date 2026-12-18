@@ -234,10 +234,9 @@ pub struct EntityMemory {
     pub(super) destroying_vehicles: HashSet<super::commands::Target>,
     /// Synched entity-data entries dirtied by forced writes since the last sync.
     pub(super) forced_meta: HashMap<u32, [u64; 4]>,
-    /// `Entity.noPhysics` a native mod wrote for a kind whose own struct keeps
-    /// no field for it (the dragon, an area-effect cloud, an ominous item
-    /// spawner, a shulker bullet): the value replaces the kind's constructor
-    /// default and is never saved.
+    /// Per-tick movement for entities without a piston field; never saved.
+    pub(super) piston_deltas: super::piston_push::PistonDeltas,
+    /// Unsaved `Entity.noPhysics` overrides for kinds without their own field.
     pub(super) no_physics: HashMap<u32, bool>,
     /// The entities a mod kept out of the saves (`entity_set_saved`), by id;
     /// forgotten with the entity.
@@ -1293,7 +1292,9 @@ impl Game<'_> {
         // Painting.readAdditionalSaveData: a `variant` that does not resolve
         // leaves Painting.defineSynchedData's VariantUtils.getAny in place.
         if let Some((pos, facing, variant)) = entity_nbt::painting_from_nbt(&tag)
-            && let Some(v) = self.painting_variants.saved_or_default(variant.as_deref())
+            && let Some(v) = self
+                .painting_variants()
+                .saved_or_default(variant.as_deref())
         {
             self.next_entity += 1;
             let id = self.next_entity;
@@ -2501,6 +2502,7 @@ impl Game<'_> {
                                 | super::commands::Target::Boat(_)
                                 | super::commands::Target::Cart(_)
                                 | super::commands::Target::Tnt(_)
+                                | super::commands::Target::General(_)
                         )
                     )
                 {

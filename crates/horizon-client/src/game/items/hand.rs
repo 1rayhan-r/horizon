@@ -12,6 +12,29 @@ use horizon_client::{
     interaction_input::{Button, click_queue},
     items::ItemStack,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Nesting depth of `can_harvest_block`, `player_harvest_check`, and `player_break_speed`
+    /// hook dispatches on this thread. `PlayerRef::destroy_progress` returns `None` while nonzero
+    /// so a listener cannot re-enter itself without bound.
+    static DESTROY_PROGRESS_HOOK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct DestroyProgressHookGuard;
+
+impl DestroyProgressHookGuard {
+    fn enter() -> Self {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DestroyProgressHookGuard {
+    fn drop(&mut self) {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 
 /// The local player's empty attack and use click queues, bounded as a server's client's are
 /// (`CLICK_QUEUES`).
@@ -122,6 +145,12 @@ pub(super) fn matches_for_swap(a: Option<&ItemStack>, b: Option<&ItemStack>) -> 
     }
 }
 
+/// Whether a living hit at `living` is the crosshair's target: before any block
+/// and no non-living entity at the same or a nearer distance.
+fn crosshair_living_visible(living: f64, block: Option<f64>, other: Option<f64>) -> bool {
+    block.is_none_or(|b| b > living) && !other.is_some_and(|o| o <= living)
+}
+
 /// `AttackRange.isInRange(attacker, box, buffer)` with the reach of
 /// `attack_reach` (or `AttackRange.defaultFor`'s, from the entity interaction
 /// range): the eye's distance to the box, inclusive.
@@ -138,24 +167,24 @@ impl Game<'_> {
     /// `getAttributeValue` of an interaction range of the player in place (a
     /// guest swapped in on a server): creative's modifiers are on it
     /// (`update_player_attributes`), as are `/attribute`'s and the items'.
-    pub(super) fn interaction_range(
-        &mut self,
-        attribute: &str,
-        survival: f64,
-        creative: f64,
-    ) -> f64 {
+    pub(super) fn interaction_range(&self, attribute: &str, survival: f64, creative: f64) -> f64 {
         let otherwise = if self.creative { creative } else { survival };
         self.player
-            .as_mut()
-            .and_then(|p| p.attribute(attribute).ok())
+            .as_ref()
+            .and_then(|p| p.attribute_value(attribute))
             .unwrap_or(otherwise)
     }
 
-    /// `Player.entityInteractionRange`/`blockInteractionRange` for the tick's picks:
-    /// the attribute carries creative's and a server's modifiers.
-    pub(super) fn update_interaction_ranges(&mut self) {
-        self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
-        self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
+    /// Live `Player.entityInteractionRange` (3.0 in survival, 5.0 in creative).
+    pub(super) fn entity_interaction_range(&self) -> f64 {
+        self.entity_reach_override.get().unwrap_or_else(|| {
+            self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0)
+        })
+    }
+
+    /// Live `Player.blockInteractionRange` (4.5 in survival, 5.0 in creative).
+    pub(super) fn block_interaction_range(&self) -> f64 {
+        self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0)
     }
 
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
@@ -188,14 +217,13 @@ impl Game<'_> {
     /// place: the held item's `attack_range`, else `AttackRange.defaultFor`
     /// (0 to the entity interaction range, no margin). Out of range, vanilla
     /// drops the attack without a word.
-    pub(super) fn within_attack_range(&mut self, target: &Aabb) -> bool {
+    pub(super) fn within_attack_range(&self, target: &Aabb) -> bool {
         let Some(eye) = self.eye_position() else {
             return false;
         };
-        let stack = self.held().cloned();
-        let default = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
-        let reach = self.stack_attack_range(stack.as_ref(), true, self.creative, default);
-        let distance = target.distance_squared_to_point(v3(eye)).sqrt();
+        let default = self.entity_interaction_range();
+        let reach = self.stack_attack_range(self.held(), true, self.creative, default);
+        let distance = horizon_client::lan::guest::eye_to_aabb_distance_squared(eye, target).sqrt();
         reach.contains(distance, 3.0)
     }
 
@@ -232,12 +260,12 @@ impl Game<'_> {
 
     /// `Player.isWithinEntityInteractionRange(box, buffer)` for the player in
     /// place (ServerGamePacketListenerImpl.handleInteract, with 3).
-    pub(super) fn within_entity_interaction_range(&mut self, target: &Aabb, buffer: f64) -> bool {
+    pub(super) fn within_entity_interaction_range(&self, target: &Aabb, buffer: f64) -> bool {
         let Some(eye) = self.eye_position() else {
             return false;
         };
-        let range = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0) + buffer;
-        target.distance_squared_to_point(v3(eye)) < range * range
+        let range = self.entity_interaction_range() + buffer;
+        horizon_client::lan::guest::eye_to_aabb_distance_squared(eye, target) < range * range
     }
 
     /// A slot of the inventory (`OFFHAND_SLOT` for the off hand) was set to
@@ -269,6 +297,20 @@ impl Game<'_> {
         self.request_remote_mining_stop();
         self.mining = None;
     }
+    /// Mirror the local swing onto the player model, so a frame drawn before
+    /// the next `tick_player_model` reads the live swing state: set the moment
+    /// a swing starts, and cleared the moment `tick_hand` expires it, even on
+    /// a tick whose model update is skipped.
+    fn sync_swing_mirror(&mut self) {
+        let swing_right_arm = self.swing.swinging().then(|| {
+            (self.swing.attack_hand() == Hand::Main) != self.settings.main_hand_left
+        });
+        let swing_stab = self.swing.current.is_some_and(|c| c.animation.kind == 2);
+        if let Some(m) = self.player_model.as_mut() {
+            m.extra.swing_right_arm = swing_right_arm;
+            m.extra.swing_stab = swing_stab;
+        }
+    }
     /// `LivingEntity.swing` with `getModifiedSwingDuration`: the item's
     /// `on_entity_swing` Part first, which may keep the swing from starting.
     pub(super) fn swing_hand(&mut self, hand: Hand, animation: SwingAnimation) {
@@ -293,6 +335,7 @@ impl Game<'_> {
         let fatigue = effects.amplifier("mining_fatigue");
         let duration = swing_duration(animation, dig_speed, fatigue);
         if self.swing.start_if_able(hand, animation, duration) {
+            self.sync_swing_mirror();
             self.swings_started += 1;
             if let Some(r) = self.remote.as_ref()
                 && r.session.is_recording()
@@ -343,16 +386,17 @@ impl Game<'_> {
         // filterHitResult turns an entity past the entity range into a miss. An entity between
         // the crosshair and a block in reach but out of reach itself hides that block: the
         // click neither uses nor mines it.
-        if hit.is_some() && self.block_reach > self.entity_reach {
-            let reach = self.entity_reach;
-            self.entity_reach = self.block_reach;
+        let block_reach = self.block_interaction_range();
+        let entity_reach = self.entity_interaction_range();
+        if hit.is_some() && block_reach > entity_reach {
+            self.entity_reach_override.set(Some(block_reach));
             let far = [true, false]
                 .into_iter()
                 .filter_map(|attacking| self.crosshair_entity(attacking))
                 .map(|p| p.distance)
                 .reduce(f64::min);
-            self.entity_reach = reach;
-            if far.is_some_and(|d| d > reach) {
+            self.entity_reach_override.set(None);
+            if far.is_some_and(|d| d > entity_reach) {
                 self.tick_hit.set(Some(None));
             }
         }
@@ -374,12 +418,18 @@ impl Game<'_> {
             .iter()
             .filter_map(|&slot| self.physical_hotbar_stamps[slot].pop_front())
             .max();
-        if let Some(&(stamp, slot)) = mods.last()
+        let next = if let Some(&(stamp, slot)) = mods.last()
             && Some(stamp) > physical_at
         {
+            Some(slot)
+        } else {
+            physical.last().copied()
+        };
+        if let Some(slot) = next
+            && slot != self.selected
+        {
             self.selected = slot;
-        } else if let Some(&slot) = physical.last() {
-            self.selected = slot;
+            self.legacy_block_suppressed = None;
         }
     }
     /// The tick's clicks are done: later picks follow the crosshair again.
@@ -459,7 +509,9 @@ impl Game<'_> {
         }
         let to = eye.add_vector(look.scale(f64::from(reach.1) + movement.dot(look).max(0.0)));
         clip(eye, to)
-            .is_some_and(|block| eye.distance_squared(block) <= self.block_reach.powi(2))
+            .is_some_and(|block| {
+                eye.distance_squared(block) <= self.block_interaction_range().powi(2)
+            })
             .then_some(None)
     }
     /// The attack and use part of `Minecraft.tick` for the local player:
@@ -524,6 +576,9 @@ impl Game<'_> {
             }
             // Use clicks follow the attack clicks within the tick, against
             // the block the attack may just have broken.
+            if !self.right {
+                self.legacy_block_suppressed = None;
+            }
             let mut used = Ok(());
             for _ in 0..use_clicks {
                 if self.using.is_some() {
@@ -588,11 +643,17 @@ impl Game<'_> {
         state: horizon_world::registry::BlockStateId,
         harvest: &mut bool,
     ) {
+        let _guard = DestroyProgressHookGuard::enter();
         let player = self.own_entity_id() as u32;
         self.native_can_harvest_block(player, pos, state, harvest);
         if mod_api::__private::listened(mod_api::HookId::PlayerHarvestCheck) {
             self.native_player_harvest_check(player, pos, state.0, harvest);
         }
+    }
+    /// Whether this thread is currently inside `can_harvest_block`, `player_harvest_check`, or
+    /// `player_break_speed`, so `PlayerRef::destroy_progress` refuses to re-enter them.
+    pub(in crate::game) fn in_destroy_progress_hook() -> bool {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.get() > 0)
     }
     /// `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`, whose
     /// end asks the mods' `native_player_break_speed`. Every dig's progress comes from
@@ -645,17 +706,29 @@ impl Game<'_> {
         pos: [i32; 3],
         state: horizon_world::registry::BlockStateId,
     ) -> f32 {
+        self.destroy_progress_for_state(pos, state)
+    }
+    /// `BlockBehaviour.getDestroyProgress`'s own rule (before any block part) for a supplied
+    /// `state` at `pos`, using the acting player's selected hotbar slot (never the offhand),
+    /// efficiency, effects, mining modifiers, and harvest / break-speed hooks.
+    pub(in crate::game) fn destroy_progress_for_state(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+    ) -> f32 {
         let facts = self.res.facts().get(state);
         if facts.hardness == -1.0 {
             return 0.0;
         }
+        let selected = self.stack_in(self.selected);
         let mut harvest =
-            !facts.requires_tool || self.items().correct_for_drops(self.held(), &facts.name);
+            !facts.requires_tool || self.items().correct_for_drops(selected, &facts.name);
         let hardness = facts.hardness;
         self.mod_harvest_check(pos, state, &mut harvest);
         let block_break_speed = self.block_break_speed();
         let facts = self.res.facts().get(state);
-        let tool_speed = self.items().mining_speed(self.held(), &facts.name);
+        let selected = self.stack_in(self.selected);
+        let tool_speed = self.items().mining_speed(selected, &facts.name);
         let player = horizon_items::mining::DestroySpeedModifiers {
             // Vanilla reads the attribute (recomputing a dirty one) only then.
             mining_efficiency: if tool_speed > 1.0 {
@@ -674,6 +747,7 @@ impl Game<'_> {
         let mut speed = horizon_items::mining::destroy_speed(tool_speed, &player);
         let mut canceled = false;
         if mod_api::__private::listened(mod_api::HookId::PlayerBreakSpeed) {
+            let _guard = DestroyProgressHookGuard::enter();
             self.native_player_break_speed(
                 self.own_entity_id() as u32,
                 pos,
@@ -750,7 +824,9 @@ impl Game<'_> {
         }
         // An entity out of entity reach but in front of the block hides it too
         // (`GameRenderer.pick`'s ray runs to the block hit at the larger range).
-        let far = self.block_reach.max(self.entity_reach);
+        let far = self
+            .block_interaction_range()
+            .max(self.entity_interaction_range());
         let before = |d: Option<f64>| d.is_some_and(|d| self.before_block(d));
         self.crosshair_entity(true).is_some()
             // The local world's dragon (`dragon_hit`) is not among the server's entities.
@@ -788,6 +864,9 @@ impl Game<'_> {
         let Some(hand) = self.use_item()? else {
             return Ok(());
         };
+        if !self.is_using_offhand_shield() {
+            self.suppress_legacy_block();
+        }
         let (before, after) = match hand {
             Hand::Main => (&before[0], self.stack_in(self.selected).cloned()),
             Hand::Off => (&before[1], self.offhand.clone()),
@@ -813,6 +892,13 @@ impl Game<'_> {
             self.sway.tick_wrapped(self.pitch, self.yaw);
         }
         self.swing.tick();
+        self.sync_swing_mirror();
+        if self
+            .legacy_block_suppressed
+            .is_some_and(|slot| slot != self.selected)
+        {
+            self.legacy_block_suppressed = None;
+        }
         let main = self.inventory[self.selected].clone();
         // Player.tick: a different item resets the attack strength; any change
         // of the stack (`!ItemStack.matches`, e.g. another Efficiency level on
@@ -937,8 +1023,10 @@ impl Game<'_> {
             self.boat_hit().map(|h| h.1),
             self.cart_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
-            self.primed_tnt_hit(self.entity_reach).map(|(_, d)| d),
-            self.falling_block_hit(self.entity_reach).map(|(_, d)| d),
+            self.primed_tnt_hit(self.entity_interaction_range())
+                .map(|(_, d)| d),
+            self.falling_block_hit(self.entity_interaction_range())
+                .map(|(_, d)| d),
         ]);
         let active = self
             .using
@@ -968,7 +1056,7 @@ impl Game<'_> {
                 self.armor_stand_hit().map(|h| h.1),
             ])?,
         };
-        if (spear.is_none() && !self.before_block(living)) || other.is_some_and(|o| o <= living) {
+        if !crosshair_living_visible(living, self.block_distance(), other) {
             return None;
         }
         // Hud.extractCrosshair: with an attack range, the hit must be in it.
@@ -979,6 +1067,15 @@ impl Game<'_> {
         }
         // Only alive mobs are hit, so a picked living entity is alive.
         Some(true)
+    }
+
+    /// Host-API forwarding for `ClientViewClientHost::crosshair_living`.
+    /// Outside a logged-in client world it is `false`.
+    pub(in crate::game) fn native_crosshair_living(&self) -> bool {
+        if !self.native_window() || self.title.is_some() || self.player.is_none() {
+            return false;
+        }
+        self.crosshair_living() == Some(true)
     }
     /// `Hud.canRenderCrosshairForSpectator` for the nearest hit in reach: an
     /// entity that is a `MenuProvider` (a chest or hopper minecart, a chest
@@ -998,10 +1095,16 @@ impl Game<'_> {
             self.dragon_hit().map(|h| h.1),
             // A nearer TNT or falling block outside the entity reach becomes a miss
             // after `LocalPlayer.pick` filters it, hiding a block menu behind it too.
-            self.primed_tnt_hit(self.block_reach.max(self.entity_reach))
-                .map(|(_, d)| d),
-            self.falling_block_hit(self.block_reach.max(self.entity_reach))
-                .map(|(_, d)| d),
+            self.primed_tnt_hit(
+                self.block_interaction_range()
+                    .max(self.entity_interaction_range()),
+            )
+            .map(|(_, d)| d),
+            self.falling_block_hit(
+                self.block_interaction_range()
+                    .max(self.entity_interaction_range()),
+            )
+            .map(|(_, d)| d),
         ];
         let nearest = cart
             .into_iter()
@@ -1382,6 +1485,19 @@ mod tests {
         // A block nearer than the minimum reach takes the pick.
         let wall = |from: Vec3, _: Vec3| Some(from.add_vector(Vec3::new(0.0, 0.0, 1.0)));
         assert_eq!(reach_pick(&boxes, eye, look, Vec3::ZERO, reach, wall), None);
+    }
+
+    #[test]
+    fn a_living_hit_behind_a_closer_block_is_not_the_crosshair_target() {
+        // A spear's hitbox margin can put its ray hit just past a block's face;
+        // the nearer block stays the crosshair target (no full indicator with outline).
+        assert!(!crosshair_living_visible(4.1, Some(4.0), None));
+        assert!(!crosshair_living_visible(4.0, Some(4.0), None));
+        assert!(crosshair_living_visible(3.9, Some(4.0), None));
+        assert!(crosshair_living_visible(4.1, None, None));
+        // A non-living entity at the same or a nearer distance wins.
+        assert!(!crosshair_living_visible(3.9, Some(4.0), Some(3.9)));
+        assert!(crosshair_living_visible(3.9, Some(4.0), Some(4.0)));
     }
 
     #[test]

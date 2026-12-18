@@ -1322,7 +1322,7 @@ impl Game<'_> {
         pos: [i32; 3],
         grid: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
-        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos)) {
+        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos), false) {
             return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -1484,7 +1484,8 @@ impl Game<'_> {
             .facts()
             .get(self.world.block(pos[0], pos[1], pos[2]))
             .name;
-        &**name == "minecraft:crafting_table" && g.within_block_range(pos, 4.0)
+        &**name == "minecraft:crafting_table"
+            && g.within_interaction_range(&self.loop_context, pos, 4.0)
     }
 
     /// Guest `gi`'s open window `container` when it is a mod menu type with a
@@ -2482,6 +2483,7 @@ mod recipe_check_tests {
                     size: 3,
                     result: 0,
                 }),
+                player_equipment: false,
             }));
             let mut items = vec![None; 10];
             items[5] = Some(ItemStack::new("minecraft:cobblestone", 1));

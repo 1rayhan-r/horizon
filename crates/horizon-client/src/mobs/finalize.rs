@@ -26,6 +26,7 @@ use super::{
 use crate::{enchant::Enchantments, items::Items};
 use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::{geometry::Aabb, random::RandomSource};
+use mod_api::NamedSlotGroup;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 
@@ -746,7 +747,10 @@ pub fn equipment_modifiers(
         }
         let own = crate::item_attributes::attribute_modifiers(&stack, items)
             .iter()
-            .filter(|row| equip::group_matches(&row.slot, slot))
+            .filter(|row| {
+                let named = NamedSlotGroup::new(row.slot.clone(), row.coverage.clone()).ok();
+                equip::group_matches(&row.slot, slot, named.as_ref())
+            })
             .map(|row| {
                 (
                     row.attribute.clone(),
@@ -761,7 +765,10 @@ pub fn equipment_modifiers(
         let enchanted = enchantments
             .modifier_rows(&stack)
             .into_iter()
-            .filter(|row| equip::group_matches(&row.slot, slot))
+            .filter(|row| {
+                let named = NamedSlotGroup::new(row.slot.clone(), row.coverage.clone()).ok();
+                equip::group_matches(&row.slot, slot, named.as_ref())
+            })
             .map(|row| {
                 (
                     row.attribute,
@@ -1274,9 +1281,24 @@ pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
 /// used on a mob of the same kind is a baby of that kind: it starts with
 /// the age of a baby and takes the variant and colour it is given (the
 /// parent's, but a mooshroom's colour rolled by `MushroomCow.getOffspringVariant`).
-pub fn spawn_egg_offspring(child: &mut Mob, species: Species, variant: u8, color: u8) {
+/// A villager's custom `VillagerData.type` travels with its variant index,
+/// as in `Villager.getBreedOffspring` (the egg's mate is the parent).
+pub fn spawn_egg_offspring(
+    child: &mut Mob,
+    species: Species,
+    variant: u8,
+    color: u8,
+    villager_type: Option<Arc<str>>,
+) {
     set_baby(child, true);
     child.extra.variant = variant;
+    // Only a villager breeds its type into the egg's offspring
+    // (`Villager.getBreedOffspring`): a zombie villager is no `AgeableMob`,
+    // so its egg offspring is fresh-created (`initializeZombieVillagerData`)
+    // and never takes the parent's custom type.
+    if species == Species::Villager {
+        child.extra.villager_type = villager_type;
+    }
     if species == Species::Sheep {
         child.extra.color = color;
     }
@@ -2623,6 +2645,12 @@ fn sulfur_size(m: &mut Mob, size: i32) {
 fn cube_size(m: &mut Mob, size: i32) {
     super::cube::set_size(m, size);
 }
+/// `Parrot.Variant`'s names, in id order.
+const PARROT_VARIANTS: [&str; 5] = ["red_blue", "blue", "green", "yellow_blue", "gray"];
+/// `Rabbit.Variant`'s names for ids 0 to 5; `evil` is id 99.
+const RABBIT_VARIANTS: [&str; 6] = ["brown", "white", "black", "white_splotched", "gold", "salt"];
+/// `Fox.Variant`'s names, in id order.
+const FOX_VARIANTS: [&str; 2] = ["red", "snow"];
 /// The variant registry a species' `variant` indexes (the seven that call
 /// `VariantUtils.selectVariantToSpawn`), and how many entries the game's own has:
 /// an entry a pack or a mod adds takes an index after those.
@@ -2749,15 +2777,22 @@ fn builtin_variant_index(s: Species, name: &str) -> Option<usize> {
             "evil" => Some(99),
             _ => None,
         },
-        Species::Parrot => ["red", "blue", "green", "cyan", "yellow"]
-            .iter()
-            .position(|v| *v == name),
+        Species::Parrot => PARROT_VARIANTS.iter().position(|v| *v == name),
         Species::ZombieNautilus => super::nautilus::VARIANTS.iter().position(|v| *v == name),
         // MushroomCow.Variant: red is the codec's default, brown the other.
         Species::Mooshroom => ["red", "brown"].iter().position(|v| *v == name),
         // Fox.Variant, read from a `minecraft:fox/variant` component; the save
         // keeps the same two names under `Type`.
-        Species::Fox => ["red", "snow"].iter().position(|v| *v == name),
+        Species::Fox => FOX_VARIANTS.iter().position(|v| *v == name),
+        // Axolotl.Variant and Salmon.Variant, read from their components.
+        Species::Axolotl => crate::entity_nbt::AXOLOTL_VARIANTS
+            .iter()
+            .position(|v| *v == name),
+        // Salmon.Variant.DEFAULT is medium.
+        Species::Salmon => crate::entity_nbt::SALMON_SIZES
+            .iter()
+            .position(|v| *v == name)
+            .or(Some(1)),
         // Horse.Variant and Llama.Variant, the coat colours their
         // `.../variant` components carry; a trader llama inherits the llama's.
         Species::Horse => super::equine::VARIANT_NAMES.iter().position(|v| *v == name),
@@ -2774,12 +2809,19 @@ fn builtin_variant_index(s: Species, name: &str) -> Option<usize> {
 pub fn variant_component(m: &Mob) -> Option<(&'static str, String)> {
     species_variant_component(m.species(), m.extra.variant)
 }
-/// [`variant_component`] of a species with the game's variant index.
+/// [`variant_component`] of a species with the game's variant index: the
+/// registry variants, and the enum ones `Parrot.get`, `Rabbit.get`, `Fox.get`,
+/// `Axolotl.get` and `Salmon.get` answer.
 pub fn species_variant_component(s: Species, variant: u8) -> Option<(&'static str, String)> {
     let component = match s {
         Species::Wolf => "minecraft:wolf/variant",
         Species::Cat => "minecraft:cat/variant",
         Species::Frog => "minecraft:frog/variant",
+        Species::Parrot => "minecraft:parrot/variant",
+        Species::Rabbit => "minecraft:rabbit/variant",
+        Species::Fox => "minecraft:fox/variant",
+        Species::Axolotl => "minecraft:axolotl/variant",
+        Species::Salmon => "minecraft:salmon/size",
         Species::Pig => "minecraft:pig/variant",
         Species::Cow => "minecraft:cow/variant",
         Species::Mooshroom => "minecraft:mooshroom/variant",
@@ -2918,6 +2960,18 @@ pub fn variant_name(s: Species, index: u8) -> &'static str {
             .copied()
             .unwrap_or("temperate"),
         Species::Mooshroom => ["red", "brown"].get(i).copied().unwrap_or("red"),
+        Species::Parrot => PARROT_VARIANTS.get(i).copied().unwrap_or("red_blue"),
+        Species::Rabbit if index == 99 => "evil",
+        Species::Rabbit => RABBIT_VARIANTS.get(i).copied().unwrap_or("brown"),
+        Species::Fox => FOX_VARIANTS.get(i).copied().unwrap_or("red"),
+        Species::Axolotl => crate::entity_nbt::AXOLOTL_VARIANTS
+            .get(i)
+            .copied()
+            .unwrap_or("lucy"),
+        Species::Salmon => crate::entity_nbt::SALMON_SIZES
+            .get(i)
+            .copied()
+            .unwrap_or("medium"),
         Species::Horse => super::equine::VARIANT_NAMES
             .get(i)
             .copied()
@@ -3097,6 +3151,72 @@ mod tests {
         assert_eq!(variant_index(Species::Mooshroom, "minecraft:temperate"), 0);
         assert_eq!(variant_name(Species::Mooshroom, 2), "red");
     }
+    /// `Parrot.get`, `Rabbit.get`, `Fox.get`, `Axolotl.get` and `Salmon.get`:
+    /// the enum variant each reports as its component, by the id the game
+    /// keeps, with the names of the 26.3 enums (a rabbit's `evil` is id 99).
+    #[test]
+    fn parrots_rabbits_foxes_axolotls_and_salmon_report_their_variant_component() {
+        let cases: [(Species, &str, &[(u8, &str)]); 5] = [
+            (
+                Species::Parrot,
+                "minecraft:parrot/variant",
+                &[
+                    (0, "red_blue"),
+                    (1, "blue"),
+                    (2, "green"),
+                    (3, "yellow_blue"),
+                    (4, "gray"),
+                ],
+            ),
+            (
+                Species::Rabbit,
+                "minecraft:rabbit/variant",
+                &[
+                    (0, "brown"),
+                    (1, "white"),
+                    (2, "black"),
+                    (3, "white_splotched"),
+                    (4, "gold"),
+                    (5, "salt"),
+                    (99, "evil"),
+                ],
+            ),
+            (
+                Species::Fox,
+                "minecraft:fox/variant",
+                &[(0, "red"), (1, "snow")],
+            ),
+            (
+                Species::Axolotl,
+                "minecraft:axolotl/variant",
+                &[
+                    (0, "lucy"),
+                    (1, "wild"),
+                    (2, "gold"),
+                    (3, "cyan"),
+                    (4, "blue"),
+                ],
+            ),
+            (
+                Species::Salmon,
+                "minecraft:salmon/size",
+                &[(0, "small"), (1, "medium"), (2, "large")],
+            ),
+        ];
+        for (species, component, variants) in cases {
+            for &(index, name) in variants {
+                let name = format!("minecraft:{name}");
+                assert_eq!(
+                    species_variant_component(species, index),
+                    Some((component, name.clone())),
+                    "{species:?} {index}"
+                );
+                assert_eq!(variant_index(species, &name), index, "{name}");
+            }
+        }
+        // Salmon.Variant.DEFAULT: an unknown size is medium.
+        assert_eq!(variant_index(Species::Salmon, "minecraft:huge"), 1);
+    }
     /// `Horse.get(DataComponents.HORSE_VARIANT)` and
     /// `Llama.get(DataComponents.LLAMA_VARIANT)`: the coat colour a horse or a
     /// llama reports, and the names a `.../variant` component carries.
@@ -3172,7 +3292,7 @@ mod tests {
             0.0,
         );
         assert!(!child.is_baby());
-        spawn_egg_offspring(&mut child, Species::Cow, 3, 0);
+        spawn_egg_offspring(&mut child, Species::Cow, 3, 0, None);
         // The offspring is a baby of the mob's kind.
         assert!(child.is_baby());
         // It keeps the parent's variant.
@@ -3191,6 +3311,84 @@ mod tests {
             &stack("minecraft:stick"),
             "minecraft:cow"
         ));
+    }
+    /// `SpawnEggItem.spawnOffspringFromSpawnEgg` breeds the parent with
+    /// itself (`Villager.getBreedOffspring`): a custom villager type rides
+    /// the variant index into the egg's offspring and back out of its save;
+    /// a built-in parent's offspring stays built-in.
+    #[test]
+    fn an_egg_offspring_inherits_a_custom_villager_type() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let data = crate::mobs::MobTypes::load(&root).unwrap();
+        let kind = std::sync::Arc::new(data.types.get("minecraft:villager").unwrap().clone());
+        let offspring = |custom: Option<Arc<str>>| {
+            let mut child = crate::mobs::Mob::new(
+                2,
+                kind.clone(),
+                horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+                0.0,
+            );
+            spawn_egg_offspring(&mut child, Species::Villager, 0, 0, custom);
+            child
+        };
+        let types: std::collections::HashMap<String, std::sync::Arc<crate::mobs::MobType>> = data
+            .types
+            .iter()
+            .map(|(name, kind)| (name.clone(), std::sync::Arc::new(kind.clone())))
+            .collect();
+        let round_trip = |child: &crate::mobs::Mob| {
+            let saved = crate::entity_nbt::mob_to_nbt(child, [0; 4], None, None, |_| None);
+            let reloaded = crate::entity_nbt::mob_from_nbt(&saved, &types, 3, None).unwrap();
+            (saved, reloaded.extra.villager_type.clone())
+        };
+
+        let custom_type = |tag: &horizon_core::nbt::Tag| {
+            tag.get("VillagerData")
+                .and_then(|data| data.get("type"))
+                .cloned()
+        };
+        let child = offspring(Some("example:mars".into()));
+        assert_eq!(child.extra.villager_type.as_deref(), Some("example:mars"));
+        let (saved, reloaded) = round_trip(&child);
+        assert_eq!(reloaded.as_deref(), Some("example:mars"));
+        assert_eq!(
+            custom_type(&saved),
+            Some(horizon_core::nbt::Tag::String("example:mars".into()))
+        );
+
+        let child = offspring(None);
+        assert_eq!(child.extra.villager_type, None);
+        let (saved, reloaded) = round_trip(&child);
+        assert_eq!(reloaded, None);
+        assert_eq!(
+            custom_type(&saved),
+            Some(horizon_core::nbt::Tag::String("minecraft:plains".into()))
+        );
+
+        // A zombie villager's egg offspring is fresh-created in vanilla
+        // (no `AgeableMob.getBreedOffspring`): the parent's custom id is
+        // not copied, whatever the variant slot does.
+        let zombie_kind =
+            std::sync::Arc::new(data.types.get("minecraft:zombie_villager").unwrap().clone());
+        let mut zombie_child = crate::mobs::Mob::new(
+            4,
+            zombie_kind,
+            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+            0.0,
+        );
+        spawn_egg_offspring(
+            &mut zombie_child,
+            Species::ZombieVillager,
+            0,
+            0,
+            Some("example:mars".into()),
+        );
+        assert_eq!(zombie_child.extra.villager_type, None);
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.

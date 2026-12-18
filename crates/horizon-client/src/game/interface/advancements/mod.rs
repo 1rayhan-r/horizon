@@ -7,6 +7,9 @@ mod icons;
 #[cfg(test)]
 #[path = "inventory_changed_tests.rs"]
 mod inventory_changed_tests;
+#[cfg(test)]
+#[path = "local_player_triggers_tests.rs"]
+mod local_player_triggers_tests;
 use horizon_client::actions::Action;
 use horizon_client::{
     advancements::{self as adv, EntityView, Frame, ItemView, Progress, Tree},
@@ -27,6 +30,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
+mod criterion_view_tests;
 mod location_memo;
 #[cfg(test)]
 mod progress_tests;
@@ -237,6 +242,11 @@ pub(super) struct AdvState {
     pub(super) quiet: bool,
     /// The inventory last seen by `inventory_changed`.
     pub(super) last_inventory: Option<u64>,
+    /// Components hashed for `last_inventory`, with their hash: a few per slot, most recent first, so the
+    /// stacks of the players a LAN host acts for in turn each keep theirs. The `Weak` keeps the allocation
+    /// alive, so a matching address names those exact components: while a `Weak` is held, `Arc::make_mut`
+    /// moves written components to a new allocation, and only components at a new address are hashed.
+    component_hashes: Vec<(std::sync::Weak<horizon_items::item_data::StackData>, u64)>,
     /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
     pub(super) levitation: Option<([f64; 3], u64)>,
     /// The fall, lava ride, Nether trip, blast and effects `tick_marks` follows.
@@ -909,6 +919,25 @@ impl Game<'_> {
             recipes: asked.recipes.then(|| g.recipe_book.recipes.clone()),
         }
     }
+    /// The player's active effects as `EntityPredicate` sees them, at this
+    /// moment. A hurt stashes these with its view so a predicate requiring
+    /// an effect the hit applies only afterwards (a shulker bullet's
+    /// levitation) does not grant on that hit: the trigger belongs inside
+    /// `hurtServer`, before the post-hit effects.
+    pub(in crate::game) fn player_effect_views(&self) -> Vec<adv::EffectView> {
+        self.potions
+            .effects
+            .list
+            .iter()
+            .map(|e| adv::EffectView {
+                id: horizon_client::brewing::namespaced(e.id).to_owned(),
+                amplifier: e.amplifier,
+                duration: e.duration,
+                ambient: e.ambient,
+                visible: e.visible,
+            })
+            .collect()
+    }
     /// [`Self::player_entity`] for `trigger`'s criteria: what the player
     /// looks at, and its level, statistics, advancements and recipes, only
     /// when one of them may ask (a ray against every entity and copies of
@@ -933,7 +962,33 @@ impl Game<'_> {
             all.or(tree.player_facts_asked(t))
         });
         me.player_facts = self.player_facts(asked);
+        if triggers.iter().any(|t| tree.may_test_scores(t)) {
+            me.scores = Some(self.known_scores(super::commands::Target::Player));
+        }
         me
+    }
+    /// `Scoreboard.getPlayerScoreInfo` of `t` for every objective, for
+    /// `EntityHasScoreCondition`: its holder is the player's name or the
+    /// entity's UUID text, as `/scoreboard` writes it. An entity that was
+    /// never given a UUID has no scores under any holder.
+    fn known_scores(&self, t: super::commands::Target) -> BTreeMap<String, i32> {
+        use super::commands::Target;
+        let holder = match t {
+            Target::Player => Some(self.acting_player_name().to_owned()),
+            Target::Mob(id) => self
+                .try_known_resident_entity_uuid_at(self.dim.key(), id)
+                .or_else(|| self.persist.uuids.get(&id).copied())
+                .map(horizon_client::save::uuid_text),
+            _ => None,
+        };
+        holder.map_or_else(BTreeMap::new, |holder| {
+            self.score
+                .board
+                .holder_scores(&holder)
+                .into_iter()
+                .map(|(objective, value)| (objective.name.clone(), value))
+                .collect()
+        })
     }
     /// The player's level, statistics, advancements and recipes that
     /// `asked` names, and its food, for `PlayerPredicate`; records not
@@ -990,7 +1045,14 @@ impl Game<'_> {
                 self.craft_size,
             )
         });
+        let known = self.known_player_movement();
         EntityView {
+            // `ServerPlayer.getKnownMovement`: what its client moved this
+            // tick, or its vehicle's when it does not steer it.
+            movement: Some(adv::MovementView {
+                per_tick: [known.x, known.y, known.z],
+                fall_distance: p.fall_distance,
+            }),
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
             // Entity.isOnFire on a server: remainingFireTicks (players aren't fire immune).
@@ -1009,19 +1071,7 @@ impl Game<'_> {
             equipment: eq,
             slots: slots.unwrap_or_default(),
             vehicle,
-            effects: self
-                .potions
-                .effects
-                .list
-                .iter()
-                .map(|e| adv::EffectView {
-                    id: horizon_client::brewing::namespaced(e.id).to_owned(),
-                    amplifier: e.amplifier,
-                    duration: e.duration,
-                    ambient: e.ambient,
-                    visible: e.visible,
-                })
-                .collect(),
+            effects: self.player_effect_views(),
             gamemode: Some(self.mode.name().to_owned()),
             team: self.player_team().map(|t| t.name.clone()),
             entity_tags: Some(
@@ -1062,6 +1112,7 @@ impl Game<'_> {
             kind: b.entity_type(),
             position: [b.position.x, b.position.y, b.position.z],
             on_ground: b.on_ground,
+            supporting_block: b.support.supporting_block.map(|p| [p.x, p.y, p.z]),
             passengers: self
                 .mobs
                 .iter()
@@ -1084,6 +1135,7 @@ impl Game<'_> {
             kind: "minecraft:item".into(),
             position: [e.position.x, e.position.y, e.position.z],
             on_ground: e.on_ground,
+            supporting_block: e.support.supporting_block.map(|p| [p.x, p.y, p.z]),
             on_fire: e.fire_ticks > 0,
             in_water: e.was_touching_water,
             tick_count: Some(e.ticks as i32),
@@ -1250,6 +1302,8 @@ impl Game<'_> {
             targeted_entity: m.ai.target,
             nbt,
             team: self.mob_team_of(m).map(|t| t.name.clone()),
+            scores: (self.adv.tree.tests_scores())
+                .then(|| self.known_scores(super::commands::Target::Mob(m.id))),
             ..Default::default()
         }
     }
@@ -1804,13 +1858,43 @@ impl Game<'_> {
     pub(super) fn check_inventory_trigger(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut h = horizon_core::fast_hash::FxHasher::default();
-        for s in self
+        let memo = &mut self.adv.component_hashes;
+        for (i, s) in self
             .inventory
             .iter()
             .chain(self.armor.iter())
             .chain(std::iter::once(&self.offhand))
+            .enumerate()
         {
-            s.as_ref().map(|s| (&s.item, s.count)).hash(&mut h);
+            // `AbstractContainerMenu.triggerSlotListeners` fires when a slot no
+            // longer `ItemStack.matches` what it last saw: the item, the count or
+            // any component (the damage, a name, enchantments...). Components are
+            // hashed only when their allocation is new to `component_hashes`:
+            // unchanged ones cost a pointer comparison, not a walk through a
+            // shulker box's contents, every tick.
+            s.as_ref()
+                .map(|s| {
+                    let components = s.extra.as_ref().map(|data| {
+                        const WAYS: usize = 4;
+                        if memo.len() < (i + 1) * WAYS {
+                            memo.resize_with((i + 1) * WAYS, Default::default);
+                        }
+                        let ways = &mut memo[i * WAYS..(i + 1) * WAYS];
+                        let at = ways
+                            .iter()
+                            .position(|(seen, _)| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(data)))
+                            .unwrap_or_else(|| {
+                                let mut c = horizon_core::fast_hash::FxHasher::default();
+                                data.hash(&mut c);
+                                ways[WAYS - 1] = (Arc::downgrade(data), c.finish());
+                                WAYS - 1
+                            });
+                        ways[..=at].rotate_right(1);
+                        ways[0].1
+                    });
+                    (&s.item, s.count, s.damage, components)
+                })
+                .hash(&mut h);
         }
         let key = h.finish();
         if self.adv.last_inventory == Some(key) {
@@ -2437,8 +2521,18 @@ impl Game<'_> {
         );
     }
     /// `EntityHurtPlayerTrigger`: the player and the damage it took.
-    pub(super) fn trigger_entity_hurt_player(&mut self, damage: &adv::DamageView) {
-        let me = self.player_entity_for("minecraft:entity_hurt_player");
+    /// `effects` is the player's effects at the hurt, stashed with a known
+    /// view: a hit that applies an effect afterwards must not satisfy a
+    /// predicate requiring it.
+    pub(super) fn trigger_entity_hurt_player(
+        &mut self,
+        damage: &adv::DamageView,
+        effects: Option<&[adv::EffectView]>,
+    ) {
+        let mut me = self.player_entity_for("minecraft:entity_hurt_player");
+        if let Some(effects) = effects {
+            me.effects = effects.to_vec();
+        }
         let damage = damage.clone();
         self.trigger("minecraft:entity_hurt_player", move |c, w| {
             let pctx = adv::Entities {
@@ -2647,6 +2741,27 @@ impl Game<'_> {
             };
             adv::conditions(&c["player"], &ctx, w) && adv::block(c, pos, w)
         });
+    }
+    /// The block-contact criteria of a tick's motion events
+    /// (`ServerPlayer.onInsideBlock`, `HoneyBlock.entityInside`):
+    /// `enter_block` for every block the player's pass was inside, and
+    /// `slide_down_block` on the twentieth tick. Shared by the guest drain
+    /// (`guest_body`) and the integrated owner's drain (`record_combat`), so
+    /// both fire the same triggers once per event.
+    pub(super) fn drain_motion_triggers(&mut self, events: &[horizon_client::motion::MotionEvent]) {
+        for event in events {
+            match event {
+                horizon_client::motion::MotionEvent::EnterBlock { state } => {
+                    self.trigger_enter_block(*state);
+                }
+                horizon_client::motion::MotionEvent::HoneySlide { pos, .. }
+                    if self.world.game_time % 20 == 0 =>
+                {
+                    self.trigger_honey_slide([pos.x, pos.y, pos.z]);
+                }
+                _ => {}
+            }
+        }
     }
     /// `TargetBlockTrigger`: signal and projectile conditions are evaluated in
     /// the shooter's context, including distance from the shooter.
@@ -3012,8 +3127,8 @@ impl Game<'_> {
             }
         }
     }
-    /// The slots held by shown advancement, recipe, pack, narrator and insecure-chat toasts,
-    /// as bits. While any enabled mod holds toasts, all slots report occupied so newly
+    /// The slots held by shown advancement, recipe, pack, narrator, insecure-chat and mods'
+    /// toasts, as bits. While any enabled mod holds toasts, all slots report occupied so newly
     /// queued toasts wait until the last holder releases.
     pub(super) fn toast_slots_used(&self) -> u32 {
         let packs = self.server_packs.toast_slots();
@@ -3025,7 +3140,10 @@ impl Game<'_> {
             .chain(packs)
             .chain(self.narrator_toast.as_ref().and_then(|t| t.slot))
             .chain(self.insecure_chat.toast.as_ref().and_then(|t| t.slot))
-            .fold(self.tutorial_toast_slots(), |used, slot| used | 1 << slot);
+            .fold(
+                self.tutorial_toast_slots() | self.mod_toasts.slots(),
+                |used, slot| used | 1 << slot,
+            );
         self.toast_holds.blocked_slots(occupied, Self::TOAST_SLOTS)
     }
     pub(super) fn add_advancement_toast(&mut self, mut toast: Toast) {
