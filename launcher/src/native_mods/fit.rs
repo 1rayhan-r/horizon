@@ -167,6 +167,7 @@ pub(super) fn judge_with_game_loader(
             r#loop: _,
             world_control: _,
             level_reset: _,
+            level_unload: _,
             http: _,
             microphone: _,
         } = project.bundle.native();

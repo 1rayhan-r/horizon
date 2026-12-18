@@ -452,6 +452,7 @@ fn run(opts: &Opts) -> Result<(u64, Vec<Row>), String> {
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        model_data: &[],
         part_tables: Default::default(),
     };
     let mut scratch = MeshScratch::default();
