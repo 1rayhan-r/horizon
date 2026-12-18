@@ -5696,7 +5696,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     let poi = Record::Tag(Arc::new(NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("Sections", Tag::Compound(Default::default())),
         ]),
     }));
