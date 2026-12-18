@@ -1252,6 +1252,7 @@ pub fn main() -> horizon_client::Result<()> {
                 alive: true,
                 health: 20.0,
                 invulnerable: false,
+                entity_invulnerable: false,
                 creative: s.creative,
                 sneaking: false,
                 swimming: false,
