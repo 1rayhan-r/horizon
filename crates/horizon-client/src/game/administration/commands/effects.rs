@@ -122,9 +122,12 @@ impl Game<'_> {
             }
             Ok(out)
         } else {
-            brewing::effect(&id)
-                .map(|def| vec![def])
-                .ok_or_else(|| err("argument.resource.not_found", &[&id, &"minecraft:mob_effect"]))
+            brewing::effect(&id).map(|def| vec![def]).ok_or_else(|| {
+                err(
+                    "argument.resource.not_found",
+                    &[&id, &"minecraft:mob_effect"],
+                )
+            })
         }
     }
     /// The executing entity for argument-less forms (`getEntityOrException`).
@@ -193,11 +196,7 @@ impl Game<'_> {
                                     let new = !m.has_effect(name);
                                     // `new MobEffectInstance(effect, duration, amplifier, false, particles)`.
                                     let changed = m.add_effect_with(
-                                        name,
-                                        duration,
-                                        amplifier,
-                                        false,
-                                        particles,
+                                        name, duration, amplifier, false, particles,
                                     );
                                     if new
                                         && changed
@@ -347,7 +346,8 @@ impl Game<'_> {
                         self.for_player(t, |g| g.remove_player_effects(Some(e.index)))
                             .unwrap_or(false)
                     })
-                    .count() as i32,
+                    .count()
+                    as i32,
                 (None, Target::Mob(id)) => match self.mobs.iter_mut().find(|m| m.id == id) {
                     Some(m) => {
                         if m.retain_effects(|_| false) {
@@ -369,25 +369,18 @@ impl Game<'_> {
                     }
                     removed
                 }
-                (None, Target::Stand(id)) => match self.armor_stands.iter_mut().find(|a| a.id == id)
-                {
-                    Some(a) => {
-                        let any = !a.effects.is_empty();
-                        a.effects.clear();
-                        a.hidden_effects.clear();
-                        i32::from(any)
+                (None, Target::Stand(id)) => {
+                    match self.armor_stands.iter_mut().find(|a| a.id == id) {
+                        Some(a) => i32::from(a.retain_effects(|_| false)),
+                        None => 0,
                     }
-                    None => 0,
-                },
+                }
                 (Some(effects), Target::Stand(id)) => {
                     let mut removed = 0;
                     for e in effects {
                         let name = namespaced(e.id);
                         if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
-                            let before = a.effects.len();
-                            a.effects.retain(|x| x.id != name);
-                            a.hidden_effects.retain(|h| *h != name);
-                            if a.effects.len() != before {
+                            if a.retain_effects(|x| x.id != name) {
                                 removed += 1;
                             }
                         }
@@ -401,12 +394,10 @@ impl Game<'_> {
         if tracker.total == 0 {
             return Err(match &effects {
                 None => err("commands.effect.clear.everything.failed", &[]),
-                Some(_) if tracker.tracked.len() == 1 => {
-                    CommandError::new(Text::translate(
-                        "commands.effect.clear.specific.failed.single",
-                        &[self.target_name(tracker.tracked[0].0)],
-                    ))
-                }
+                Some(_) if tracker.tracked.len() == 1 => CommandError::new(Text::translate(
+                    "commands.effect.clear.specific.failed.single",
+                    &[self.target_name(tracker.tracked[0].0)],
+                )),
                 Some(_) => CommandError::new(Text::translate(
                     "commands.effect.clear.specific.failed.multiple",
                     &[Text::literal(tracker.tracked.len().to_string())],
