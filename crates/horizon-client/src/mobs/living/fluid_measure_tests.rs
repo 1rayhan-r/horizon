@@ -70,6 +70,7 @@ struct NoopModEffect;
 impl ModEffectTicks for NoopModEffect {
     fn tick_mod_effect(
         &self,
+        _: Option<&crate::mobs::MobWorld<'_>>,
         _: &mut DamageLevel<'_>,
         _: usize,
         _: &mut Mob,
@@ -133,7 +134,7 @@ fn a_mod_effect_tick_does_not_refresh_fluid_during_landing() {
             m,
             crate::test_resources::server_loop_context(),
             &mut test_level.level(),
-            Some(&NoopModEffect),
+            Some((&NoopModEffect, None)),
             |_| {},
         );
         assert_eq!(m.extra.effects[0].duration, 9);

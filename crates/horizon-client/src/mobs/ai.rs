@@ -860,6 +860,10 @@ pub fn set_brain_target(mob: &mut Mob, target: Option<Who>) -> bool {
 }
 
 pub fn register(m: &mut Mob) {
+    // Room for a species' goals and targets in one allocation each, instead
+    // of the doubling growth of the pushes below.
+    m.ai.goals.reserve(16);
+    m.ai.targets.reserve(4);
     constructor_maluses(m);
     // Raider subclasses call super.registerGoals() first.
     super::raider::register(m);
@@ -2708,7 +2712,8 @@ fn finish_base_tick(
     // LivingEntity.baseTick runs tickEffects after the timers count down.
     // Enderman.hurtServer can teleport even when LivingEntity rejects the
     // damage. Settle each attempt before the next effect uses its position or RNG.
-    tick_effects(m, w.loop_context, level, w.mod_effects, |m| {
+    let mods = w.mod_effects.map(|mods| (mods, Some(w)));
+    tick_effects(m, w.loop_context, level, mods, |m| {
         hurt_teleports(m, w, events);
     });
     // Entity.applyEffectsFromBlocks runs in LivingEntity.aiStep, after
@@ -4694,7 +4699,7 @@ pub(crate) fn tick_effects(
     m: &mut Mob,
     context: &LoopContext,
     level: &mut DamageLevel<'_>,
-    mods: Option<&dyn super::ModEffectTicks>,
+    mods: Option<(&dyn super::ModEffectTicks, Option<&MobWorld<'_>>)>,
     mut after_hurt: impl FnMut(&mut Mob),
 ) {
     // LivingEntity.tickEffects ticks each active effect with the mob's list
@@ -4785,12 +4790,12 @@ pub(crate) fn tick_effects(
                 if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
-                if let Some(mods) = mods
+                if let Some((mods, world)) = mods
                     && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     m.mod_effect_ticks = m.mod_effect_ticks.wrapping_add(1);
                     // Removed before it counts down.
-                    expired = !mods.tick_mod_effect(level, index, m, count, amp);
+                    expired = !mods.tick_mod_effect(world, level, index, m, count, amp);
                     after_hurt(m);
                 }
             }
@@ -4863,7 +4868,7 @@ pub(crate) fn tick_effects(
         }
         // `MobEffectEvent.Expired`: canceling the expiry keeps the effect.
         let mut cancel = false;
-        if let Some(mods) = mods
+        if let Some((mods, _)) = mods
             && let Some(index) = e.registry_index
         {
             mods.effect_expired(mob_id, index, e.amplifier, &mut cancel);
@@ -9757,6 +9762,7 @@ mod hidden_speed_causal_tests {
             fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
             fn tick_mod_effect(
                 &self,
+                _: Option<&crate::mobs::MobWorld<'_>>,
                 _: &mut DamageLevel<'_>,
                 _: usize,
                 m: &mut Mob,
@@ -9800,7 +9806,7 @@ mod hidden_speed_causal_tests {
                 &mut m,
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
-                Some(&cancel),
+                Some((&cancel, None)),
                 |_| {},
             );
             assert_eq!(cancel.0.get(), 1);
