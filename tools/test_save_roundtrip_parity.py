@@ -610,7 +610,7 @@ def compare_entities(vanilla, horizon, report, chunks=None):
         for key, root in regions.items():
             for e in unwrap(root).get('Entities', []):
                 uuid = tuple(e['UUID'][1]) if 'UUID' in e else None
-                out[uuid] = e
+                out[uuid] = by_attribute_id(e)
         return out
     a, b = collect(vanilla), collect(horizon)
     # Vanilla drops a lead whose holder it cannot find, which would leave nothing to compare.
