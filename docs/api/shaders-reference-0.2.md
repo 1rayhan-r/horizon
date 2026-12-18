@@ -147,6 +147,22 @@ the moving block entities with its own pipeline too (the entity stage doesn't ru
 block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
 changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
 
+## `[material] surface_material`
+
+`surface_material = true` packs the surface target's 128 bits: x the normal as two `snorm16` values, y `smoothness`,
+`reflectance`, `porosity` and `emission` as four `unorm8` values, z `data` as a bfloat16 style value and a 16 bit
+material id, and w the fragment depth. The material stage gets `set_surface_material`; `set_surface` preserves the
+other packed fields. `surface_at` exposes the packed fields through `SurfaceData`; without the key the existing full
+float layout remains and those fields are zero. Entity surfaces use the same packed layout when both surface features
+apply.
+
+## `[material] surface_albedo`
+
+`surface_albedo = true` adds an `Rg32Uint` target. Its x word stores albedo RGB and ambient occlusion, and its y word
+stores block light, sky light and a presence marker. The material stage gets `set_surface_albedo`; post and compute
+stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
+82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
+
 ## Stages
 
 | Stage | In `horizon-shaders.toml` | Your function |
@@ -560,7 +576,7 @@ The nearest surface along a ray, from `trace` or `trace_layers`. Its `albedo`, `
 Bindings 48 to 59 of group 3 hold the scene while the game traces (60 to
 63 the entity layer, for a pack that names it, 80 the light sources, for a pass that
 names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings
-12 and 13 the LabPBR maps (the material and entity stages have them there already).
+82 and 83 the LabPBR maps (the material and entity stages have them at bindings 12 and 13).
 Binding 81 holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,
 or calls `candidate_tint` from it.
 These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.
@@ -579,6 +595,11 @@ These bindings are Horizon's, as their `horizon_` names say, and change with the
   `output` may name a kept texture, which it draws at that texture's size.
 - An option's `resets = "view"` clears the view's kept resources when the player changes it, `"world"` all
   of them.
+- `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that
+  option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a
+  compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource
+  has no GPU allocation. Passes that read, write or use a gated resource as their output must use the
+  same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.
 
 A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a
 compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name
@@ -929,6 +950,10 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `is_on_ground` | `u32` | 1292 | 1 while the player is on the ground, else 0. |
 | `right_handed` | `u32` | 1296 | 1 when the Main Hand option is right, else 0. |
 | `first_person` | `u32` | 1300 | 1 in the first-person camera view, else 0. |
+| `held_item` | `vec2<u32>` | 1312 | The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its item. Only a pack whose files name `held_item` has this field. |
+| `selected_block` | `vec4<f32>` | 1328 | The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise. |
+| `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
+| `biome_key` | `u32` | 1360 | The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only a pack with `[[biomes]]` has this field. |
 
 ## Anti-aliasing
 
@@ -988,8 +1013,10 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it
 installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and
 the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their
-defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`
-that is no option needs a default.
+defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by
+`[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[sky]`'s `moon_period_option` or
+`sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]` or `[[resource]]` entry.
+An `override` without a matching option needs a default.
 
 ## Tables and constants
 

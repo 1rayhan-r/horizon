@@ -45,6 +45,7 @@ impl Game<'_> {
                     yaw: rot_lerp(partial, a.previous_yaw, a.yaw),
                     pitch: a.previous_pitch + partial * (a.pitch - a.previous_pitch),
                     living: None,
+                    item: None,
                     values: Default::default(),
                 }
                 .into();

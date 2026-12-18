@@ -577,6 +577,10 @@ impl VanillaTerrain {
     pub fn set_mob_maps(&self, snapshot: &Arc<crate::neoforge_mob_maps::NeoForgeMobMaps>) {
         self.structure_mobs.set_mob_maps(snapshot);
     }
+    /// Publish this world's variant registries to future structure finalizations.
+    pub fn set_spawn_registries(&self, registries: &Arc<crate::mobs::finalize::SpawnRegistries>) {
+        self.structure_mobs.set_spawn_registries(registries);
+    }
     /// Reads what generated mobs are finalized with on a thread of its own
     /// (`StructureMobFinalizer::load_behind`).
     pub fn load_structure_mobs_behind(&self) {
@@ -770,6 +774,10 @@ impl VanillaTerrain {
     /// (`Blender.of`).
     pub fn set_old_world(&self, world: Arc<dyn horizon_world::worldgen::blending::OldWorld>) {
         self.generator.set_old_world(world);
+    }
+    /// Mix a server-side salt into placed-feature decoration seeding (`0` = vanilla).
+    pub fn set_feature_seed_salt(&self, salt: i64) {
+        self.generator.set_feature_seed_salt(salt);
     }
     /// The generator's resources, for what reads saved chunks the way it does.
     pub fn generator_data(&self) -> &Arc<GeneratorData> {
