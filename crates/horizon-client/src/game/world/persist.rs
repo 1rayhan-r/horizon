@@ -234,10 +234,9 @@ pub struct EntityMemory {
     pub(super) destroying_vehicles: HashSet<super::commands::Target>,
     /// Synched entity-data entries dirtied by forced writes since the last sync.
     pub(super) forced_meta: HashMap<u32, [u64; 4]>,
-    /// `Entity.noPhysics` a native mod wrote for a kind whose own struct keeps
-    /// no field for it (the dragon, an area-effect cloud, an ominous item
-    /// spawner, a shulker bullet): the value replaces the kind's constructor
-    /// default and is never saved.
+    /// Per-tick movement for entities without a piston field; never saved.
+    pub(super) piston_deltas: super::piston_push::PistonDeltas,
+    /// Unsaved `Entity.noPhysics` overrides for kinds without their own field.
     pub(super) no_physics: HashMap<u32, bool>,
     /// The entities a mod kept out of the saves (`entity_set_saved`), by id;
     /// forgotten with the entity.
@@ -865,6 +864,21 @@ impl Game<'_> {
             }
         });
     }
+    /// Register a chunk returned from a live region transfer (`ChunkMap::take_back` / `lend`)
+    /// with the tick scheduler without overwriting live `inhabited`, `hoppers`,
+    /// `comparator_outputs`, or `moving_pistons` state from stale saved NBT.
+    pub(super) fn register_returned_chunk_ticks(&mut self, key: (i32, i32)) {
+        let pos = ChunkPos::new(key.0, key.1);
+        if self.block_ticks.blocks.chunk(pos).is_none()
+            && self.block_ticks.fluids.chunk(pos).is_none()
+        {
+            let _ = self.block_ticks.add_chunk(
+                pos,
+                ChunkTicks::from_saved(Vec::new()),
+                ChunkTicks::from_saved(Vec::new()),
+            );
+        }
+    }
     /// `PistonMovingBlockEntity.loadAdditional`, for a `minecraft:piston`
     /// entity whose block is still a moving piston.
     fn moving_piston_from_nbt(&self, tag: &Tag) -> Option<(BlockPos, MovingPiston)> {
@@ -1037,12 +1051,39 @@ impl Game<'_> {
 
     /// `ShulkerBullet.readAdditionalSaveData`'s `Target`, resolved over the UUID
     /// bridge: the `Who` of the loaded player or mob that UUID names, or `None`
-    /// for one that is not here. Vanilla keeps the UUID and re-resolves it every
-    /// tick; a `Who` can only name an entity in the level, so a target that is
-    /// away leaves the bullet with none and it falls (`ShulkerBullet.tick`).
+    /// for one that is not here. The bullet keeps the UUID itself
+    /// (`Projectile.target_uuid`, read in `spit_or_bullet_from_nbt`) until it
+    /// ticks: `tick_projectiles_now` resolves it at the top of a ticking
+    /// bullet's tick like vanilla's `EntityReference`, and a lookup that
+    /// answers nothing drops the UUID for good (the bullet falls, its save
+    /// writes no `Target`). A bullet saved before its first tick keeps it.
     fn bullet_target(&self, tag: &Tag) -> Option<Who> {
         self.who_by_uuid(entity_nbt::bullet_target(tag)?)
     }
+
+    /// `EntityReference.getEntity` for a bullet's retained `Target` UUID: the
+    /// host player or a loaded mob over the UUID bridge, or a guest placed in
+    /// this level — no mob, so `who_by_uuid` cannot name it; guests are
+    /// matched by UUID directly (`claim_owner`'s guest branch: an admitted
+    /// guest's real UUID comes from the residency table and is never inserted
+    /// into `persist.uuids`). A guest in another dimension is not in this
+    /// level, so the lookup answers nothing and the reference latches away,
+    /// as vanilla's does when `getEntity` finds nobody here.
+    /// `None` names nobody in the level.
+    pub(super) fn bullet_target_who(&self, uuid: [i32; 4]) -> Option<Who> {
+        if let Some(who) = self.who_by_uuid(uuid) {
+            return Some(who);
+        }
+        let ints = horizon_client::lan::playerdata::uuid_ints;
+        let hub = &self.lan.as_ref()?.hub;
+        hub.guests.iter().find_map(|g| {
+            (ints(g.uuid) == uuid && hub.here(g))
+                .then(|| u32::try_from(g.entity_id).ok())
+                .flatten()
+                .map(Who::Mob)
+        })
+    }
+
     /// A saved fireball or wind charge.
     pub(super) fn load_fireball(
         &mut self,
@@ -1251,7 +1292,9 @@ impl Game<'_> {
         // Painting.readAdditionalSaveData: a `variant` that does not resolve
         // leaves Painting.defineSynchedData's VariantUtils.getAny in place.
         if let Some((pos, facing, variant)) = entity_nbt::painting_from_nbt(&tag)
-            && let Some(v) = self.painting_variants.saved_or_default(variant.as_deref())
+            && let Some(v) = self
+                .painting_variants()
+                .saved_or_default(variant.as_deref())
         {
             self.next_entity += 1;
             let id = self.next_entity;
@@ -1416,6 +1459,9 @@ impl Game<'_> {
             self.persist.raw.insert(id, original);
         }
         self.others.push(other);
+        // `TextDisplay.readAdditionalSaveData`: a loaded text display's
+        // saved text resolves once, against the display itself.
+        self.resolve_loaded_text_display(id, kind);
         Some(id)
     }
     /// The compound of an entity Horizon does not simulate, with its current
@@ -2459,6 +2505,7 @@ impl Game<'_> {
                                 | super::commands::Target::Boat(_)
                                 | super::commands::Target::Cart(_)
                                 | super::commands::Target::Tnt(_)
+                                | super::commands::Target::General(_)
                         )
                     )
                 {
@@ -2886,7 +2933,17 @@ impl Game<'_> {
     /// for its own save. A player's is left to the callers that write it.
     pub(in crate::game) fn projectile_owner_uuid(&mut self, i: usize) -> Option<[i32; 4]> {
         let p = &self.creatures.projectiles[i];
-        match (p.owner_uuid, p.owner) {
+        let (owner_uuid, owner) = (p.owner_uuid, p.owner);
+        self.projectile_owner_uuid_of(owner_uuid, owner)
+    }
+    /// [`Self::projectile_owner_uuid`] of a projectile out of the list (one
+    /// landing its hit).
+    pub(in crate::game) fn projectile_owner_uuid_of(
+        &mut self,
+        owner_uuid: Option<[i32; 4]>,
+        owner: Option<Who>,
+    ) -> Option<[i32; 4]> {
+        match (owner_uuid, owner) {
             (Some(uuid), _) => Some(uuid),
             (None, Some(Who::Mob(id))) => Some(self.uuid_for(id)),
             _ => None,

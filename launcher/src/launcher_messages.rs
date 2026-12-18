@@ -535,13 +535,24 @@ impl Launcher {
                     match job {
                         Job::Prepare => {
                             self.preparing = false;
-                            let tag = self.prepare_tag.take();
-                            let error =
-                                prepare_outcome(error, tag.as_deref(), backend::check_prepared);
-                            horizon_launcher::launcher_log::outcome(
-                                "Prepare game",
-                                error.is_none(),
-                            );
+                            let job = self.prepare_job.take();
+                            let cancelled = job.as_ref().is_some_and(|job| job.cancelled());
+                            let tag = job.as_ref().map(|job| job.tag.as_str());
+                            let error = if cancelled {
+                                Some(backend::prepare_job::cancelled())
+                            } else {
+                                prepare_outcome(error, tag, backend::check_prepared)
+                            };
+                            if cancelled {
+                                horizon_launcher::launcher_log::info(
+                                    "Prepare game cancelled by player",
+                                );
+                            } else {
+                                horizon_launcher::launcher_log::outcome(
+                                    "Prepare game",
+                                    error.is_none(),
+                                );
+                            }
                             // A Play waiting for this preparation starts below once nothing
                             // else is starting; one it failed for cannot.
                             if error.is_some() {
@@ -562,20 +573,23 @@ impl Launcher {
                                 tail.map_or(e.clone(), |t| format!("{e}: {t}"))
                             });
                             self.prepare_fix = prepare_fix_after(
-                                self.prepare_error.is_some(),
+                                !cancelled && self.prepare_error.is_some(),
                                 backend::prepare_offers_mojang(),
-                                tag.as_deref(),
+                                tag,
                             );
                             // Deleted while it was being prepared: said as Prepare says it.
                             if let Some(tag) =
-                                tag.as_deref().filter(|_| self.prepare_error.is_some())
+                                tag.filter(|_| !cancelled && self.prepare_error.is_some())
                             {
                                 self.version_still_installed(tag);
                             }
-                            let (ended, error) = (
-                                tag.map(|t| backend::prepared_in(&t)),
-                                self.prepare_error.clone(),
-                            );
+                            let (ended, error) =
+                                (tag.map(backend::prepared_in), self.prepare_error.clone());
+                            if cancelled {
+                                if let Some(base) = ended.as_deref() {
+                                    self.cancel_dependent_build(base);
+                                }
+                            }
                             self.start_next_install();
                             self.native_look_again(ended.as_deref(), error.as_deref());
                         }
@@ -613,6 +627,7 @@ impl Launcher {
                             self.screenshots.stale();
                             self.game_packs.stale();
                             let vars = std::mem::take(&mut self.client_vars);
+                            let run_instance = self.client_run.as_ref().map(|(id, _)| id.clone());
                             if let Some((id, started)) = self.client_run.take() {
                                 if let Err(e) = instances::record_play(&id, started.elapsed()) {
                                     eprintln!("Play time not saved: {e}");
@@ -679,12 +694,29 @@ impl Launcher {
                                     })
                                     .unwrap_or_default();
                                 let has_report = report.is_some();
+                                // The game refused its prepared resources: the launcher prepares
+                                // them again and starts the game, once; a second refusal asks.
+                                let prepare = self
+                                    .client_build
+                                    .clone()
+                                    .filter(|_| backend::crash_needs_prepare(&summary))
+                                    .map(|tag| (tag, run_instance));
+                                if let Some((tag, instance)) = prepare
+                                    .clone()
+                                    .filter(|(tag, _)| self.auto_prepared.as_ref() != Some(tag))
+                                {
+                                    if self.prepare_again(tag.clone(), instance) {
+                                        self.auto_prepared = Some(tag);
+                                        continue;
+                                    }
+                                }
                                 self.crash = Some(Crash {
                                     home,
                                     report,
                                     summary,
                                     copied: false,
                                     leases_refused,
+                                    prepare,
                                 });
                                 if console_page::should_open_logs_on_exit(
                                     false,
@@ -694,6 +726,9 @@ impl Launcher {
                                 ) {
                                     self.open_logs_after_crash();
                                 }
+                            } else {
+                                // A run that ended well: a later refusal is fixed on its own again.
+                                self.auto_prepared = None;
                             }
                         }
                         Job::Server => {}
@@ -747,6 +782,7 @@ impl Launcher {
         // A Play that waited for its version, or for another start (a pre-launch command's
         // Stop among it) to finish, starts as soon as nothing else is starting.
         changed |= self.start_queued_play();
+        changed |= self.refresh_native_prepare();
         if changed {
             cx.notify();
         }

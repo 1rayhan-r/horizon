@@ -34,7 +34,7 @@ const ENTITY: u8 = 4;
 
 /// A mod block entity's update tag (`BlockEntity.getUpdateTag`), what
 /// clients get of it; none sends no tag.
-pub type ModUpdateTag = fn([i32; 3], &ModBlockEntity) -> Option<Compound>;
+pub type ModUpdateTag = fn([i32; 3], mod_api::LevelRef, &ModBlockEntity) -> Option<Compound>;
 
 /// The vanilla block entity type of a block (BlockEntityType.validBlocks).
 pub fn block_entity_type(name: &str) -> Option<&'static str> {
@@ -112,6 +112,8 @@ pub struct ChunkEncoder {
     mod_entities: Vec<Option<Arc<str>>>,
     /// The mods' update tags (`native_block_entity_update_tag`).
     pub mod_update_tag: Option<ModUpdateTag>,
+    /// The level handle passed to `mod_update_tag` (`LevelRef`).
+    pub mod_level: mod_api::LevelRef,
     /// The states with `trial_spawner_state=active`, whose trial spawner
     /// update tag holds `next_mob_spawns_at`.
     pub trial_active: Vec<u32>,
@@ -441,6 +443,9 @@ impl SectionMap {
             e.release(bytes, why);
             false
         });
+        if self.map.capacity() > self.map.len().saturating_mul(2).max(1024) {
+            self.map.shrink_to_fit();
+        }
     }
 
     /// Drop the wires, keeping the entries' `non_air`.
@@ -476,6 +481,7 @@ impl SectionMap {
         }
         if self.seen.len() > 1 << 16 {
             self.seen.clear();
+            self.seen.shrink_to_fit();
         }
     }
 
@@ -617,6 +623,7 @@ impl SectionCoder {
     fn wire(&self, section: &Section) -> (Arc<[u8]>, Entities) {
         let (encoded, entities) = self.section(section);
         let mut w = horizon_protocol::buf::Writer::new();
+        w.data.reserve(encoded.wire_size());
         encoded.write(&mut w);
         (w.data.into(), entities.into())
     }
@@ -668,12 +675,12 @@ impl SectionCoder {
         } else {
             let mut unpacked = [0u32; BLOCKS];
             section.unpack(&mut unpacked);
-            let mut values = Vec::with_capacity(BLOCKS);
+            let mut values = [0i32; BLOCKS];
             for (i, &v) in unpacked.iter().enumerate() {
                 if count(v, 1) {
                     entities.push((i as u16, v));
                 }
-                values.push(v as i32);
+                values[i] = v as i32;
             }
             Paletted::from_values(&values, Strategy::Blocks, global_bits)
         };
@@ -704,7 +711,10 @@ impl SectionCoder {
                 data: Vec::new(),
             };
         }
-        let values: Vec<i32> = (0..BIOMES).map(|j| net(section.biomes.get(j))).collect();
+        let mut values = [0i32; BIOMES];
+        for (j, v) in values.iter_mut().enumerate() {
+            *v = net(section.biomes.get(j));
+        }
         Paletted::from_values(&values, Strategy::Biomes, self.biome_bits)
     }
 }
@@ -903,6 +913,7 @@ impl TerrainEncoder {
                 // Even a replacement that has the same entity kind must not expose the original tag.
                 entities.retain(|&(i, state)| original[usize::from(i)] == state);
                 let mut writer = Writer::new();
+                writer.data.reserve(encoded.wire_size());
                 encoded.write(&mut writer);
                 Some((writer.data.into(), entities.into()))
             })
@@ -1322,6 +1333,10 @@ impl ChunkEncoder {
             .map(|name| types.and_then(|ids| ids.id(name)).unwrap_or(-1)),
             mod_entities,
             mod_update_tag: None,
+            mod_level: mod_api::LevelRef::new(
+                mod_api::WorldEpoch::new(0),
+                mod_api::DimensionKey::OVERWORLD,
+            ),
             trial_active: Vec::new(),
             block_ids,
             tables: None,
@@ -1501,8 +1516,37 @@ impl ChunkEncoder {
             for (key, why) in gone {
                 forget_heights(&mut heights, key, why);
             }
+            if heights.capacity() > heights.len().saturating_mul(2).max(1024) {
+                heights.shrink_to_fit();
+            }
         }
         self.enforce_budget();
+    }
+
+    /// Drops dead section/heightmap cache entries and shrinks oversized backing
+    /// tables after a view-distance shrink settles (#19332).
+    pub fn shrink_to_fit(&self) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.retain_live(Why::Dead);
+            if cache.seen.capacity() > cache.seen.len().saturating_mul(2).max(1024) {
+                cache.seen.shrink_to_fit();
+            }
+        }
+        let mut heights = self.heights.lock().unwrap();
+        let dead: Vec<_> = heights
+            .iter()
+            .filter_map(|(k, h)| {
+                h.sections
+                    .iter()
+                    .any(|w| w.strong_count() == 0)
+                    .then_some(*k)
+            })
+            .collect();
+        for key in dead {
+            forget_heights(&mut heights, key, Why::Dead);
+        }
+        heights.shrink_to_fit();
     }
 
     /// Drop the sections and heightmaps read longest ago while the three caches hold more
@@ -1671,10 +1715,20 @@ impl ChunkEncoder {
         entity: &BlockEntity,
     ) -> Option<Tag> {
         match entity {
-            BlockEntity::Mod(m) => self
-                .mod_update_tag
-                .and_then(|tag| tag([pos.0, pos.1, pos.2], m))
-                .map(Tag::Compound),
+            BlockEntity::Mod(m) => {
+                let tag = self
+                    .mod_update_tag
+                    .and_then(|tag| tag([pos.0, pos.1, pos.2], self.mod_level, m));
+                // The shapes it published for its block go beside the mod's tag.
+                match m.shapes_tag() {
+                    Some(shapes) => {
+                        let mut tag = tag.unwrap_or_default();
+                        tag.insert(crate::containers::SHAPES_KEY.into(), Tag::Compound(shapes));
+                        Some(Tag::Compound(tag))
+                    }
+                    None => tag.map(Tag::Compound),
+                }
+            }
             _ => entity_tag(entity, self.trial_active.contains(&state)),
         }
     }
@@ -1902,6 +1956,7 @@ impl ChunkEncoder {
             chest_types: self.chest_types,
             mod_entities: self.mod_entities.clone(),
             mod_update_tag: self.mod_update_tag,
+            mod_level: self.mod_level,
             trial_active: self.trial_active.clone(),
             block_ids: self.block_ids.clone(),
             tables: self.tables.clone(),
@@ -2769,7 +2824,7 @@ mod tests {
             None,
             "no implicit type=block fallback"
         );
-        encoder.mod_update_tag = Some(|pos, entity| {
+        encoder.mod_update_tag = Some(|pos, _, entity| {
             let mut tag = Compound::new();
             tag.insert(
                 "active".into(),
@@ -2831,7 +2886,7 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all.iter().all(|e| e.kind == 49));
         // An empty tag is not sent either (BlockEntityInfo.create).
-        encoder.mod_update_tag = Some(|_, _| Some(Compound::new()));
+        encoder.mod_update_tag = Some(|_, _, _| Some(Compound::new()));
         let infos = encoder.encode(&chunk, &block_entities).chunk.block_entities;
         assert_eq!(infos[0].tag, Tag::End);
         // Without the hook, nothing of it is sent.
@@ -2859,7 +2914,7 @@ mod tests {
         let states = ["minecraft:air", "test:machine"].map(|n| (Arc::<str>::from(n), false, None));
         let mut encoder = ChunkEncoder::with_types(states, &builtin, &[], &[], Some(&types));
         encoder.mod_update_tag =
-            Some(|_, entity| (!entity.nbt.is_empty()).then(|| entity.nbt.clone()));
+            Some(|_, _, entity| (!entity.nbt.is_empty()).then(|| entity.nbt.clone()));
         let mut chunk = Chunk::empty(0, 0);
         let pos = (1, MIN_Y + 2, 3);
         chunk.set(pos.0, pos.1, pos.2, 1);
@@ -3855,5 +3910,28 @@ mod tests {
                     .all(|e| e.wire.is_none())
             );
         }
+    }
+
+    #[test]
+    fn section_map_retain_live_shrinks_capacity_after_mass_section_drop() {
+        let encoder = encoder();
+        let mut map = SectionMap::default();
+        let mut sections: Vec<Arc<Section>> =
+            (0..3000).map(|_| Arc::new(Section::default())).collect();
+        for section in &sections {
+            map.entry(&encoder.coder, section);
+        }
+        assert_eq!(map.len(), 3000);
+        let cap_before = map.capacity();
+        assert!(cap_before >= 3000);
+
+        sections.truncate(100);
+        map.retain_live(Why::Dead);
+        assert_eq!(map.len(), 100);
+        assert!(
+            map.capacity() * 2 <= cap_before,
+            "expected capacity to shrink by >=2x after dropping 2900/3000 sections: before={cap_before}, after={}",
+            map.capacity()
+        );
     }
 }

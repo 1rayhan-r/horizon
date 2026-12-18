@@ -167,6 +167,7 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     match who {
         Who::Player => cx.events.push(cx.w.route_player_event(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackPlayerWithEffect {
+                attacker: m.id,
                 amount,
                 from,
                 effect,
@@ -175,7 +176,7 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 attacker: Some(m.id),
                 motion: Some(motion),
             },
-            None => MobEvent::AttackPlayer(amount, from, Some(m.id), Some(motion)),
+            None => MobEvent::AttackPlayer(amount, from, m.id, Some(motion)),
         })),
         Who::Mob(id) => cx.events.push(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackMobWithEffect {
@@ -253,6 +254,11 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     if burn > 0 {
         cx.events
             .push(cx.w.route_player_event(MobEvent::IgniteIfHit(who, burn)));
+    }
+    // Overrides that don't call super (sting, ram, etc.) don't set this.
+    // Creeper.doHurtTarget just returns true.
+    if m.species() != Species::Creeper {
+        cx.events.push(cx.w.set_last_hurt_mob(m.id, who, true));
     }
     // Mob.doHurtTarget ends with playAttackSound once the hit landed.
     if super::creaking::is_creaking(m) {
