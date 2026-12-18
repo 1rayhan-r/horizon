@@ -261,6 +261,10 @@ name = "spawning_bench"
 path = "../horizon-client/examples/spawning_bench.rs"
 
 [[example]]
+name = "spawn_validation_bench"
+path = "../horizon-client/examples/spawn_validation_bench.rs"
+
+[[example]]
 name = "client_probe"
 path = "../horizon-client/examples/probe/main.rs"
 
@@ -331,6 +335,10 @@ path = "../horizon-client/examples/chunk_send_bench.rs"
 [[example]]
 name = "path_ai_bench"
 path = "../horizon-client/examples/path_ai_bench.rs"
+
+[[example]]
+name = "memory_entity_bench"
+path = "../horizon-client/examples/memory_entity_bench.rs"
 
 [[example]]
 name = "ticket_levels_bench"
