@@ -2925,7 +2925,8 @@ mod tests {
             let reply = loop {
                 let (id, payload) = c.recv().unwrap();
                 match login::Clientbound::decode(id, &payload).unwrap() {
-                    login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+                    // 26.4 stores the threshold and applies it with the login acknowledgement.
+                    login::Clientbound::SetupCompression(_) => {}
                     other => break other,
                 }
             };
