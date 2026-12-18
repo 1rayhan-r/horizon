@@ -379,10 +379,10 @@ impl Game<'_> {
                     let mut removed = 0;
                     for e in effects {
                         let name = namespaced(e.id);
-                        if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
-                            if a.retain_effects(|x| x.id != name) {
-                                removed += 1;
-                            }
+                        if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id)
+                            && a.retain_effects(|x| x.id != name)
+                        {
+                            removed += 1;
                         }
                     }
                     removed

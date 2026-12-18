@@ -4895,12 +4895,13 @@ fn same_values(
     a: &horizon_core::paletted::PalettedContainer,
     b: &horizon_core::paletted::PalettedContainer,
 ) -> bool {
-    if a.same_storage(b) {
-        return true;
-    }
+    // (a one-value container stores nothing, so two of different resolutions would look alike)
     let cells = a.strategy().entries();
     if cells != b.strategy().entries() {
         return false;
+    }
+    if a.same_storage(b) {
+        return true;
     }
     let (mut x, mut y) = (Box::new([0u32; 4096]), Box::new([0u32; 4096]));
     a.unpack(&mut x[..cells]);
@@ -5929,6 +5930,71 @@ mod tests {
         assert_eq!(kept, Resent::default());
         assert_eq!(new.biome(2, -64 + 5, 3), 3);
         assert_eq!(new.biome(3, -64 + 5, 3), 1);
+    }
+
+    #[test]
+    fn a_resent_column_with_re_encoded_quart_biomes_keeps_them_unchanged() {
+        // 26.3's 64 quart cells: biome 1 everywhere but cell 0 (biome 3), stored in one bit
+        // against two bits with the palette the other way round.
+        let mut cells = vec![1u32; 64];
+        cells[0] = 3;
+        let one_bit = horizon_core::paletted::PalettedContainer::from_values(
+            crate::chunk::BIOME_STRATEGY,
+            &cells,
+        );
+        // Two bits per cell, index 1 (biome 1) everywhere but at cell 0, index 0 (biome 3).
+        let two_bits = horizon_core::paletted::PalettedContainer::from_wire(
+            crate::chunk::BIOME_STRATEGY,
+            2,
+            vec![3, 1],
+            vec![0x5555_5555_5555_5554, 0x5555_5555_5555_5555],
+        )
+        .unwrap();
+        assert!(!one_bit.same_storage(&two_bits));
+        let mut old = Chunk::empty(2, -3);
+        old.set(1, 10, 1, 1);
+        Arc::make_mut(&mut old.sections[0]).biomes = one_bit;
+        let mut new = old.clone();
+        Arc::make_mut(&mut new.sections[0]).biomes = two_bits;
+        let mut changes = crate::light::LightChanges::default();
+        changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+        let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+        assert_eq!(kept, Resent::default());
+        assert_eq!(new.biome(0, -64, 0), 3);
+        assert_eq!(new.biome(4, -64, 0), 1);
+    }
+
+    #[test]
+    fn a_resent_section_switching_biome_resolution_takes_the_new_biomes() {
+        // The same biome everywhere, once per quart cell and once per block: the values agree,
+        // but the container the packet carries replaces the resident one, either way round.
+        let quart =
+            || horizon_core::paletted::PalettedContainer::new(crate::chunk::BIOME_STRATEGY, 1);
+        let block = || {
+            horizon_core::paletted::PalettedContainer::new(crate::chunk::BLOCK_BIOME_STRATEGY, 1)
+        };
+        for (from, to, kind) in [
+            (quart(), block(), horizon_core::paletted::Kind::BlockBiomes),
+            (block(), quart(), horizon_core::paletted::Kind::Biomes),
+        ] {
+            let mut old = Chunk::empty(2, -3);
+            old.set(1, 10, 1, 1);
+            Arc::make_mut(&mut old.sections[0]).biomes = from;
+            let mut new = old.clone();
+            Arc::make_mut(&mut new.sections[0]).biomes = to;
+            let mut changes = crate::light::LightChanges::default();
+            changes.keyed(crate::chunk::ColumnLayout::VANILLA);
+            let kept = keep_unchanged_sections(&old, &mut new, &mut changes);
+            assert_eq!(
+                kept,
+                Resent {
+                    biomes: vec![0],
+                    ..Resent::default()
+                }
+            );
+            assert_eq!(new.sections[0].biomes.strategy().kind, kind);
+            assert_eq!(new.biome(2, -64 + 5, 3), 1);
+        }
     }
 
     #[test]
