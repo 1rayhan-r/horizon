@@ -2403,7 +2403,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_shared_uniform();
         let current_bits = block_state_bits();
-        let live_key = (0x7FFF_3001, 2, 0xF0, current_bits);
+        let live_key = (0x7FFF_3001, 2, 0xF0, current_bits, false);
         let live_section = Section {
             blocks: PalettedContainer::new(block_strategy(), live_key.0),
             biomes: PalettedContainer::new(BIOME_STRATEGY, live_key.1),
@@ -2441,7 +2441,7 @@ mod tests {
             assert!(Arc::ptr_eq(&map[&live_key], &live_holder[0]));
             for offset in 0..200u32 {
                 assert!(
-                    !map.contains_key(&(0x7FFF_4000 + offset, 1, 0xF0, current_bits)),
+                    !map.contains_key(&(0x7FFF_4000 + offset, 1, 0xF0, current_bits, false)),
                     "dead uniform section {offset} should have been pruned"
                 );
             }
