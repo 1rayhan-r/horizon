@@ -380,12 +380,11 @@ impl Game<'_> {
                 sink.flush(horizon_core::provenance::Flush::Save);
             }
         } else if matches!(players, Ok(false)) {
-            // Still queued: leave the deferred notification for the tick poll
-            // that completes the batch, unless this save failed on a limbo read.
-            self.pending_autosave_notification = notify_when_saved;
+            // A failed save must not arm the tick poll's notification.
             if let Some(error) = limbo_error {
                 return Err(error);
             }
+            arm_autosave_notification(&self.save, &mut self.pending_autosave_notification)?;
         }
         Ok(())
     }
@@ -442,6 +441,17 @@ impl Game<'_> {
     }
 }
 
+fn arm_autosave_notification(
+    save: &horizon_client::save::SaveDir,
+    pending: &mut bool,
+) -> Result<()> {
+    // The earlier metadata check did not cover a storage failure that latched
+    // while this batch was being queued. The tick poll checks again later.
+    save.check_storage()?;
+    *pending = true;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +459,67 @@ mod tests {
         Hooks, LevelSaveEvent, ModEntry, Mods, ServerHost, WorldSaveStartEvent, WorldSavedEvent,
     };
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn periodic_save_does_not_arm_after_storage_failure() {
+        use horizon_client::save::{
+            Backend, BackendChunk, BackendContext, BackendRecord, LevelShape, SaveDir,
+        };
+        use horizon_core::nbt::NamedTag;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct LatchedStorage(AtomicBool);
+
+        impl Backend for LatchedStorage {
+            fn storage_failure(&self) -> Option<&str> {
+                self.0
+                    .load(Ordering::Acquire)
+                    .then_some("late storage failure")
+            }
+
+            fn load_chunk(
+                &self,
+                _: i32,
+                _: i32,
+                _: &BackendContext<'_>,
+            ) -> Result<Option<BackendChunk>> {
+                unreachable!("arming must not perform chunk I/O")
+            }
+
+            fn read_tag(&self, _: &str, _: i32, _: i32) -> Result<Option<NamedTag>> {
+                unreachable!("arming must not perform chunk I/O")
+            }
+
+            fn write_batch(
+                &self,
+                _: &str,
+                _: &[((i32, i32), BackendRecord<'_>)],
+                _: &mut dyn FnMut((i32, i32), &std::io::Error),
+            ) -> Result<()> {
+                unreachable!("arming must not perform chunk I/O")
+            }
+
+            fn region_chunks(&self, _: i32, _: i32) -> Result<Vec<(i32, i32)>> {
+                unreachable!("arming must not perform chunk I/O")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let latch = Arc::new(LatchedStorage::default());
+        let save =
+            SaveDir::with_backend(root.path().to_owned(), LevelShape::OVERWORLD, latch.clone());
+        let mut pending = false;
+        arm_autosave_notification(&save, &mut pending).unwrap();
+        assert!(pending);
+
+        pending = false;
+        save.check_storage().unwrap();
+        latch.0.store(true, Ordering::Release);
+        let error = arm_autosave_notification(&save, &mut pending).unwrap_err();
+        assert!(error.is::<horizon_client::save::StorageFailed>());
+        assert!(!pending);
+    }
 
     struct SaveOrderProbe {
         events: Arc<Mutex<Vec<String>>>,
