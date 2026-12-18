@@ -560,6 +560,34 @@ class CompareTests(unittest.TestCase):
             "held-Existing::stop#cd", "held-Existing::stop#ef")
         self.assertEqual(self.run_compare(base, head, allow_added=True)[0], 1)
 
+    def test_a_newly_registered_handler_trait_without_a_call_passes(self):
+        # A new capability's handler (a Create-style kinetic one): no host call takes it, but the
+        # vocabulary registers it with handler!, which explains its view line, held impl and arm.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vocab = root / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+        vocab.parent.mkdir(parents=True)
+        vocab.write_text('handler!(dyn SkinProcessor, "SkinProcessor");\n', encoding="utf-8")
+        base = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing") + self.guest_dispatch((857, 858, 862, 861)))}
+        head = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing")
+            + self.handler_view("SkinProcessor") + self.handler_load("SkinProcessor", "Box")
+            + self.handler_load("SkinProcessor", "std::sync::Arc")
+            + self.held_handler_impl("SkinProcessor")
+            + self.guest_dispatch((857, 859, 863, 862), self.handler_arm("SkinProcessor")))}
+        status, text = self.run_compare(base, head, allow_added=True, head_root=root)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+        # A stored snapshot's marker names the root it was made from, which on another run is the
+        # head's own checkout; reading the base's registration there must not hide the new one.
+        status, text = self.run_compare(base, head, allow_added=True, base_root=root, head_root=root)
+        self.assertEqual(status, 0, text)
+
     def test_an_added_handler_trait_with_the_call_that_takes_it_passes(self):
         # register_skin_processors: SkinProcessors::register takes an `Arc<dyn SkinProcessor>`, which brings the
         # trait's view line and its method's dispatch arm.
@@ -716,6 +744,37 @@ class CompareTests(unittest.TestCase):
         with self.subTest("two retained records swapped"):
             calls = [("Players::online#aa", 1091), added, ("Players::kick#bb", 1093), ("Chunk::forced#cc", 1101)]
             self.assertEqual(self.compare_call_addition(calls, records=(43, 42))[0], 1)
+
+    def test_one_arm_stack_isolation_does_not_count_as_generated_api_change(self):
+        head = ("impl mod_api::prelude::PlayersServerHost for Guest {\n"
+                "fn existing(&self) -> u32 { let r = host_import!(\"Players::existing#aa\", 1u32, w); }\n}\n"
+                "pub fn hook(id: u32, input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                "-> Result<(), crate::wire::WireError> {\n")
+        base = (head + "let mut host = Guest;\nmatch id {\n"
+                "7 => { let receiver = super::hooks(); let answer = receiver.existing(&mut host); out.put_owned(answer); }\n"
+                "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        wrapped = (head + "match id {\n"
+                   "7 => { #[inline(never)] #[allow(unused_mut, unused_variables)] fn invoke("
+                   "input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                   "-> Result<(), crate::wire::WireError> { let mut host = Guest; "
+                   "let receiver = super::hooks(); let answer = receiver.existing(&mut host); "
+                   "out.put_owned(answer); Ok(()) } invoke(input, out)? }\n"
+                   "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": wrapped}, allow_added=True)[0], 0)
+        # Add a new host call alongside the wrapper; only the call needs --allow-added.
+        added_wrapped = wrapped.replace(
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n",
+            "impl mod_api::prelude::MoreHost for Guest {\n"
+            "fn more(&self) -> u32 { let r = host_import!(\"Players::more#bb\", 2u32, w); }\n}\n"
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n", 1)
+        status, text = self.run_compare({"wire_guest_generated.rs": base},
+                                        {"wire_guest_generated.rs": added_wrapped}, allow_added=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Host calls added (accepted): Players::more#bb", text)
+        edited = added_wrapped.replace("receiver.existing(&mut host)", "receiver.existing(&mut host); other()")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": edited}, allow_added=True)[0], 1)
 
     def test_an_added_host_call_does_not_explain_other_edits(self):
         base_calls = self.BASE_CALLS

@@ -1802,14 +1802,9 @@ pub fn mob_to_nbt(
         for slot in horizon_items::equipment::MAINHAND..=head {
             equipment[slot] = crate::mobs::finalize::item_stack(m, slot);
         }
-        // The captain's ominous banner keeps its patterns.
-        if equipment[head].as_ref().is_some_and(|banner| {
-            &*banner.item == crate::mobs::raider::BANNER
-                && banner.extra.is_none()
-                && crate::mobs::raider::is_raider(m.species())
-        }) {
-            equipment[head] = Some(crate::mobs::raider::ominous_banner());
-        }
+        // The head stack is saved as worn: a plain white banner a raider
+        // holds stays plain (a patrol leader wearing one is no captain, and
+        // saving must not make it one on reload).
         equipment.store(map);
         put_live_attributes(map, &m.extra.live);
     }
@@ -2370,9 +2365,27 @@ fn mob_from_nbt_at(
     m.extra.death_table_seed = number(tag.get("DeathLootTableSeed")).unwrap_or(0);
     refs::read_last_hurt_by(&mut m, tag);
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
-    // target come back with the mob.
+    // target come back with the mob. `anger_end_time` by `getLong` wins;
+    // absent, the legacy `AngerTime` by `getInt` is ticks remaining, turned
+    // into an end time by `setTimeToRemainAngry` once a clock is known (see
+    // `neutral_anger::finish_load_anger`); both absent, -1.
     if persistent_anger(m.species()) {
-        m.extra.anger_end = number(tag.get("anger_end_time")).unwrap_or(-1);
+        match number(tag.get("anger_end_time")) {
+            Some(end) => {
+                m.extra.anger_end = end;
+                m.extra.anger_time = None;
+            }
+            None => match tag.get("AngerTime").and_then(int_value) {
+                Some(remaining) => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = Some(i64::from(remaining));
+                }
+                None => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = None;
+                }
+            },
+        }
         // Anger at an entity other than the player is anger at a mob that may
         // not be resolved yet (`EntityReference`): kept as its UUID beside
         // the `Who::Mob(0)` sentinel, and still not `isAngryAtAllPlayers`.
@@ -2676,10 +2689,11 @@ fn mob_from_nbt_at(
         }
         crate::mobs::Species::Rabbit => {
             // Rabbit.Variant.byId: an unknown id is brown.
-            m.extra.variant = match number(tag.get("RabbitType")).unwrap_or(0) {
+            let variant = match number(tag.get("RabbitType")).unwrap_or(0) {
                 v @ (0..=5 | 99) => v as u8,
                 _ => 0,
             };
+            crate::mobs::rabbit::set_variant(&mut m, variant);
         }
         crate::mobs::Species::Goat => crate::mobs::goat::read_nbt(&mut m, tag),
         _ => {}
@@ -3384,6 +3398,8 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         // ExperienceOrb's followingPlayer is transient: never saved, so a
         // loaded orb starts without one.
         following: None,
+        // A loaded entity starts with `firstTick` set again.
+        first_tick: true,
         size_answer: None,
     };
     vec![orb]
@@ -4892,10 +4908,11 @@ fn read_variant(m: &mut Mob, tag: &Tag) {
         S::Axolotl => m.extra.variant = ((int("Variant") as u32).min(5) % 5) as u8, // ZERO: lucy
         // Rabbit.Variant.LEGACY_CODEC: an unknown id is brown.
         S::Rabbit => {
-            m.extra.variant = match int("RabbitType") {
+            let variant = match int("RabbitType") {
                 v @ (0..=5 | 99) => v as u8,
                 _ => 0,
-            }
+            };
+            crate::mobs::rabbit::set_variant(m, variant);
         }
         S::Salmon => {
             m.extra.variant = text(tag.get("type"))
@@ -5087,7 +5104,11 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         }
         // Keep old Horizon buckets readable; the modern component below takes precedence.
         if let Some(v) = number(data.get("Variant")) {
-            m.extra.variant = v as u8;
+            if m.species() == crate::mobs::Species::Rabbit {
+                crate::mobs::rabbit::set_variant(m, v as u8);
+            } else {
+                m.extra.variant = v as u8;
+            }
         }
         if let Some(v) = float(data.get("Health")) {
             m.health = v as f32;
@@ -5198,10 +5219,17 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         _ => (None, None),
     };
     if let Some(name) = variant.and_then(|id| text(components.other(id))) {
-        // As the network path (`remote_mob_data`): an entry this process has
-        // not added yet (a server's pack variant on a spawn egg's component)
-        // takes its index instead of falling back to the default.
-        m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
+        if species == crate::mobs::Species::Rabbit {
+            // Rabbit.applyImplicitComponents: `setVariant` from the component,
+            // so an evil egg hatches the killer bunny kitted.
+            let variant = crate::mobs::finalize::variant_index(species, &name);
+            crate::mobs::rabbit::set_variant(m, variant);
+        } else {
+            // As the network path (`remote_mob_data`): an entry this process has
+            // not added yet (a server's pack variant on a spawn egg's component)
+            // takes its index instead of falling back to the default.
+            m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
+        }
     }
     // Cat and Wolf.applyImplicitComponent also read the collar colour.
     if matches!(

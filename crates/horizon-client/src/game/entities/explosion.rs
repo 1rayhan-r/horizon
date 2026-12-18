@@ -1922,7 +1922,11 @@ impl Game<'_> {
         self.native_explosion_start(start, &mut cancel);
         cancel
     }
-    /// Paintings and cushions in reach (`BlockAttachedEntity.hurtServer`).
+    /// Paintings and cushions in reach. No `isInvulnerableToBase` refusal:
+    /// vanilla's blast kills blocklike entities without going through
+    /// `hurtServer`, so a saved-`Invulnerable` painting breaks to an
+    /// ownerless blast too (the frame-projectile parity harness's blast
+    /// lanes); cushions take the same loop.
     fn explosion_breaks_hanging(&mut self, center: [f64; 3], diameter: f64) {
         let mut i = 0;
         while i < self.paintings.len() {
@@ -3102,6 +3106,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),

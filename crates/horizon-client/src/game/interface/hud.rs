@@ -135,10 +135,10 @@ impl Game<'_> {
         }
         batch.reset(size, self.settings.gui_scale_inputs());
         batch.glint_colour = self.pvp_glint_texel();
-        // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
-        batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
-            + self.clock.fraction() as f32)
-            / 24000.0;
+        batch.game_time = horizon_client::gfx::shader_game_time(
+            self.world.game_time,
+            self.clock.fraction() as f32,
+        );
         let (w, h) = (batch.width, batch.height);
         // DialogScreen keeps its previous screen for closing, but only the
         // active screen is rendered by Gui.extractRenderState.
@@ -392,6 +392,7 @@ impl Game<'_> {
                     batch.stock_hotbar_origin =
                         Some(hud_layout::hotbar_origin(wi, hi).map(|v| v as f32));
                     hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
+                    let mut items = std::mem::take(&mut g.hotbar_items);
                     for d in &draws {
                         if let hud_layout::GuiDraw::Item { slot, x, y, .. } = *d {
                             let stack = if slot == 40 {
@@ -400,10 +401,13 @@ impl Game<'_> {
                                 g.inventory[slot as usize].as_ref()
                             };
                             if let Some(stack) = stack {
-                                g.draw_item(batch, stack, x as f32, y as f32);
+                                g.draw_hotbar_item(
+                                    &mut items, batch, slot, stack, x as f32, y as f32,
+                                );
                             }
                         }
                     }
+                    g.hotbar_items = items;
                 }
             });
             batch.stock_hotbar_origin = None;

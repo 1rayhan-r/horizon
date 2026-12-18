@@ -181,6 +181,7 @@ pub fn changes_game(
             level_reset: _,
             level_unload: _,
             http: _,
+            websocket: _,
             microphone: _,
         } = native;
         for (empty, table) in [
@@ -321,6 +322,7 @@ impl Bundle {
             version: Some(self.manifest.version.clone()),
             api: format!("native-1/{}/{}", native.horizon, native.mixins),
             game: Some(native.game.clone()),
+            dependencies: super::manifest_requirements(&self.manifest),
             jars: self.manifest.jar.clone(),
             ..Facts::default()
         }

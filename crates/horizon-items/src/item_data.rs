@@ -16,7 +16,7 @@ pub mod ingredient_components;
 use crate::items::{ItemInfo, ItemStack};
 use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::nbt::{JavaString, Tag};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One item attribute modifier, as `ItemAttributeModifiers.Entry` holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -774,6 +774,17 @@ impl ItemStack {
     pub fn new(item: &str, count: u32) -> Self {
         Self {
             item: Arc::from(item),
+            count,
+            damage: 0,
+            extra: None,
+            stack_id: horizon_core::provenance::StackId::NONE,
+        }
+    }
+    /// [`Self::new`] for an id already held as an `Arc` (a mob's worn item):
+    /// the stack takes the very allocation instead of copying the id again.
+    pub fn new_arc(item: Arc<str>, count: u32) -> Self {
+        Self {
+            item,
             count,
             damage: 0,
             extra: None,
@@ -1704,10 +1715,86 @@ pub fn parse_stack_in(
     let (tag, _) = horizon_core::nbt::parse_snbt(snbt)?;
     Ok(crate::item_nbt::item_from_nbt_in(&tag, prototypes))
 }
+/// Keep the tag type produced by a vanilla scalar float codec.
+fn canonical_float_tag(tag: &mut Tag) {
+    if !matches!(tag, Tag::Float(_))
+        && let Some(number) = horizon_world::datafix::dynamic::as_number(tag)
+    {
+        *tag = Tag::Float(number.float_value().to_bits());
+    }
+}
+
+/// Canonicalize only the numeric fields owned by these persistent codecs.
+/// Other fields, including custom data, stay as supplied.
+fn canonical_nested_number_tags(id: &str, value: &mut Tag) {
+    fn float_field(value: &mut Tag, key: &str) {
+        if let Some(tag) = value.get_mut(key) {
+            canonical_float_tag(tag);
+        }
+    }
+
+    match id {
+        "minecraft:food" => float_field(value, "saturation"),
+        "minecraft:use_cooldown" => float_field(value, "seconds"),
+        "minecraft:tool" => {
+            float_field(value, "default_mining_speed");
+            if let Some(Tag::List(rules)) = value.get_mut("rules") {
+                for rule in rules {
+                    float_field(rule, "speed");
+                }
+            }
+        }
+        "minecraft:attribute_modifiers" => {
+            if let Some(modifiers) = attribute_modifier_entries(value) {
+                for modifier in modifiers {
+                    if let Some(tag) = modifier.get_mut("amount")
+                        && !matches!(tag, Tag::Double(_))
+                        && let Some(number) = horizon_world::datafix::dynamic::as_number(tag)
+                    {
+                        *tag = Tag::Double(number.double_value().to_bits());
+                    }
+                }
+            }
+        }
+        "minecraft:potion_contents" => {
+            if let Some(Tag::List(effects)) = value.get_mut("custom_effects") {
+                for effect in effects {
+                    canonical_effect_amplifier(effect);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn attribute_modifier_entries(value: &mut Tag) -> Option<&mut [Tag]> {
+    let list = match value {
+        Tag::Compound(_) => value.get_mut("modifiers")?,
+        Tag::List(_) => value,
+        _ => return None,
+    };
+    match list {
+        Tag::List(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+/// The effect codec interprets the signed byte as an unsigned level (0..=255).
+/// Leave malformed or out-of-range values alone rather than inventing a level.
+fn canonical_effect_amplifier(effect: &mut Tag) {
+    if let Some(tag) = effect.get_mut("amplifier")
+        && !matches!(tag, Tag::Byte(_))
+        && let Some(level) = int(tag).and_then(|n| u8::try_from(n).ok())
+    {
+        *tag = Tag::Byte(level as i8);
+    }
+}
+
 /// `MapDecorations.Entry.CODEC`: a bare type ID uses the default resource namespace.
 /// Keep preserved entry keys and numeric tags intact; this is not registry validation.
 fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
     let mut value = tag.clone();
+    canonical_nested_number_tags(id, &mut value);
     if id == "minecraft:map_decorations"
         && let Tag::Compound(entries) = &mut value
     {
@@ -1726,6 +1813,9 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
     // Codec defaults are elided on encode: an empty `death_effects` list
     // and an attribute modifier's default `slot:"any"`.
     match id {
+        "minecraft:minimum_attack_charge" | "minecraft:potion_duration_scale" => {
+            canonical_float_tag(&mut value);
+        }
         "minecraft:death_protection" => {
             if let Tag::Compound(fields) = &mut value
                 && matches!(fields.get(&JavaString::from("death_effects")), Some(Tag::List(effects)) if effects.is_empty())
@@ -1735,12 +1825,7 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
         }
         "minecraft:attribute_modifiers" => {
             // Both the compound form and the retained bare-list form elide it.
-            let modifiers = match &mut value {
-                Tag::Compound(fields) => fields.get_mut(&JavaString::from("modifiers")),
-                list @ Tag::List(_) => Some(list),
-                _ => None,
-            };
-            if let Some(Tag::List(modifiers)) = modifiers {
+            if let Some(modifiers) = attribute_modifier_entries(&mut value) {
                 for modifier in modifiers.iter_mut() {
                     if let Some(Tag::String(slot)) = modifier.get("slot")
                         && slot.to_string_lossy() == "any"
@@ -1800,6 +1885,7 @@ fn encode_stack_components(stack: &ItemStack, include_damage: bool, disk: bool) 
 /// The icon follows show_particles when omitted. Its default is true.
 fn canonical_effect_icons(effects: &mut [Tag]) {
     for effect in effects {
+        canonical_effect_amplifier(effect);
         let shown = effect.get("show_particles").and_then(int).unwrap_or(1) != 0;
         if let Tag::Compound(fields) = effect {
             fields
@@ -1932,6 +2018,9 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
     for (key, value) in &mut data.other {
         match key.as_str() {
             "minecraft:map_decorations" => *value = canonical_other_component(key, value),
+            "minecraft:minimum_attack_charge" | "minecraft:potion_duration_scale" => {
+                canonical_float_tag(value);
+            }
             // The save elides these codec defaults; comparison must see the
             // same forms or a reloaded stack would not match the saved one.
             "minecraft:death_protection" | "minecraft:attribute_modifiers" => {
@@ -1939,6 +2028,9 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
                 crate::item_nbt::canonicalize_component_for_comparison(key, value);
             }
             "minecraft:lodestone_tracker" => canonical_lodestone_tracker(value),
+            "minecraft:food" | "minecraft:use_cooldown" | "minecraft:tool" => {
+                canonical_nested_number_tags(key, value);
+            }
             _ => crate::item_nbt::canonicalize_component_for_comparison(key, value),
         }
     }
@@ -2291,6 +2383,42 @@ fn decode_component_patch(
     let Some(c) = components else {
         return (0, None);
     };
+    // A patch written by hand (command SNBT, a nested template's
+    // `components`) may abbreviate `minecraft:`; vanilla's patch-key codec
+    // parses the key as an identifier with the default namespace, so
+    // `{max_stack_size:32}` is `minecraft:max_stack_size`. Saved and wire
+    // patches always carry the namespace and are left untouched.
+    let normalized;
+    let c = match c {
+        Tag::Compound(map)
+            if map.keys().any(|k| {
+                let key = k.to_string_lossy();
+                let id = key.strip_prefix('!').unwrap_or(&key);
+                !id.is_empty() && horizon_world::datafix::dynamic::namespaced(id) != id
+            }) =>
+        {
+            normalized = Tag::Compound(
+                map.iter()
+                    .map(|(k, v)| {
+                        let key = k.to_string_lossy();
+                        let (bang, id) = match key.strip_prefix('!') {
+                            Some(rest) => ("!", rest),
+                            None => ("", key.as_str()),
+                        };
+                        let key = if id.is_empty() {
+                            JavaString::from(key.as_str())
+                        } else {
+                            let id = horizon_world::datafix::dynamic::namespaced(id);
+                            JavaString::from(format!("{bang}{id}").as_str())
+                        };
+                        (key, v.clone())
+                    })
+                    .collect(),
+            );
+            &normalized
+        }
+        other => other,
+    };
     let seen = Seen::read(c);
     let template = |tag: &Tag| decode_template(tag, disk);
     // NbtOps.getNumberValue supplies a boxed number; Codec.INT truncates its value.
@@ -2409,15 +2537,29 @@ fn decode_component_patch(
             _ => Vec::new(),
         },
         container: match seen.container {
-            Some(Tag::List(list)) => list
-                .iter()
-                .filter_map(|e| {
-                    Some((
-                        e.get("slot").and_then(int)?.clamp(0, 255) as u8,
-                        template(e.get("item")?)?,
-                    ))
-                })
-                .collect(),
+            // `ItemContainerContents` is an indexed list: a repeated slot
+            // overwrites the earlier entry, and `asSlots` writes the result in
+            // slot order.
+            Some(Tag::List(list)) => {
+                let mut slots = BTreeMap::new();
+                for entry in list {
+                    let Some(slot) = entry.get("slot").and_then(int) else {
+                        continue;
+                    };
+                    let Some(item) = entry.get("item").and_then(&template) else {
+                        continue;
+                    };
+                    let slot = slot.clamp(0, 255) as u8;
+                    if item.is_empty() {
+                        // `container` holds non-empty slots only; an air
+                        // template clears the slot instead of being saved.
+                        slots.remove(&slot);
+                        continue;
+                    }
+                    slots.insert(slot, item);
+                }
+                slots.into_iter().collect()
+            }
             _ => Vec::new(),
         },
         ominous_banner: seen
@@ -2457,8 +2599,27 @@ fn decode_component_patch(
                 && key != "minecraft:damage"
                 && !data.sets_component(&key)
             {
-                data.other
-                    .push((key.clone(), canonical_other_component(&key, v)));
+                // An empty typed container keeps the raw list in `other` so
+                // an unrepresented or malformed patch round-trips. Drop the
+                // entries the decoder did represent, including air entries
+                // that cleared a slot, so the encoder cannot write them back.
+                let value = if key == "minecraft:container" {
+                    match v {
+                        Tag::List(list) => Tag::List(
+                            list.iter()
+                                .filter(|entry| {
+                                    entry.get("slot").and_then(int).is_none()
+                                        || entry.get("item").and_then(&template).is_none()
+                                })
+                                .cloned()
+                                .collect(),
+                        ),
+                        _ => canonical_other_component(&key, v),
+                    }
+                } else {
+                    canonical_other_component(&key, v)
+                };
+                data.other.push((key.clone(), value));
             }
             let ominous_part = data.ominous_banner
                 && (matches!(key.as_str(), "minecraft:item_name" | "minecraft:rarity")
@@ -2642,23 +2803,59 @@ pub fn apply_components_and_validate(
     }
 }
 
+/// `ItemStack.validateComponents`' contained-stack rules, in vanilla's
+/// order: `minecraft:container` sizes (in slot order, as
+/// `ItemContainerContents.nonEmptyItems` iterates them),
+/// `minecraft:bundle_contents` sizes then its weight,
+/// `minecraft:charged_projectiles` sizes. The message is vanilla's
+/// (`ItemStack.validateContainedItemSizes`, and
+/// `BundleContents.computeContentWeight`'s overflow error). Only the
+/// immediate templates are checked: `ItemStackTemplate.create` validates
+/// a child when the template becomes a stack.
+pub fn strict_contained_violation(
+    stack: &ItemStack,
+    items: &crate::items::Items,
+) -> Option<String> {
+    let data = stack.data()?;
+    let oversized = |child: &ItemStack| {
+        let max = child.max_stack_size(items);
+        (child.count > max).then(|| {
+            format!(
+                "Item stack with count of {} was larger than maximum: {}",
+                child.count, max
+            )
+        })
+    };
+    let mut slots: Vec<&(u8, ItemStack)> = data.container.iter().collect();
+    slots.sort_by_key(|(slot, _)| *slot);
+    for (_, child) in slots {
+        if let Some(message) = oversized(child) {
+            return Some(message);
+        }
+    }
+    for child in &data.bundle_contents {
+        if let Some(message) = oversized(child) {
+            return Some(message);
+        }
+    }
+    if !crate::bundle::valid_contents_weight(items, &data.bundle_contents) {
+        return Some("Excessive total bundle weight".to_owned());
+    }
+    for child in &data.charged {
+        if let Some(message) = oversized(child) {
+            return Some(message);
+        }
+    }
+    None
+}
+
 /// `ItemStack.validateStrict`: check the effective size, durability and
 /// contained stacks before accepting an edited stack.
 fn validate_strict(stack: &ItemStack, items: &crate::items::Items) -> bool {
     let max = stack.max_stack_size(items);
     stack.count <= max
         && (max <= 1 || !stack.carries_component(items.get(&stack.item), "minecraft:max_damage"))
-        && stack.data().is_none_or(|data| {
-            // Vanilla checks the counts of the immediate templates here.
-            // ItemStackTemplate.create validates children when the template becomes a stack.
-            data.container
-                .iter()
-                .map(|(_, stack)| stack)
-                .chain(&data.bundle_contents)
-                .chain(&data.charged)
-                .all(|stack| stack.count <= stack.max_stack_size(items))
-                && crate::bundle::valid_contents_weight(items, &data.bundle_contents)
-        })
+        && strict_contained_violation(stack, items).is_none()
 }
 
 /// Whether two values of component `key` are equal as its codec reads them.
@@ -2695,6 +2892,23 @@ pub fn same_component_value(key: &str, a: &Tag, b: &Tag) -> bool {
         }
         "minecraft:minimum_attack_charge" => {
             matches!((float(a), float(b)), (Some(a), Some(b)) if a == b)
+        }
+        "minecraft:potion_duration_scale" => {
+            a == b
+                || matches!((float(a), float(b)), (Some(a), Some(b)) if a.to_bits() == b.to_bits())
+        }
+        "minecraft:food"
+        | "minecraft:use_cooldown"
+        | "minecraft:tool"
+        | "minecraft:attribute_modifiers"
+        | "minecraft:potion_contents" => {
+            if a == b {
+                return true;
+            }
+            let (mut a, mut b) = (a.clone(), b.clone());
+            canonical_nested_number_tags(key, &mut a);
+            canonical_nested_number_tags(key, &mut b);
+            a == b
         }
         "minecraft:break_sound" => a == b || component_values::identifier_equal(Some(a), Some(b)),
         "minecraft:use_effects" => matches!(
@@ -2752,19 +2966,11 @@ pub fn command_components(text: &str) -> Result<Tag, String> {
         rest = &rest[end..];
         if let Some(value) = rest.strip_prefix('=') {
             let (tag, used) = horizon_core::nbt::parse_snbt(value)?;
-            let id = if key.contains(':') {
-                key.to_owned()
-            } else {
-                format!("minecraft:{key}")
-            };
+            let id = horizon_world::datafix::dynamic::namespaced(key);
             entries.insert(JavaString::from(id.as_str()), tag);
             rest = &value[used..];
         } else if let Some(key) = key.strip_prefix('!') {
-            let id = if key.contains(':') {
-                format!("!{key}")
-            } else {
-                format!("!minecraft:{key}")
-            };
+            let id = format!("!{}", horizon_world::datafix::dynamic::namespaced(key));
             entries.insert(
                 JavaString::from(id.as_str()),
                 Tag::compound([] as [(&str, Tag); 0]),
@@ -2892,6 +3098,76 @@ mod tests {
     }
 
     #[test]
+    fn contained_violations_name_the_first_oversized_child_in_vanilla_order() {
+        let items = crate::items::Items::empty();
+        // A compass stack of `count` carrying its own `max_stack_size`.
+        let child = |count: u32, max_stack_size: i32| {
+            let mut stack = ItemStack::new("minecraft:compass", count);
+            stack.data_mut().other.push((
+                "minecraft:max_stack_size".to_owned(),
+                Tag::Int(max_stack_size),
+            ));
+            stack
+        };
+        let oversized =
+            |count: u32| format!("Item stack with count of {count} was larger than maximum: 1");
+        // Container first, then bundle contents, then charged projectiles.
+        let mut all = ItemStack::new("minecraft:chest", 1);
+        all.data_mut().container = vec![(0, child(2, 1))];
+        all.data_mut().bundle_contents = vec![child(3, 1)];
+        all.data_mut().charged = vec![child(4, 1)];
+        assert_eq!(
+            strict_contained_violation(&all, &items).as_deref(),
+            Some(oversized(2).as_str())
+        );
+        all.data_mut().container.clear();
+        assert_eq!(
+            strict_contained_violation(&all, &items).as_deref(),
+            Some(oversized(3).as_str())
+        );
+        all.data_mut().bundle_contents.clear();
+        assert_eq!(
+            strict_contained_violation(&all, &items).as_deref(),
+            Some(oversized(4).as_str())
+        );
+        // Within the child's own maximum, and with no contents at all: fine.
+        all.data_mut().charged = vec![child(4, 4)];
+        assert_eq!(strict_contained_violation(&all, &items), None);
+        all.data_mut().charged.clear();
+        assert_eq!(strict_contained_violation(&all, &items), None);
+        assert_eq!(
+            strict_contained_violation(&ItemStack::new("minecraft:bundle", 1), &items),
+            None
+        );
+        // Container children are named in slot order, not the order the
+        // templates were written in.
+        let mut unordered = ItemStack::new("minecraft:chest", 1);
+        unordered.data_mut().container = vec![(1, child(3, 1)), (0, child(2, 1))];
+        assert_eq!(
+            strict_contained_violation(&unordered, &items).as_deref(),
+            Some(oversized(2).as_str())
+        );
+    }
+
+    #[test]
+    fn abbreviated_component_keys_decode_with_the_default_namespace() {
+        // Vanilla's patch-key codec reads an unnamespaced key under
+        // `minecraft:`, at the stack's own patch and in a nested template's.
+        let stack = parse_stack(
+            r#"{id:"minecraft:bundle",count:1,components:{bundle_contents:[
+                {id:"minecraft:ender_pearl",count:17,components:{max_stack_size:32}}
+            ]}}"#,
+        )
+        .unwrap()
+        .expect("the bundle stack");
+        let pearl = &stack.data().unwrap().bundle_contents[0];
+        assert_eq!(pearl.count, 17);
+        assert_eq!(pearl.own_max_stack_size(), Some(32));
+        let items = crate::items::Items::empty();
+        assert_eq!(strict_contained_violation(&stack, &items), None);
+    }
+
+    #[test]
     fn set_components_keeps_overstacked_grandchild_templates() {
         let items = crate::items::Items::empty();
         let mut bundle = ItemStack::new("minecraft:bundle", 1);
@@ -2988,6 +3264,89 @@ mod tests {
             Tag::Compound(patch(
                 r#"{"minecraft:max_stack_size":1,"minecraft:custom_data":{max_stack_size:100}}"#
             )),
+        );
+    }
+
+    #[test]
+    fn container_slots_keep_the_last_entry_for_a_slot_in_slot_order() {
+        // `ItemContainerContents.fromSlots` treats the entries as an indexed
+        // list: a repeated slot replaces the earlier item, and `asSlots`
+        // writes the non-empty slots in slot order.
+        let stack = parse_stack(
+            r#"{id:"minecraft:chest",count:1,components:{container:[
+                {slot:2,item:{id:"minecraft:dirt",count:2}},
+                {slot:0,item:{id:"minecraft:stone",count:1}},
+                {slot:0,item:{id:"minecraft:stone",count:3}}
+            ]}}"#,
+        )
+        .unwrap()
+        .expect("the chest stack");
+        let decoded: Vec<_> = stack
+            .data()
+            .unwrap()
+            .container
+            .iter()
+            .map(|(slot, item)| (*slot, item.count))
+            .collect();
+        assert_eq!(decoded, vec![(0, 3), (2, 2)]);
+        assert_eq!(
+            encode_components(&stack),
+            Some(Tag::Compound(patch(
+                r#"{"minecraft:container":[
+                    {slot:0,item:{id:"minecraft:stone",count:3}},
+                    {slot:2,item:{id:"minecraft:dirt",count:2}}
+                ]}"#
+            ))),
+        );
+    }
+
+    #[test]
+    fn container_air_entries_are_empty_slots() {
+        let stack = parse_stack(
+            r#"{id:"minecraft:chest",count:1,components:{container:[
+                {slot:0,item:{id:"minecraft:stone",count:1}},
+                {slot:0,item:{id:"minecraft:air"}},
+                {slot:1,item:{id:"minecraft:air"}},
+                {slot:2,item:{id:"minecraft:dirt",count:2}}
+            ]}}"#,
+        )
+        .unwrap()
+        .expect("the chest stack");
+        assert_eq!(
+            stack
+                .data()
+                .unwrap()
+                .container
+                .iter()
+                .map(|(slot, item)| (*slot, item.count))
+                .collect::<Vec<_>>(),
+            vec![(2, 2)],
+        );
+        assert_eq!(
+            encode_components(&stack),
+            Some(Tag::Compound(patch(
+                r#"{"minecraft:container":[{slot:2,item:{id:"minecraft:dirt",count:2}}]}"#
+            ))),
+        );
+    }
+
+    #[test]
+    fn container_air_entries_that_empty_the_component_encode_an_empty_list() {
+        let stack = parse_stack(
+            r#"{id:"minecraft:chest",count:1,components:{container:[
+                {slot:0,item:{id:"minecraft:stone",count:1}},
+                {slot:0,item:{id:"minecraft:air"}},
+                {slot:1,item:{id:"minecraft:air"}},
+                {slot:2,item:{id:"minecraft:dirt",count:2}},
+                {slot:2,item:{id:"minecraft:air"}}
+            ]}}"#,
+        )
+        .unwrap()
+        .expect("the chest stack");
+        assert!(stack.data().unwrap().container.is_empty());
+        assert_eq!(
+            encode_components(&stack),
+            Some(Tag::Compound(patch(r#"{"minecraft:container":[]}"#))),
         );
     }
 
@@ -3575,18 +3934,18 @@ mod tests {
             (",show_particles:0b,show_icon:0b", 0),
             (",show_particles:0b,show_icon:1b,ambient:1b", 1),
         ] {
-            let contents = |suffix: &str| {
+            let contents = |amplifier: &str, suffix: &str| {
                 format!(
-                    r#"{{potion:"minecraft:water",custom_color:123456,custom_effects:[{{id:"minecraft:speed",duration:100,amplifier:2{suffix}}}]}}"#
+                    r#"{{potion:"minecraft:water",custom_color:123456,custom_effects:[{{id:"minecraft:speed",duration:100,amplifier:{amplifier}{suffix}}}]}}"#
                 )
             };
             let input = parse(&format!(
                 r#"{{"minecraft:potion_contents":{},"minecraft:custom_data":{{keep:7}}}}"#,
-                contents(flags)
+                contents("2", flags)
             ));
             let expected = parse(&format!(
                 r#"{{"minecraft:potion_contents":{},"minecraft:custom_data":{{keep:7}}}}"#,
-                contents(&format!("{flags},show_icon:{icon}b"))
+                contents("2b", &format!("{flags},show_icon:{icon}b"))
             ));
             let (damage, extra) = decode_components(Some(&input));
             let decoded = ItemStack {
@@ -4379,6 +4738,22 @@ mod tests {
     }
 
     #[test]
+    fn component_keys_with_a_leading_colon_use_the_default_namespace() {
+        let tag = command_components("[:max_stack_size=1]").unwrap();
+        assert_eq!(tag.get("minecraft:max_stack_size"), Some(&Tag::Int(1)));
+
+        let tag = command_components(
+            r#"[bundle_contents=[{id:"minecraft:end_stone",count:50,components:{":max_stack_size":1}}]]"#,
+        )
+        .unwrap();
+        let (_, data) = decode_components(Some(&tag));
+        assert_eq!(
+            data.unwrap().bundle_contents[0].own_max_stack_size(),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn debug_stick_state_round_trips() {
         let mut stack = ItemStack::new("minecraft:debug_stick", 1);
         stack
@@ -4687,6 +5062,127 @@ mod tests {
 #[cfg(test)]
 mod carried_component_tests {
     use super::*;
+
+    #[test]
+    fn saved_nested_numbers_use_their_component_codec_types() {
+        let stack = parse_stack(r#"
+            {id:"minecraft:stick",count:1,components:{
+                "minecraft:food":{nutrition:3,saturation:0.25d},
+                "minecraft:use_cooldown":{seconds:2,cooldown_group:"example:group"},
+                "minecraft:tool":{default_mining_speed:2,rules:[{blocks:"minecraft:stone",speed:4d}]},
+                "minecraft:attribute_modifiers":[{type:"minecraft:attack_damage",id:"example:bonus",amount:3,operation:"add_value",slot:"any"}],
+                "minecraft:potion_contents":{custom_effects:[{id:"minecraft:speed",duration:20,amplifier:200}]}
+            }}
+        "#).unwrap().unwrap();
+        let saved = encode_components(&stack).unwrap();
+        let get = |id| saved.get(id).unwrap();
+        assert_eq!(
+            get("minecraft:food").get("saturation"),
+            Some(&Tag::Float(0.25_f32.to_bits()))
+        );
+        assert_eq!(get("minecraft:food").get("nutrition"), Some(&Tag::Int(3)));
+        assert_eq!(
+            get("minecraft:use_cooldown").get("seconds"),
+            Some(&Tag::Float(2.0_f32.to_bits()))
+        );
+        let tool = get("minecraft:tool");
+        assert_eq!(
+            tool.get("default_mining_speed"),
+            Some(&Tag::Float(2.0_f32.to_bits()))
+        );
+        let Some(Tag::List(rules)) = tool.get("rules") else {
+            panic!("tool rules")
+        };
+        assert_eq!(rules[0].get("speed"), Some(&Tag::Float(4.0_f32.to_bits())));
+        let Tag::List(modifiers) = get("minecraft:attribute_modifiers") else {
+            panic!("attribute modifiers")
+        };
+        assert_eq!(
+            modifiers[0].get("amount"),
+            Some(&Tag::Double(3.0_f64.to_bits()))
+        );
+        assert_eq!(modifiers[0].get("slot"), None);
+        let Some(Tag::List(effects)) = get("minecraft:potion_contents").get("custom_effects")
+        else {
+            panic!("custom effects")
+        };
+        assert_eq!(effects[0].get("amplifier"), Some(&Tag::Byte(-56)));
+        let nbt = crate::item_nbt::item_to_nbt(&stack);
+        let reloaded = crate::item_nbt::item_from_nbt(&nbt).unwrap();
+        assert_eq!(
+            reloaded.custom_potion_effects(),
+            [("minecraft:speed".into(), 20, 200)]
+        );
+    }
+
+    #[test]
+    fn nested_food_with_equivalent_numeric_tag_is_not_saved_over_prototype() {
+        let Tag::Compound(prototype) = Tag::compound([(
+            "minecraft:food",
+            Tag::compound([
+                ("nutrition", Tag::Int(3)),
+                ("saturation", Tag::Float(0.25_f32.to_bits())),
+            ]),
+        )]) else {
+            unreachable!()
+        };
+        let prototypes =
+            std::collections::HashMap::from([("minecraft:apple".to_owned(), prototype)]);
+        let stack = parse_stack_in(
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:food":{nutrition:3,saturation:0.25d}}}"#,
+            &prototypes,
+        ).unwrap().unwrap();
+        assert_eq!(encode_components(&stack), None);
+    }
+
+    #[test]
+    fn saved_scalar_float_components_use_float_tags() {
+        let stack = parse_stack(r#"{id:"minecraft:nether_gold_ore",count:1,components:{"minecraft:potion_duration_scale":0.25d,"minecraft:minimum_attack_charge":1,"example:raw":2d}}"#)
+            .unwrap()
+            .unwrap();
+        let saved = encode_components(&stack).unwrap();
+        assert_eq!(
+            saved.get("minecraft:potion_duration_scale"),
+            Some(&Tag::Float(0.25_f32.to_bits()))
+        );
+        assert_eq!(
+            saved.get("minecraft:minimum_attack_charge"),
+            Some(&Tag::Float(1.0_f32.to_bits()))
+        );
+        assert_eq!(
+            saved.get("example:raw"),
+            Some(&Tag::Double(2.0_f64.to_bits()))
+        );
+    }
+
+    #[test]
+    fn potion_duration_scale_equal_to_prototype_is_not_saved() {
+        let id = "minecraft:honey_bottle";
+        let component = "minecraft:potion_duration_scale";
+        let Tag::Compound(prototype) = Tag::compound([(component, Tag::Float(1.0_f32.to_bits()))])
+        else {
+            unreachable!();
+        };
+        let prototypes = std::collections::HashMap::from([(id.to_owned(), prototype)]);
+        let equal = parse_stack_in(
+            r#"{id:"minecraft:honey_bottle",count:1,components:{"minecraft:potion_duration_scale":1d}}"#,
+            &prototypes,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(encode_components(&equal), None);
+
+        let distinct = parse_stack_in(
+            r#"{id:"minecraft:honey_bottle",count:1,components:{"minecraft:potion_duration_scale":0.5d}}"#,
+            &prototypes,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            encode_components(&distinct).unwrap().get(component),
+            Some(&Tag::Float(0.5_f32.to_bits()))
+        );
+    }
 
     #[test]
     fn invalid_payload_replacements_leave_existing_component_unchanged() {

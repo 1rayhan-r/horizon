@@ -363,6 +363,10 @@ impl Game<'_> {
         motion.position = Vec3::new(g.position[0], g.position[1], g.position[2]);
         motion.entity_id = g.entity_id;
         motion.ground.on_ground = g.on_ground;
+        motion.ground.horizontal_collision = g.horizontal_collision;
+        motion.collision.horizontal = g.horizontal_collision;
+        motion.collision.vertical = g.vertical_collision;
+        motion.collision.below = g.vertical_collision_below;
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
@@ -402,6 +406,10 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);
@@ -463,6 +471,10 @@ impl Game<'_> {
         let cooldowns = std::mem::replace(&mut self.cooldowns, std::mem::take(&mut play.cooldowns));
         let xp_delay = std::mem::replace(&mut self.xp_delay, play.xp_delay);
         let attack_ticks = std::mem::replace(&mut self.attack_ticks, play.attack_ticks);
+        let hand_strength = std::mem::replace(
+            &mut self.hand_strength,
+            std::mem::take(&mut play.hand_strength),
+        );
         let attack_item = std::mem::replace(&mut self.attack_item, play.attack_item.take());
         let attack_item_broken =
             std::mem::replace(&mut self.attack_item_broken, play.attack_item_broken);
@@ -663,6 +675,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             attack_item_broken,
             swing,
@@ -823,6 +836,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             attack_item_broken,
             swing,
@@ -1029,6 +1043,7 @@ impl Game<'_> {
         play.cooldowns = std::mem::replace(&mut self.cooldowns, cooldowns);
         play.xp_delay = std::mem::replace(&mut self.xp_delay, xp_delay);
         play.attack_ticks = std::mem::replace(&mut self.attack_ticks, attack_ticks);
+        play.hand_strength = std::mem::replace(&mut self.hand_strength, hand_strength);
         play.attack_item = std::mem::replace(&mut self.attack_item, attack_item);
         play.attack_item_broken =
             std::mem::replace(&mut self.attack_item_broken, attack_item_broken);
@@ -1131,6 +1146,10 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);
@@ -1154,6 +1173,9 @@ impl Game<'_> {
             if let Some(mut m) = player {
                 // Travel can end a glide on a climbable before the next action.
                 g.fall_flying = m.fall_flying;
+                g.horizontal_collision = m.collision.horizontal;
+                g.vertical_collision = m.collision.vertical;
+                g.vertical_collision_below = m.collision.below;
                 g.health = m.health.health();
                 g.food = m.health.food.food;
                 g.saturation = m.health.food.saturation;
