@@ -372,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .clone();
                     ("sprite", baked, json!({"sprite":sprite,"mask":mask}))
                 }
-                LayerContent::Missing => {
+                LayerContent::Missing | LayerContent::Refused => {
                     ("model", bake(&mut baked_cache, MISSING_MODEL), json!({}))
                 }
                 LayerContent::Parts(_) => {
