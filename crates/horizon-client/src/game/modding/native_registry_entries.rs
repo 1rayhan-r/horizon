@@ -70,7 +70,7 @@ impl Game<'_> {
         &self,
         registry: &str,
     ) -> Option<&std::collections::HashMap<String, serde_json::Value>> {
-        self.res.providers().registry(registry)
+        self.active_providers().registry(registry)
     }
     fn local_registry(&self, registry: &str) -> Option<LocalRegistry<'_>> {
         Some(match registry {
@@ -180,11 +180,22 @@ impl Game<'_> {
         {
             return true;
         }
+        if let Some(tables) = &self.world_tables
+            && let Some(kind) = registry.strip_prefix("minecraft:")
+            && horizon_client::lan::data::world::KINDS.contains(&kind)
+        {
+            return tables.bound.files.contains(kind, id);
+        }
         if let Some(table) = self.local_registry(registry) {
             return table.contains(id);
         }
         if registry == "minecraft:dimension" {
-            return self.level(id).is_some();
+            return self.level(id).is_some()
+                || self
+                    .regions
+                    .dim_borders
+                    .keys()
+                    .any(|dimension| dimension.id() == id);
         }
         if registry == "minecraft:trial_spawner" {
             return horizon_client::mobs::trial_spawner::registry_contains(id).unwrap_or(false);
@@ -248,17 +259,35 @@ impl Game<'_> {
             }
             return network_entries(&remote.builtin, &remote.registries, &registry);
         }
+        if let Some(tables) = &self.world_tables
+            && let Some(kind) = registry.strip_prefix("minecraft:")
+            && horizon_client::lan::data::world::KINDS.contains(&kind)
+        {
+            return identifiers(tables.bound.files.entries(kind).map(|(id, _)| id));
+        }
         if let Some(table) = self.local_registry(&registry) {
             return identifiers(table.ids());
         }
         if registry == "minecraft:dimension" {
-            return identifiers(
+            let mut extra: Vec<&str> = self
+                .regions
+                .dim_borders
+                .keys()
+                .map(|dimension| dimension.id())
+                .collect();
+            extra.sort_unstable();
+            return Some(identifiers_ordered(
                 std::iter::once(self.dim.id())
-                    .chain(self.levels.parked.keys().map(|dimension| dimension.id())),
-            );
+                    .chain(self.levels.parked.keys().map(|dimension| dimension.id()))
+                    .chain(extra),
+            ));
         }
         if registry == "minecraft:trial_spawner" {
-            return identifiers(horizon_client::mobs::trial_spawner::registry_ids()?);
+            return identifiers(
+                horizon_client::mobs::trial_spawner::registry_ids()?
+                    .iter()
+                    .map(String::as_str),
+            );
         }
         if let Some(entries) = self.res.behaviours().live_features().and_then(|features| {
             features

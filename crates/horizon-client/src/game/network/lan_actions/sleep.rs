@@ -124,7 +124,7 @@ impl Game<'_> {
             let mut wake_immediately = gone;
             // Player.tick's bed-rule check precedes living-entity continuation.
             if keep_sleeping && bed_exists {
-                let problem = self.sleep_problem(true, true);
+                let problem = self.sleep_problem(head, true);
                 let mut may_continue = None;
                 if let Some(name) = name.as_deref() {
                     self.native_can_continue_sleeping(
@@ -139,7 +139,7 @@ impl Game<'_> {
                 keep_sleeping = may_continue.unwrap_or(problem.is_none());
             }
             if keep_sleeping {
-                let problem = self.sleep_problem(bed_exists, false);
+                let problem = self.sleep_problem(head, false);
                 let mut may_continue = None;
                 if let Some(name) = name.as_deref() {
                     self.native_can_continue_sleeping(
@@ -201,7 +201,7 @@ impl Game<'_> {
             }
         }
         if let Some(host) = &self.lan {
-            let away = host.hub.away_sleep;
+            let away = host.hub.away_sleep_for(self.dim.id());
             active += away.0;
             sleeping += away.1;
             deep += away.2;
@@ -262,7 +262,11 @@ impl Game<'_> {
             .lan
             .as_ref()
             .is_some_and(|host| host.hub.guests.simulation_iter().any(|g| host.hub.here(g)));
-        if !host_here && !guests_here {
+        let away_here = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.away_sleep_for(self.dim.id()).0 > 0);
+        if !host_here && !guests_here && !away_here {
             return;
         }
         let (active, sleeping, _) = self.sleep_counts();

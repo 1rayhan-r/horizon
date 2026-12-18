@@ -127,8 +127,11 @@ impl Game<'_> {
         if p.arrow.is_none() || !self.item_frames.iter().any(|f| f.id == id) {
             return false;
         }
-        let by_player = p.owner == Some(Who::Player);
-        let hurt = self.projectile_hurts_frame(id, by_player, by_player && self.creative);
+        let source = super::super::nonliving_hurt::projectile_by(p);
+        let creative = self.creative_source_of(source);
+        let damage_type =
+            horizon_client::health::damage_type(self.projectile_damage_kind(p), source.is_some());
+        let hurt = self.projectile_hurts_frame_from(id, source, creative, damage_type);
         let outcome = if hurt {
             EntityHit::Hurt
         } else {
@@ -279,14 +282,13 @@ impl Game<'_> {
     pub(super) fn native_projectile_pre_batch(
         &mut self,
         ticking: &impl Fn(i32, i32) -> bool,
-        through: u32,
     ) -> (super::super::native_ticks::TickRound, bool) {
         let mut round = self.native_tick_round();
         if round.is_listening() {
             let mut i = 0;
             while let Some(p) = self.creatures.projectiles.get(i) {
                 let (id, join, at, kind) = (p.id, p.join, p.position, p.entity_type());
-                if id <= through
+                if !self.entity_joined_this_pass(id)
                     && ticking(at.x.floor() as i32, at.z.floor() as i32)
                     && !round.each(kind)
                 {
@@ -301,7 +303,7 @@ impl Game<'_> {
                             .creatures
                             .projectiles
                             .iter()
-                            .position(|p| p.id <= through && p.join > join)
+                            .position(|p| !self.entity_joined_this_pass(p.id) && p.join > join)
                             .unwrap_or(self.creatures.projectiles.len());
                         continue;
                     }
@@ -314,7 +316,7 @@ impl Game<'_> {
                 .creatures
                 .projectiles
                 .iter()
-                .any(|p| p.id <= through && round.each(p.entity_type()));
+                .any(|p| !self.entity_joined_this_pass(p.id) && round.each(p.entity_type()));
         (round, has_each)
     }
 
