@@ -761,7 +761,7 @@ mod tests {
                     suggestions: None,
                 },
                 literal("big", vec![2], false),
-                argument("n", "brigadier:long", props.data, true),
+                argument("n", "minecraft:long", props.data, true),
             ],
             root: 0,
         };
@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(ctx.get("n"), Some(&crate::Arg::Long(9_000_000_000)));
         assert!(
             d.parse("big 1.5", &reg).executable().is_err(),
-            "brigadier:long must not accept fractional numbers"
+            "the wire long argument must not accept fractional numbers"
         );
         assert!(d.parse("big 9000000001", &reg).executable().is_err());
         assert!(d.parse("big -6", &reg).executable().is_err());

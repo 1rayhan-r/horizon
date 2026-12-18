@@ -1354,8 +1354,8 @@ fn unknown_packets_keep_their_payload() {
     let id = crate::ids::play::clientbound::CUSTOM_REPORT_DETAILS;
     let p = Clientbound::decode(id, &[1, 2, 3]).unwrap();
     assert_eq!(p, Clientbound::Unknown(id, vec![1, 2, 3]));
-    // 139 is a two-byte VarInt id.
-    assert_eq!(p.encode(), [0x8B, 0x01, 1, 2, 3]);
+    // In 26.4, 140 is a two-byte VarInt id.
+    assert_eq!(p.encode(), [0x8C, 0x01, 1, 2, 3]);
 }
 
 /// ClientboundDebugSamplePacket: a long array (`readLongArray`) and the

@@ -1468,7 +1468,7 @@ mod tests {
         // 257 local entries would need nine bits, but the recording uses seven.
         let mut map: Vec<u16> = (0..257).collect();
         map.swap(0, 64);
-        let mut format = ChunkFormat::for_replay(map);
+        let mut format = ChunkFormat::for_replay(map).with_noise_biomes(true);
         format.sections = 2;
         let sections = [0, 64].map(|base| {
             let ids: [i32; 64] = std::array::from_fn(|i| base + i as i32);
@@ -1491,6 +1491,37 @@ mod tests {
         assert_eq!(chunk.sections[0].biomes.get(63), 63);
         assert_eq!(chunk.sections[1].biomes.get(0), 0);
         assert_eq!(chunk.sections[1].biomes.get(63), 127);
+    }
+
+    #[test]
+    fn replay_local_block_biomes_do_not_widen_consecutive_direct_sections() {
+        // Our 1025-entry mapping needs eleven bits, but the 26.4 wire uses nine.
+        let mut map: Vec<u16> = (0..1025).collect();
+        map.swap(0, 64);
+        let mut format = ChunkFormat::for_replay(map);
+        format.sections = 2;
+        let sections = [0, 64].map(|base| {
+            let ids: Vec<i32> = (0..4096).map(|i| base + i % 320).collect();
+            let biomes = Paletted::from_values(&ids, Wiring::BlockBiomes, 9);
+            assert_eq!(biomes.bits, 9);
+            Wire {
+                non_empty: 4096,
+                fluids: 0,
+                states: Paletted::from_values(&[1; 4096], Wiring::Blocks, 16),
+                biomes,
+            }
+        });
+        let mut boxed = packet(0, 1);
+        let C::LevelChunkWithLight(p) = &mut *boxed else {
+            panic!("not a chunk packet");
+        };
+        p.chunk.buffer = ChunkData::from_sections(&sections);
+        let chunk = format.column(p).unwrap();
+        assert!(chunk.block_biomes());
+        assert_eq!(chunk.sections[0].biomes.get(0), 64);
+        assert_eq!(chunk.sections[0].biomes.get(4095), 255);
+        assert_eq!(chunk.sections[1].biomes.get(0), 0);
+        assert_eq!(chunk.sections[1].biomes.get(4095), 319);
     }
 
     /// A recording without registry data still decodes its chunks' wire biome ids with the
