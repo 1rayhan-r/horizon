@@ -501,12 +501,7 @@ impl Game<'_> {
     /// The extent of `dim`'s own border (`ServerLevel.getWorldBorder`), the level in place or a
     /// parked one.
     fn border_bounds_of(&self, dim: Dim) -> BorderBounds {
-        let border = if dim == self.dim {
-            &self.border
-        } else {
-            self.levels.parked_border(dim).unwrap_or(&self.border)
-        };
-        let [min_x, min_z, max_x, max_z] = border.bounds();
+        let [min_x, min_z, max_x, max_z] = self.border_of(dim).bounds();
         BorderBounds {
             min_x,
             min_z,
@@ -2459,6 +2454,11 @@ impl Game<'_> {
         self.portals.dirty = true;
     }
 
+    /// Whether any entity portal arrivals are still waiting to land in this game.
+    pub(super) fn has_portal_arrivals(&self) -> bool {
+        !self.portals.arrivals.is_empty()
+    }
+
     /// How many arrivals wait for the level in place.
     pub(super) fn arrivals_waiting_here(&self) -> usize {
         self.portals
@@ -2475,14 +2475,21 @@ impl Game<'_> {
             && self.regions.crossing.arrivals_stuck > super::region_entities::ARRIVAL_STUCK_TICKS
     }
 
-    /// Whether this is a region's game and chunk `chunk` is not its own ground.
+    /// Whether chunk `chunk` belongs to another game of this level (not this region's ground, or
+    /// owned by a resident region when this is the server's game): this game's streamer will never
+    /// load or light it.
     pub(super) fn region_lacks_chunk(&self, chunk: (i32, i32)) -> bool {
-        self.regions.link.as_ref().is_some_and(|l| {
-            l.shared
+        if let Some(l) = self.regions.link.as_ref() {
+            return l
+                .shared
                 .map
                 .owner_of_chunk(chunk)
-                .is_none_or(|o| o.id != l.id)
-        })
+                .is_none_or(|o| o.id != l.id);
+        }
+        self.regions
+            .resident
+            .get(&self.dim)
+            .is_some_and(|set| !set.shared.server_owns(chunk))
     }
 
     /// Mob `id` on its way through a Nether portal into the level in place, its exit near `approximate`
@@ -3289,12 +3296,12 @@ mod tests {
     }
 
     /// `FallingBlockEntity.forceTickAfterTeleportToDuplicate` gated by `[exploits]
-    /// allow_gravity_block_duplication`: when `false`, falling sand that enters an End portal
+    /// disable_gravity_block_duplication`: when `true`, falling sand that enters an End portal
     /// transfers to the End once and neither drops as an item nor places a block in the source
     /// dimension.
     #[test]
     #[ignore = "daily"]
-    fn end_portal_falling_block_respects_allow_gravity_block_duplication() {
+    fn end_portal_falling_block_respects_disable_gravity_block_duplication() {
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
         game.world
@@ -3309,8 +3316,8 @@ mod tests {
         let sand = registry.default_state("minecraft:sand").unwrap();
         let end_portal = registry.default_state("minecraft:end_portal").unwrap();
 
-        for allow_dupe in [true, false] {
-            game.exploits.allow_gravity_block_duplication = allow_dupe;
+        for disable_dupe in [false, true] {
+            game.exploits.disable_gravity_block_duplication = disable_dupe;
 
             // Case 1: sand hits stone directly under an end_portal block (cannot place into
             // end_portal, so vanilla drops a sand item in Overworld AND sends one to the End).
@@ -3341,22 +3348,23 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                support: Default::default(),
                 size_answer: None,
             });
             game.tick_one_falling(0, &[]).unwrap();
             assert!(game.falling.is_empty());
             assert_eq!(game.portals.arrivals.len(), 1);
             assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
-            if allow_dupe {
+            if !disable_dupe {
                 assert_eq!(
                     game.dropped.len(),
                     1,
-                    "vanilla End-portal gravity-block drop duplication stays intact when true"
+                    "vanilla End-portal gravity-block drop duplication stays intact when false"
                 );
             } else {
                 assert!(
                     game.dropped.is_empty(),
-                    "no duplicate item should drop in source dimension when allow_gravity_block_duplication = false"
+                    "no duplicate item should drop in source dimension when disable_gravity_block_duplication = true"
                 );
             }
 
@@ -3389,23 +3397,24 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                support: Default::default(),
                 size_answer: None,
             });
             game.tick_one_falling(0, &[]).unwrap();
             assert!(game.falling.is_empty());
             assert_eq!(game.portals.arrivals.len(), 1);
             assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
-            if allow_dupe {
+            if !disable_dupe {
                 assert_eq!(
                     game.world.block(0, 61, 0),
                     sand,
-                    "vanilla End-portal gravity-block placement duplication stays intact when true"
+                    "vanilla End-portal gravity-block placement duplication stays intact when false"
                 );
             } else {
                 assert_eq!(
                     game.world.block(0, 61, 0),
                     air,
-                    "no duplicate block should place in source dimension when allow_gravity_block_duplication = false"
+                    "no duplicate block should place in source dimension when disable_gravity_block_duplication = true"
                 );
                 assert!(game.dropped.is_empty());
             }
@@ -3553,3 +3562,7 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/nether_portal_stand_tests.rs"]
 mod stand_tests;
+
+#[cfg(test)]
+#[path = "tests/nether_portal_region_border_tests.rs"]
+mod region_border_tests;

@@ -57,7 +57,7 @@
 //! # Integration sketch
 //!
 //! ```ignore
-//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, Ticks, flags};
+//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, PlacementSource, Ticks, flags};
 //!
 //! struct GameLevel { chunks: Chunks, random: LegacyRandom, time: i64, events: Vec<LevelEvent> }
 //! impl level::BlockEntityNeighbors for GameLevel {}
@@ -95,7 +95,7 @@
 //!
 //! // Player actions:
 //! behaviours.place_block(&mut level, &mut ticks, &PlaceContext { clicked_pos, face, hit, inside: false,
-//!     yaw, pitch, sneaking, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
+//!     source: PlacementSource::Player { yaw, pitch, sneaking }, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
 //! let state = level.block_state(pos);
 //! let block_hit = horizon_core::geometry::BlockHit { block: pos, direction: face, location: hit, inside: false };
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
@@ -233,7 +233,7 @@ pub enum LandingWrite {
 }
 pub use interact::{InteractionResult, PlayerContext, PlayerEffect, UseBranch, hit_slot};
 pub use pistons::{BlockEventData, MovingPiston};
-pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview};
+pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview, PlacementSource};
 pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
 pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
@@ -563,6 +563,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_block_burn(&self, _pos: BlockPos) -> bool {
         true
     }
+    /// Whether the big dripleaf `state` at `pos` may take `tilt` (`unstable` under an entity
+    /// standing on it, `full` from a projectile) because of the entity with id `entity`.
+    fn allow_big_dripleaf_tilt(
+        &self,
+        _pos: BlockPos,
+        _state: BlockStateId,
+        _tilt: &'static str,
+        _entity: u32,
+    ) -> bool {
+        true
+    }
     /// Select or cancel the feature a block is about to grow into; `None` when
     /// vanilla has none to place.
     fn block_grow_feature<'a>(
@@ -673,15 +684,20 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> bool {
         true
     }
-    /// Whether piston moves preserve vanilla rail duplication (`server.toml` `[exploits]
-    /// allow_rail_duplication`). Defaults to `true` for 1:1 vanilla 26.3 parity.
-    fn allow_rail_duplication(&self) -> bool {
-        true
+    /// Whether piston moves disable vanilla rail duplication (`server.toml` `[exploits]
+    /// disable_rail_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_rail_duplication(&self) -> bool {
+        false
     }
-    /// Whether piston moves preserve vanilla carpet duplication (`server.toml` `[exploits]
-    /// allow_carpet_duplication`). Defaults to `true` for 1:1 vanilla 26.3 parity.
-    fn allow_carpet_duplication(&self) -> bool {
-        true
+    /// Whether piston moves disable vanilla carpet duplication (`server.toml` `[exploits]
+    /// disable_carpet_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_carpet_duplication(&self) -> bool {
+        false
+    }
+    /// Whether piston moves disable vanilla TNT entity duplication (`server.toml` `[exploits]
+    /// disable_tnt_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_tnt_duplication(&self) -> bool {
+        false
     }
     /// Observe the piston at `piston` having pushed the blocks `push` one step
     /// `direction` and destroyed `destroy`, at the end of
@@ -733,17 +749,22 @@ pub trait LevelAccess: BlockEntityNeighbors {
         false
     }
     /// Observe `BlockState.handleNeighborChanged` before the block handles it,
-    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the level
-    /// itself (a diode schedules its tick there). The default does nothing;
-    /// implementations must not alter the update queue.
+    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the mutable
+    /// level itself (a part may read signals, schedule ticks, or write blocks
+    /// immediately). Any follow-up neighbour updates from `Behaviours::set_block`
+    /// queue onto the active `NeighborUpdater` and stay bounded by `updater.max`.
+    /// Returns `true` when a listener ran so the caller can re-check whether the
+    /// block at `pos` changed before running vanilla handling on `state`. The
+    /// default does nothing and returns `false`.
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _changed: BlockId,
         _moved: bool,
-    ) {
+    ) -> bool {
+        false
     }
     /// Whether the block `state` must not run its template's own behaviour now: a mod block
     /// whose mod is installed and switched off. Its hooks are off, and the template's ticks,
@@ -852,6 +873,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _new: &mut Option<BlockStateId>,
     ) {
     }
+    /// An item's placement source override, before `BlockPlaceContext` resolves
+    /// the target. `None` retains the source of the original click.
+    fn placement_source(&self, _context: &PlacementContext) -> Option<PlacementSource> {
+        None
+    }
     /// `Block.getStateForPlacement(BlockPlaceContext)` for the block whose
     /// default state is `state`, before the block computes the state it is
     /// placed in: a native mod chooses it for its own blocks (a block that
@@ -865,6 +891,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
+        _ticks: &Ticks,
         _state: BlockStateId,
         _context: &PlacementContext,
         _fluid: FluidState,
@@ -879,6 +906,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// default does nothing.
     fn before_can_survive(
         &self,
+        _ticks: &Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _survives: &mut Option<bool>,
@@ -1089,6 +1117,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// attribute).
     fn increased_fire_burnout(&self, _pos: BlockPos) -> bool {
         false
+    }
+    /// The `CREAKING_ACTIVE` environment attribute at `pos`
+    /// (`Level.environmentAttributes().getValue(CREAKING_ACTIVE, pos)`), sampled
+    /// through the dimension, biome and timeline layers. None when the level
+    /// samples no environment attributes: the caller then reads the built-in
+    /// day timeline's window.
+    fn creaking_active(&self, _pos: BlockPos) -> Option<bool> {
+        None
     }
     /// `Level.isUnobstructed(state, pos, context)`: whether the state's
     /// collision shape at `pos` would intersect an entity.
@@ -2059,6 +2095,7 @@ impl Behaviours {
     }
     /// `BigDripleafBlock.entityInside` for an entity whose box is inside
     /// `pos`: whether it is on the ground and its feet's y (`canEntityTilt`).
+    /// `entity` is its id.
     pub fn entity_on_big_dripleaf<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -2066,19 +2103,22 @@ impl Behaviours {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         self.sim(level, ticks)
-            .big_dripleaf_entity_inside(pos, on_ground, feet_y);
+            .big_dripleaf_entity_inside(pos, on_ground, feet_y, entity);
     }
     /// `BigDripleafBlock.onProjectileHit`: true when a projectile hit a leaf.
-    /// Unlike entityInside, this tilts powered leaves too.
+    /// Unlike entityInside, this tilts powered leaves too. `projectile` is its id.
     pub fn big_dripleaf_projectile_hit<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        projectile: u32,
     ) -> bool {
-        self.sim(level, ticks).big_dripleaf_projectile_hit(pos)
+        self.sim(level, ticks)
+            .big_dripleaf_projectile_hit(pos, projectile)
     }
     /// `BellBlock.onProjectileHit` for a projectile that hit `face` of the
     /// block at `pos` at height `hit_y`. False when the block is not a bell
@@ -2153,6 +2193,10 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     pub b: &'a Behaviours,
     pub level: &'a mut L,
     pub ticks: &'a mut Ticks,
+    /// Optional read-only ticks used for signal inputs (`comparator_outputs`,
+    /// `moving_pistons`) when a dry-run query borrows live signal state while
+    /// writing any scheduled ticks into a separate scratch `Ticks`.
+    pub(crate) signal_ticks: Option<&'a Ticks>,
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
@@ -2175,7 +2219,7 @@ impl<'a, L: LevelAccess + ?Sized> Sim<'a, L> {
         Signals {
             b: self.b,
             level: &*self.level,
-            ticks: &*self.ticks,
+            ticks: self.signal_ticks.unwrap_or(&*self.ticks),
             wire_signal_off: self.wire_signal_off.get(),
         }
     }
@@ -2203,6 +2247,7 @@ impl Behaviours {
             b: self,
             level,
             ticks,
+            signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
         }
     }

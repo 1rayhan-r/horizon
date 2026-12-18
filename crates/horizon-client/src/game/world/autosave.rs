@@ -58,8 +58,19 @@ impl Game<'_> {
         self.player_autosaves.writes_finished()
     }
 
-    pub(super) fn save_game_metadata(&mut self) -> Result<()> {
+    /// `wait` makes this save synchronous: `level.dat` is written here, and a pending autosave
+    /// write of it is waited for. The autosave queues the tag its tick built and lets the
+    /// metadata writer put the file in place.
+    pub(super) fn save_game_metadata(&mut self, wait: bool) -> Result<()> {
         self.save.check_storage()?;
+        // An earlier autosave's `level.dat` may still be in flight: it goes before this
+        // tick's, so the tag built below and any synchronous write cannot be overtaken.
+        // An earlier failure is logged rather than blocking this newer save from replacing it.
+        if let Err(error) = self.world_writes.flush() {
+            log::warn!(
+                "Horizon: an earlier autosave's level.dat did not reach the disk: {error}"
+            );
+        }
         self.save_maps();
         self.save_random_sequences();
         self.save_fight();
@@ -94,14 +105,27 @@ impl Game<'_> {
             // Crash teardown: `sync_level` filled the player from whatever is in place, not
             // from the owner's last consistent state.
             self.level.write_keeping_player(&self.world_root)?;
-        } else {
+            self.world_writes.clear_error();
+            self.drop_legacy_pack_selection();
+        } else if wait {
             write_level_for_role(
                 &mut self.level,
                 &self.world_root,
                 self.options.execution_role,
             )?;
+            self.world_writes.clear_error();
+            self.drop_legacy_pack_selection();
+        } else {
+            let mut dat = build_level_for_role(
+                &mut self.level,
+                &self.world_root,
+                self.options.execution_role,
+            )?;
+            if let Some(path) = self.legacy_pack_selection_to_drop() {
+                dat = dat.remove_after_write(path);
+            }
+            self.world_writes.write(dat)?;
         }
-        self.drop_legacy_pack_selection();
         // PlayerEvent.SaveToFile for the owner, once level.dat is written.
         if let Some((uuid, name)) = stored_owner {
             let directory = horizon_client::lan::playerdata::directory(&self.world_root);
@@ -209,10 +233,30 @@ impl Game<'_> {
         // The chunk bytes are written first, as vanilla does. Keep their ledger seals pending
         // until save_game_metadata has durably written the matching player files, so a crash in
         // between cannot make an older player file look authoritative without an alert.
-        self.save_level_pass_inner(wait, wait, false, false, terminal_shutdown)?;
-        self.save_parked_levels_inner(wait, false, false, terminal_shutdown)?;
-        // Only after all server-side level writes succeed, advance the save round once and post
-        // it to every active resident region so regions can save in parallel with metadata/players.
+        let mut limbo_error = None;
+        if let Err(error) =
+            self.save_level_pass_inner(wait, wait, false, false, terminal_shutdown)
+        {
+            if error.is::<super::persist::LimboEntityReadError>() {
+                limbo_error = Some(error);
+            } else {
+                return Err(error);
+            }
+        }
+        if let Err(error) =
+            self.save_parked_levels_inner(wait, false, false, terminal_shutdown)
+        {
+            if error.is::<super::persist::LimboEntityReadError>() {
+                if limbo_error.is_none() {
+                    limbo_error = Some(error);
+                }
+            } else {
+                return Err(error);
+            }
+        }
+        // Only after all server-side level writes succeed (or report only protected unreadable
+        // limbo chunks), advance the save round once and post it to every active resident region
+        // so regions can save in parallel with metadata/players.
         let region_round = if self.has_active_resident_regions() {
             let round = self.ask_regions_to_save(wait);
             self.dispatch_region_save_ask(false);
@@ -220,7 +264,7 @@ impl Game<'_> {
         } else {
             None
         };
-        self.save_game_metadata()?;
+        self.save_game_metadata(wait)?;
         let players_finished = self.finish_player_autosaves(wait)?;
         if wait
             && let Some(round) = region_round
@@ -235,6 +279,9 @@ impl Game<'_> {
             );
         }
         self.save.check_storage()?;
+        if let Some(error) = limbo_error {
+            return Err(error);
+        }
         self.native_world_saved(wait);
         if players_finished
             && let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance())

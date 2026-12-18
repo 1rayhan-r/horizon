@@ -130,7 +130,11 @@ impl Game<'_> {
             let mut body = g.entity_nbt_in_level(t)?;
             if !matches!(
                 t,
-                Target::Mob(_) | Target::Boat(_) | Target::Cart(_) | Target::Tnt(_)
+                Target::Mob(_)
+                    | Target::Boat(_)
+                    | Target::Cart(_)
+                    | Target::Tnt(_)
+                    | Target::General(_)
             ) && let Some(id) = crate::game::native_entities::target_id(t)
             {
                 g.put_mob_passengers(&mut body, id);
@@ -185,8 +189,7 @@ impl Game<'_> {
             // Neither is saved: `FishingHook.shouldBeSaved` and
             // `EnderDragonPart.shouldBeSaved` are false.
             Target::Hook(_) | Target::DragonPart(_) => return None,
-            // Stage 3's save owns the general record; none is saved here.
-            Target::General(_) => return None,
+            Target::General(id) => return self.general_passenger_tag(id),
             Target::Guest(_) => {
                 return self
                     .for_player(t, |g| g.command_target_nbt(Target::Player))
@@ -539,6 +542,11 @@ impl Game<'_> {
                     .professions
                     .state_index(&new.extra.profession)
                     .is_none();
+                // `LivingEntity.readAdditionalSaveData` reads the player-hurt
+                // pair the merged compound carries; the live AI restored
+                // below would otherwise discard a merge that sets them.
+                // Applied to the credit map after the slot borrow ends.
+                let mut merged_player_hurt: Option<(Option<[i32; 4]>, i32)> = None;
                 if let Some(slot) = self.mobs.iter_mut().find(|m| m.id == id) {
                     // LivingEntity.readAdditionalSaveData only replaces a decoded
                     // Brain. Keep the Allay's modeled LIKED_PLAYER when the
@@ -552,6 +560,7 @@ impl Game<'_> {
                     new.join = slot.join;
                     new.random = slot.random.clone();
                     let old = horizon_client::join_seq::store_back(slot, new);
+                    slot.needs_sync = old.needs_sync || old.no_gravity != slot.no_gravity;
                     // Entity.load does not replace the live passenger graph or
                     // the runtime seating state, even for an off-level vehicle.
                     slot.extra.mount = old.extra.mount;
@@ -606,7 +615,12 @@ impl Game<'_> {
                     if slot.species() == horizon_client::mobs::Species::Shulker {
                         horizon_client::mobs::shulker::keep_eased_peek(slot, &old);
                     }
+                    let merged_ref = slot.ai.last_hurt_by_player_ref;
+                    let merged_memory = slot.ai.last_hurt_by_player;
                     slot.ai = old.ai;
+                    slot.ai.last_hurt_by_player_ref = merged_ref;
+                    slot.ai.last_hurt_by_player = merged_memory;
+                    merged_player_hurt = Some((merged_ref, merged_memory));
                     // Mob.readAdditionalSaveData updates persistent home fields,
                     // while retaining the rest of the live AI/runtime state.
                     entity_nbt::read_mob_home(slot, &tag);
@@ -620,10 +634,28 @@ impl Game<'_> {
                     // the live level clock, just as load_mob does on admission.
                     if slot.species() == horizon_client::mobs::Species::Wolf {
                         horizon_client::mobs::adopt_anger_end(slot, self.world.game_time);
+                    } else if slot.species() == horizon_client::mobs::Species::Bee {
+                        // `NeutralMob.setTimeToRemainAngry` for a legacy
+                        // `AngerTime`, at the live level clock as on admission.
+                        horizon_client::mobs::bee::finish_load(slot, self.world.game_time);
                     } else {
                         // `readPersistentAngerSaveData` set the end time as written.
                         slot.extra.anger_stamp = Some((slot.extra.anger, slot.age));
                     }
+                }
+                // Keep the credit map naming the restored reference while
+                // its memory stands, as a load does (`resolve_last_hurt_by_refs`).
+                if let Some((Some(uuid), memory)) = merged_player_hurt
+                    && memory > 0
+                {
+                    self.last_hurt_by_player.insert(
+                        id,
+                        crate::game::combat::PlayerCredit(
+                            horizon_client::lan::playerdata::ints_uuid(uuid),
+                        ),
+                    );
+                } else if merged_player_hurt.is_some() {
+                    self.last_hurt_by_player.remove(&id);
                 }
                 if replaces_mount_inventory {
                     self.invalidate_mount_windows(id);
@@ -658,7 +690,11 @@ impl Game<'_> {
                 if let Some(slot) = self.dropped.iter_mut().find(|e| e.id == id) {
                     new.join = slot.join;
                     new.bob_offset = slot.bob_offset;
+                    if new.on_ground {
+                        new.support = slot.support;
+                    }
                     new.random = slot.random.clone();
+                    new.needs_sync = slot.needs_sync || slot.no_gravity != new.no_gravity;
                     // The item keeps its place in its section; a `Pos` into another
                     // section files it there after the items already in it.
                     let at = new.position;
@@ -697,6 +733,9 @@ impl Game<'_> {
                     new.join = slot.join;
                     new.vehicle = slot.vehicle;
                     new.fall_fly_ticks = slot.fall_fly_ticks;
+                    // Entity.load on a live stand does not overwrite its current body yaw.
+                    new.body_yaw = slot.body_yaw;
+                    new.previous_body_yaw = slot.previous_body_yaw;
                     horizon_client::join_seq::store_back(slot, new);
                 }
             }
@@ -753,6 +792,9 @@ impl Game<'_> {
                     b.previous_pitch = b.pitch;
                     b.no_gravity = entity_nbt::flag(&tag, "NoGravity");
                     b.on_ground = entity_nbt::flag(&tag, "OnGround");
+                    if !b.on_ground {
+                        b.support = Default::default();
+                    }
                     b.fire_ticks = crate::game::boats::saved_fire(&tag);
                     b.ticks_frozen = crate::game::boats::saved_ticks_frozen(&tag);
                     if b.chest {
@@ -794,6 +836,9 @@ impl Game<'_> {
                     falling.drop_item = drop_item;
                     falling.fall_distance = fall_distance;
                     falling.on_ground = entity_nbt::flag(&tag, "OnGround");
+                    if !falling.on_ground {
+                        falling.support = Default::default();
+                    }
                     falling.damage = damage;
                     // `Entity.load`: the saved `PortalCooldown` is read into
                     // the live counter; the unsaved portal process stays.
@@ -830,6 +875,9 @@ impl Game<'_> {
                 tnt.rotation = entity_nbt::loaded_rotation_over(&tag, tnt.rotation);
                 tnt.fuse = super::super::persist::tnt_fuse(&tag);
                 tnt.on_ground = entity_nbt::flag(&tag, "OnGround");
+                if !tnt.on_ground {
+                    tnt.support = Default::default();
+                }
                 tnt.fall_distance =
                     horizon_client::save::float(tag.get("fall_distance")).unwrap_or(0.0);
                 tnt.no_gravity = entity_nbt::flag(&tag, "NoGravity");
@@ -859,6 +907,9 @@ impl Game<'_> {
                 orb.value = new.value;
                 orb.age = new.age;
                 orb.on_ground = new.on_ground;
+                if !orb.on_ground {
+                    orb.support = Default::default();
+                }
                 orb.count = new.count;
                 orb.health = new.health;
                 orb.no_gravity = new.no_gravity;
@@ -916,7 +967,7 @@ impl Game<'_> {
                 let (pos, facing) =
                     entity_nbt::painting_placement_from_nbt(&tag).ok_or_else(stale)?;
                 let known = entity_nbt::painting_from_nbt(&tag)
-                    .and_then(|(_, _, v)| self.painting_variants.get(&v?).cloned());
+                    .and_then(|(_, _, v)| self.painting_variants().get(&v?).cloned());
                 let p = self
                     .paintings
                     .iter_mut()
@@ -1003,6 +1054,9 @@ impl Game<'_> {
                         p.left_owner = fresh.left_owner;
                         p.no_gravity = fresh.no_gravity;
                         p.on_ground = fresh.on_ground;
+                        if !p.on_ground {
+                            p.support = Default::default();
+                        }
                         p.air_supply = fresh.air_supply;
                         if adopt_owner {
                             p.owner = fresh.owner;
@@ -1052,6 +1106,9 @@ impl Game<'_> {
                         p.pitch = pitch;
                         p.no_gravity = entity_nbt::flag(&tag, "NoGravity");
                         p.on_ground = entity_nbt::flag(&tag, "OnGround");
+                        if !p.on_ground {
+                            p.support = Default::default();
+                        }
                         // `Projectile.readAdditionalSaveData`'s can_break
                         // (`orElse(null)` when absent/invalid): the
                         // predicate lives on the projectile, and the save
@@ -1492,7 +1549,7 @@ impl Game<'_> {
             map.entry("CustomName".into())
                 .or_insert_with(|| custom.clone());
         }
-        Self::write_pending_loot(&self.world, key, &mut tag);
+        Self::write_pending_loot(&self.world, key, &name, &mut tag);
         Some(tag)
     }
     /// `DataAccessor.setData` for both /data and /execute store.
@@ -1624,7 +1681,7 @@ impl Game<'_> {
                 .as_ref()
                 == WATER_CAULDRON
         {
-            self.after_commit(super::super::transactions::After::CauldronData(key));
+            self.after_commit_here(super::super::transactions::After::CauldronData(key));
             return;
         }
         self.mark_block_entity_updated(key);

@@ -68,6 +68,7 @@ pub(super) struct PlayerKit {
     pose: Option<horizon_client::pose::Pose>,
     mob_player: Option<(u32, u32)>,
     mob_state: Option<(u32, (i32, bool, Option<i32>))>,
+    pub combat: Option<super::combat::CombatTracker>,
 }
 
 pub(super) struct LanHost {
@@ -164,6 +165,13 @@ impl LanHost {
         }
     }
 
+    /// Test only: mark `uuid` as this host's integrated owner, as the
+    /// integrated server does for its own player.
+    #[cfg(test)]
+    pub(in crate::game) fn set_owner_for_test(&mut self, uuid: u128) {
+        self.owner = Some(Owner { uuid, saved: None });
+    }
+
     /// The players on `conns` (with their turns' state) and what is kept for the mobs `mobs` (the guest each sees,
     /// its hurt and swing state), lent to region host `r` for its tick; `guests` are the ones the hub split off for
     /// every region at once.
@@ -225,6 +233,7 @@ impl LanHost {
                 .get_mut(&dim)
                 .and_then(|s| s.remove(&id))
                 .map(|s| (id, s)),
+            combat: None,
             guest,
         })
     }
@@ -390,7 +399,12 @@ fn mob_variant_meta(
     defaults: &mut Vec<(u8, i32, Value)>,
 ) {
     let (kind, e) = (m.kind.id.as_str(), &m.extra);
-    let id = |registry: &str, name: &str| sync.id(registry, &format!("minecraft:{name}"));
+    let id = |registry: &str, name: &str| {
+        sync.id(
+            registry,
+            &horizon_client::mobs::pack_variants::qualified(name),
+        )
+    };
     match kind {
         // Axolotl.DATA_VARIANT (after AgeableMob's two).
         "minecraft:axolotl" => {
@@ -421,7 +435,6 @@ fn mob_variant_meta(
             // Each registry's default (`define(DATA_VARIANT_ID, ... TEMPERATE)`)
             // stays out of the pairing data, as other default values do.
             let name = horizon_client::mobs::finalize::variant_name(m.species(), e.variant);
-            let name = name.trim_start_matches("minecraft:");
             if let Some(v) = id(registry, name)
                 && name != "temperate"
             {
@@ -597,6 +610,11 @@ pub(super) fn mob_meta_sync(
     // A name taken away or hidden again is sent as none / false.
     defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
     defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
+    // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
+    if m.no_gravity {
+        meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
+    }
+    defaults.push((5, serializer::BOOLEAN, Value::Bool(false)));
     // LivingEntity.DATA_LIVING_ENTITY_FLAGS: using an item 1, in the off
     // hand 2 (a skeleton draws its bow). A drinking witch is the exception:
     // vanilla never sets these for her drink (her `usingTime` ends her own
@@ -656,7 +674,12 @@ pub(super) fn mob_meta_sync(
         }
     }
     let e = &m.extra;
-    let id = |registry: &str, name: &str| sync.id(registry, &format!("minecraft:{name}"));
+    let id = |registry: &str, name: &str| {
+        sync.id(
+            registry,
+            &horizon_client::mobs::pack_variants::qualified(name),
+        )
+    };
     // Pig.DATA_BOOST_TIME and Strider.DATA_BOOST_TIME (18, the first entry
     // after AgeableMob's two). The total `boost()` stored in `counter2`.
     // The default 0 is not registered: vanilla never writes it back, and the
@@ -768,13 +791,12 @@ pub(super) fn mob_meta_sync(
                 meta.push((18, serializer::BYTE, Value::Byte(flags)));
             }
             defaults.push((18, serializer::BYTE, Value::Byte(0)));
-            let (index, registry, name) = if kind == "minecraft:cat" {
-                let v = horizon_client::mobs::tame::CAT_VARIANTS[(e.variant as usize).min(10)];
-                (20, "minecraft:cat_variant", v)
+            let (index, registry) = if kind == "minecraft:cat" {
+                (20, "minecraft:cat_variant")
             } else {
-                let v = horizon_client::mobs::tame::WOLF_VARIANTS[(e.variant as usize).min(8)].0;
-                (23, "minecraft:wolf_variant", v)
+                (23, "minecraft:wolf_variant")
             };
+            let name = horizon_client::mobs::finalize::variant_name(m.species(), e.variant);
             let serializer = if index == 20 {
                 serializer::CAT_VARIANT
             } else {
@@ -1571,7 +1593,8 @@ impl Game<'_> {
         self.bind_guest_residency(&mut hub);
         self.passages.record_on(&mut hub);
         hub.rule_registry = self.level.rule_registry.clone();
-        hub.sync_attachments = !mod_api::__private::mods().is_empty();
+        hub.sync_attachments = !mod_api::__private::mods().is_empty()
+            || !mod_api::__private::general_entity_type_declarations().is_empty();
         hub.flat_world = self.world_flat;
         hub.debug_world = self.world_debug;
         let port = hub.lan.port;
@@ -1702,6 +1725,10 @@ impl Game<'_> {
             let closed = catch_unwind(AssertUnwindSafe(|| {
                 if self.enter_level(dim).is_ok() {
                     self.guest_close_all(conn);
+                    // The inventory menu's own 2x2 grid too (`InventoryMenu.removed`):
+                    // `guest_close_all` closes the open container only, and the grid is
+                    // not in the player file, so it goes back before the save.
+                    self.lan_crafting_closed(conn, Some(0));
                 }
             }));
             if let Err(payload) = closed {
@@ -1826,12 +1853,19 @@ impl Game<'_> {
                 view.saved_vehicle(guest);
                 Some((tick, view.finish()))
             });
-            let saved = if self
+            let owner = self
                 .lan
                 .as_ref()
                 .and_then(|host| host.owner.as_ref())
-                .is_some_and(|o| o.uuid == guest.uuid)
+                .map(|owner| owner.uuid);
+            // An autosave's `level.dat` may still be in flight: the owner's rewrite below is of
+            // the same file, and is the one that must be last.
+            if owner == Some(guest.uuid)
+                && let Err(e) = self.world_writes.flush()
             {
+                log::warn!("Horizon: an autosave's level.dat did not reach the disk: {e}");
+            }
+            let saved = if owner == Some(guest.uuid) {
                 // The record's map is the live one outside the owner's own turn, and a save runs
                 // outside one: the turn's slot is empty here.
                 debug_assert!(
@@ -2023,7 +2057,9 @@ impl Game<'_> {
                     };
                     host.hub.guests.update(i, |g| {
                         g.saved_vehicle_waited += 1;
-                        if g.saved_vehicle_waited > crate::game::region_entities::ARRIVAL_STUCK_TICKS {
+                        if g.saved_vehicle_waited
+                            > crate::game::region_entities::ARRIVAL_STUCK_TICKS
+                        {
                             if let Some(horizon_core::nbt::Tag::Compound(p)) = &mut g.saved {
                                 p.remove(&"RootVehicle".into());
                             }
@@ -2414,7 +2450,7 @@ impl Game<'_> {
             if self.tracked_entity_glowing(d.id) {
                 e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
             }
-            // Entity.DATA_NO_GRAVITY.
+            // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
             if d.no_gravity {
                 e.meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
             }
@@ -2668,15 +2704,20 @@ impl Game<'_> {
                     if cancel {
                         continue;
                     }
-                    let mut line = format!("<{name}> {raw}");
                     if text != original {
                         // `withUnsignedContent`: clients show the mod's text,
                         // the signature still covers what was typed.
                         message.unsigned_content =
                             Some(horizon_client::lan::data::component_nbt(&text.component()));
-                        line = format!("<{name}> {}", text.plain());
                     }
                     let said = text.plain();
+                    let line = self
+                        .lan
+                        .as_ref()?
+                        .hub
+                        .sync_data()
+                        .pack_chat(&bound, || text.component())
+                        .map_or_else(|| format!("<{name}> {said}"), |line| line.plain());
                     self.lan_broadcast_chat(&message, &bound, line, &name, &said)?;
                     // The event stream and its bridges record what players saw, a mod's
                     // rewrite included.
@@ -3401,6 +3442,9 @@ impl Game<'_> {
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
             self.guest_entity_collisions(&mut colliders);
             let spawn = self.world_spawn_position();
+            // Pull shared cross-region hides before `tick_level`'s `sync_hidden`, so local
+            // viewers' `sees_hidden` sets are refreshed before player-list packets go out.
+            self.sync_shared_player_visibility();
             let events = {
                 let clock_rate = self.network_clock_rate();
                 let Some(host) = self.lan.as_mut() else {
@@ -3474,6 +3518,7 @@ impl Game<'_> {
                 }
                 events
             };
+            self.flush_dirty_node_sight();
             self.wake_woken_guests();
             let Some(host) = self.lan.take() else {
                 return;
@@ -4651,8 +4696,15 @@ mod tests {
         // A missing root makes an accidental second disk read fail, rather
         // than merely comparing equal snapshots loaded twice.
         let absent = root.join("no-such-resources");
-        initialize_world_sync_data(&mut cache, &absent, &PackOverlay::NONE, &damage, &item_data)
-            .unwrap();
+        initialize_world_sync_data(
+            &mut cache,
+            &absent,
+            &PackOverlay::NONE,
+            &damage,
+            &item_data,
+            None,
+        )
+        .unwrap();
         let opened = cached_sync_data(&mut cache, &absent, &PackOverlay::NONE, &item_data).unwrap();
         assert!(Arc::ptr_eq(&preloaded, &opened));
         assert!(Arc::ptr_eq(
@@ -4727,6 +4779,7 @@ mod tests {
             &overlay,
             &damage,
             &item_data,
+            None,
         )
         .unwrap();
         let opened =
@@ -4796,7 +4849,7 @@ mod tests {
             biomes: Some(world.clone()),
             ..Default::default()
         };
-        initialize_world_sync_data(&mut cache, &root, &overlay, &damage, &item_data).unwrap();
+        initialize_world_sync_data(&mut cache, &root, &overlay, &damage, &item_data, None).unwrap();
         let sync = cached_sync_data(&mut cache, &root, &overlay, &item_data).unwrap();
         let biome_tags = sync
             .tags
@@ -4854,6 +4907,7 @@ mod tests {
                 &PackOverlay::new(&files),
                 &damage,
                 &item_data,
+                None,
             )
             .unwrap();
             assert!(cache.data.is_none(), "{key} must not eagerly load SyncData");
@@ -4866,6 +4920,7 @@ mod tests {
             &PackOverlay::NONE,
             &damage,
             &item_data,
+            None,
         )
         .unwrap();
         assert!(
@@ -4898,6 +4953,7 @@ mod tests {
             &PackOverlay::new(&initial),
             &damage,
             &item_data,
+            None,
         )
         .unwrap();
         assert!(cache.data.is_none());
@@ -4970,7 +5026,8 @@ mod tests {
         // The next world's initial load can register the previously-late type.
         let next = Catalog::load(&root, &overlay).unwrap();
         let mut next_cache = SyncCache::default();
-        initialize_world_sync_data(&mut next_cache, &root, &overlay, &next, &item_data).unwrap();
+        initialize_world_sync_data(&mut next_cache, &root, &overlay, &next, &item_data, None)
+            .unwrap();
         assert!(
             cached_sync_data(&mut next_cache, &root, &overlay, &item_data)
                 .unwrap()
@@ -5047,6 +5104,7 @@ mod tests {
             &PackOverlay::new(&files),
             &damage,
             &item_data,
+            None,
         )
         .unwrap();
         assert!(cache.data.is_none());
@@ -7049,7 +7107,8 @@ mod guest_recipe_retain_tests {
                 .unwrap()
                 .hub
                 .update_guest(12, |guest| {
-                    guest.recipe_book.recipes = [known.into(), unknown.into()].into_iter().collect();
+                    guest.recipe_book.recipes =
+                        [known.into(), unknown.into()].into_iter().collect();
                     guest.recipe_book.to_be_displayed =
                         [known.into(), unknown.into()].into_iter().collect();
                     playerdata::save_now_disk(guest, &game.world_root, true).unwrap();
@@ -7314,27 +7373,20 @@ mod connected_statistics_save_exclusion_tests {
         // guests' records with the world, not only on a dedicated server
         // and not only when a guest leaves.
         game.options.dedicated = None;
-        game.options.execution_role =
-            crate::game::execution_role::ExecutionRole::IntegratedServer;
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
         game.advancement_tree();
         assert!(game.adv.tree.get("minecraft:story/root").is_some());
-        let granted = game
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                guest.advancements.grant(
-                    "minecraft:story/root",
-                    "crafting_table",
-                    "2026-11-05 00:00:00 +0000",
-                )
-            });
+        let granted = game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+            guest.advancements.grant(
+                "minecraft:story/root",
+                "crafting_table",
+                "2026-11-05 00:00:00 +0000",
+            )
+        });
         assert!(granted);
         let advancements_path =
             super::super::stats::player_json(&game.world_root, "advancements", [0, 0, 0, 1]);
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(path.exists(), "integrated save writes the guest's statistics");
         let saved_advancements: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&advancements_path).unwrap()).unwrap();
@@ -7346,7 +7398,7 @@ mod connected_statistics_save_exclusion_tests {
         std::fs::remove_file(&advancements_path).unwrap();
         game.options.dedicated = Some(Vec::new());
         game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(!path.exists(), "a client save writes no guest statistics");
         assert!(
             !advancements_path.exists(),
@@ -7354,7 +7406,7 @@ mod connected_statistics_save_exclusion_tests {
         );
         game.options.execution_role = crate::game::execution_role::ExecutionRole::DedicatedServer;
         let host = game.lan.take().unwrap();
-        game.save_game_metadata().unwrap();
+        game.save_game_metadata(true).unwrap();
         assert!(!path.exists(), "no hub: no substituted record");
         assert_eq!(
             host.play[&1].stats.get("used", "minecraft:diamond_sword"),
@@ -7840,3 +7892,6 @@ mod spawn_location_hook_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod no_gravity_sync_tests;
