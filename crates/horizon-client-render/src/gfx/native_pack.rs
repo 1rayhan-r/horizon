@@ -113,6 +113,10 @@ pub struct Metadata {
     pub light_colors: Vec<horizon_shader_api::manifest::LightColor>,
     /// `[[entity_materials]]`, for `EntityInput.entity_material`.
     pub entity_materials: Vec<horizon_shader_api::manifest::EntityMaterial>,
+    /// `[[biomes]]`, for `frame.biome_key`.
+    biomes: Vec<horizon_shader_api::manifest::BiomeEntry>,
+    // A newly installed pack gets fresh metadata, even when reloading the same pack.
+    last_biome_key: Option<(String, u32)>,
 }
 
 impl Metadata {
@@ -122,7 +126,26 @@ impl Metadata {
             particle_lights: report.manifest.particle_lights.clone(),
             light_colors: report.manifest.lights.clone(),
             entity_materials: report.manifest.entity_materials.clone(),
+            biomes: report.manifest.biomes.clone(),
+            last_biome_key: None,
         }
+    }
+
+    pub(super) fn biome_key(&mut self, name: Option<&str>) -> u32 {
+        let Some(name) = name else {
+            return 0;
+        };
+        if self.biomes.is_empty() {
+            return 0;
+        }
+        if let Some((cached_name, key)) = &self.last_biome_key
+            && cached_name == name
+        {
+            return *key;
+        }
+        let key = horizon_shader_api::manifest::biome_key(&self.biomes, name);
+        self.last_biome_key = Some((name.to_owned(), key));
+        key
     }
 }
 
@@ -177,6 +200,24 @@ fn frame_inputs(report: &Report, constants: &[(String, f64)]) -> (bool, bool) {
         }
     }
     (opaque, entities)
+}
+
+/// Whether a shader entry point reads the block light colour grid, directly or through a helper.
+/// The material module includes the displacement entry point as well as the material entry points.
+fn reads_block_light(stages: &[CheckedStage]) -> bool {
+    stages.iter().any(|stage| {
+        stage
+            .module
+            .global_variables
+            .iter()
+            .any(|(global, variable)| {
+                matches!(
+                    variable.name.as_deref(),
+                    Some("block_light_colors" | "block_light_grid")
+                ) && (0..stage.module.entry_points.len())
+                    .any(|entry| !stage.info.get_entry_point(entry)[global].is_empty())
+            })
+    })
 }
 
 /// `[displacement]`'s cells: the value of its `cells_option`, if any.
@@ -469,6 +510,9 @@ impl NativePack {
             terrain.pbr,
             terrain.linear,
         )?;
+        frame
+            .block_light
+            .set_used(reads_block_light(&report.stages));
         // The shared atlas's LabPBR maps, for a pack that sets `[entity] entity_maps`: only
         // then does every stage's layout bind them.
         if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
@@ -988,7 +1032,8 @@ fn turned<'a>(turn: Mat4, bodies: &'a [Vertex], scratch: &'a mut Vec<Vertex>) ->
 #[cfg(test)]
 pub(in crate::gfx) mod tests {
     use super::{
-        Capabilities, NativePack, TerrainShape, chosen_shadow, frame_inputs, sky_turn, turned,
+        Capabilities, NativePack, TerrainShape, chosen_shadow, frame_inputs, reads_block_light,
+        sky_turn, turned,
     };
     use horizon_shader_api::manifest::{OptionKind, PackOption, Shadow};
 
@@ -1052,6 +1097,59 @@ file = \"material.wgsl\"
         };
         assert!(!post_reads("return input.color;"));
         assert!(post_reads("return vec4<f32>(behind());"));
+    }
+
+    /// The block light colour grid is rebuilt and uploaded only for a pack that reads it:
+    /// through `block_light_color`, its helpers, or the texture and uniform directly.
+    #[test]
+    fn the_block_light_grid_is_updated_only_for_a_pack_that_reads_it() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let reads = |material: &str, displacement: &str| {
+            let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+[material]
+file = \"material.wgsl\"
+[displacement]
+";
+            let text = format!(
+                "fn material(input: MaterialInput) -> Surface {{
+    {material}
+}}
+fn displacement(input: DisplacementInput) -> f32 {{
+    {displacement}
+}}
+fn behind(position: vec3<f32>) -> vec4<f32> {{ return block_light_color(position); }}
+"
+            );
+            let files = [(MANIFEST, manifest), ("material.wgsl", text.as_str())]
+                .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+                .into();
+            reads_block_light(&check(&Pack::from_files(files).unwrap()).unwrap().stages)
+        };
+        let plain = "return Surface(input.albedo);";
+        let flat = "return 0.0;";
+        assert!(!reads(plain, flat), "a helper nothing calls reads nothing");
+        assert!(reads(
+            "return Surface(input.albedo + block_light_color(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo + behind(input.position));",
+            flat,
+        ));
+        assert!(reads(
+            "return Surface(input.albedo * block_light_grid.x);",
+            flat
+        ));
+        assert!(reads(
+            "let c = textureSampleLevel(block_light_colors, reflection_sampler, vec3<f32>(0.5, 0.5, 0.5), 0.0); return Surface(input.albedo * c);",
+            flat,
+        ));
+        assert!(reads(plain, "return block_light_grid.w;"));
     }
 
     #[test]
@@ -1697,6 +1795,23 @@ reads = ["hits"]
                 "a device with room for 21 textures a stage builds the pack"
             );
         }
+    }
+
+    #[test]
+    fn biome_key_follows_biome_and_running_pack() {
+        let mut metadata =
+            super::Metadata::of(&pack("[[biomes]]\nkey = 5\nbiomes = [\"*_swamp\"]\n"));
+        let biome = Some("minecraft:mangrove_swamp");
+        assert_eq!(metadata.biome_key(biome), 5);
+        assert_eq!(metadata.biome_key(None), 0);
+        assert_eq!(metadata.biome_key(Some("minecraft:plains")), 0);
+        assert_eq!(metadata.biome_key(biome), 5);
+
+        // A different manifest can replace the running pack under the same name.
+        metadata = super::Metadata::of(&pack(
+            "[[biomes]]\nkey = 9\nbiomes = [\"mangrove_swamp\"]\n",
+        ));
+        assert_eq!(metadata.biome_key(biome), 9);
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
