@@ -580,6 +580,9 @@ pub(super) struct Levels {
     /// for the integrated server, whose borders keep the default. Kept by `clear`: it is the
     /// server's setting, not the world's.
     absolute_max_size: Option<i32>,
+    /// Optional dedicated-server salt mixed into placed-feature decoration seeding (`0` = vanilla).
+    /// Kept by `clear`: it is the server's setting, not the world's.
+    feature_seed_salt: i64,
     /// The levels a mod asked to have saved (`level_request_save`), each once, saved at the start
     /// of the next server tick.
     requested_saves: Vec<Dim>,
@@ -596,6 +599,16 @@ impl Levels {
     /// Set `max-world-size`, before the levels' borders are loaded.
     pub(super) fn set_absolute_max_size(&mut self, limit: i32) {
         self.absolute_max_size = Some(limit);
+    }
+
+    /// Set `horizon-feature-seed-salt`, before the levels' generators are created.
+    pub(super) fn set_feature_seed_salt(&mut self, salt: i64) {
+        self.feature_seed_salt = salt;
+    }
+
+    /// Active placed-feature decoration seed salt (`0` = vanilla).
+    pub(super) fn feature_seed_salt(&self) -> i64 {
+        self.feature_seed_salt
     }
 
     /// `MinecraftServer.createLevels`: each level's border, once its saved settings are read,
@@ -644,6 +657,20 @@ impl Levels {
     pub(in crate::game) fn forget_stand_rests(&mut self) {
         for level in self.parked.values_mut() {
             level.armor_stands.for_each_quiet(|s| s.rest = None);
+        }
+    }
+
+    /// Clears far-LOD decoded chunk and region-header caches in every parked level.
+    pub(super) fn clear_lod_caches(&self) {
+        for level in self.parked.values() {
+            level.save.clear_lod_caches();
+        }
+    }
+
+    /// Evicts expired far-LOD decoded chunks in every parked level.
+    pub(super) fn prune_expired_lod_decoded(&self) {
+        for level in self.parked.values() {
+            level.save.prune_expired_lod_decoded();
         }
     }
 
@@ -964,7 +991,10 @@ impl Game<'_> {
             &self.world_root,
             dim,
             self.level_shapes.get(dim.id()),
-            seed,
+            horizon_world::worldgen::decoration::DecorationSeeds::salted(
+                seed,
+                self.levels.feature_seed_salt(),
+            ),
             &self.level.enabled_features,
             biomes,
             generate.as_ref(),
@@ -1580,6 +1610,10 @@ impl Game<'_> {
     }
 
     fn tick_server_body(&mut self, paused: bool) -> Result<()> {
+        // The server's legacy combat rule is latched once per tick: a window toggling the
+        // option mid-tick applies from the next one, so one hit keeps one rule.
+        self.legacy_combat
+            .set(horizon_hooks::server_rules::legacy_combat());
         // `tickRateManager.tick()` once per server tick, before any level
         // (each `ServerLevel.tick` only reads `runsNormally`), and the native
         // `ServerTickStart` before that level work (NeoForge's

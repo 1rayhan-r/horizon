@@ -2051,6 +2051,9 @@ struct Game<'a> {
     extras: extras::ExtrasState,
     /// The PvP & HUD options' state (`game/entities/pvp.rs`).
     pvp: pvp::PvpState,
+    /// The server's legacy combat rule, latched once per server tick
+    /// (`game/world/legacy_rules.rs`), so one hit sees one rule.
+    legacy_combat: std::cell::Cell<bool>,
     /// Horizon mods (`game/modding/mods/mod.rs`), none running unless turned on.
     mods: mods::ModsState,
     /// The in-game browser's worker, separate from the cloneable reload inputs.
@@ -2103,6 +2106,8 @@ struct Game<'a> {
     flight: Option<control::Flight>,
     /// A view-only camera pose from the control socket (`camera pose`).
     control_camera: Option<control::ControlCamera>,
+    /// The view-only camera path built and played through the control socket.
+    control_camera_path: control::ControlCameraPath,
     /// The running agent action from the control socket (game/runtime/agent/mod.rs).
     agent: agent::Agent,
     /// Widget commands waiting for the frame after a click (game/runtime/ui_control.rs).
@@ -6578,10 +6583,16 @@ impl Game<'_> {
         self.applied_far_distance = 0;
         // Dropped before forgetting the cache, or the bundle outlives the world.
         self.end.set_locator(None);
-        horizon_client::vanillagen::forget_shared_data();
-        horizon_client::structure_blocks::forget_loot_data();
-        world_loading::world_data_released();
-        horizon_client::light::release_scratch();
+        if !self.options.split_guest {
+            growth::forget_live_features(&self.res);
+            horizon_client::vanillagen::forget_shared_data();
+            horizon_client::structure_blocks::forget_loot_data();
+            world_loading::world_data_released();
+            horizon_client::light::release_scratch();
+            if self.integrated.is_none() && self.remote.is_none() && self.world.chunks.is_empty() {
+                horizon_client::chunk::clear_shared_uniform();
+            }
+        }
         horizon_threads::release_everywhere();
     }
     fn finish_close_world(&mut self) -> Result<()> {
@@ -8723,7 +8734,10 @@ impl Game<'_> {
         });
         let sequence_roll = self.sequence_frame_roll.take();
         self.posed_roll = if mod_camera && view.is_some() {
-            sequence_roll.unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
+            self.control_camera
+                .and_then(|camera| camera.roll)
+                .or(sequence_roll)
+                .unwrap_or_else(|| self.native_camera_roll_now(camera_alpha as f32))
         } else {
             0.0
         };
@@ -9414,6 +9428,8 @@ impl Game<'_> {
         let glowing = std::mem::take(self.glowing_vertices.get_mut());
         let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
         let skin = std::mem::take(self.skin_frame.get_mut());
+        let shader_game_time =
+            horizon_client::gfx::shader_game_time(self.world.game_time, alpha as f32);
         let frame = Frame {
             weather: &weather,
             weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
@@ -9533,7 +9549,7 @@ impl Game<'_> {
             pack: pack_inputs,
             border,
             game_time: self.world.game_time as f32,
-            shader_game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+            shader_game_time,
             crumbling_sprite: frame_geometry::crumbling_sprite(&self.gui.atlas.sprites),
             end_portal_sprites: ["environment/end_sky", "entity/end_portal/end_portal"].map(|n| {
                 self.gui
@@ -9567,7 +9583,7 @@ impl Game<'_> {
                         (camera.y.floor() - camera.y) as f32,
                         (camera.z.floor() - camera.z) as f32,
                     ],
-                    game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+                    game_time: shader_game_time,
                     ..Default::default()
                 },
             },
@@ -9649,7 +9665,12 @@ impl Game<'_> {
         if !transient_overlay && self.reuse_hud(&mut hud, size) {
             return hud;
         }
+        self.screen_state.build.clear_drawn_widgets();
+        self.screen_state.build.widget_render_canceled.set(false);
         horizon_client::spans::time("hud", || self.hud_into(size, &mut hud));
+        if transient_overlay {
+            self.screen_state.build.clear_drawn_widgets();
+        }
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         // A mod hiding the reload overlay drew over this frame in
@@ -10216,6 +10237,17 @@ impl Game<'_> {
                 mouse_post = None;
                 return Ok(());
             }
+            // Buttons drawn by screen_widgets also receive the pad's synthetic left press.
+            if let WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } = &event
+                && self.press_screen_widget()
+            {
+                mouse_post = None;
+                return Ok(());
+            }
             self.key_focus_mouse_press(&event);
             match event {
                 WindowEvent::CloseRequested => {
@@ -10329,6 +10361,9 @@ impl Game<'_> {
                         }
                         if self.screen == Screen::WorldOptions {
                             self.world_options_drag();
+                        }
+                        if self.screen == Screen::Chat {
+                            self.chat_drag();
                         }
                         if self.screen == Screen::Creative {
                             let mut batch = HudBatch::scratch(b.gui.size);
@@ -10751,6 +10786,9 @@ impl Game<'_> {
                             self.recipe_book_release();
                         }
                         Screen::Chat if pressed && button == MouseButton::Left => self.chat_click(),
+                        Screen::Chat if !pressed && button == MouseButton::Left => {
+                            self.chat_release()
+                        }
                         Screen::Creative if pressed => {
                             self.click_creative(button == MouseButton::Right);
                         }
@@ -11007,8 +11045,10 @@ impl Game<'_> {
                         self.death_key(key)?;
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.title_input_active() => {
-                    if event.state == ElementState::Pressed {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let title_press =
+                        self.dispatch_window_key(event.physical_key, event.state, event.repeat)?;
+                    if title_press {
                         if let Some(shortcut) = self.edit_shortcut(&event) {
                             self.title_shortcut(shortcut);
                             return Ok(());
@@ -11099,53 +11139,6 @@ impl Game<'_> {
                             _ => self.title_edit(event.text.as_deref(), false),
                         }
                     }
-                }
-                WindowEvent::KeyboardInput { event, .. } => {
-                    let PhysicalKey::Code(key) = event.physical_key else {
-                        return Ok(());
-                    };
-                    let pressed = event.state == ElementState::Pressed;
-                    if self.key_press_canceled(key, pressed, event.repeat) {
-                        return Ok(());
-                    }
-                    self.native_panel_key_event(
-                        key,
-                        event.state == ElementState::Pressed,
-                        event.repeat,
-                    );
-                    // Screen.keyPressed sees the physical key, repeats included.
-                    if event.state == ElementState::Pressed
-                        && self.screen == Screen::Inventory
-                        && (self.merchant_key(key) || self.recipe_book_key(key))
-                    {
-                        return Ok(());
-                    }
-                    // `Minecraft.handleKeybinds`: key.smoothCamera is clicked on a repeat too.
-                    if event.state == ElementState::Pressed
-                        && horizon_client::keybinds::key_name(key)
-                            .is_some_and(|n| self.settings.keys.get("key.smoothCamera") == n)
-                    {
-                        self.smooth_camera_action();
-                    }
-                    // `key.fullbright` is Horizon's, unbound by default: no vanilla mapping
-                    // translates it, so its press is taken here. It is not swallowed: a key it
-                    // shares with a mapping still drives that mapping, as vanilla runs every
-                    // mapping bound to a key.
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && let Some(name) = horizon_client::keybinds::key_name(key)
-                    {
-                        self.fullbright_key_press(name);
-                    }
-                    // ScreenEvent.KeyPressed.Post / KeyReleased.Post: no screen arm
-                    // took the key, so the open screen's `keyPressed` returned
-                    // false; a cancel marks it handled and the game's own key
-                    // handling never sees it.
-                    if self.screen_key_post(key, event.state == ElementState::Pressed, event.repeat)
-                    {
-                        return Ok(());
-                    }
-                    self.mapped_key_event(key, event.state == ElementState::Pressed, event.repeat)?;
                 }
                 WindowEvent::RedrawRequested => {
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
@@ -11239,6 +11232,7 @@ impl Game<'_> {
                         self.reconnect_when_due()?;
                         self.apply_mouse_look();
                         self.input_look(elapsed.as_secs_f32());
+                        self.advance_control_camera_path();
                         self.advance_flight();
                         self.tick_world_icon();
                     }
@@ -11353,7 +11347,7 @@ impl Game<'_> {
                             self.settings.simulation_distance,
                             self.settings.entity_distance,
                         );
-                        server.set_legacy_rules(self.settings.extras.pvp.combat.rules);
+                        self.apply_pvp_legacy_rules();
                     }
                     self.clock.end_frame(self.pause);
                     self.poll_panorama();
@@ -11464,6 +11458,61 @@ impl Game<'_> {
             self.error = Some(e.into());
             self.exit_on_error(event_loop);
         }
+    }
+
+    /// Dispatch a window key left by the screen-specific handlers. Return true
+    /// when the title needs the full event for text and edit shortcuts. A release
+    /// over the title is consumed without reaching the mappings.
+    fn dispatch_window_key(
+        &mut self,
+        physical_key: PhysicalKey,
+        state: ElementState,
+        repeat: bool,
+    ) -> Result<bool> {
+        let pressed = state == ElementState::Pressed;
+        if self.title_input_active() {
+            return Ok(pressed);
+        }
+        let PhysicalKey::Code(key) = physical_key else {
+            return Ok(false);
+        };
+        if self.key_press_canceled(key, pressed, repeat) {
+            return Ok(false);
+        }
+        self.native_panel_key_event(key, pressed, repeat);
+        // Screen.keyPressed sees the physical key, repeats included.
+        if pressed
+            && self.screen == Screen::Inventory
+            && (self.merchant_key(key) || self.recipe_book_key(key))
+        {
+            return Ok(false);
+        }
+        // `Minecraft.handleKeybinds`: key.smoothCamera is clicked on a repeat too.
+        if pressed
+            && horizon_client::keybinds::key_name(key)
+                .is_some_and(|n| self.settings.keys.get("key.smoothCamera") == n)
+        {
+            self.smooth_camera_action();
+        }
+        // `key.fullbright` is Horizon's, unbound by default: no vanilla mapping
+        // translates it, so its press is taken here. It is not swallowed: a key it
+        // shares with a mapping still drives that mapping, as vanilla runs every
+        // mapping bound to a key.
+        if pressed
+            && !repeat
+            && let Some(name) = horizon_client::keybinds::key_name(key)
+        {
+            self.fullbright_key_press(name);
+        }
+        // ScreenEvent.KeyPressed.Post / KeyReleased.Post: no screen arm
+        // took the key, so the open screen's `keyPressed` returned
+        // false; a cancel marks it handled and the game's own key
+        // handling never sees it.
+        if self.screen_key_post(key, pressed, repeat) {
+            return Ok(false);
+        }
+        self.mapped_key_event(key, pressed, repeat)?;
+        Ok(false)
     }
 }
 /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
@@ -12068,6 +12117,7 @@ impl<'a> Game<'a> {
             pending_bench: None,
             flight: None,
             control_camera: None,
+            control_camera_path: Default::default(),
             ui_wait: Default::default(),
             events: Default::default(),
             input_trace: Default::default(),
@@ -12083,6 +12133,7 @@ impl<'a> Game<'a> {
             frame_graph: Default::default(),
             extras: Default::default(),
             pvp: Default::default(),
+            legacy_combat: std::cell::Cell::new(false),
             mods: mod_sources,
             mod_jobs: Default::default(),
             recipe_tables: Default::default(),

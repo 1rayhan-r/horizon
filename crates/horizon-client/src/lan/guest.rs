@@ -16,7 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_protocol::{
-    attachment_sync,
+    attachment_sync, head_rotation_sync,
     item::Stack,
     packets::{
         configuration::{ClientInformation, CustomPayload},
@@ -235,6 +235,8 @@ pub struct GuestMove {
     /// The packet's `horizontalCollision` claim (flags bit 1), for the server
     /// body's `setOnGroundWithMovement`.
     pub horizontal_collision: bool,
+    pub vertical_collision: bool,
+    pub vertical_collision_below: bool,
     pub rests_on_ground: bool,
     pub boundary: Option<MoveBoundary>,
 }
@@ -249,6 +251,9 @@ impl GuestMove {
 pub(super) struct MoveOrigin {
     pub(super) boundary: Option<MoveBoundary>,
     pub(super) teleport: i32,
+    pub(super) horizontal_collision: bool,
+    pub(super) vertical_collision: bool,
+    pub(super) vertical_collision_below: bool,
     pub(super) rests_on_ground: bool,
 }
 
@@ -332,6 +337,9 @@ pub struct Guest {
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
+    /// EWMA latency jitter in milliseconds (updated from `latency` deltas).
+    pub jitter_ms: u16,
+    pub(super) last_latency_ms: i32,
     pub info: ClientInformation,
     pub brand: String,
     pub recipe_sync: super::recipes::PlayerRecipeSync,
@@ -354,6 +362,12 @@ pub struct Guest {
     /// `LivingEntity.yBodyRot`: the server player's stored body yaw.
     pub body_yaw: f32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` from the last accepted move packet or server move.
+    pub horizontal_collision: bool,
+    /// `Entity.verticalCollision` from the last accepted move that checked vertical motion.
+    pub vertical_collision: bool,
+    /// `Entity.verticalCollisionBelow` from the last accepted move that checked vertical motion.
+    pub vertical_collision_below: bool,
     pub game_mode: i32,
     /// `previousPlayerGameType`: the mode left last, which the game mode
     /// switcher goes back to; none until the mode first changes.
@@ -1002,6 +1016,8 @@ impl Guest {
             entity_id,
             sender: j.sender,
             latency: j.latency,
+            jitter_ms: 0,
+            last_latency_ms: 0,
             view_distance: i32::from(j.info.view_distance).max(2).min(view_distance),
             info: j.info,
             brand: j.brand,
@@ -1015,6 +1031,9 @@ impl Guest {
             head_yaw: 0.0,
             body_yaw: 0.0,
             on_ground: false,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
             game_mode: SURVIVAL,
             previous_game_mode: None,
             permission: 0,
@@ -1261,6 +1280,14 @@ impl Guest {
     /// offers it).
     pub fn negotiated_attachment_sync(&self) -> bool {
         crate::raw_payloads::negotiated(self.sender.payload_transport(), attachment_sync::CHANNEL)
+    }
+    /// Whether the guest's play epoch has head rotation sync negotiated (a vanilla client
+    /// never offers it).
+    pub fn negotiated_head_rotation_sync(&self) -> bool {
+        crate::raw_payloads::negotiated(
+            self.sender.payload_transport(),
+            head_rotation_sync::CHANNEL,
+        )
     }
     /// Whether the guest's play epoch has both `horizon:general_entity` and
     /// `horizon:attachment_sync` negotiated: only such clients are paired with

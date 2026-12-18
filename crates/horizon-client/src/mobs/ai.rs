@@ -859,6 +859,10 @@ pub fn set_brain_target(mob: &mut Mob, target: Option<Who>) -> bool {
 }
 
 pub fn register(m: &mut Mob) {
+    // Room for a species' goals and targets in one allocation each, instead
+    // of the doubling growth of the pushes below.
+    m.ai.goals.reserve(16);
+    m.ai.targets.reserve(4);
     constructor_maluses(m);
     // Raider subclasses call super.registerGoals() first.
     super::raider::register(m);
@@ -2706,7 +2710,8 @@ fn finish_base_tick(
     // LivingEntity.baseTick runs tickEffects after the timers count down.
     // Enderman.hurtServer can teleport even when LivingEntity rejects the
     // damage. Settle each attempt before the next effect uses its position or RNG.
-    tick_effects(m, w.loop_context, level, w.mod_effects, |m| {
+    let mods = w.mod_effects.map(|mods| (mods, Some(w)));
+    tick_effects(m, w.loop_context, level, mods, |m| {
         hurt_teleports(m, w, events);
     });
     // Entity.applyEffectsFromBlocks runs in LivingEntity.aiStep, after
@@ -3256,7 +3261,14 @@ pub(super) fn push_entities(
         && !p.on_climbable
         && p.bounds.intersects(bounds)
     {
-        targets.push((Who::Player, p.position, p.passenger, false, false));
+        targets.push((
+            Who::Player,
+            p.position,
+            p.passenger,
+            false,
+            false,
+            p.sleeping,
+        ));
     }
     // The pusher's root vehicle, walked only for a candidate it could
     // share: most push queries meet nobody, and the walk reads the
@@ -3265,12 +3277,25 @@ pub(super) fn push_entities(
     for o in w.others_near(bounds) {
         if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
             let root = *root.get_or_insert_with(|| root_vehicle(w, m.id, m.extra.mount));
-            let same = root_vehicle(w, o.id, o.vehicle) == root;
-            targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
+            // `root_vehicle` of an unmounted mob is the mob itself.
+            let same = match o.vehicle {
+                None => o.id == root,
+                Some(_) => root_vehicle(w, o.id, o.vehicle) == root,
+            };
+            targets.push((
+                Who::Mob(o.id),
+                o.position,
+                o.passenger,
+                same,
+                o.is_vehicle,
+                o.sleeping,
+            ));
         }
     }
-    // EntitySelector.pushableBy(this): the teams' collision rules.
-    if !targets.is_empty() {
+    // EntitySelector.pushableBy(this): the teams' collision rules. With no
+    // team on either side every target passes (`pushable_by(None, None, ..)`),
+    // so the retain -- a hash lookup per target -- is skipped whole.
+    if !targets.is_empty() && (w.teams.player.is_some() || !w.teams.mobs.is_empty()) {
         let own = w.teams.of(Who::Mob(m.id));
         targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
     }
@@ -3287,19 +3312,20 @@ pub(super) fn push_entities(
     }
     // The server's collision cap, after the cramming check above, which counts every entity.
     let mut cap = Cap::new(m, w);
-    for &(who, at, _, same, vehicle) in &targets {
+    let species = m.species();
+    for &(who, at, _, same, vehicle, sleeping) in &targets {
         match cap.check(who, w) {
             Verdict::Push => {}
             Verdict::Skip => continue,
             Verdict::Stop => break,
         }
         // Warden.doPush: touching it angers it, then the push itself.
-        if m.species() == Species::Warden {
+        if species == Species::Warden {
             super::warden::do_push(m, w, who, events);
         }
         // IronGolem.doPush: a monster that is not a creeper becomes its target
         // one time in 20, and the draw is made for those alone, then the push.
-        if m.species() == Species::IronGolem
+        if species == Species::IronGolem
             && let Who::Mob(id) = who
             && w.seen(id).is_some_and(super::golem::golem_prey)
             && m.random.next_int_bound(20).unwrap_or(1) == 0
@@ -3307,9 +3333,12 @@ pub(super) fn push_entities(
             m.set_ai_target(w, Some(who));
         }
         // doPush calls the other living entity's push; sleeping vetoes both impulses.
+        // A mob's flag is the snapshot's, read when the target was taken; the
+        // player's is read here, as before: a cramming hurt above may have
+        // switched the selected player since the targets were taken.
         let sleeping = match who {
             Who::Player => w.selected_player().is_some_and(|p| p.sleeping),
-            Who::Mob(id) => w.seen(id).is_some_and(|o| o.sleeping),
+            Who::Mob(_) => sleeping,
         };
         if sleeping {
             continue;
@@ -4656,7 +4685,7 @@ pub(crate) fn tick_effects(
     m: &mut Mob,
     context: &LoopContext,
     level: &mut DamageLevel<'_>,
-    mods: Option<&dyn super::ModEffectTicks>,
+    mods: Option<(&dyn super::ModEffectTicks, Option<&MobWorld<'_>>)>,
     mut after_hurt: impl FnMut(&mut Mob),
 ) {
     // LivingEntity.tickEffects ticks each active effect with the mob's list
@@ -4747,12 +4776,12 @@ pub(crate) fn tick_effects(
                 if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
-                if let Some(mods) = mods
+                if let Some((mods, world)) = mods
                     && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     m.mod_effect_ticks = m.mod_effect_ticks.wrapping_add(1);
                     // Removed before it counts down.
-                    expired = !mods.tick_mod_effect(level, index, m, count, amp);
+                    expired = !mods.tick_mod_effect(world, level, index, m, count, amp);
                     after_hurt(m);
                 }
             }
@@ -4825,7 +4854,7 @@ pub(crate) fn tick_effects(
         }
         // `MobEffectEvent.Expired`: canceling the expiry keeps the effect.
         let mut cancel = false;
-        if let Some(mods) = mods
+        if let Some((mods, _)) = mods
             && let Some(index) = e.registry_index
         {
             mods.effect_expired(mob_id, index, e.amplifier, &mut cancel);
@@ -9693,6 +9722,7 @@ mod hidden_speed_causal_tests {
             fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
             fn tick_mod_effect(
                 &self,
+                _: Option<&crate::mobs::MobWorld<'_>>,
                 _: &mut DamageLevel<'_>,
                 _: usize,
                 m: &mut Mob,
@@ -9736,7 +9766,7 @@ mod hidden_speed_causal_tests {
                 &mut m,
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
-                Some(&cancel),
+                Some((&cancel, None)),
                 |_| {},
             );
             assert_eq!(cancel.0.get(), 1);

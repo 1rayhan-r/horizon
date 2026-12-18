@@ -479,6 +479,25 @@ horizon_client::game::persist::save_index::SaveIndex::is_mounted  kind=method  #
 horizon_client::game::saving::Game<'_>::collect_unloaded_chunk_provenance  kind=method  #24001
 horizon_client::game::saving::provenance_pot_in_chunk  kind=fn  #24001
 horizon_client::game::lan_mobs::Game<'_>::lan_hook_triggers  #24494
+horizon_client::game::integrated::Flags::legacy_rules  #15382
+horizon_client::game::integrated::Integrated::set_legacy_rules  #15382
+# The PvP HUD widgets' model moved out of horizon-client-render into horizon-pvp-hud (#15381).
+horizon_client_render::pvp_hud::Clicks  #15381
+horizon_client_render::pvp_hud::Combo  #15381
+horizon_client_render::pvp_hud::Icon  #15381
+horizon_client_render::pvp_hud::Layout  #15381
+horizon_client_render::pvp_hud::Line  #15381
+horizon_client_render::pvp_hud::Place  #15381
+horizon_client_render::pvp_hud::Reach  #15381
+horizon_client_render::pvp_hud::Speed  #15381
+horizon_client_render::pvp_hud::Widget  #15381
+horizon_client_render::pvp_hud::WidgetId  #15381
+horizon_client_render::split_layout::Draft  #15403
+horizon_client_render::split_layout::Monitor  #15403
+horizon_client_render::split_layout::Placement  #15403
+horizon_client_render::split_layout::Spot  #15403
+horizon_client_render::split_layout::View  #15403
+horizon_client_render::split_layout::Window  #15403
 horizon_client::game::pad_craft::RecipeKey  #15395
 horizon_client::game::pad_craft::RecipeKey::display  #15395
 horizon_client::game::pad_craft::RecipeKey::id  #15395
@@ -577,3 +596,12 @@ horizon_client::game::cosmetics::emote_wheel::Game<'_>::open_emote_wheel  kind=m
 # Renamed to extract_remote_arm_poses / extract_remote_arm_poses_body (#22725).
 horizon_client::game::remote::Game<'_>::tick_remote_arm_poses  kind=method  #22725
 horizon_client::game::remote::tick_entities::Game<'_>::tick_remote_arm_poses_body  kind=method  #22725
+
+# Automatic kicks and bans replaced by check modes and temporary restrictions (#25176).
+horizon_anticheat::Strikes  kind=struct  #25176
+horizon_client::game::dedicated::Game<'_>::anticheat_ban  kind=method  #25176
+horizon_client_lib::lan::anticheat::KickCooldown  kind=struct  #25176
+horizon_client_lib::lan::anticheat::StrikeStore  kind=struct  #25176
+horizon_client_lib::lan::hub::HostEvent::Ban::name  kind=field  #25176
+horizon_client_lib::lan::hub::HostEvent::Ban::reason  kind=field  #25176
+horizon_client_lib::lan::hub::HostEvent::Ban::uuid  kind=field  #25176
