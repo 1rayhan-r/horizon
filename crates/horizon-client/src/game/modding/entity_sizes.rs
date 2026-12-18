@@ -1465,6 +1465,7 @@ mod tests {
                     air: 300,
                     no_gravity: false,
                     following: None,
+                    first_tick: false,
                     fire_ticks: 0,
                     fall_distance: 0.0,
                     support: Default::default(),

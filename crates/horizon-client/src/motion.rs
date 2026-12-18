@@ -1829,6 +1829,13 @@ impl MotionWorld<'_, '_, '_> {
         if self.player.no_jump_delay > 0 {
             self.player.no_jump_delay -= 1;
         }
+        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
+        // distance every tick, before travel, so landing under either does
+        // not hurt -- outside the move's fall check too, which an
+        // unloaded-chunk edge skips whole.
+        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
+            self.player.fall_distance = 0.0;
+        }
         self.player.drop_tiny_velocity();
         let mut input = match input {
             TickInput::Living(v) => Vec3::new(
@@ -2422,7 +2429,11 @@ impl MotionWorld<'_, '_, '_> {
         // updated and checked. A server's player gets its fall check per
         // client move instead (the ServerStuck/ServerDamage passes keep
         // theirs out of here).
-        if pass == BlockPass::Client && had_history && self.locally_authoritative()? {
+        if pass == BlockPass::Client
+            && had_history
+            && self.locally_authoritative()?
+            && !self.touching_unloaded_chunk()?
+        {
             let on_ground = self.player.ground.on_ground;
             let pos = self.legacy_on_position()?;
             let state = self.block(pos);
@@ -3140,6 +3151,22 @@ impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
     }
 }
 impl MotionWorld<'_, '_, '_> {
+    /// `Entity.touchingUnloadedChunk`: the player's box inflated by one
+    /// block reaches a chunk with no resident column here.
+    fn touching_unloaded_chunk(&mut self) -> Result<bool> {
+        let half = f64::from(self.player.dimensions.width) / 2.0 + 1.0;
+        let at = self.player.position;
+        let section = |v: f64| (v as i32) >> 4;
+        let (x0, x1) = (
+            section((at.x - half).floor()),
+            section((at.x + half).ceil()),
+        );
+        let (z0, z1) = (
+            section((at.z - half).floor()),
+            section((at.z + half).ceil()),
+        );
+        Ok(!(x0..=x1).all(|x| (z0..=z1).all(|z| self.scene.chunks.contains_key(&(x, z)))))
+    }
     /// `Entity.updateFallDistanceAndCheckFallDamage` for the player: the
     /// move's drop accumulates (in double) and scales by the fluids
     /// multiplier, then the landing check runs (`ServerPlayer`'s smash

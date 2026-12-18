@@ -632,6 +632,7 @@ mod tests {
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             fire_ticks: 0,
             size_answer: None,
         };
@@ -738,6 +739,7 @@ mod tests {
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             fire_ticks: 0,
             size_answer: None,
         };
