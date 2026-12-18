@@ -865,7 +865,9 @@ pub fn load_tag_definitions(
         ];
         apply(
             "minecraft:jukebox_containers",
-            serde_json::json!({ "values": values }).to_string().as_bytes(),
+            serde_json::json!({ "values": values })
+                .to_string()
+                .as_bytes(),
             "minecraft",
         );
     }
