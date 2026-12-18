@@ -454,6 +454,7 @@ fn run(opts: &Opts) -> Result<(u64, Vec<Row>), String> {
         hidden_states: &[],
         model_data: &[],
         part_tables: Default::default(),
+        model_data: &[],
     };
     let mut scratch = MeshScratch::default();
     let mut overall = 0xcbf2_9ce4_8422_2325u64;
