@@ -1250,9 +1250,11 @@ impl Menu {
     /// `StonecutterMenu.setupResultSlot`.
     fn stone_setup_result(&mut self, env: &Env, index: i32) {
         self.touch();
-        let used = usize::try_from(index)
-            .ok()
-            .filter(|&i| i < self.state.stone.recipes.len());
+        // SelectableRecipe.noRecipeCodec sends the client a display and
+        // input test, not a recipe to assemble or award.
+        let used = usize::try_from(index).ok().filter(|&i| {
+            env.loop_context.side() == LoopSide::Server && i < self.state.stone.recipes.len()
+        });
         self.state.stone.used = used;
         // The input's own test decides whether the recipe makes anything: a
         // list numbered by the packet's items may hold one it fails.
@@ -1287,7 +1289,7 @@ impl Menu {
         }
         // SmithingMenu.slotsChanged runs for its result container too.
         if self.state.kind == Kind::Smithing && self.state.slots[s].container == RESULT {
-            self.smith_error();
+            self.smith_error(env);
             return;
         }
         // CartographyTableMenu: its result container calls slotsChanged too.
@@ -1316,7 +1318,7 @@ impl Menu {
             Kind::Enchanting => self.enchant_changed(env),
             Kind::Smithing => {
                 self.smith_result(env);
-                self.smith_error();
+                self.smith_error(env);
             }
             _ => {}
         }
@@ -1335,7 +1337,7 @@ impl Menu {
             Kind::Merchant => self.merchant_update(env),
             // ItemCombinerMenu.slotsChanged only for its inputs; the
             // smithing table's hasRecipeError always.
-            Kind::Smithing => self.smith_error(),
+            Kind::Smithing => self.smith_error(env),
             _ => {}
         }
     }
@@ -1562,6 +1564,10 @@ impl Menu {
     /// `SmithingMenu.createResult`.
     fn smith_result(&mut self, env: &Env) {
         self.touch();
+        if env.loop_context.side() == LoopSide::Client {
+            self.state.containers[RESULT][0] = None;
+            return;
+        }
         let [a, b, c] = [0, 1, 2].map(|i| self.state.containers[MAIN][i].as_ref());
         self.state.containers[RESULT][0] =
             env.station_recipes
@@ -1569,7 +1575,10 @@ impl Menu {
     }
 
     /// `SmithingMenu.slotsChanged`'s `hasRecipeError`: every input filled and no result.
-    fn smith_error(&mut self) {
+    fn smith_error(&mut self, env: &Env) {
+        if env.loop_context.side() == LoopSide::Client {
+            return;
+        }
         self.touch();
         let error = self.state.containers[MAIN].iter().all(Option::is_some)
             && self.state.containers[RESULT][0].is_none();

@@ -169,6 +169,7 @@ pub(super) fn judge_with_game_loader(
             level_reset: _,
             level_unload: _,
             http: _,
+            websocket: _,
             microphone: _,
         } = project.bundle.native();
         [
