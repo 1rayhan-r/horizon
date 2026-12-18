@@ -844,7 +844,7 @@ fn zombie_freezing(m: &mut Mob, cx: &mut Cx) {
     // LivingEntity.isWearingFreezeImmuneWearables: leather armour is only the
     // default `#freeze_immune_wearables`; the tag decides (a data pack may add
     // to it).
-    if !in_powder_snow(m, cx.w) || super::ai::wears_freeze_immune(m, cx.w) {
+    if !super::ai::in_powder_snow(m, cx.w) || super::ai::wears_freeze_immune(m, cx.w) {
         m.extra.frostbite_time = -1;
         m.extra.frostbite_conversion = 0;
     } else if m.extra.frostbite_conversion > 0 {
