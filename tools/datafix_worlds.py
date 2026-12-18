@@ -166,7 +166,9 @@ class Server:
         (directory / 'eula.txt').write_text('eula=true\n')
         props = {'server-port': port, 'online-mode': 'false', 'level-name': 'world', 'level-seed': '4242',
                  'view-distance': '4', 'simulation-distance': '4', 'spawn-protection': '0', 'sync-chunk-writes': 'true',
-                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1'}
+                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1',
+                 # 26.3 turned the whitelist on by default, which refuses the bot; older servers ignore the key.
+                 'white-list': 'false'}
         if packs:
             props['initial-enabled-packs'] = ','.join(['vanilla', *packs])
         props.update(props_override or {})
