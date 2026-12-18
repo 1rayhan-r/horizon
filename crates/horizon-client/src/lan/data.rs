@@ -1460,11 +1460,24 @@ impl SyncData {
 
     /// Whether the built-in convention tags (`c:` names no vanilla data file
     /// defines) go to clients. Vanilla sends exactly the tags its data files and
-    /// packs define, so a root with no content mods and no pack files over it
-    /// sends none; the layer still binds on the server for local queries.
+    /// packs define, so a root with no content mods sends none, and neither does
+    /// a pack stack that never names a convention tag; the layer still binds on
+    /// the server for its own queries. Content mods expect it. A pack that names
+    /// one (a `#c:` ingredient or enchantment set, or a tag file of its own in
+    /// `c:`) is resolved by the server through the layer, so the client needs the
+    /// same layer to read that recipe or provider as the server does.
     fn sync_convention_tags(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> bool {
-        !overlay.files.is_empty()
-            || !horizon_items::content_namespaces::namespaces(resources).is_empty()
+        const NEEDLES: [&[u8]; 3] = [b"\"c:", b"\"#c:", b"neoforge:enchanting_fuels"];
+        let names = |bytes: &[u8]| {
+            NEEDLES
+                .iter()
+                .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+        };
+        !horizon_items::content_namespaces::namespaces(resources).is_empty()
+            || overlay
+                .files
+                .iter()
+                .any(|(key, files)| key.contains("/c:") || files.iter().any(|bytes| names(bytes)))
     }
 
     /// `TagNetworkSerialization.serializeTagsToNetwork`: bind each registry
@@ -1610,8 +1623,8 @@ mod tests {
 
     /// Vanilla's `serializeTagsToNetwork` sends the tags its data files and packs
     /// define. Horizon's built-in `c:` layer is not among them: it reaches clients
-    /// only once content mods or pack files are loaded, while the server's own
-    /// queries keep it.
+    /// only with content mods or a pack that names a convention tag, while the
+    /// server's own queries always keep it.
     #[test]
     fn convention_tags_are_not_sent_for_a_vanilla_root() {
         let root = tempfile::tempdir().unwrap();
@@ -1649,16 +1662,36 @@ mod tests {
         let local = crate::items::load_tags(root.path(), "item", &none).unwrap();
         assert!(local["c:ingots/gold"].contains("minecraft:gold_ingot"));
 
-        // A pack's files over the root bring the layer back.
+        // A pack that defines tags and names no convention tag sends exactly its own.
         let files = [(
             "tags/test:item/extra".to_owned(),
             vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
         )];
-        let with_pack = sent_names(&horizon_world::loot::PackOverlay::new(&files));
-        assert!(
-            with_pack.contains(&"c:ingots/gold".to_owned()),
-            "{with_pack:?}"
+        assert_eq!(
+            sent_names(&horizon_world::loot::PackOverlay::new(&files)),
+            ["minecraft:sticks", "test:extra"]
         );
+
+        // A pack naming a convention tag (in a tag value, a recipe, or as a tag file of
+        // its own in `c:`) brings the layer the server resolves it with.
+        for (key, json) in [
+            ("tags/test:item/extra", r##"{"values":["#c:ingots"]}"##),
+            (
+                "recipe/test:thing",
+                r##"{"ingredient":"#c:ingots/gold","type":"x"}"##,
+            ),
+            (
+                "tags/c:item/ingots/gold",
+                r#"{"values":["minecraft:stick"]}"#,
+            ),
+        ] {
+            let files = [(key.to_owned(), vec![json.as_bytes().to_vec()])];
+            let sent = sent_names(&horizon_world::loot::PackOverlay::new(&files));
+            assert!(
+                sent.contains(&"c:ingots/gold".to_owned()),
+                "{key}: {sent:?}"
+            );
+        }
 
         // So does a root built with content mods.
         std::fs::write(
@@ -2282,18 +2315,8 @@ mod tests {
             .iter()
             .find(|r| r.registry == "minecraft:item")
             .unwrap();
-        // (Any pack file brings the built-in convention layer along; it is no pack tag.)
-        let own: Vec<_> = items
-            .tags
-            .iter()
-            .filter(|t| {
-                !horizon_core::convention_tags::defaults("item").any(|(id, _)| id == t.name)
-            })
-            .cloned()
-            .collect();
-        assert_eq!(own, original.tags);
+        assert_eq!(items.tags, original.tags);
         assert_eq!(sent("minecraft:item", "minecraft:sticks"), [0]);
-        assert_eq!(sent("minecraft:item", "c:rods/wooden"), [0]);
         assert_eq!(
             tags.registries
                 .iter()
