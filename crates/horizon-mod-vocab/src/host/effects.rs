@@ -40,6 +40,11 @@ pub trait EffectsClientHost {
     #[access(ClientSetup)]
     fn set_sounds_paused(&mut self, paused: bool);
     /// Side: client.
+    /// Returns whether a client mod currently has global audio paused via [`Self::set_sounds_paused`].
+    /// `false` when unpaused or on a server.
+    #[access(ClientSetup)]
+    fn sounds_paused(&self) -> bool;
+    /// Side: client.
     /// A small local vanilla particle; caller should rate-limit emission.
     #[access(WorldOnly)]
     fn flame_particle(&mut self, at: [f64; 3], soul: bool);
@@ -52,7 +57,9 @@ pub trait EffectsClientHost {
     /// (`SimpleSoundInstance.forUI`); `SoundPlay::at` at a position in the client's level,
     /// fading with distance (`volume` past 1 carries farther, 16 blocks times the volume), as
     /// thunder heard after the flash or a blast heard when its shock wave arrives. Its
-    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`. None, with nothing
+    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`.
+    /// `sound.effects` sets per-sound gain, filtering and shared reverb sends from the first
+    /// buffer (validated with `SoundEffects::valid`). None, with nothing
     /// played, on a server or for a value out of range; an event the resources don't have plays
     /// nothing, as vanilla's, and its handle reads `Stopped` once the update has tried it.
     #[access(ClientSetup)]
@@ -99,6 +106,11 @@ pub trait EffectsClientHost {
     /// `play_local_sound` plays asked with it. False on a server.
     #[access(ClientSetup)]
     fn sound_source_pause(&self, source: SoundSource, paused: bool) -> bool;
+    /// Side: client.
+    /// Returns whether `source` is currently paused via [`Self::sound_source_pause`].
+    /// `false` when unpaused or on a server.
+    #[access(ClientSetup)]
+    fn sound_source_paused(&self, source: SoundSource) -> bool;
     /// Side: client.
     /// Stops every sound of `source` playing, a paused one too, as a stop-sound packet naming
     /// only the source does (`SoundEngine.stop(null, source)`, `/stopsound @s <source>`); a sound

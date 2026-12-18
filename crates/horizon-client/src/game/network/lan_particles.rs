@@ -353,8 +353,11 @@ impl Game<'_> {
         if self.remote.is_some() || (known_movement.x == 0.0 && known_movement.z == 0.0) {
             return;
         }
+        // Powder snow has a contextual collision rule: a state without one is not looked up by name.
         let snow = horizon_client::powder_snow::contacts(previous, position, bounds, living, |p| {
-            &*self.res.facts().get(self.world.block(p.x, p.y, p.z)).name == "minecraft:powder_snow"
+            let state = self.world.block(p.x, p.y, p.z);
+            self.collision.has_context_rule(state)
+                && &*self.res.facts().get(state).name == "minecraft:powder_snow"
         });
         for block in snow {
             self.powder_snow_particle(block, position, known_movement);
@@ -525,7 +528,7 @@ impl Game<'_> {
                 f64::from(*z) + 0.5,
             ]),
             NetworkPositionSource::Entity { id, y_offset } => {
-                let id = u32::try_from(*id).ok()?;
+                let id = super::wire_entity_id_to_u32(*id);
                 self.mobs
                     .iter()
                     .find(|m| m.id == id && !m.removed)
@@ -704,7 +707,7 @@ impl Game<'_> {
             return;
         }
         for sound in std::mem::take(&mut self.creatures.lan_sounds) {
-            let emitter = sound.entity.and_then(|id| u32::try_from(id).ok());
+            let emitter = sound.entity.map(super::wire_entity_id_to_u32);
             let mut asked = LevelSound::new(&sound.sound, sound.at, sound.volume, sound.pitch)
                 .in_source(
                     SoundSource::ALL
@@ -751,7 +754,9 @@ impl Game<'_> {
             // Wrapped for the level's viewers too: one bound to an entity for those tracking it.
             let (dimension, at) = (sound.dimension, sound.at);
             host.hub
-                .send_viewed_sound(dimension, at, range, sound.entity, || packet.clone());
+                .send_viewed_sound(dimension, at, range, sound.entity, sound.except, || {
+                    packet.clone()
+                });
             send_native_nearby(
                 host,
                 sound.dimension,
@@ -1353,6 +1358,30 @@ pub(in crate::game) mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn vibration_destination_resolves_high_bit_entity_id() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let high_bit_id: u32 = 0x8000_0015;
+            let wire_id = super::super::entity_id_to_wire(high_bit_id);
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs
+                .push(Mob::new(high_bit_id, pig, Vec3::new(3.0, 64.0, -2.0), 0.0));
+
+            let source = NetworkPositionSource::Entity {
+                id: wire_id,
+                y_offset: 0.75,
+            };
+            assert_eq!(
+                game.vibration_destination(&source),
+                Some([3.0, 64.75, -2.0])
+            );
+        });
+    }
+
     /// `ParticleTypes.STREAM_CODEC` for `ColorParticleOption` (`flash`, with
     /// `entity_effect` and `tinted_leaves`): the colour as its ARGB int.
     #[test]
@@ -1412,5 +1441,27 @@ pub(in crate::game) mod tests {
             p.particle.data,
             Some(ParticleData::Trail(target, 16_545_810, 24))
         );
+    }
+
+    /// `ParticleTypes.ELDER_GUARDIAN` (pinned id 24, a plain type): the
+    /// packet carries just the id and no data, so a guest resolves the name
+    /// and draws the apparition.
+    #[test]
+    fn elder_guardian_particles_carry_only_their_registry_id() {
+        // Plain types carry no data and are read by their pinned id: 24.
+        let mut names = vec!["minecraft:empty".to_string(); 24];
+        names.push("minecraft:elder_guardian".to_string());
+        let (hub, rx_near, rx_far) = test_hub("ElderGuardianTest", names, None);
+
+        let at = [0.0, 64.0, 0.0];
+        let options =
+            ParticleOptions::simple(ParticleType::from_name("minecraft:elder_guardian").unwrap());
+        send_hub_level_particles(&hub, &options, at, [0.0; 3], 0.0, 1, None);
+
+        assert!(rx_far.try_recv().is_err(), "only players within 32 blocks");
+        let p = level_particles(&rx_near);
+        assert_eq!(p.count, 1, "one apparition");
+        assert_eq!(p.particle.id, 24);
+        assert_eq!(p.particle.data, None);
     }
 }

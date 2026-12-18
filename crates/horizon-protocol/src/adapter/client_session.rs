@@ -208,6 +208,14 @@ pub(super) fn write_in_client_ids(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
 
 impl ClientSession {
     /// A client whose login handshake stated `version`'s protocol: both directions are in login.
+    /// A session already in play both ways, as a play connection's is, for tests.
+    #[cfg(test)]
+    pub(crate) fn in_play(version: ServerVersion) -> Self {
+        let session = Self::new(version);
+        session.reading.store(to_u8(State::Play), Ordering::Release);
+        session.writing.store(to_u8(State::Play), Ordering::Release);
+        session
+    }
     pub fn new(version: ServerVersion) -> Self {
         Self {
             version,
@@ -911,7 +919,7 @@ impl ClientSession {
                 }
                 // 1.21.5's indexes go back to 1.21.4's last.
                 if self.version.at_most(ServerVersion::V1_21_4) {
-                    step_1_21_4::entity_data(kind, d);
+                    step_1_21_4::entity_data(kind, d, self.version.ids());
                 }
                 // A horse's saddle is a bit of its flags: keep the other bits and set that one while it is saddled.
                 if self.version.at_most(ServerVersion::V1_21_4)
@@ -1073,6 +1081,41 @@ impl ClientSession {
         {
             return Ok(None);
         }
+        // A <=1.20.2 client's set_jigsaw_block ends after its fifth string: the selection and
+        // placement priorities pinned sends after it did not exist yet and take their defaults.
+        if v.at_most(ServerVersion::V1_20_2)
+            && state == State::Play
+            && pinned == sb::SET_JIGSAW_BLOCK
+        {
+            let mut r = Reader::new(&payload);
+            r.i64()?;
+            for _ in 0..5 {
+                r.string(32767)?;
+            }
+            if r.remaining() != 0 {
+                return Err(crate::Error::new("trailing legacy set_jigsaw_block bytes"));
+            }
+            payload.push(0);
+            payload.push(0);
+        }
+        // A <=1.20.2 client's resource-pack answer is its action alone, with no pack UUID (the
+        // legacy single-pack slot): the pinned packet wants the legacy pack id (0, the id the
+        // push that reached it was given) before the action.
+        if v.at_most(ServerVersion::V1_20_2)
+            && ((state == State::Configuration
+                && pinned == packet_ids::configuration::serverbound::RESOURCE_PACK)
+                || (state == State::Play && pinned == sb::RESOURCE_PACK))
+        {
+            let mut r = Reader::new(&payload);
+            let action = r.varint()?;
+            if r.remaining() != 0 || !(0..=3).contains(&action) {
+                return Err(crate::Error::new("invalid legacy resource-pack response"));
+            }
+            let mut w = Writer::new();
+            w.uuid(0);
+            w.varint(action);
+            payload = w.data;
+        }
         // A <=1.20.3 client's container_button_click carries its container and button ids as
         // signed bytes (the mirror of `translate::v1_20_3::container_button`): widen both.
         if v.at_most(ServerVersion::V1_20_3)
@@ -1233,6 +1276,48 @@ fn layout_then_ids(
     down(ids, state, id, payload)
 }
 
+fn registry_entry_text_down(version: ServerVersion, payload: &[u8]) -> Result<Vec<u8>> {
+    use horizon_core::nbt::{JavaString, Tag};
+    if !version
+        .ids()
+        .is_some_and(|ids| ids.quirks.components_before_1_21_5)
+    {
+        return Ok(payload.to_vec());
+    }
+    let mut data = configuration::RegistryData::read(&mut Reader::new(payload))?;
+    let keys: &[&str] = match data.registry.as_str() {
+        "minecraft:enchantment"
+        | "minecraft:trim_material"
+        | "minecraft:trim_pattern"
+        | "minecraft:instrument"
+        | "minecraft:jukebox_song" => &["description"],
+        "minecraft:painting_variant" => &["title", "author"],
+        _ => &[],
+    };
+    for entry in &mut data.entries {
+        let Some(Tag::Compound(compound)) = &mut entry.data else {
+            continue;
+        };
+        for key in keys {
+            if let Some(value) = compound.get_mut(&JavaString::from(*key)) {
+                text_down::component_down(value);
+            }
+        }
+        if data.registry == "minecraft:chat_type" {
+            for side in ["chat", "narration"] {
+                if let Some(Tag::Compound(decoration)) = compound.get_mut(&JavaString::from(side))
+                    && let Some(style) = decoration.get_mut(&JavaString::from("style"))
+                {
+                    text_down::component_down(style);
+                }
+            }
+        }
+    }
+    let mut w = Writer::new();
+    configuration::RegistryData::write(&data, &mut w);
+    Ok(w.data)
+}
+
 impl ClientSession {
     /// The client's own core pack offered, the registries its release lacks left out, its registries without
     /// the entries it lacks, and the ids into those renumbered (synced.rs, #15138). Environment attributes
@@ -1268,10 +1353,10 @@ impl ClientSession {
                 let payload = attributed.as_deref().unwrap_or(payload);
                 let renumbered = synced::registry_data(self.version, payload)?;
                 let mut guard = self.synced.lock().unwrap_or_else(|e| e.into_inner());
-                match renumbered {
+                let out = match renumbered {
                     Some((p, registry, m)) => {
                         Arc::make_mut(&mut guard).insert(registry, m);
-                        Some(p)
+                        p
                     }
                     // Nothing removed this time (sent again in a later configuration): the client numbers it
                     // as the server does, and a map from before is dropped.
@@ -1282,9 +1367,13 @@ impl ClientSession {
                                 Arc::make_mut(&mut guard).remove(&registry);
                             }
                         }
-                        attributed
+                        match attributed {
+                            Some(a) => a,
+                            None => payload.to_vec(),
+                        }
                     }
-                }
+                };
+                Some(registry_entry_text_down(self.version, &out)?)
             }
             (State::Configuration, cfg::UPDATE_TAGS) => {
                 let mut p = configuration::Clientbound::decode(id, payload)?;
@@ -1482,16 +1571,21 @@ fn update_recipes(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     for _ in 0..n {
         let mut input = HolderSet::read(&mut r)?;
         let result = SlotDisplay::read(&mut r)?;
-        let mut input_gone = false;
         if let HolderSet::Items(items) = &mut input {
             items.retain(|&id| ids.item.down(id).is_some());
-            input_gone = items.is_empty();
+            // Not sent: the client refuses an ingredient with no item (`Ingredients can't be empty`) and drops
+            // the connection. The positions stay aligned: the menu's button index counts the entries that
+            // accept the stack in the slot (`StonecutterMenu.recipesForInput`, `SingleInputSet.selectByInput`),
+            // and an entry none of whose input items the client has accepts no stack it can hold.
+            if items.is_empty() {
+                continue;
+            }
         }
-        // The entry keeps its place (the server picks by position); a recipe whose input
+        // The entry keeps its place (the server picks by position); a recipe whose result
         // the client has nothing to show for stays, with an empty result.
         let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
         let mut result = result;
-        if input_gone || result.lacks_item(&has) {
+        if result.lacks_item(&has) {
             result = SlotDisplay::Empty;
         } else {
             result.retain_available(&has);
@@ -1790,6 +1884,37 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
             *id = ids::synced_down_or_first(synced::FROG_VARIANT, *id);
             true
         }
+        // The other variant registries (cow, pig, chicken, zombie nautilus and the sound variants) are
+        // numbered by the server's sent order today, so this is the identity until a release adds an
+        // entry to one of them and a map is built; route them the same way so that day is not silent.
+        Value::Id(id)
+            if matches!(
+                kind,
+                serializer::CAT_SOUND_VARIANT
+                    | serializer::COW_VARIANT
+                    | serializer::COW_SOUND_VARIANT
+                    | serializer::WOLF_SOUND_VARIANT
+                    | serializer::PIG_VARIANT
+                    | serializer::PIG_SOUND_VARIANT
+                    | serializer::CHICKEN_VARIANT
+                    | serializer::CHICKEN_SOUND_VARIANT
+                    | serializer::ZOMBIE_NAUTILUS_VARIANT
+            ) =>
+        {
+            let registry = match kind {
+                serializer::CAT_SOUND_VARIANT => "minecraft:cat_sound_variant",
+                serializer::COW_VARIANT => "minecraft:cow_variant",
+                serializer::COW_SOUND_VARIANT => "minecraft:cow_sound_variant",
+                serializer::WOLF_SOUND_VARIANT => "minecraft:wolf_sound_variant",
+                serializer::PIG_VARIANT => "minecraft:pig_variant",
+                serializer::PIG_SOUND_VARIANT => "minecraft:pig_sound_variant",
+                serializer::CHICKEN_VARIANT => "minecraft:chicken_variant",
+                serializer::CHICKEN_SOUND_VARIANT => "minecraft:chicken_sound_variant",
+                _ => "minecraft:zombie_nautilus_variant",
+            };
+            *id = ids::synced_down_or_first(registry, *id);
+            true
+        }
         Value::Particle(p) => particle(p),
         Value::Particles(list) => {
             list.retain_mut(particle);
@@ -1803,6 +1928,242 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
 mod tests {
     use super::*;
     use crate::buf::Codec;
+
+    #[test]
+    fn registry_entry_text_takes_the_1_21_4_compound_form() {
+        use horizon_core::nbt::Tag;
+        let styled = Tag::compound([
+            ("text", Tag::String("x".into())),
+            (
+                "click_event",
+                Tag::compound([
+                    ("action", Tag::String("run_command".into())),
+                    ("command", Tag::String("/a".into())),
+                ]),
+            ),
+        ]);
+        let send = |version: ServerVersion, packet: configuration::RegistryData| {
+            let s = ClientSession::new(version);
+            s.writing
+                .store(to_u8(State::Configuration), Ordering::Release);
+            let body = configuration::Clientbound::RegistryData(packet).encode();
+            let out = s.clientbound(&body).unwrap().unwrap();
+            let mut r = Reader::new(&out);
+            r.varint().unwrap();
+            configuration::RegistryData::read(&mut r).unwrap()
+        };
+        // 1.21.4 spells the event `clickEvent` with a `value`; the text stays a compound.
+        let is_json_click = |value: &Tag| {
+            matches!(value, Tag::Compound(_))
+                && value.get("clickEvent").is_some()
+                && value.get("click_event").is_none()
+        };
+        // trim_material: description takes 1.21.4's event spelling, stays for 1.21.5.
+        let trim = |description: Tag| configuration::RegistryData {
+            registry: "minecraft:trim_material".into(),
+            entries: vec![configuration::RegistryEntry {
+                data: Some(Tag::compound([("description", description)])),
+                id: "minecraft:iron".into(),
+            }],
+        };
+        let down = send(ServerVersion::V1_21_4, trim(styled.clone()));
+        assert!(is_json_click(
+            down.entries[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .get("description")
+                .unwrap()
+        ));
+        let stays = send(ServerVersion::V1_21_5, trim(styled.clone()));
+        assert_eq!(
+            stays.entries[0].data.as_ref().unwrap().get("description"),
+            Some(&styled)
+        );
+        // painting_variant: title and author both convert.
+        let painting = configuration::RegistryData {
+            registry: "minecraft:painting_variant".into(),
+            entries: vec![configuration::RegistryEntry {
+                data: Some(Tag::compound([
+                    ("title", styled.clone()),
+                    ("author", styled.clone()),
+                ])),
+                id: "minecraft:kebab".into(),
+            }],
+        };
+        let down = send(ServerVersion::V1_21_4, painting);
+        let data = down.entries[0].data.as_ref().unwrap();
+        assert!(is_json_click(data.get("title").unwrap()));
+        assert!(is_json_click(data.get("author").unwrap()));
+        // chat_type: both decoration styles convert.
+        let deco = Tag::compound([("style", styled.clone())]);
+        let chat_type = configuration::RegistryData {
+            registry: "minecraft:chat_type".into(),
+            entries: vec![configuration::RegistryEntry {
+                data: Some(Tag::compound([("chat", deco.clone()), ("narration", deco)])),
+                id: "minecraft:chat".into(),
+            }],
+        };
+        let down = send(ServerVersion::V1_21_4, chat_type);
+        let data = down.entries[0].data.as_ref().unwrap();
+        assert!(is_json_click(
+            data.get("chat").unwrap().get("style").unwrap()
+        ));
+        assert!(is_json_click(
+            data.get("narration").unwrap().get("style").unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_1_20_2_set_jigsaw_block_gains_its_priorities() {
+        use packet_ids::play::serverbound as sb;
+        let s = ClientSession::new(ServerVersion::V1_20_2);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = (0..512)
+            .find(|&id| {
+                ServerVersion::V1_20_2.serverbound_id_up(State::Play, id)
+                    == Some(sb::SET_JIGSAW_BLOCK)
+            })
+            .unwrap();
+        let mut w = Writer::new();
+        w.i64(123456789);
+        for name in [
+            "minecraft:jigsaw",
+            "minecraft:target",
+            "minecraft:pool",
+            "minecraft:air",
+            "aligned",
+        ] {
+            w.string(name);
+        }
+        let (id, body) = s.serverbound(old_id, w.data.clone()).unwrap().unwrap();
+        assert_eq!(id, sb::SET_JIGSAW_BLOCK);
+        let p = play::SetJigsawBlock::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!(p.name, "minecraft:jigsaw");
+        assert_eq!(p.joint, "aligned");
+        assert_eq!((p.selection_priority, p.placement_priority), (0, 0));
+        // Down again through the existing arm: the original legacy bytes.
+        let legacy_session = crate::adapter::session::Session::new(ServerVersion::V1_20_2);
+        let (_, back) = crate::adapter::translate::serverbound(
+            &legacy_session,
+            State::Play,
+            sb::SET_JIGSAW_BLOCK,
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(back, w.data);
+    }
+
+    #[test]
+    fn a_minecarts_display_block_takes_the_clients_state_id() {
+        use crate::entity_data::{Value, serializer};
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let add = play::Clientbound::AddEntity(play::AddEntity {
+            id: 42,
+            uuid: 7,
+            kind: crate::adapter::pinned_ids::entity_type::MINECART,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        });
+        s.clientbound(&add.encode()).unwrap();
+        let packet = play::Clientbound::SetEntityData(play::SetEntityData {
+            id: 42,
+            values: vec![(11, serializer::OPTIONAL_BLOCK_STATE, Value::Id(100))],
+        });
+        let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        let out = play::SetEntityData::read(&mut r).unwrap();
+        assert!(
+            out.values.contains(&(8, serializer::INT, Value::Int(97))),
+            "{:?}",
+            out.values
+        );
+        assert!(
+            out.values
+                .contains(&(10, serializer::BOOLEAN, Value::Bool(true)))
+        );
+    }
+
+    #[test]
+    fn a_cow_variant_id_is_the_identity_until_a_map_exists_then_renumbered() {
+        use std::sync::Arc;
+        let ids = ServerVersion::V1_21_4.ids().unwrap();
+        let mut value = Value::Id(5);
+        assert!(entity_value(ids, serializer::COW_VARIANT, &mut value));
+        assert_eq!(value, Value::Id(5), "no map: the server's order stands");
+        struct Cows;
+        impl ids::SyncedIds for Cows {
+            fn down(&self, registry: &str, id: i32) -> Option<i32> {
+                match (registry, id) {
+                    ("minecraft:cow_variant", 5) => Some(7),
+                    _ => Some(id),
+                }
+            }
+            fn up(&self, _registry: &str, id: i32) -> i32 {
+                id
+            }
+        }
+        let synced: Arc<dyn ids::SyncedIds> = Arc::new(Cows);
+        let mut value = Value::Id(5);
+        {
+            let _writing = ids::synced(synced);
+            assert!(entity_value(ids, serializer::COW_VARIANT, &mut value));
+        }
+        assert_eq!(value, Value::Id(7));
+    }
+
+    #[test]
+    fn a_1_21_1_container_close_window_id_200_reaches_the_pinned_server() {
+        use packet_ids::play::serverbound as sb;
+        let s = ClientSession::new(ServerVersion::V1_21_1);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = (0..512)
+            .find(|&id| {
+                ServerVersion::V1_21_1.serverbound_id_up(State::Play, id)
+                    == Some(sb::CONTAINER_CLOSE)
+            })
+            .unwrap();
+        let (id, body) = s.serverbound(old_id, vec![200]).unwrap().unwrap();
+        assert_eq!(id, sb::CONTAINER_CLOSE);
+        assert_eq!(body, vec![0xc8, 0x01]);
+    }
+
+    #[test]
+    fn a_1_20_2_resource_pack_answer_gains_the_legacy_pack_id() {
+        use packet_ids::{configuration::serverbound as cfg_sb, play::serverbound as sb};
+        let find = |state, pinned| {
+            (0..512)
+                .find(|&id| ServerVersion::V1_20_2.serverbound_id_up(state, id) == Some(pinned))
+                .unwrap()
+        };
+        for (state, pinned) in [
+            (State::Configuration, cfg_sb::RESOURCE_PACK),
+            (State::Play, sb::RESOURCE_PACK),
+        ] {
+            let s = ClientSession::new(ServerVersion::V1_20_2);
+            s.reading.store(to_u8(state), Ordering::Release);
+            let (id, body) = s
+                .serverbound(find(state, pinned), vec![3])
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, pinned, "{state:?}");
+            let p =
+                crate::packets::configuration::ResourcePackResponse::read(&mut Reader::new(&body))
+                    .unwrap();
+            assert_eq!((p.id, p.action), (0, 3), "{state:?}");
+            assert!(
+                s.serverbound(find(state, pinned), vec![9]).is_err(),
+                "an action a 1.20.2 client cannot send refuses: {state:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_1_20_3_container_button_click_ids_widen_to_varints() {
@@ -1917,14 +2278,13 @@ mod tests {
         let mut expected = vec![1, 23];
         expected.extend(b"minecraft:furnace_input");
         expected.extend([1, 0xc4, 0x06]);
-        expected.push(4); // stonecutter recipes (the input-less one kept in place)
+        expected.push(3); // stonecutter recipes (the input-less one is not sent)
         expected.extend([2, 0xc4, 0x06]); // input: the diamond
         expected.extend([3, 2, 0xc4, 0x06, 0, 0]); // item_stack display (1.21.4's type 3): two diamonds
         expected.push(0);
         expected.push(16);
         expected.extend(b"minecraft:planks");
         expected.extend([2, 38]); // item display (1.21.4's type 2): pinned 72's stand-in
-        expected.extend([1, 0]); // input: nothing left, kept in place with an empty result
         expected.extend([2, 0xc4, 0x06]); // input: the diamond again
         expected.push(0); // empty display: its result has no item here
         assert_eq!(r.rest(), &expected[..]);
@@ -2642,6 +3002,24 @@ mod tests {
         s.clientbound(&body(3, &[])).unwrap();
         s.serverbound(3, Vec::new()).unwrap();
         assert_eq!((s.reading(), s.writing()), (State::Play, State::Play));
+    }
+
+    #[test]
+    fn a_1_21_11_client_gets_pinned_game_event_reasons() {
+        let s = ClientSession::new(ServerVersion::V1_21_11);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        // Reasons 9, 10 (elder guardian) and 11 (immediate respawn) are enum ids, not
+        // registry ids: they reach the older client unchanged.
+        for event in [9u8, 10, 11] {
+            let packet = play::Clientbound::GameEvent(play::GameEvent { event, param: 1.5 });
+            let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap(); // the packet id, in 1.21.11's numbering
+            let e = play::GameEvent::read(&mut r).unwrap();
+            assert_eq!(e.event, event);
+            assert_eq!(e.param, 1.5);
+        }
     }
 
     #[test]

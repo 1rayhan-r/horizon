@@ -27,7 +27,7 @@ impl<'a> Provider<'a> {
 }
 impl Component {
     pub(super) fn named(name: &str) -> Option<Self> {
-        match name.strip_prefix("minecraft:").unwrap_or(name) {
+        match super::slot_sources::kind(name).as_str() {
             "container" => Some(Self::Container),
             "bundle_contents" => Some(Self::Bundle),
             "charged_projectiles" => Some(Self::Charged),
@@ -139,11 +139,11 @@ impl Game<'_> {
         match component {
             Component::Container => slots.len() < 256,
             Component::Charged => slots.len() < 1024,
-            Component::Bundle => !horizon_client::bundle::Contents::from_items(
+            Component::Bundle => horizon_client::bundle::Contents::from_items(
                 self.res.items(),
                 slots.iter().flatten().cloned().collect(),
             )
-            .is_full(),
+            .is_some_and(|contents| !contents.is_full()),
         }
     }
     fn contents_accepts(
@@ -167,8 +167,7 @@ impl Game<'_> {
             .filter_map(|(_, s)| s.clone())
             .collect();
         horizon_client::bundle::Contents::from_items(self.res.items(), rest)
-            .room_for(self.res.items(), item)
-            >= item.count
+            .is_some_and(|contents| contents.room_for(self.res.items(), item) >= item.count)
     }
     /// ComponentSlotCollection.modifySlots: visit occupied slots only, then
     /// commit the component through the same live parent slot.
@@ -354,6 +353,19 @@ mod tests {
             Some(&Tag::compound([("audit", Tag::Int(7))]))
         );
         assert_eq!(Component::Container.items(&parent), slots);
+    }
+
+    #[test]
+    fn leading_colon_component_names_use_the_default_namespace() {
+        assert_eq!(Component::named(":container"), Some(Component::Container));
+        assert_eq!(
+            Component::named(":bundle_contents"),
+            Some(Component::Bundle)
+        );
+        assert_eq!(
+            Component::named(":charged_projectiles"),
+            Some(Component::Charged)
+        );
     }
 
     #[test]

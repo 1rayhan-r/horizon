@@ -139,6 +139,8 @@ pub enum Event {
     FarTerrain(crate::lod_net::Offer),
     /// ClientConfigurationPacketListenerImpl.handleEnabledFeatures.
     Features(Vec<String>),
+    /// Complete configuration snapshot for this connection, applied at Login.
+    DataMaps(Vec<u8>),
     /// Configuration finished: the play state begins with these registries.
     Joined {
         registries: Arc<Dynamic>,
@@ -232,6 +234,7 @@ impl Event {
                 per_second: _,
             }) => 0,
             Self::Features(values) => values.owned_heap_bytes(),
+            Self::DataMaps(bytes) => bytes.capacity(),
             // configure only inserts/replaces before freezing these snapshots.
             Self::Joined {
                 registries,
@@ -677,6 +680,11 @@ impl Session {
             .cloned()
             .ok_or(SendPacketError::NotConnected)?;
         writer.prepare_packet(encoded.data)
+    }
+    /// Publish clientbound events into a fixture session without a socket.
+    #[cfg(feature = "test-payload-probe")]
+    pub fn ingress_for_test(&self) -> ingress::Producer<Event> {
+        self.payload_events.clone()
     }
     /// The frozen receiving turn, retaining every input credit through its actor.
     #[horizon_mod_api_macros::replaceable]
@@ -2232,6 +2240,7 @@ fn configure(
     let mut negotiation =
         horizon_protocol::payload_negotiation::Negotiation::new(payloads.local.manifest.clone());
     crate::datapack_net::clear_received();
+    let mut data_maps = crate::data_maps_net::Assembly::default();
     let reply = |p: cfg::Serverbound| -> Result<(), Reason> {
         match writer.lock().unwrap().as_mut() {
             Some(w) => p
@@ -2317,6 +2326,11 @@ fn configure(
             }
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::datapack_net::CHANNEL => {
                 crate::datapack_net::accept_chunk(&p.data).map_err(Reason::plain)?;
+            }
+            cfg::Clientbound::CustomPayload(p) if p.channel == crate::data_maps_net::CHANNEL => {
+                if let Some(bytes) = data_maps.push(&p.data).map_err(Reason::plain)? {
+                    deliver(send, lang, Event::DataMaps(bytes))?;
+                }
             }
             cfg::Clientbound::CustomPayload(p) => {
                 let endpoint = crate::raw_payloads::Endpoint::client(
@@ -2448,11 +2462,12 @@ fn configure(
                     if silent {
                         payloads.accept_from_silent_server(accepted)
                     } else {
-                        payloads.accept(accepted)
+                        payloads.accept_negotiated(accepted, false)
                     }
                     .map_err(Reason::plain)?;
                 }
                 crate::datapack_net::finish_transfer().map_err(Reason::plain)?;
+                data_maps.finish().map_err(Reason::plain)?;
                 registries.custom_components = content_verified;
                 // A failed write keeps its exception for the disconnect report.
                 let mut lost = None;
@@ -2474,6 +2489,9 @@ fn configure(
                         Ok(())
                     })
                     .map_err(|text| lost.take().unwrap_or_else(|| Reason::plain(text)))?;
+                // Configuration succeeded: the renderers draw each mob variant
+                // with its entry's textures and model.
+                crate::mobs::pack_variants::install_synced_looks(&registries);
                 return Ok(registries);
             }
             _ => {}
@@ -3172,6 +3190,9 @@ mod tests {
     /// #17892: a Horizon server from before the negotiation never sends on horizon:payloads.
     #[test]
     fn a_horizon_server_that_never_negotiates_is_joined_with_nothing_negotiated() {
+        // Finishing configuration reinstalls the process-global synced looks
+        // (on the configure thread): keep it out of the looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         let (result, endpoint, send) = configure_with_horizon_server("raw-protocol-silent", &[]);
         if let Err(error) = result {
             panic!("older Horizon server refused: {}", error.text);
@@ -3202,6 +3223,9 @@ mod tests {
     /// server sends the brand again on reconfiguration and then nothing is refused.
     #[test]
     fn a_negotiated_connection_that_reconfigures_silently_is_refused() {
+        // The first configuration completes and reinstalls the process-global
+        // synced looks: keep it out of the looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         use horizon_protocol::payload_negotiation::{Control, Manifest};
         let payloads =
             crate::raw_payloads::Transport::capture(crate::raw_payloads::Side::Client).unwrap();
@@ -3266,6 +3290,9 @@ mod tests {
 
     #[test]
     fn a_horizon_server_that_answers_keeps_every_check() {
+        // The answering server completes configuration and reinstalls the
+        // process-global synced looks: keep it out of the looks tests.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         use horizon_protocol::payload_negotiation::{Control, Manifest, RAW_PROTOCOL};
         let (result, ..) = configure_with_horizon_server(
             "raw-protocol-wrong-version",
@@ -3427,6 +3454,9 @@ mod tests {
 
     #[test]
     fn configuration_keeps_mod_lists_private_until_the_server_identifies_as_horizon() {
+        // Each brand's configuration completes and reinstalls the
+        // process-global synced looks: keep it out of the looks tests.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         for (server_brand, expected_mods) in [
             ("vanilla", false),
             ("vanilla (Velocity)", false),
@@ -4094,6 +4124,9 @@ mod tests {
     /// acknowledgement, that it views two levels besides its own.
     #[test]
     fn configuration_answers_the_viewed_levels_query_with_its_cap() {
+        // Configuration completes and reinstalls the process-global synced
+        // looks: keep it out of the looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         let (root, data) = empty_item_data("viewed-levels");
         let (client, server) = horizon_protocol::connection::Pipe::pair();
         let (mut reader, writer) = Connection::local(client).split();
@@ -4142,6 +4175,9 @@ mod tests {
     /// in configuration, and keeps it for play (a server that never asked serves the legacy layout).
     #[test]
     fn configuration_answers_the_menu_extra_revision_query() {
+        // Configuration completes and reinstalls the process-global synced
+        // looks: keep it out of the looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         let (root, data) = empty_item_data("menu-extra-revision");
         let (client, server) = horizon_protocol::connection::Pipe::pair();
         let (mut reader, writer) = Connection::local(client).split();
@@ -4194,6 +4230,9 @@ mod tests {
 
     #[test]
     fn configuration_answers_the_content_identity_challenge() {
+        // Configuration completes and reinstalls the process-global synced
+        // looks: keep it out of the looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         let root =
             std::env::temp_dir().join(format!("horizon-content-identity-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -4335,6 +4374,10 @@ mod tests {
 
     #[test]
     fn export_fences_order_local_play_traffic_in_both_directions() {
+        // The session completes configuration against the LAN server and
+        // reinstalls the process-global synced looks: keep it out of the
+        // looks tests' assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
         use crate::lan::{Lan, NetConfig, NetEvent, data::SyncData};
         use horizon_protocol::packets::play::{Clientbound as C, Serverbound as S};
         use std::time::Instant;
@@ -4654,7 +4697,17 @@ mod tests {
             [false],
             "configuring turned before the acknowledgement"
         );
-        assert!(play.configuring.load(Ordering::Acquire));
+        // The loop turns `configuring` after the acknowledgement is queued, so the
+        // store can land just after the reply reaches this side: wait for it instead
+        // of racing it (a loaded machine runs the two out of order).
+        let deadline = std::time::Instant::now() + WAIT;
+        while !play.configuring.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            play.configuring.load(Ordering::Acquire),
+            "configuring never turned after the acknowledgement"
+        );
         play.server
             .send(&cfg::Clientbound::KeepAlive(cfg::KeepAlive { id: 5 }).encode())
             .unwrap();

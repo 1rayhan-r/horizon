@@ -96,7 +96,7 @@ impl ServerAdvancements {
         candidates
     }
 
-    /// Grant one candidate, returning whether its advancement was already complete.
+    /// Grant one candidate, returning whether that grant completed its advancement.
     /// Recheck against the live tree and progress: a preceding hook may have changed either.
     pub fn grant_tick(
         &self,
@@ -112,24 +112,24 @@ impl ServerAdvancements {
         {
             return None;
         }
-        let was_done = progress.done(advancement);
         let date = crate::advancements::date_text(now_millis.div_euclid(1000));
-        progress
-            .grant(&advancement.id, &grant.criterion, &date)
-            .then_some(was_done)
+        if !progress.grant(&advancement.id, &grant.criterion, &date) {
+            return None;
+        }
+        Some(progress.done(advancement))
     }
 
-    /// Complete the grant after the listener returns, if it still completes the advancement.
+    /// Reward the grant that completed the advancement, once its listeners are done.
+    /// The caller passes only that grant.
     pub fn reward_tick(
         &self,
         sync: &SyncData,
         progress: &Progress,
         book: &mut Settings,
         grant: &CriterionGrant,
-        was_done: bool,
     ) -> Option<Vec<u8>> {
         let advancement = self.tree.list.iter().find(|a| a.id == grant.advancement)?;
-        if was_done || !progress.done(advancement) {
+        if !progress.done(advancement) {
             return None;
         }
         let (_, unlocked) = book.add_recipes(&self.displays, &advancement.rewards.recipes);
@@ -514,14 +514,29 @@ impl ServerAdvancements {
                 }
             }
         };
-        // The result as its ItemStackSlotDisplay, the station as its item.
+        // The result as its ItemStackSlotDisplay, its components with it
+        // (suspicious stew's effects), the station as its item. The entry
+        // goes to every client: no component a client must have agreed to.
+        let synced = |registry: &str, name: &str| {
+            if registry == "minecraft:data_component_type" {
+                return sync.builtin.get(registry)?.id(name);
+            }
+            sync.id(registry, name)
+        };
+        let item_id = |name: &str| item(name).unwrap_or(0);
         let result = |w: &mut Writer| {
-            let id = horizon_world::loot::recipe_result_id(&r["result"]);
+            let stack = horizon_client::crafting::Template::parse(&r["result"])
+                .map(|t| t.create())
+                .unwrap_or_else(|| {
+                    let id = horizon_world::loot::recipe_result_id(&r["result"]);
+                    let count = r["result"]["count"].as_u64().unwrap_or(1) as u32;
+                    crate::items::ItemStack::new(id.as_deref().unwrap_or("minecraft:air"), count)
+                });
             w.varint(slot("minecraft:item_stack"));
-            w.varint(item(id.as_deref().unwrap_or("minecraft:air")).unwrap_or(0));
-            w.varint(r["result"]["count"].as_i64().unwrap_or(1) as i32);
-            w.varint(0);
-            w.varint(0);
+            horizon_protocol::item::Template::write(
+                &super::guest::network_stack(&item_id, &synced, &stack),
+                w,
+            );
         };
         let station = |w: &mut Writer, name: &str| {
             w.varint(slot("minecraft:item"));
@@ -1022,7 +1037,16 @@ mod tests {
         let dir = root.join("data/minecraft/recipe");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(root.join("registries.json"), REGISTRIES).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
+        // The server binds item holders against the catalog before looking
+        // up the protocol IDs used for the book.
+        let registry: Value = serde_json::from_str(REGISTRIES).unwrap();
+        let items: serde_json::Map<_, _> = registry["minecraft:item"]["entries"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| (name.clone(), serde_json::json!({})))
+            .collect();
+        std::fs::write(root.join("items.json"), serde_json::to_vec(&items).unwrap()).unwrap();
         for (id, json) in recipes {
             std::fs::write(dir.join(format!("{id}.json")), json).unwrap();
         }
@@ -1196,18 +1220,19 @@ mod tests {
         let mut book = Settings::default();
         let candidates = advancement.tick_candidates(&progress);
         assert_eq!(candidates.len(), 2);
-        let was_done = advancement
+        advancement
             .grant_tick(&mut progress, &candidates[0], 12_345)
             .unwrap();
         assert!(progress.has("test:tick", "first"));
         assert!(!book.knows(REWARD));
         assert!(
             advancement
-                .reward_tick(&sync, &progress, &mut book, &candidates[0], was_done)
-                .is_none()
+                .reward_tick(&sync, &progress, &mut book, &candidates[0])
+                .is_none(),
+            "not yet done: no reward"
         );
         assert!(!book.knows(REWARD));
-        let was_done = advancement
+        advancement
             .grant_tick(&mut progress, &candidates[1], 12_345)
             .unwrap();
         assert!(progress.has("test:tick", "second"));
@@ -1215,7 +1240,7 @@ mod tests {
         // visible, and the completion reward is still absent.
         assert!(!book.knows(REWARD));
         let reward = advancement
-            .reward_tick(&sync, &progress, &mut book, &candidates[1], was_done)
+            .reward_tick(&sync, &progress, &mut book, &candidates[1])
             .unwrap();
         assert!(book.knows(REWARD));
         let packet = RecipeBookAdd::read(&mut Reader::new(&reward)).unwrap();
@@ -1327,17 +1352,34 @@ mod tests {
             "ingredient_id",
             &[("bare", bare), ("tag", tag), ("unknown", unknown)],
         );
+        // A bad ingredient refuses the cohort rather than sending an empty
+        // holder set. The bare ID and tag still work once it is repaired.
+        let overlay = horizon_world::loot::PackOverlay::NONE;
+        let error = SyncData::load(
+            &root,
+            &overlay,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+            &crate::test_resources::server_sources(&root, &overlay),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.contains("unknown.json")
+                && error.contains("Stick")
+                && !error.contains("bare.json")
+                && !error.contains("tag.json"),
+            "{error}"
+        );
+        std::fs::remove_file(root.join("data/minecraft/recipe/unknown.json")).unwrap();
         let (sync, e) = entry(&root, "minecraft:bare");
         let copper = sync.id("minecraft:item", "minecraft:raw_copper").unwrap();
         assert_eq!(e.requirements, Some(vec![HolderSet::Items(vec![copper])]));
-        // A `#`-tag keeps its name; an id no registry entry has still names no item.
+        // A `#`-tag keeps its name.
         let (_, e) = entry(&root, "minecraft:tag");
         assert_eq!(
             e.requirements,
             Some(vec![HolderSet::Tag("minecraft:dyes".into())])
         );
-        let (_, e) = entry(&root, "minecraft:unknown");
-        assert_eq!(e.requirements, Some(vec![HolderSet::Items(Vec::new())]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2092,7 +2134,14 @@ mod tests {
                 category: &|id| by_id("minecraft:recipe_book_category", id),
                 tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
                 dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
-                stack: None,
+                // As a client decodes a result, its components with it.
+                stack: Some(&|sent: &horizon_protocol::item::Stack| {
+                    Some(horizon_client::item_sync::from_network(
+                        sent,
+                        &sync.builtin,
+                        &sync.dynamic,
+                    ))
+                }),
             },
         );
         let after: Vec<(String, i32, Option<String>)> = book

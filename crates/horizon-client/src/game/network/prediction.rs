@@ -83,6 +83,10 @@ impl Game<'_> {
         if !host.hub.recording() {
             return;
         }
+        if !host.hub.anticheat_has_budget() {
+            host.hub.anticheat_note_budget_skip();
+            return;
+        }
         let (tolerance, blatant_speed) =
             host.hub
                 .anticheat
@@ -167,6 +171,13 @@ impl Game<'_> {
                 .next()
                 .is_some();
                 if let Some(motion) = g.motion.as_deref_mut() {
+                    // The abilities as the hub (a client's toggle) and the mods left them: the
+                    // guest's own turn resyncs its body from them only after this replay
+                    // (`guest_server_tick`), so the copy the replay clones, applies ability
+                    // changes from and takes flight at a teleport would lag them by a turn.
+                    motion.may_fly = g.abilities.may_fly;
+                    motion.flying = g.abilities.flying;
+                    motion.flying_speed = g.abilities.flying_speed;
                     motion.glider = glider;
                     motion.leather_boots = super::worn_boots::leather_boots(&g.armor);
                     motion.item_use_speed = item_use.map(|(speed, _)| speed);
@@ -174,7 +185,12 @@ impl Game<'_> {
                 }
                 let run = |body: &mut PlayerMotion, keys, sprinting| {
                     // Game.sync_player_body's part that depends on the blocks.
-                    body.nudge = super::closest_space_nudge(body, &self.world, self.res.facts());
+                    body.nudge = super::closest_space_nudge(
+                        body,
+                        &self.world,
+                        self.res.facts(),
+                        self.res.collision(),
+                    );
                     MotionWorld {
                         entities: &[],
                         player: body,
@@ -248,6 +264,7 @@ impl Game<'_> {
         let Some(over) = over else {
             return;
         };
+        host.hub.anticheat_record_replay_ticks(over.ticks.max(1));
         if excused {
             let _ = host.hub.update_guest(conn, |g| {
                 if let Some(replay) = g.replay.as_deref_mut() {
@@ -389,8 +406,7 @@ impl Game<'_> {
                 }
             })
             .filter(|stack| {
-                &*stack.item == "minecraft:trident"
-                    && stack.damage < self.trident_max_damage(stack).saturating_sub(1)
+                &*stack.item == "minecraft:trident" && !self.trident_next_damage_will_break(stack)
             })
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         let wet = level > 0 && self.guest_may_be_wet(conn);
@@ -430,7 +446,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guest(conn))
             .filter(|g| charge.wet && g.vehicle.is_none())
             .and_then(|g| Self::charged_trident(g, &charge))
-            .filter(|stack| stack.damage < self.trident_max_damage(stack).saturating_sub(1))
+            .filter(|stack| !self.trident_next_damage_will_break(stack))
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         if level == 0 || !self.guest_may_be_wet(conn) {
             return;

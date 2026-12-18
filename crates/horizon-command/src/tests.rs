@@ -1204,7 +1204,7 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
 fn only_a_dedicated_server_has_the_dedicated_commands() {
     // Commands.CommandSelection: an integrated server (single player, a LAN
     // world) registers no /op, /ban, /ban-ip, /banlist, /pardon, /pardon-ip,
-    // /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
+    // /perf, /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
     // so /help and Tab don't offer them.
     let dedicated = [
         "ban",
@@ -1214,6 +1214,7 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
         "op",
         "pardon",
         "pardon-ip",
+        "perf",
         "save-all",
         "save-off",
         "save-on",
@@ -1301,6 +1302,34 @@ fn a_dedicated_servers_admins_send_players_to_another_server() {
         .executable()
         .unwrap_err();
     assert_eq!(e.message.plain(), "argument.integer.big");
+}
+#[test]
+fn perf_is_dedicated_only_and_needs_owners() {
+    // PerfCommand.register: LEVEL_OWNERS on the literal, `start` and
+    // `stop` argument-free, both registered only for a dedicated server.
+    let server = vanilla::game_tree(false, false, true);
+    let at = |level: u8| Registries {
+        permission: level,
+        ..reg()
+    };
+    for (line, id) in [("perf start", "perf.start"), ("perf stop", "perf.stop")] {
+        assert_eq!(
+            server.parse(line, &at(4)).executable().unwrap().1,
+            id,
+            "{line}"
+        );
+        // Below LEVEL_OWNERS the node is not there at all.
+        for level in [0, 2, 3] {
+            let e = server.parse(line, &at(level)).executable().unwrap_err();
+            assert_eq!(
+                e.message.plain(),
+                "command.unknown.command",
+                "{line} at level {level}"
+            );
+        }
+    }
+    assert!(server.parse("perf", &at(4)).executable().is_err());
+    assert!(server.parse("perf start now", &at(4)).executable().is_err());
 }
 /// The root literals a player at `level` is offered (the chat's, client tree).
 fn root_commands(d: &Dispatcher, level: u8) -> Vec<String> {
@@ -1883,6 +1912,117 @@ fn a_quotable_custom_completion_replaces_the_partly_quoted_prefix() {
 }
 
 #[test]
+fn an_id_custom_argument_reads_vanilla_identifier_preserves_spelling_and_suggests() {
+    let parse_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let argument_parse_calls = parse_calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "tconstruct:modifier",
+        CustomArgumentKind::Id,
+        move |input| {
+            argument_parse_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match input {
+                "tconstruct:haste" | "haste" | ":haste" | "a:b:c" => Ok(format!("parsed:{input}")),
+                _ => Err(Text::literal(format!("unknown modifier: {input}"))),
+            }
+        },
+        |_, prefix| {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(|id| CustomSuggestion {
+                    text: id.to_owned(),
+                    tooltip: None,
+                    replace_start: None,
+                })
+                .collect()
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let root = dispatcher.literal(0, "modifier");
+    let id = dispatcher.argument(root, "modifier", argument);
+    let level = dispatcher.argument(
+        id,
+        "level",
+        ArgType::Integer {
+            min: 1,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(level, "test");
+
+    let registries = reg();
+    // Original spelling is passed to mod code (no default `minecraft:` added before `parse`)
+    // and following arguments still parse.
+    for (line, expected) in [
+        ("modifier tconstruct:haste 2", "parsed:tconstruct:haste"),
+        ("modifier haste 2", "parsed:haste"),
+        ("modifier :haste 2", "parsed::haste"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("modifier"),
+            Some(&Arg::Custom {
+                kind: "tconstruct:modifier".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)), "{line}");
+    }
+
+    // Stops at the first invalid character (`!`), so the trailing `!` fails parsing.
+    assert!(
+        dispatcher
+            .parse("modifier tconstruct:haste!2", &registries)
+            .executable()
+            .is_err()
+    );
+
+    // Invalid vanilla identifier syntax fails with `argument.id.invalid` at the argument start,
+    // before the mod's parser runs: the callback would accept `a:b:c`, so only identifier
+    // validation can refuse it here.
+    let calls_before = parse_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let invalid = dispatcher
+        .parse("modifier a:b:c 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(invalid.message.plain(), "argument.id.invalid");
+    assert_eq!(invalid.cursor, "modifier ".len());
+    assert_eq!(
+        parse_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before,
+        "the mod parser must not run for an invalid identifier"
+    );
+
+    // Mod refusal resets the cursor to the start of the argument.
+    let refused = dispatcher
+        .parse("modifier tconstruct:unknown 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(refused.cursor, "modifier ".len());
+    assert_eq!(
+        refused.message.plain(),
+        "unknown modifier: tconstruct:unknown"
+    );
+
+    // Suggestions still reach the custom provider.
+    let typed = "modifier tconstruct:h";
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, ("modifier ".len(), typed.len()));
+    assert_eq!(
+        suggestions
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["tconstruct:haste"]
+    );
+}
+
+#[test]
 fn read_token_stops_at_a_space_and_is_empty_at_one() {
     let mut reader = Reader::new("a*:/b rest");
     assert_eq!(reader.read_token(), "a*:/b");
@@ -2067,6 +2207,65 @@ fn a_free_identifier_keeps_vanillas_empty_paths_and_rejects_invalid_namespaces()
             dispatcher.parse(&typed, &registries).executable().is_err(),
             "{raw}"
         );
+    }
+}
+
+/// A loot table entry's `#tag` value is read with `Identifier.read` on the
+/// substring (`TagKey.hashedCodec`): an invalid name fails the holder-set
+/// either (a list or one inline table second), and a readable name the
+/// registry does not hold as a loot-table tag fails as missing, measured
+/// on vanilla 26.3 by tools/test_inline_loot_reference_parity.py.
+#[test]
+fn a_loot_table_tag_name_is_read_as_an_identifier() {
+    let decode = |registries: &Registries, value: &str| {
+        let text = format!(
+            "{{pools:[{{rolls:1,entries:[{{type:\"minecraft:loot_table\",value:\"{value}\"}}]}}]}}"
+        );
+        let tag = crate::snbt::parse_fully(&text).unwrap();
+        crate::codec::decode("minecraft:loot_table", &tag, registries)
+    };
+    let registries = reg();
+    assert_eq!(
+        decode(&registries, "#bad id!").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: bad id! \
+         Non [a-z0-9/._-] character in path of location: minecraft:bad id!; \
+         Second: Failed to parse either. First: Not a list: \"#bad id!\"; \
+         Second: Not a map: \"#bad id!\""
+    );
+    assert_eq!(
+        decode(&registries, "#..:x").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: ..:x \
+         Non [a-z0-9_.-] character in namespace of identifier: ..:x; \
+         Second: Failed to parse either. First: Not a list: \"#..:x\"; \
+         Second: Not a map: \"#..:x\""
+    );
+    for (value, id) in [
+        ("#", "minecraft:"),
+        ("#:planks", "minecraft:planks"),
+        ("#planks", "minecraft:planks"),
+        ("#minecraft:", "minecraft:"),
+        ("#a:b/c", "a:b/c"),
+        ("#..", "minecraft:.."),
+    ] {
+        assert_eq!(
+            decode(&registries, value).unwrap_err(),
+            format!("Missing tag: '{id}' in 'minecraft:loot_table'"),
+            "{value}"
+        );
+    }
+    let mut tagged = reg();
+    tagged
+        .by_registry
+        .entry("minecraft:loot_table".into())
+        .or_default()
+        .tags = vec![
+        "minecraft:".into(),
+        "minecraft:planks".into(),
+        "a:b/c".into(),
+        "minecraft:..".into(),
+    ];
+    for value in ["#", "#:planks", "#planks", "#minecraft:", "#a:b/c", "#.."] {
+        assert!(decode(&tagged, value).is_ok(), "{value}");
     }
 }
 

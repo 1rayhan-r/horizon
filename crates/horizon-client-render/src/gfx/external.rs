@@ -103,6 +103,9 @@ pub trait ExternalPipeline: Send + std::any::Any {
     }
     /// Its shadow passes, from the lists of what the light sees.
     fn draw_shadow(&mut self, _draws: ShadowDraws<'_>) {}
+    /// A frame's commands never reached the GPU (#13624): what it kept from frame to frame
+    /// for its shadow is drawn again.
+    fn forget_kept_shadow(&mut self) {}
     /// Its passes before the world, after the shadow map.
     fn before_world(
         &mut self,
@@ -180,6 +183,9 @@ pub struct Refused {
 pub struct Capabilities {
     /// It draws a shadow map from the engine's shadow lists ([`ShadowView`]).
     pub shadow: bool,
+    /// Entities cast into that shadow map (`[shadow] entities_option`): they then draw no
+    /// round shadow of vanilla's.
+    pub entity_shadow: bool,
     /// It reads the water mirror, which needs the frame's `water_plane`.
     pub reflection: bool,
     /// It takes the near solid quads of the visibility walk's sections for a displaced grid.
@@ -304,10 +310,27 @@ pub struct WorldTargets<'a> {
 
 /// What the renderer hands the shadow passes each frame.
 pub struct ShadowDraws<'a> {
+    pub device: &'a wgpu::Device,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub timing: Option<&'a mut PassTiming>,
     /// What the light sees, when the frame asked for a shadow view.
     pub lists: Option<ShadowLists<'a>>,
+}
+
+/// What a native pack's kept terrain shadow was drawn from (`ShadowLists::cache`), as the
+/// `shaders/` packs' cache keys theirs (`pack_post.rs` `ShadowCacheKey`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShadowScene {
+    /// The frame's `shadow_scene_revision`.
+    pub revision: (u64, u64),
+    /// The resident sections' insertions and removals: a mesh can land after the revision
+    /// that asked for it (`Resident::insertions`).
+    pub meshes: (u64, u64),
+    /// The camera, to the bit: the terrain is drawn camera-relative, and the light's view is
+    /// the same again 8 blocks on.
+    pub camera: [u64; 3],
+    /// The tick, which animated sprites (the shadow's cutouts and translucent colour) move on.
+    pub ticks: u64,
 }
 
 /// The renderer's lists of what the light sees, and what they draw from.
@@ -317,6 +340,9 @@ pub struct ShadowLists<'a> {
     pub sections: SectionLists<'a>,
     /// The frame draws its terrain flat (`sections.flat`'s shadow calls).
     pub flat_frame: bool,
+    /// What the light's terrain is drawn from, while the Shadow Cache is on (`shadowCache`):
+    /// the pack may keep its terrain's map while that and the light's view stay as they were.
+    pub cache: Option<ShadowScene>,
     pub instances: &'a wgpu::Buffer,
     pub indirect: &'a wgpu::Buffer,
     /// The light's first draw, its solid draws and its translucent draws after them.
@@ -328,6 +354,26 @@ pub struct ShadowLists<'a> {
     pub entity_quads: u32,
     pub shadow_only_quads: u32,
     pub outline_base: u32,
+    /// The retained block entities' sections (the block-entity GPU cache), which draw apart
+    /// from `entity_vertices`.
+    pub static_entities: StaticEntityLists<'a>,
+}
+
+/// The retained block entities' sections, as the renderer draws them for the camera
+/// (`static_entity_pipeline`): group 1 places them, each section's origin is its instance.
+pub struct StaticEntityLists<'a> {
+    pub group: &'a wgpu::BindGroup,
+    /// Quad indices for the largest of `sections`.
+    pub indices: &'a wgpu::Buffer,
+    pub sections: Vec<StaticEntitySection<'a>>,
+}
+
+/// One retained block-entity section: its vertices, its origin (one `[i32; 3]` instance) and
+/// its quads.
+pub struct StaticEntitySection<'a> {
+    pub vertices: &'a wgpu::Buffer,
+    pub origin: &'a wgpu::Buffer,
+    pub quads: u32,
 }
 
 /// What the renderer hands the pack for its sky's pass of its own (`ExternalPipeline::draw_sky_pass`).
@@ -365,6 +411,9 @@ pub struct TerrainLayers<'a> {
     pub depth: Option<SolidDepth<'a>>,
     /// The solid layers' second target, which they write beside the world's colour.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[material] surface_albedo = true`: the third target the solid layers write beside the
+    /// surface (their draws are single-sampled then).
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The layers read the world before translucent terrain: the renderer stops there for
     /// `ExternalPipeline::copy_opaque`.
     pub reads_opaque: bool,
@@ -427,12 +476,17 @@ pub struct EntityLayers<'a> {
     pub retained: &'a wgpu::RenderPipeline,
     /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
     pub colour: &'a wgpu::RenderPipeline,
+    /// The first-person hand's colour-only pipeline, and the overlay format it was built in.
+    pub hand: (&'a wgpu::RenderPipeline, wgpu::TextureFormat),
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
     /// `[entity] surface = true`: the surface target both pipelines write beside the colour,
     /// the one the material stage's solid terrain writes.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[entity] surface = true` with `[material] surface_albedo = true`: the albedo target both
+    /// pipelines write beside the surface.
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
     /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
     pub materials: bool,
@@ -440,13 +494,24 @@ pub struct EntityLayers<'a> {
 
 impl EntityLayers<'_> {
     /// As drawn after the entities, where the pass has the colour target alone: the
-    /// translucent items.
+    /// translucent items and particles.
     pub fn colour_only(self) -> Self {
         Self {
             entities: self.colour,
             surface: None,
+            albedo: None,
             ..self
         }
+    }
+
+    /// These layers for the first-person hand over the finished frame in `overlay`'s format,
+    /// where its pipeline was built in that format.
+    pub fn hand(self, overlay: wgpu::TextureFormat) -> Option<Self> {
+        (self.hand.1 == overlay).then_some(Self {
+            entities: self.hand.0,
+            surface: None,
+            ..self
+        })
     }
 }
 

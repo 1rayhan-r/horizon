@@ -48,7 +48,6 @@ impl Game<'_> {
         let silent = explodes && self.entity_silent(c.id);
         if self
             .with_destroying_vehicle(target, |game| {
-                game.dismount_destroyed_vehicle_players(c.id);
                 if let Some(i) = game
                     .carts
                     .iter()
@@ -172,7 +171,8 @@ impl Game<'_> {
             if tnt_prime {
                 let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
                 let mut c = self.carts.extract(self.carts[i].join).unwrap();
-                // MinecartTNT.destroy: prime instead of breaking.
+                // MinecartTNT.destroy: prime instead of breaking. The
+                // hit that primed it is the blast's causing entity.
                 if c.fuse < 0 {
                     self.prime_cart(&mut c, Some(hit));
                     c.fuse = c.random.next_int_bound(20).unwrap_or(0)
@@ -189,7 +189,6 @@ impl Game<'_> {
                     return true;
                 }
                 let _ = self.with_destroying_vehicle(target, |game| {
-                    game.dismount_destroyed_vehicle_players(id);
                     let Some(i) = game.carts.iter().position(|c| {
                         c.id == id && c.join == join && !game.persist.removals.contains(&target)
                     }) else {
