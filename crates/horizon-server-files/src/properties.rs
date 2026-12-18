@@ -256,6 +256,16 @@ impl Reader {
 }
 
 impl ServerProperties {
+    /// `allowed-connection-ids` as a list: comma-separated, trimmed, blanks dropped.
+    pub fn allowed_connection_id_list(&self) -> Vec<String> {
+        self.allowed_connection_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// `DedicatedServerProperties.fromFile`; unlike vanilla's `Settings.loadFromFile`,
     /// only a missing file is empty. Do not let callers store defaults over unreadable settings.
     pub fn from_file(path: &std::path::Path, entropy: &mut dyn Entropy) -> Result<Self, String> {
@@ -810,6 +820,14 @@ mod tests {
         let stored = p.stored(0).replace(line_separator(), "\n");
         assert!(stored.contains("\npermission-handler=garden.policy\n"));
         assert_eq!(stored.lines().count(), 76);
+    }
+    /// `allowed-connection-ids` is a comma-separated allow list; blanks are dropped.
+    #[test]
+    fn allowed_connection_ids_split_into_a_list() {
+        let mut p = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
+        assert!(p.allowed_connection_id_list().is_empty());
+        p.allowed_connection_ids = " panel,, play ,lan".into();
+        assert_eq!(p.allowed_connection_id_list(), ["panel", "play", "lan"]);
     }
     #[test]
     fn parses_like_vanilla() {
