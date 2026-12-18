@@ -173,7 +173,6 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 effect,
                 ticks,
                 amplifier,
-                attacker: Some(m.id),
                 motion: Some(motion),
             },
             None => MobEvent::AttackPlayer(amount, from, m.id, Some(motion)),

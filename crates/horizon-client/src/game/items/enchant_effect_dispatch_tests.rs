@@ -356,6 +356,8 @@ fn an_armed_mobs_hit_on_a_mob_tells_the_wielder() {
                 target: victim,
                 amount: 3.0,
                 source,
+                weapon: false,
+                motion: None,
             }])
             .unwrap();
 
@@ -506,6 +508,8 @@ fn an_armed_mobs_spear_stab_on_a_mob_runs_custom_post_attack_once() {
                     target: victim,
                     amount: 3.0,
                     source,
+                    weapon: false,
+                    motion: None,
                 },
                 MobEvent::StabPostAttack {
                     attacker,
