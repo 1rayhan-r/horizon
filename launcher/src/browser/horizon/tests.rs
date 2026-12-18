@@ -718,12 +718,10 @@ fn installs_checked_turns_on_and_removes() {
 
     installed::remove(&home, "coords_hud").unwrap();
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(
-        installed::Installed::load(&home)
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(installed::Installed::load(&home)
+        .unwrap()
+        .entries
+        .is_empty());
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -754,12 +752,10 @@ fn executable_content_is_refused_without_installing_or_skipping_code() {
     let e = put(&index, &Files::LOCAL, &home).unwrap_err();
     assert_eq!(e, "mod.wasm needs a [wasm] section");
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(
-        installed::Installed::load(&home)
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(installed::Installed::load(&home)
+        .unwrap()
+        .entries
+        .is_empty());
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1208,7 +1204,7 @@ fn refuses_a_changed_file_a_taken_id_and_local_files_from_the_real_registry() {
 
 #[test]
 fn registry_versions_run_when_made_for_this_game() {
-    use super::super::{Support, pick, support};
+    use super::super::{pick, support, Support};
     let v = |game: &str| vec![game.to_owned()];
     let horizon = vec![LOADER.to_owned()];
     assert_eq!(support(Kind::Mod, &v(GAME), &horizon), Support::Works);
@@ -1725,12 +1721,10 @@ fn a_linked_old_native_file_is_left_alone() {
     let e = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap_err();
     assert!(e.contains("Cannot inspect installed"), "{e}");
     assert_eq!(fs::read(&real).unwrap(), before);
-    assert!(
-        fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     let downloads = home.join("mod-browser/downloads");
@@ -1918,11 +1912,9 @@ fn an_index_larger_than_the_cap_is_never_fetched() {
         r.index.size = index::record::MAX_INDEX + 1;
     }
     let never = |_: &str, _: u64| -> Result<Vec<u8>, String> { panic!("fetched") };
-    assert!(
-        index_from(home.path(), &list, &never)
-            .unwrap_err()
-            .contains("larger")
-    );
+    assert!(index_from(home.path(), &list, &never)
+        .unwrap_err()
+        .contains("larger"));
 }
 
 /// A file or an image passes the list's bases only under them, and only for the registry's own downloads and images.
@@ -1995,10 +1987,10 @@ fn files_and_images_may_come_from_the_lists_bases_only() {
     };
     assert!(!names_image(&unlisted, icon));
     assert!(super::super::images::refuse(icon).is_some());
-    assert!(
-        super::super::images::refuse("https://horizon-rust.github.io/horizon-mods/icons/a.png")
-            .is_none()
-    );
+    assert!(super::super::images::refuse(
+        "https://horizon-rust.github.io/horizon-mods/icons/a.png"
+    )
+    .is_none());
     assert!(
         super::super::images::refuse("https://ludovic111.github.io/horizon-mods/icons/a.png")
             .is_some()
@@ -2034,7 +2026,7 @@ fn served_by(
     seq: u64,
     text: &str,
 ) -> Served {
-    use horizon_release_sign::{SigningKey, dist, dist_store};
+    use horizon_release_sign::{dist, dist_store, SigningKey};
     let roles = serde_json::json!({
         "root": {"keys": [root.public_base64()], "threshold": 1},
         "releases": [], "launcher": [], "registry": [registry.public_base64()],
@@ -2133,16 +2125,14 @@ fn without_a_verified_list_nothing_is_read_or_fetched() {
     index::record::store(home.path(), &copy, text.as_bytes()).unwrap();
     fs::write(home.path().join(CACHE), &text).unwrap();
     let objects = Mutex::new(0);
-    assert!(
-        index_in(
-            records.path(),
-            &s.anchor,
-            &built_in(),
-            home.path(),
-            &s.get(&objects)
-        )
-        .is_err()
-    );
+    assert!(index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects)
+    )
+    .is_err());
     assert!(kept_in(records.path(), &s.anchor, home.path()).is_err());
     assert_eq!(*objects.lock().unwrap(), 0);
 }
@@ -2173,16 +2163,14 @@ fn a_damaged_registry_record_fails_closed() {
     // The game stops reading the copy too.
     let e = index::record::read(home.path(), None).unwrap_err();
     assert!(e.contains("open the launcher"), "{e}");
-    assert!(
-        index_in(
-            records.path(),
-            &s.anchor,
-            &built_in(),
-            home.path(),
-            &s.get(&objects)
-        )
-        .is_err()
-    );
+    assert!(index_in(
+        records.path(),
+        &s.anchor,
+        &built_in(),
+        home.path(),
+        &s.get(&objects)
+    )
+    .is_err());
     assert_eq!(*objects.lock().unwrap(), 1);
 }
 
@@ -2898,7 +2886,7 @@ fn details_dependencies_uses_newest_installable_version() {
 
 #[test]
 fn older_registry_packs_remain_selectable_with_a_warning() {
-    use super::super::{Support, pick};
+    use super::super::{pick, Support};
     let index = sample();
     let mut p = index.project("coords_hud").unwrap().clone();
     p.versions[0].game = "26.3".into();

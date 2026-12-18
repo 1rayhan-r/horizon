@@ -46,18 +46,14 @@ impl InterpolatedSampler {
     fn sample_corners(&self, remainder: [i32; 3], corners: &[f32]) -> f32 {
         let alpha: [f32; 3] =
             std::array::from_fn(|i| remainder[i] as f32 / self.cell_size[i] as f32);
-        // Samples use Y-innermost storage; interpolation blends X, Y, Z.
-        let xy0 = lerp(
-            alpha[1],
-            lerp(alpha[0], corners[0], corners[4]),
-            lerp(alpha[0], corners[1], corners[5]),
-        );
-        let xy1 = lerp(
-            alpha[1],
-            lerp(alpha[0], corners[2], corners[6]),
-            lerp(alpha[0], corners[3], corners[7]),
-        );
-        lerp(alpha[2], xy0, xy1)
+        // `PolymorphicUpscaler.upscaleValue` blends X, then Z, then Y.
+        let x00 = lerp(alpha[0], corners[0], corners[4]);
+        let x10 = lerp(alpha[0], corners[1], corners[5]);
+        let x01 = lerp(alpha[0], corners[2], corners[6]);
+        let x11 = lerp(alpha[0], corners[3], corners[7]);
+        let z0 = lerp(alpha[2], x00, x01);
+        let z1 = lerp(alpha[2], x10, x11);
+        lerp(alpha[1], z0, z1)
     }
 
     fn sample_value_from_grid(
@@ -120,29 +116,30 @@ impl InterpolatedSampler {
             cell,
             [cx_len, cy_len, cz_len],
         );
-        let key = std::ptr::from_ref(self) as *const () as usize;
-        let Some(base) = coarse_grid.slot(origin) else {
+        let Ok(coarse_vol) = DensityVolume::new(
+            [cx_len as i32, cy_len as i32, cz_len as i32],
+            coarse_grid.origin(),
+            cell,
+        ) else {
             return Ok(None);
         };
+        // SampleGrid retains the mod fill order; this cache instead holds a
+        // DensityVolume with X outermost and Z between X and Y.
+        let Some(c0) = coarse_vol.index_of_block(origin) else {
+            return Ok(None);
+        };
+        let key = std::ptr::from_ref(self) as *const () as usize;
         let cached = if let Some(cached) = context.get_cached_sample_grid(key, coarse_grid) {
             cached
         } else {
-            let Ok(coarse_vol) = DensityVolume::new(
-                [cx_len as i32, cy_len as i32, cz_len as i32],
-                coarse_grid.origin(),
-                cell,
-            ) else {
-                return Ok(None);
-            };
             let mut values = vec![0.0; coarse_vol.size()];
             context.with_sample_grid(None, |context| {
                 self.input.sample_volume(context, &mut values, coarse_vol)
             })?;
             context.insert_cached_sample_grid(key, coarse_grid, values)
         };
-        let c0 = base;
         let c2 = c0 + cy_len;
-        let c4 = c0 + cx_len * cy_len;
+        let c4 = c0 + cz_len * cy_len;
         let c6 = c4 + cy_len;
         let corners = [
             cached[c0],
@@ -253,7 +250,7 @@ impl InterpolatedSampler {
                 }
             }
         }
-        let [sx, sy, _] = sizes;
+        let [_, sy, sz] = sizes;
         let on_lattice_axis = |a: usize, run: AxisRun| -> Option<(i32, i32, usize)> {
             let mut first = None;
             let mut second = None;
@@ -294,7 +291,7 @@ impl InterpolatedSampler {
                     )?;
                     context.with_buffer(coarse.size(), |context, samples| {
                         self.input.sample_volume(context, samples, coarse)?;
-                        let [cx_len, cy_len, _] = coarse.sizes();
+                        let [_, cy_len, cz_len] = coarse.sizes();
                         let mut has_on_lattice = false;
                         for iz in rz.index_start..rz.index_end {
                             let pz = volume.coordinate(2, iz);
@@ -314,8 +311,8 @@ impl InterpolatedSampler {
                                     let cy_idx = (i64::from(py.div_euclid(cell[1]))
                                         - i64::from(ry.start_cell))
                                         as usize;
-                                    let out_idx = (ix + iz * sx) * sy + iy;
-                                    let base = (cx_idx + cz_idx * cx_len) * cy_len + cy_idx;
+                                    let out_idx = (iz + ix * sz) * sy + iy;
+                                    let base = (cz_idx + cx_idx * cz_len) * cy_len + cy_idx;
                                     if rem_x == 0 && rem_y == 0 && rem_z == 0 {
                                         if self.scalar_matches_volume {
                                             output[out_idx] = samples[base];
@@ -325,7 +322,7 @@ impl InterpolatedSampler {
                                     } else {
                                         let c0 = base;
                                         let c2 = c0 + cy_len;
-                                        let c4 = c0 + cx_len * cy_len;
+                                        let c4 = c0 + cz_len * cy_len;
                                         let c6 = c4 + cy_len;
                                         let corners = [
                                             samples[c0],
@@ -377,7 +374,7 @@ impl InterpolatedSampler {
                                             if py.rem_euclid(cell[1]) != 0 {
                                                 continue;
                                             }
-                                            let out_idx = (ix + iz * sx) * sy + iy;
+                                            let out_idx = (iz + ix * sz) * sy + iy;
                                             output[out_idx] =
                                                 self.input.sample_value(context, [px, py, pz])?;
                                         }
@@ -944,16 +941,7 @@ impl DensitySampler for InterpolatedSampler {
         let volume = DensityVolume::new([2; 3], origin, self.cell_size)?;
         context.with_buffer(8, |context, corners| {
             self.input.sample_volume(context, corners, volume)?;
-            let alpha: [f32; 3] =
-                std::array::from_fn(|i| remainder[i] as f32 / self.cell_size[i] as f32);
-            // `PolymorphicUpscaler.upscaleValue` blends X, then Z, then Y.
-            let x00 = lerp(alpha[0], corners[0], corners[4]);
-            let x10 = lerp(alpha[0], corners[1], corners[5]);
-            let x01 = lerp(alpha[0], corners[2], corners[6]);
-            let x11 = lerp(alpha[0], corners[3], corners[7]);
-            let z0 = lerp(alpha[2], x00, x01);
-            let z1 = lerp(alpha[2], x10, x11);
-            Ok(lerp(alpha[1], z0, z1))
+            Ok(self.sample_corners(remainder, corners))
         })
     }
     /// `UpscaleFunction.Sampler.sampleVolume`: the block volume sampled densely
