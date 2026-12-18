@@ -23,7 +23,7 @@ use horizon_core::{
 };
 use horizon_world::{
     fluid::FluidKind,
-    level::{ItemKind, PlaceContext, PlaceOutcome},
+    level::{ItemKind, PlaceContext, PlaceOutcome, PlacementSource},
     registry::BlockStateId,
 };
 use std::sync::Arc;
@@ -68,15 +68,6 @@ fn y_rot(d: Direction) -> f32 {
         Direction::North => 180.0,
         Direction::East => 270.0,
         _ => 270.0,
-    }
-}
-/// `DirectionalPlaceContext.getRotation`: `get2DDataValue() * 90`, so a
-/// vertical direction (`data2d = -1`) gives -90 where `toYRot` gives 270: the
-/// same horizontal facing, but the raw value a mod's placement hook reads.
-fn place_rotation(d: Direction) -> f32 {
-    match d {
-        Direction::Up | Direction::Down => -90.0,
-        _ => y_rot(d),
     }
 }
 fn block_box(p: Pos) -> Aabb {
@@ -1463,8 +1454,12 @@ impl Game<'_> {
         self.next_entity += 1;
         let (_, uuid) = horizon_client::mobs::living_random();
         self.persist.uuids.insert(self.next_entity, uuid);
-        let stand =
+        let mut stand =
             horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
+        // EntityType.create / DispenserBlock sets yaw without writing yBodyRot;
+        // body_yaw stays 0.0 until the stand's first tickHeadTurn.
+        stand.body_yaw = 0.0;
+        stand.previous_body_yaw = 0.0;
         self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.armor_stands.push(stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
@@ -1645,7 +1640,6 @@ impl Game<'_> {
     ) -> Result<Dispensed> {
         let target = offset(pos, facing);
         let target_pos = Self::pos_of(target);
-        let state = self.block_at(target);
         let name = self.dispenser_block_name(target);
         let mut success = true;
         // tryIgniteExplosiveEntities: the first sulfur cube that can explode is primed.
@@ -1692,10 +1686,19 @@ impl Game<'_> {
                 None,
                 None,
             );
-        } else if self.can_light(state, &name) {
-            if let Some(lit) = self.with_props(state, &[("lit", "true")]) {
-                self.level_set([target.0, target.1, target.2], lit)?;
-            }
+        } else if let Some(lit) = self.fire_starter_lit(
+            [target.0, target.1, target.2],
+            step(facing.opposite()),
+            [
+                f64::from(target.0) + 0.5,
+                f64::from(target.1) + 0.5,
+                f64::from(target.2) + 0.5,
+            ],
+            None,
+            horizon_client::first_person::Hand::Main,
+            &stack,
+        ) {
+            self.level_set([target.0, target.1, target.2], lit)?;
             self.post_block_game_event(
                 "minecraft:block_change",
                 [target.0, target.1, target.2],
@@ -1921,16 +1924,10 @@ impl Game<'_> {
                 f64::from(front.2) + 0.5,
             ),
             inside: false,
-            yaw: place_rotation(facing),
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Directional { direction: facing },
             item: stack.item.to_string(),
             can_use_game_master_blocks: false,
         };
-        // DirectionalPlaceContext places at the front block or nowhere.
-        if !self.with_level(|b, level, ticks| b.directional_can_place(level, ticks, &ctx)) {
-            return Ok((Some(stack), FAIL));
-        }
         if mod_api::__private::listened(mod_api::HookId::EntityPlace)
             && let Some(preview) =
                 self.with_level(|b, level, ticks| b.placement_preview(level, ticks, &ctx))
