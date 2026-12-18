@@ -1532,7 +1532,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
-                || a.effects.iter().any(|e| e.duration > 0)
+                || a.effects_will_tick()
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1547,17 +1547,10 @@ impl Game<'_> {
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
                 }
-                // `LivingEntity.tickEffects`: durations count down (an
-                // infinite -1 never expires) and spent effects drop out.
-                if a.effects.iter().any(|e| e.duration > 0) {
-                    for e in &mut a.effects {
-                        if e.duration > 0 {
-                            e.duration -= 1;
-                        }
-                    }
-                    a.effects.retain(|e| e.duration != 0);
-                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
-                    a.hidden_effects.retain(|h| live.contains(h));
+                // `LivingEntity.tickEffects` counts the stand's active
+                // effects down (and drops the spent ones).
+                if a.effects_will_tick() {
+                    a.tick_effects();
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1965,8 +1958,7 @@ impl Game<'_> {
         if !in_snow && frozen == 0 {
             return false;
         }
-        let cleared =
-            a.freeze_cleared_by_blocks(&self.world, self.res.facts(), self.pack.assets.registry);
+        let cleared = a.freeze_cleared_by_blocks(&self.world, self.res.facts());
         // ArmorStand inherits LivingEntity.canFreeze: not a spectator, not a
         // `#freeze_immune_entity_types` type (armor_stand is not), and no
         // `#freeze_immune_wearables` piece in an armor slot (the body's too).
