@@ -175,6 +175,8 @@ def prefetch_blobs(shas):
     failed request is retried, and what still cannot be fetched is an error, never skipped: a blob that is not read is not
     scanned.
     """
+    if not shas:  # Nothing new to read: an empty id list would otherwise be read as one blank, "missing" object.
+        return
     missing = missing_objects(shas)
     if not missing:
         return

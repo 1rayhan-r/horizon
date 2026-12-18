@@ -235,6 +235,18 @@ class BlobLessCloneTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
+    def test_nothing_to_read_is_not_an_error(self):
+        module = load_check_public_tree()
+        with TemporaryDirectory() as directory:
+            clone = self.clones(directory)
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                with mock.patch.object(module.time, "sleep"):
+                    module.prefetch_blobs([])  # An empty list once read as one blank object, and fetched a ref "missing".
+            finally:
+                os.chdir(cwd)
+
     def test_blobs_that_cannot_be_fetched_are_an_error_not_a_pass(self):
         module = load_check_public_tree()
         with TemporaryDirectory() as directory:
