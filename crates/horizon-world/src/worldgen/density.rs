@@ -1350,14 +1350,13 @@ mod tests {
                     .sample_volume(&mut SamplerContext::default(), &mut values, volume)
                     .unwrap();
                 let function = Counted { varies };
-                let mut index = 0;
                 for z in 0..2 {
                     for x in 0..3 {
                         for y in 0..5 {
                             let position = [-7 + 4 * x, 16 + 8 * y, 4 + 4 * z];
                             let expected = function.value(position, seed) + offset;
+                            let index = volume.index_of_block(position).unwrap();
                             assert_eq!(values[index], expected, "{position:?} with y: {varies}");
-                            index += 1;
                         }
                     }
                 }
