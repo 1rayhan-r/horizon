@@ -847,30 +847,6 @@ pub fn load_tag_definitions(
             log::warn!("Horizon: tag {id} from {source} skipped: {e}");
         }
     };
-    // Vanilla 26.4's `#jukebox_containers`: the pinned 26.3 data has no such
-    // tag, so seed the blocks a jukebox plays a playlist from before any file
-    // loads: data and packs extend, replace or remove it like any vanilla tag.
-    if kind == "block" && !overlay.hides("minecraft", "tags/block/jukebox_containers.json") {
-        let values = [
-            "minecraft:chest",
-            "minecraft:trapped_chest",
-            "minecraft:copper_chest",
-            "minecraft:exposed_copper_chest",
-            "minecraft:weathered_copper_chest",
-            "minecraft:oxidized_copper_chest",
-            "minecraft:waxed_copper_chest",
-            "minecraft:waxed_exposed_copper_chest",
-            "minecraft:waxed_weathered_copper_chest",
-            "minecraft:waxed_oxidized_copper_chest",
-        ];
-        apply(
-            "minecraft:jukebox_containers",
-            serde_json::json!({ "values": values })
-                .to_string()
-                .as_bytes(),
-            "minecraft",
-        );
-    }
     for namespace in namespaces {
         let dir = root.join("data").join(namespace).join(&folder);
         let files = match horizon_world::json_folder::read(&dir) {
