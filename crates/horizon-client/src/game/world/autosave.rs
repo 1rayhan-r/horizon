@@ -334,6 +334,9 @@ impl Game<'_> {
             {
                 sink.flush(horizon_core::provenance::Flush::Save);
             }
+        } else if let Err(error) = players {
+            // Taken by `writes_finished`: not a success the caller may count.
+            return Err(error);
         } else if matches!(players, Ok(true)) {
             // Publish the held census and flush its seals, then announce:
             // after `check_storage` and the limbo check above, never before.
