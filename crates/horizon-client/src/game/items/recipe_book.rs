@@ -1045,8 +1045,8 @@ impl Game<'_> {
         horizon_client::keybinds::key_name(key)
             .is_some_and(|name| self.settings.keys.get("key.repeatRecipeTrade") == name)
     }
-    /// Ctrl+Enter on the keyboard-focused recipe button opens its
-    /// alternatives overlay, as right-clicking it does (`mouseClicked`).
+    /// Ctrl+Enter consumes a focused recipe button, as right-click does.
+    /// Only buttons with alternatives open the selection overlay.
     pub(super) fn recipe_book_ctrl_enter(
         &mut self,
         focus: horizon_client::widgets::Target,
@@ -1080,7 +1080,7 @@ impl Game<'_> {
                 return false;
             };
             if button.entries.len() <= 1 {
-                return false;
+                return true;
             }
             self.open_overlay(&button, x, y, xo, yo);
             return true;
