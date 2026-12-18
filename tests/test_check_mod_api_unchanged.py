@@ -290,6 +290,25 @@ class CompareTests(unittest.TestCase):
                                         allow_added=True)
         self.assertEqual(status, 0, text)
 
+    def test_shared_item_override_keeps_the_global_wire_contract(self):
+        body = ('let mut p = crate::__wire_record_52(value);\n'
+                ' let answer = receiver.stack(&mut p); out.put_owned(answer); }\n')
+        original = '12 => { let receiver = super::hooks(); ' + body
+        part = '27 => { let receiver = crate::wire::guest::handler::<dyn crate :: ItemPart>(input.take()?)?; ' + body
+        fallback = '_ => return Err(crate::wire::WireError::Tag(id)) }\n'
+
+        def compare(before, after, allow=True):
+            wire = "wire_guest_generated.rs"
+            return self.run_compare({wire: before + fallback}, {wire: after + fallback}, allow_added=allow)[0]
+
+        self.assertEqual(compare(original, original + part), 0)
+        self.assertEqual(compare(original, original + part, False), 1)
+        self.assertEqual(compare(original, original + part.replace("27 =>", "12 =>")), 1)
+        self.assertEqual(compare(original, original + part.replace("_52", "_53")), 1)
+        self.assertEqual(compare(original, original + part.replace("ItemPart", "BlockPart")), 1)
+        self.assertEqual(compare(original, (original + part).replace("&mut p", "&mut other")), 1)
+        self.assertEqual(compare(original + part, original + part.replace("27 =>", "28 =>")), 1)
+
     def test_scoped_part_hook_addition_preserves_existing_guest_dispatch(self):
         old_hook = {"name": "existing", "neoforge": "existing event"}
         new_hook = {"name": "can_place_item", "scope": "block_entity", "neoforge": "none"}
@@ -610,6 +629,47 @@ class CompareTests(unittest.TestCase):
                 with self.subTest(name, borrowed=arm is self.BORROWED_ARM):
                     self.assertEqual(self.compare_hook_addition(records, arm, edit), 1)
 
+    def compare_bumped_hook(self, edit, with_note=True, note_id="hook:dimension_transition_screen_draw"):
+        """The gate's status for the base's dispatch against one whose first arm changed and whose later
+        records moved up by one, as a version bump's arm would."""
+        snaps = Snapshots(self)
+        base_root = Path(snaps.tmp.name, "base-root")
+        head_root = Path(snaps.tmp.name, "head-root")
+        (base_root / "crates/horizon-mod-vocab/changes").mkdir(parents=True)
+        head_changes = head_root / "crates/horizon-mod-vocab/changes"
+        head_changes.mkdir(parents=True)
+        if with_note:
+            (head_changes / "bumped-hook.toml").write_text(
+                f'ids = ["{note_id}"]\nwhy = "x"\nmigrate = "y"\n', encoding="utf-8")
+        hooks = [{"name": name, "neoforge": "none"} for name in (
+            "dimension_transition_screen_draw", "effect_particle_modification", "enchantment_level_set")]
+        catalog = json.dumps({"hooks": hooks})
+        base = {"catalog.json": catalog,
+                "wire_guest_generated.rs": self.guest_dispatch((857, 858, 862, 861))}
+        head = {"catalog.json": catalog,
+                "wire_guest_generated.rs": edit(self.guest_dispatch((857, 859, 863, 862)))}
+        return snaps.run(base, head, listed={}, allow_added=True, base_root=base_root, head_root=head_root)
+
+    def test_a_version_bumped_hook_named_by_a_new_note_may_change_its_arm(self):
+        for note_id in ("hook:dimension_transition_screen_draw", "method:Hooks::dimension_transition_screen_draw"):
+            with self.subTest(note_id=note_id):
+                status, text = self.compare_bumped_hook(
+                    lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos"),
+                    note_id=note_id)
+                self.assertEqual(status, 0, text)
+                self.assertIn("version-bumped with a change note (accepted): dimension_transition_screen_draw", text)
+
+    def test_a_version_bump_beside_a_changed_other_arm_fails(self):
+        status, _ = self.compare_bumped_hook(
+            lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos")
+            .replace("out.put(&p1.visible);", ""))
+        self.assertEqual(status, 1)
+
+    def test_a_changed_arm_without_a_new_note_fails(self):
+        status, _ = self.compare_bumped_hook(
+            lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos"), with_note=False)
+        self.assertEqual(status, 1)
+
     @staticmethod
     def forwarders(calls, records=(40, 41)):
         """A guest wire's `Guest` impl with one forwarder per (name, number) call, then a hook arm naming two records."""
@@ -810,6 +870,20 @@ class CompareTests(unittest.TestCase):
                     head_root=Path(root.tmp.name), allow_added=True,
                 )
                 self.assertEqual(status, allowed, text)
+
+    def test_a_guest_view_constructor_cannot_mask_changed_forwarders(self):
+        wire = self.forwarders(self.BASE_CALLS)
+        view = "fn states(&self) -> crate::States<'_> { crate::States::of(self) }\n"
+        added = wire.replace("\n}\n", "\n" + view + "}\n", 1)
+        for before, after, expected in [
+            (wire, added, 0),
+            (wire, added.replace("States::of(self)", "States::empty()"), 1),
+            (added, added.replace("States", "Other"), 1),
+        ]:
+            with self.subTest(after=after):
+                status, text = self.run_compare({"wire_guest_generated.rs": before},
+                                                {"wire_guest_generated.rs": after}, allow_added=True)
+                self.assertEqual(status, expected, text)
 
     def test_an_added_native_only_unsupported_stub_passes_with_the_flag(self):
         stub = ('#[cfg(not(target_arch = "wasm32"))]\n'

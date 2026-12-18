@@ -107,14 +107,21 @@ impl Game<'_> {
         let held_is_block_item = held
             .and_then(|s| self.items().get(&s.item))
             .is_some_and(|i| i.block.is_some());
-        let held_is_axe = held.is_some_and(|s| self.is_axe(&s.item));
+        let can_modify = held.is_some_and(|s| match &*block_name {
+            "minecraft:pumpkin" => {
+                self.stack_shears(s, super::super::item_abilities::ability::SHEARS_CARVE)
+            }
+            "minecraft:copper_golem_statue" => self.is_axe(&s.item),
+            "minecraft:tnt" => self.stack_fire_starter(s),
+            _ => false,
+        });
         if let Some(result) = client_block_use_answer(
             &block_name,
             vault_active,
             hive_full,
             held.map(|s| &*s.item),
             held_is_block_item,
-            held_is_axe,
+            can_modify,
             || held.is_some_and(|s| self.remote_block_place_can_place(hit, s)),
         ) {
             return (result, DryUse::default());
@@ -895,6 +902,7 @@ mod tests {
             }
             fn before_state_for_placement(
                 &self,
+                _ticks: &horizon_world::level::Ticks,
                 state: BlockStateId,
                 context: &PlacementContext,
                 _fluid: FluidState,
@@ -911,6 +919,7 @@ mod tests {
             }
             fn before_can_survive(
                 &self,
+                _ticks: &horizon_world::level::Ticks,
                 pos: BlockPos,
                 state: BlockStateId,
                 survives: &mut Option<bool>,
@@ -937,9 +946,11 @@ mod tests {
 
         let base = MockClientLevel { obstructed: false };
         let preview = DryLevel::new(&base);
+        let ticks = horizon_world::level::Ticks::default();
 
         let mut refused_place = None;
         preview.before_state_for_placement(
+            &ticks,
             MOD_DEFAULT,
             &context_at(REFUSED_PLACE),
             FluidState::EMPTY,
@@ -949,6 +960,7 @@ mod tests {
 
         let mut allowed_place = None;
         preview.before_state_for_placement(
+            &ticks,
             MOD_DEFAULT,
             &context_at(ALLOWED),
             FluidState::EMPTY,
@@ -958,6 +970,7 @@ mod tests {
 
         let mut vanilla_place = None;
         preview.before_state_for_placement(
+            &ticks,
             VANILLA_STONE,
             &context_at(ALLOWED),
             FluidState::EMPTY,
@@ -966,15 +979,15 @@ mod tests {
         assert_eq!(vanilla_place, None);
 
         let mut refused_survive = None;
-        preview.before_can_survive(REFUSED_SURVIVE, MOD_ROTATED, &mut refused_survive);
+        preview.before_can_survive(&ticks, REFUSED_SURVIVE, MOD_ROTATED, &mut refused_survive);
         assert_eq!(refused_survive, Some(false));
 
         let mut allowed_survive = None;
-        preview.before_can_survive(ALLOWED, MOD_ROTATED, &mut allowed_survive);
+        preview.before_can_survive(&ticks, ALLOWED, MOD_ROTATED, &mut allowed_survive);
         assert_eq!(allowed_survive, Some(true));
 
         let mut vanilla_survive = None;
-        preview.before_can_survive(REFUSED_SURVIVE, VANILLA_STONE, &mut vanilla_survive);
+        preview.before_can_survive(&ticks, REFUSED_SURVIVE, VANILLA_STONE, &mut vanilla_survive);
         assert_eq!(vanilla_survive, None);
 
         assert!(preview.is_unobstructed(ALLOWED, MOD_ROTATED));
@@ -1131,7 +1144,7 @@ fn client_block_use_answer(
     hive_full: bool,
     held_item: Option<&str>,
     held_is_block_item: bool,
-    held_is_axe: bool,
+    can_modify: bool,
     can_place_beside: impl FnOnce() -> bool,
 ) -> Option<InteractionResult> {
     match block_name {
@@ -1159,13 +1172,13 @@ fn client_block_use_answer(
         }
         // PumpkinBlock.useItemOn: shears on an uncarved pumpkin returns SUCCESS
         // on the client too (the server carves it).
-        "minecraft:pumpkin" if held_item == Some("minecraft:shears") => {
+        "minecraft:pumpkin" | "minecraft:tnt" if can_modify => {
             Some(InteractionResult::Success)
         }
         // WeatheringCopperGolemStatueBlock.useItemOn: an axe on an unaffected
         // (unoxidized, unwaxed) statue removes the statue and returns SUCCESS
         // on the client too; weathered/waxed statues pass to AxeItem.useOn.
-        "minecraft:copper_golem_statue" if held_is_axe => Some(InteractionResult::Success),
+        "minecraft:copper_golem_statue" if can_modify => Some(InteractionResult::Success),
         _ => None,
     }
 }
@@ -1312,9 +1325,9 @@ mod client_block_use_tests {
                 "minecraft:pumpkin",
                 false,
                 false,
-                Some("minecraft:shears"),
+                Some("minecraft:stick"),
                 false,
-                false,
+                true,
                 || false
             ),
             Some(InteractionResult::Success)
