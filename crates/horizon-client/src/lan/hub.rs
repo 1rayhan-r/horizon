@@ -299,12 +299,6 @@ pub enum HostEvent {
     Warn(String),
     /// A server log error (LOGGER.error).
     Error(String),
-    /// The anticheat bans this player (`banned-players.json`, then the ban's kick).
-    Ban {
-        uuid: u128,
-        name: String,
-        reason: String,
-    },
 }
 
 /// The criteria `CriteriaTriggers.TICK` granted one player.
@@ -6839,7 +6833,12 @@ impl Hub {
                 return;
             }
         };
-        let (wrongly, refusal, stands) = self.collide(i, to, ctx);
+        let super::hub::move_collision::MoveCheck {
+            wrongly,
+            refusal,
+            stands,
+            vertical_collision,
+        } = self.collide_move(i, to, ctx);
         // Walking and a displacement may not commute at a wall. An old-frame
         // report that cannot be rebased legally must not move the server body,
         // but a teleport for it would discard the client's newer prediction.
@@ -6872,10 +6871,6 @@ impl Hub {
         if flags & 1 != 0 && self.anticheat.is_some() {
             use super::anticheat::GroundRefusal;
             match self.anticheat_ground(i, to, stands, ctx, events) {
-                Some(GroundRefusal::Kicked) => {
-                    self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
-                    return;
-                }
                 Some(GroundRefusal::Dropped) => (flags, corrected) = (flags & !1, true),
                 Some(GroundRefusal::Again) => (flags, again) = (flags & !1, true),
                 None => {}
@@ -6936,6 +6931,7 @@ impl Hub {
             pitch,
             flags,
             stands,
+            vertical_collision,
             floating,
             hover_excused,
             glide_support,
@@ -7804,6 +7800,13 @@ impl Hub {
             g.client_is_floating = false;
             g.hover_excused = false;
             g.above_ground_ticks = 0;
+            // PlayerList.respawn builds a fresh ServerPlayer, whose collision flags start false.
+            g.horizontal_collision = false;
+            g.vertical_collision = false;
+            g.vertical_collision_below = false;
+            if let Some(m) = g.motion.as_deref_mut() {
+                m.collision = Default::default();
+            }
             // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
             // charge, its launch and the use the hub heard were the dead one's.
             (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
@@ -7866,6 +7869,12 @@ impl Hub {
                 g.loading = true;
                 g.sent_health = None;
                 g.sent_effects.clear();
+                g.horizontal_collision = false;
+                g.vertical_collision = false;
+                g.vertical_collision_below = false;
+                if let Some(m) = g.motion.as_deref_mut() {
+                    m.collision = Default::default();
+                }
             }
             // The client's loading and chunk grace start with the Respawn,
             // not with a possibly long server-side spawn search.

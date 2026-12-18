@@ -448,6 +448,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
     }
+    fn set_shade(&mut self, shade: bool) {
+        self.game.native_draw_set_shade(&mut *self.surface, shade)
+    }
     fn unlit(&mut self, on: bool) {
         self.game.native_draw_unlit(&mut *self.surface, on)
     }
@@ -662,6 +665,10 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), PipelineDrawError> {
         self.game
             .native_world_draw_pipeline_quads(&mut *self.surface, pipeline, quads)
+    }
+    fn pipeline_screen(&mut self, pipeline: RenderPipelineRef) -> Result<(), PipelineDrawError> {
+        self.game
+            .native_world_draw_pipeline_screen(&mut *self.surface, pipeline)
     }
     fn write_pipeline_buffer(
         &mut self,

@@ -528,6 +528,10 @@ mod tests {
         use mod_api::{EntityRef, WorldEpoch};
 
         with_game(|game| {
+            // The bare game has not opened a world with commands enabled.
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.set_difficulty_forced(2); // Normal permits the zombie summon.
             let pick_id = |game: &super::Game<'_>, entity: EntityRef| -> Option<String> {
                 entity.pick_result(game).map(|stack| stack.item().id(game))
             };
@@ -684,6 +688,7 @@ mod frame_pick_tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Arc::default(),
                 item_stack_limits: Default::default(),
                 attribute_bounds: Default::default(),
