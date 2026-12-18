@@ -234,7 +234,7 @@ def loaded_clouds(cmd, setup, contract='loader', summary=None):
           f'{{UUID:[I;0,250,0,{serial}],Tags:["cloud_subject","cloud_fluid"],'
           'Age:0,Duration:200,WaitTime:20,Radius:0.4f,Motion:[0d,0d,0d],'
           'fall_distance:5d,potion_contents:{custom_effects:[{id:"minecraft:instant_health",'
-          'duration:40,amplifier:0}]},NoGravity:1b}}')
+          'duration:40,amplifier:0}]},NoGravity:1b}')
     check(f'/execute as {fluid_uid} if entity @s[tag=cloud_fluid,type=area_effect_cloud]')
     step(1)
     read(fluid_uid, 'Motion')
