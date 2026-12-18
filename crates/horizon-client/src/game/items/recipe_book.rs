@@ -1039,11 +1039,11 @@ impl Game<'_> {
             .and_then(|b| b.entries.get(entry))
             .map(|e| e.display_id);
     }
-    /// Whether `key` is the Repeat Recipe/Trade binding (`key.repeatRecipeTrade`,
+    /// Whether `key` is the Repeat Recipe/Trade binding (`key.repeatRecipeOrTrade`,
     /// R by default): it repeats the last placed recipe, and the focused trade.
     pub(super) fn repeat_recipe_trade(&self, key: winit::keyboard::KeyCode) -> bool {
         horizon_client::keybinds::key_name(key)
-            .is_some_and(|name| self.settings.keys.get("key.repeatRecipeTrade") == name)
+            .is_some_and(|name| self.settings.keys.get("key.repeatRecipeOrTrade") == name)
     }
     /// Ctrl+Enter consumes a focused recipe button, as right-click does.
     /// Only buttons with alternatives open the selection overlay.

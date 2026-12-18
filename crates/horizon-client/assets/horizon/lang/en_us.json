@@ -882,7 +882,7 @@
   "horizon.extras.cosmetics_mine.tooltip": "Hidden: every Horizon player sees you without your cosmetics, you included. The same switch as the launcher's Wardrobe.",
   "key.emote": "Emote Wheel",
   "key.fullbright": "Toggle Fullbright",
-  "key.repeatRecipeTrade": "Repeat Recipe/Trade",
+  "key.repeatRecipeOrTrade": "Repeat Recipe/Trade",
   "narration.recipe.grid_position": "Column %s, row %s",
   "narration.recipe.overlay_hint": "Escape closes it",
   "horizon.emote_wheel.title": "Emotes",

@@ -89,7 +89,7 @@ pub const HORIZON_MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.fullbright", "key.keyboard.unknown", "misc"),
     // Repeat Recipe/Trade (26.4): repeat the last placed recipe or the focused trade,
     // with Shift for as many as fit.
-    ("key.repeatRecipeTrade", "key.keyboard.r", "inventory"),
+    ("key.repeatRecipeOrTrade", "key.keyboard.r", "inventory"),
 ];
 /// Active non-vanilla mappings: registered crate mappings, falling back to HORIZON_MAPPINGS if empty.
 fn non_vanilla_mappings()
@@ -775,8 +775,8 @@ mod tests {
     #[test]
     fn repeat_recipe_trade_defaults_to_r() {
         let keys = KeyBinds::default();
-        assert_eq!(keys.get("key.repeatRecipeTrade"), "key.keyboard.r");
-        assert!(all_mappings().any(|m| m.0 == "key.repeatRecipeTrade"));
+        assert_eq!(keys.get("key.repeatRecipeOrTrade"), "key.keyboard.r");
+        assert!(all_mappings().any(|m| m.0 == "key.repeatRecipeOrTrade"));
     }
     #[test]
     fn display_names() {
@@ -795,7 +795,7 @@ mod tests {
         );
         assert_eq!(
             saved[2],
-            ("key.repeatRecipeTrade", "key.keyboard.r".to_string())
+            ("key.repeatRecipeOrTrade", "key.keyboard.r".to_string())
         );
         keys.set("key.emote", "key.keyboard.v");
         let saved_rebound = keys.horizon_saved();
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(fallback_only[0].1, "key.keyboard.b");
         assert_eq!(fallback_only[1].0, "key.fullbright");
         assert_eq!(fallback_only[1].1, "key.keyboard.unknown");
-        assert_eq!(fallback_only[2].0, "key.repeatRecipeTrade");
+        assert_eq!(fallback_only[2].0, "key.repeatRecipeOrTrade");
         assert_eq!(fallback_only[2].1, "key.keyboard.r");
     }
     #[test]

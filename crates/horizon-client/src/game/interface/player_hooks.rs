@@ -34,7 +34,7 @@ pub(crate) fn register() {
     // Repeat Recipe/Trade key mapping (26.4): always registered, so the
     // Controls screen and the bound key reach it.
     static REPEAT_RECIPE_TRADE: &horizon_hooks::actions::Mappings =
-        &[("key.repeatRecipeTrade", "key.keyboard.r", "inventory")];
+        &[("key.repeatRecipeOrTrade", "key.keyboard.r", "inventory")];
     if let Err(e) = horizon_hooks::actions::register(REPEAT_RECIPE_TRADE) {
         log::error!("Repeat Recipe/Trade key: its mapping came too late: {e}");
     }
