@@ -594,6 +594,16 @@ def chunk_of(entity):
     return int(x // 16), int(z // 16)
 
 
+def by_attribute_id(entity):
+    """A saved `attributes` list in id order. Vanilla writes `AttributeMap.pack()`, which walks an
+    `Object2ObjectOpenHashMap` keyed by `Holder.Reference`; that class keeps `Object.hashCode`, so the order changes
+    from one JVM run to the next and the game reads the list by id."""
+    attributes = entity.get('attributes')
+    if isinstance(attributes, list) and all(isinstance(a, dict) and 'id' in a for a in attributes):
+        entity = {**entity, 'attributes': sorted(attributes, key=lambda a: str(a['id']))}
+    return entity
+
+
 def compare_entities(vanilla, horizon, report, chunks=None):
     def collect(regions):
         out = {}
