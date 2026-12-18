@@ -79,7 +79,7 @@ public final class VanillaBoatRiderOracle {
     }
     static class PacketLevel extends ClientLevel {
         Map<Integer,Entity> byId;
-        PacketLevel(){super(null,null,null,null,0,0,null,false,0L,0);}
+        PacketLevel(){super(null,null,null,null,0,0,null,0);}
         @Override public boolean isClientSide(){return true;}
         @Override public Entity getEntity(int id){return byId.get(id);}
     }
@@ -134,8 +134,8 @@ public final class VanillaBoatRiderOracle {
         field(Entity.class,"vehicle").set(player,ghast);
         field(Entity.class,"vehicle").set(first,ghast);
         boat.startRiding(player,true,false);
-        var spawn = new CommonPlayerSpawnInfo(null,Level.OVERWORLD,1L,GameType.SURVIVAL,
-                Optional.empty(),false,false,Optional.empty(),0,63);
+        var spawn = new CommonPlayerSpawnInfo(null,Level.OVERWORLD,GameType.SURVIVAL,
+                Optional.empty(),false,Optional.empty(),0,63);
         var respawn = new ClientboundRespawnPacket(spawn,(byte)0);
         if (respawn.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA)) throw new AssertionError();
         player.setRemoved(Entity.RemovalReason.DISCARDED);

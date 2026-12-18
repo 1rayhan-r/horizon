@@ -4,7 +4,7 @@ import com.google.gson.*;
 import com.mojang.blaze3d.platform.FramerateLimitTracker;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -185,7 +185,7 @@ public final class VanillaGameLoopOracle {
             if (x0 == 0 && x1 == guiWidth()) background = color >>> 24;
             else bar = color >>> 24;
         }
-        @Override public void blit(RenderPipeline pipeline, Identifier id, int x, int y, float u, float v,
+        @Override public void blit(GuiPipeline pipeline, Identifier id, int x, int y, float u, float v,
                                    int w, int h, int sw, int sh, int tw, int th, int color) {
             logo = color >>> 24;
         }
@@ -216,7 +216,7 @@ public final class VanillaGameLoopOracle {
                 if (ms >= c.get("done").getAsLong()) pending.work.complete(null);
                 graphics.background = graphics.logo = graphics.bar = -1;
                 overlay.tick();
-                overlay.extractRenderState(graphics, 0, 0, 0);
+                overlay.extractRenderState(graphics);
                 out.println("reload " + ms + " " + callbacks[0] + " " + fb(progress.getFloat(overlay))
                     + " " + graphics.background + " " + graphics.logo + " " + graphics.bar + " " + (gui.overlay() == null));
             }
