@@ -95,6 +95,7 @@ It includes native, wasm and content packages installed in that inventory, in in
 inventory is `{"mods":[]}`. The supervisor's `GET /api/v1/mods` uses this query, never a build-record fallback.
 `memory` answers what `horizon-ctl memory` shows for a game with a window: the resident set, the allocator's
 committed bytes, and the server's parts (chunks, entities, players, chunk send caches, generation).
+`view-center` moves an online player's chunk streaming center for privileged camera automation without moving the player.
 
 **A proxy moving a player between two servers** uses more requests on this endpoint (`lan/arrivals.rs`,
 `game/interface/dedicated/transfer.rs`). They are a built-in module, **off by default**, that the owner turns on in
@@ -130,6 +131,15 @@ run any console command.
 Answers are one JSON line, `{"ok": true, ...}` or `{"error": "..."}`, and a refused request changes nothing. A
 unique id is written as 32 hexadecimal digits with or without dashes in a request, and as lowercase text with
 dashes in an answer (`123e4567-e89b-12d3-a456-426614174000`). A hand-over id is 32 lowercase hexadecimal digits.
+
+`view-center <uuid>` answers that player's chunk streaming center as `{"ok":true,"uuid":"...","chunk":[x,z]}`, or with
+`"chunk": null` when streaming follows the player. `view-center <uuid> X Z` takes world block coordinates, converts them
+to the chunk containing that block, and answers the same object plus `"ok": true`; `view-center <uuid> off` clears it.
+The next server tick sends the client cache centre and streams or forgets chunks around the center as it does around a
+moving player. This changes only chunk tracking and loading: the player entity, entity tracking, mob spawning and
+nearby-player rules still follow the real player, and the center ends at respawn, level change or logout. It is the
+dedicated-control form of the mod API's `PlayerRef::set_view_center`, intended for a co-located privileged camera or
+automation relay; it is not a public browser endpoint.
 
 `transfer-status` is what a proxy reads before it sends players to a server. It names no player and changes nothing:
 
@@ -693,30 +703,35 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
   despawn_range_hard = 80
   despawn_range_soft = 28
   ```
-- **Item-duplication toggles (`[exploits]`).** Opt-in, vanilla when omitted: every key defaults to `true` for 1:1
-  vanilla 26.3 parity, and `init` leaves the section out until you set one. Setting a key to `false` disables only
-  that item-duplication path while keeping TNT entity dupers (used by technical farms and quarries) working:
-  - `allow_rail_duplication = true` — when `false`, if a piston move breaks and drops a rail (`rail`, `powered_rail`,
-    `detector_rail`, `activator_rail`) mid-push, Horizon cancels the duplicate moving-piston copy so total rail count
-    stays conserved.
-  - `allow_carpet_duplication = true` — when `false`, if a piston move breaks and drops a carpet (wool, moss, or
+- **Duplication exploit toggles (`[exploits]`).** Opt-in, vanilla when omitted: every key defaults to `false` for 1:1
+  vanilla 26.3 parity, and `init` leaves the section out until you set one. Setting a key to `true` disables only
+  that duplication path:
+  - `disable_rail_duplication = false` — when `true`, if a piston move breaks and drops a rail (`rail`,
+    `powered_rail`, `detector_rail`, `activator_rail`) mid-push, Horizon cancels the duplicate moving-piston copy so
+    total rail count stays conserved.
+  - `disable_carpet_duplication = false` — when `true`, if a piston move breaks and drops a carpet (wool, moss, or
     pale moss carpet) mid-push, Horizon cancels the duplicate moving-piston copy so total carpet count stays
     conserved.
-  - `allow_gravity_block_duplication = true` — when `false`, a falling block (sand, gravel, concrete powder, anvil,
-    dragon egg) that teleports through an End portal does not also run the source dimension's final placement/drop
-    branch (`FallingBlockEntity.forceTickAfterTeleportToDuplicate`), so it transfers once without duplicating across
-    dimensions.
+  - `disable_gravity_block_duplication = false` — when `true`, a falling block (sand, gravel, concrete powder,
+    anvil, dragon egg) that teleports through an End portal does not also run the source dimension's final
+    placement/drop branch (`FallingBlockEntity.forceTickAfterTeleportToDuplicate`), so it transfers once without
+    duplicating across dimensions.
+  - `disable_tnt_duplication = false` — when `true`, if a piston move primes and removes a BUD-powered TNT block
+    mid-push, Horizon cancels the duplicate moving-piston copy so the TNT block is not preserved alongside the primed
+    TNT entity. Normal TNT priming and pushing unprimed TNT remain unaffected.
 
   (The legacy 1.21 tripwire string duper, MC-59471, was already patched by Mojang in 1.21.2 and does not exist in
   26.3 or Horizon.)
 
-  SMP preset that disables item dupers while keeping TNT entity dupers enabled:
+  SMP preset that disables item dupers while keeping TNT entity dupers enabled (add `disable_tnt_duplication = true`
+  to disable TNT dupers too):
 
   ```toml
   [exploits]
-  allow_rail_duplication = false
-  allow_carpet_duplication = false
-  allow_gravity_block_duplication = false
+  disable_rail_duplication = true
+  disable_carpet_duplication = true
+  disable_gravity_block_duplication = true
+  # disable_tnt_duplication = true
   ```
 - **Import.** `horizon-server init` in a folder with a `server.properties`, or `horizon-server import
   server.properties`, reads it with vanilla's own parser (`ServerProperties`). Keys with typed fields go into

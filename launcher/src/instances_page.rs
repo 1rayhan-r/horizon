@@ -337,7 +337,7 @@ impl Launcher {
             pin: editing.as_ref().and_then(|i| i.version.clone()),
             channel: editing
                 .as_ref()
-                .map_or(instances::Channel::Stable, |i| i.channel),
+                .map_or(instances::Channel::Nightly, |i| i.channel),
             logo: None,
             discarding: false,
             copying: false,
