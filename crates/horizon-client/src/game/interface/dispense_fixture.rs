@@ -1166,6 +1166,7 @@ impl Game<'_> {
                         ticks: 0,
                         playing: false,
                         loaded_clock: false,
+                        playlist_slot: None,
                     }),
                 );
             }

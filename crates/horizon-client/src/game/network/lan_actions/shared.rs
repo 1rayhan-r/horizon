@@ -1915,6 +1915,7 @@ mod tests {
                             playing: false,
                             song_clock_present: false,
                             loaded_clock: false,
+                            playlist_slot: None,
                         },
                     ),
                 );
