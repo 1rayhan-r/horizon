@@ -36,6 +36,13 @@ pub trait NoBackend {
     fn no_backend() -> Self;
 }
 
+/// An error a host method answers when the calling mod phase forbids it (`#[access(...)]`),
+/// instead of trapping or panicking the mod.
+pub trait AccessRefusal {
+    /// The error for a disallowed phase.
+    fn access_refused() -> Self;
+}
+
 impl NoBackend for ActionRefused {
     /// No game: as for a handle whose fake is gone.
     fn no_backend() -> Self {
@@ -307,7 +314,8 @@ macro_rules! level_random_draws {
     ($($host:ident),+) => { $(
         impl dyn $host + '_ {
             /// Draw from the level's own random stream, in vanilla's order: `draw` gets the
-            /// stream and the level keeps it after. None on a non-authoritative level.
+            /// stream and the level keeps it after. Client hooks draw from the client's
+            /// level, independently of the server. None if no stream is available.
             pub fn with_random<T>(&mut self, draw: impl FnOnce(&mut LegacyRandom) -> T) -> Option<T> {
                 let mut random = self.random()?;
                 let drawn = draw(&mut random);

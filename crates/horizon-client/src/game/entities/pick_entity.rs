@@ -119,10 +119,10 @@ impl Game<'_> {
             if r.entity_id > 0 && r.entity_id as u32 == id {
                 return self
                     .riding
-                    .or_else(|| r.passenger_vehicles.get(&id).copied());
+                    .or_else(|| r.passenger_vehicles.get(&id).map(|seat| seat.vehicle));
             }
-            if let Some(&vehicle) = r.passenger_vehicles.get(&id) {
-                return Some(vehicle);
+            if let Some(seat) = r.passenger_vehicles.get(&id) {
+                return Some(seat.vehicle);
             }
         }
         if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
@@ -174,8 +174,8 @@ impl Game<'_> {
             {
                 link(&mut parents, r.entity_id as u32, vehicle);
             }
-            for (&child, &vehicle) in &r.passenger_vehicles {
-                link(&mut parents, child, vehicle);
+            for (&child, seat) in &r.passenger_vehicles {
+                link(&mut parents, child, seat.vehicle);
             }
         }
         for m in &self.mobs {
@@ -225,12 +225,8 @@ impl Game<'_> {
             .iter()
             .filter(|f| f.id != 0 && !self.same_camera_vehicle_chain(f.id))
             .filter_map(|f| {
-                let distance = ray_box(
-                    eye,
-                    direction,
-                    reach,
-                    horizon_client::falling_block::bounds(f.position),
-                )?;
+                let distance =
+                    ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
                 (distance < reach).then_some((f, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -440,10 +436,8 @@ impl Game<'_> {
         else {
             return false;
         };
-        let d2: f64 = (0..3)
-            .map(|a| (eye[a] - eye[a].clamp(b.0[a], b.1[a])).powi(2))
-            .sum();
-        let range = self.entity_reach + 3.0;
+        let d2 = horizon_client::lan::guest::eye_to_box_distance_squared(eye, b.0, b.1);
+        let range = self.entity_interaction_range() + 3.0;
         d2 < range * range
     }
 }
@@ -642,6 +636,7 @@ mod frame_pick_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         };
         let picked = f.item.clone().unwrap_or_else(|| f.item_stack_with_data());
         assert_eq!(&*picked.item, "minecraft:item_frame");

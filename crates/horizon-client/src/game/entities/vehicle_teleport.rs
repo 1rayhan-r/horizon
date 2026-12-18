@@ -345,7 +345,7 @@ impl Game<'_> {
                 TeleportMotion::Stop => Vec3::ZERO,
             };
             let to = Vec3::new(at[0], at[1], at[2]);
-            super::nether_portal::set_arrival_pose(&mut tag, to, kept, [yaw, pitch], 0.0);
+            super::nether_portal::set_arrival_pose(&mut tag, to, kept, [yaw, pitch], [0.0, 0.0]);
             if matches!(
                 target,
                 Target::Frame(_) | Target::Painting(_) | Target::Cushion(_)
@@ -790,6 +790,8 @@ impl Game<'_> {
                     if let Some(pitch) = pitch {
                         a.pitch = pitch;
                     }
+                    a.previous_yaw = yaw;
+                    a.previous_pitch = a.pitch;
                 }
             }
             Target::Boat(id) if yaw.is_finite() => {
@@ -799,6 +801,8 @@ impl Game<'_> {
                         if let Some(pitch) = pitch {
                             b.pitch = pitch;
                         }
+                        b.previous_yaw = yaw;
+                        b.previous_pitch = b.pitch;
                     });
                 }
             }

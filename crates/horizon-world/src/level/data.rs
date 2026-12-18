@@ -12,6 +12,7 @@ use crate::{
     worldgen::tags::TagDefinitions,
 };
 pub(crate) use cache::keyed as keyed_snapshots;
+use horizon_core::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
 use std::{
@@ -298,6 +299,8 @@ named_blocks! {
     obsidian = "obsidian",
     basalt = "basalt",
     soul_soil = "soul_soil",
+    wither_skeleton_skull = "wither_skeleton_skull",
+    wither_skeleton_wall_skull = "wither_skeleton_wall_skull",
     blue_ice = "blue_ice",
     ice = "ice",
     frosted_ice = "frosted_ice",
@@ -613,14 +616,16 @@ fn fail(message: &str) -> io::Error {
     invalid(message)
 }
 
-fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
-    cache
-        .entry(text.to_owned())
-        .or_insert_with(|| Arc::from(text))
-        .clone()
+fn interned(cache: &mut FxHashMap<String, Arc<str>>, text: &str) -> Arc<str> {
+    if let Some(hit) = cache.get(text) {
+        return hit.clone();
+    }
+    let value: Arc<str> = Arc::from(text);
+    cache.insert(text.to_owned(), value.clone());
+    value
 }
 
-fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
+fn set_type(value: &Value, cache: &mut FxHashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
         name: value.get("name")?.as_str()?.into(),
@@ -681,7 +686,33 @@ pub(super) fn load_with_gameplay<G: GameplayStateSource>(
     gameplay_states: &[G],
 ) -> io::Result<Behaviours> {
     cached(registry, root, || {
-        build_with_gameplay(registry, root, behaviour, gameplay_states)
+        build_with_gameplay(registry, root, behaviour, gameplay_states, None)
+    })
+}
+
+/// [`load`] with the collision shapes already read by the caller: the game's
+/// collision registry resolved `cached-collision.nbt` before this load.
+pub(super) fn load_with_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
+        build_with_behaviour_json_and_shapes(registry, root, &behaviour, Some(shapes))
+    })
+}
+
+/// [`load_with_gameplay`] with the collision shapes already read by the caller.
+pub(super) fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    gameplay_states: &[G],
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        build_with_gameplay(registry, root, behaviour, gameplay_states, Some(shapes))
     })
 }
 
@@ -709,8 +740,17 @@ fn build_with_behaviour_json(
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
+    build_with_behaviour_json_and_shapes(registry, root, behaviour, None)
+}
+
+fn build_with_behaviour_json_and_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    shapes: Option<&CachedCollisionRegistry<'_>>,
+) -> io::Result<Behaviours> {
     crate::gameplay_facts::with_states(root, false, |states| {
-        build_with_gameplay(registry, root, behaviour, states)
+        build_with_gameplay(registry, root, behaviour, states, shapes)
     })
 }
 
@@ -747,6 +787,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
+    shared_shapes: Option<&CachedCollisionRegistry<'_>>,
 ) -> io::Result<Behaviours> {
     let mut table = StateTable::new(registry)?;
     let props = Props::resolve(&mut table);
@@ -799,15 +840,15 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let built = definitions
         .build(|name, _| table.block_by_name(name).map(|_| name.to_owned()))
         .map_err(|e| invalid(e.to_string()))?;
-    let mut all_tags = HashMap::new();
-    for (name, members) in &built.tags {
+    let mut all_tags = HashMap::with_capacity(built.tags.len());
+    for (name, members) in built.tags {
         let mut set = BlockSet::with_capacity(table.block_count());
-        for member in members {
+        for member in &members {
             if let Some(block) = table.block_by_name(member) {
                 set.insert(block);
             }
         }
-        all_tags.insert(name.clone(), Arc::new(set));
+        all_tags.insert(name, Arc::new(set));
     }
     let tags = Tags::resolve(&all_tags);
     let hot_tags = HotTags::resolve(&all_tags);
@@ -817,29 +858,53 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .cloned()
     };
 
-    // Collision shapes.
-    let collision_file = BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
-    let cached = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+    // Collision shapes: the game's own registry when it already resolved
+    // them, else this root's table.
+    let loaded;
+    let cached = match shared_shapes {
+        Some(shapes) => shapes,
+        None => {
+            let collision_file =
+                BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
+            loaded = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+            &loaded
+        }
+    };
     let mut shapes: Vec<VoxelShape> = Vec::new();
     let mut shape_ids = Vec::with_capacity(table.state_count());
+    // `cached_shape` returns a reference into the collision table, so every
+    // state using one entry yields the same pointer, and a clone of that
+    // entry keeps its identity. Memoize the dedup result per entry pointer
+    // so repeats skip even the fingerprint; a first-seen entry still takes
+    // the fingerprint bucket scan below, which assigns ids exactly as the
+    // linear scan did.
+    let mut by_entry: FxHashMap<usize, usize> = FxHashMap::default();
     let mut by_fingerprint: HashMap<u64, Vec<usize>> = HashMap::new();
     for id in 0..table.state_count() {
         let Some(shape) = cached.cached_shape(BlockStateId(id as u32))? else {
             shape_ids.push(-1);
             continue;
         };
-        let fingerprint = shape_fingerprint(shape);
-        let index = match by_fingerprint.get(&fingerprint).and_then(|candidates| {
-            candidates
-                .iter()
-                .copied()
-                .find(|&index| shapes[index].same_identity(shape))
-        }) {
-            Some(index) => index,
+        let entry = shape as *const VoxelShape as usize;
+        let index = match by_entry.get(&entry) {
+            Some(&index) => index,
             None => {
-                let index = shapes.len();
-                shapes.push(shape.clone());
-                by_fingerprint.entry(fingerprint).or_default().push(index);
+                let fingerprint = shape_fingerprint(shape);
+                let index = match by_fingerprint.get(&fingerprint).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&index| shapes[index].same_identity(shape))
+                }) {
+                    Some(index) => index,
+                    None => {
+                        let index = shapes.len();
+                        shapes.push(shape.clone());
+                        by_fingerprint.entry(fingerprint).or_default().push(index);
+                        index
+                    }
+                };
+                by_entry.insert(entry, index);
                 index
             }
         };
@@ -959,7 +1024,10 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
+    let mut strings = FxHashMap::with_capacity_and_hasher(
+        table.block_count().saturating_mul(2),
+        Default::default(),
+    );
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);
@@ -1007,7 +1075,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             None => field("type").and_then(|t| set_type(t, &mut strings)),
         }
         .map(Arc::new);
-        let text = |value: Option<&Value>, strings: &mut HashMap<String, Arc<str>>| {
+        let text = |value: Option<&Value>, strings: &mut FxHashMap<String, Arc<str>>| {
             value.and_then(Value::as_str).map(|s| interned(strings, s))
         };
         let gate_open = text(wood.and_then(|w| w.get("fenceGateOpen")), &mut strings);
@@ -1119,11 +1187,11 @@ fn build_with_gameplay<G: GameplayStateSource>(
     }
 
     // Item bindings.
-    let mut items = HashMap::new();
-    for (item, binding) in behaviour["items"]
+    let item_bindings = behaviour["items"]
         .as_object()
-        .ok_or_else(|| fail("missing item bindings"))?
-    {
+        .ok_or_else(|| fail("missing item bindings"))?;
+    let mut items = HashMap::with_capacity(item_bindings.len());
+    for (item, binding) in item_bindings {
         let fields = &binding["fields"];
         let Some(block) = fields
             .get("block")

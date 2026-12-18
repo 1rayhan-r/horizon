@@ -36,6 +36,32 @@ pub(in crate::game) struct Source {
     pub block: Option<(i32, i32, i32)>,
     /// The command block minecart whose output this source is.
     pub cart: Option<u32>,
+    /// The issuing command block's name, captured when the source was
+    /// created (`BaseCommandBlock`'s constant names provider), interned in
+    /// `BLOCK_NAMES` so the source stays `Copy`: a function that destroys
+    /// or renames its block before banning still records the name the
+    /// block had when it issued the command.
+    pub block_name: Option<u32>,
+}
+
+/// The names command blocks have issued commands under, interned as
+/// `Source::block_name` indices. One entry per distinct name a performing
+/// block has had; a name is looked up only by the commands it issued.
+static BLOCK_NAMES: std::sync::Mutex<Vec<Text>> = std::sync::Mutex::new(Vec::new());
+
+/// Interns `name`, the name a command block source is created with.
+pub(in crate::game) fn capture_block_name(name: Text) -> u32 {
+    let mut names = BLOCK_NAMES.lock().unwrap();
+    if let Some(id) = names.iter().position(|held| *held == name) {
+        return id as u32;
+    }
+    names.push(name);
+    (names.len() - 1) as u32
+}
+
+/// The name interned as `id` by [`capture_block_name`].
+pub(in crate::game) fn captured_block_name(id: u32) -> Option<Text> {
+    BLOCK_NAMES.lock().unwrap().get(id as usize).cloned()
 }
 
 /// Whether what a `store` writes is the server's, not a level's: the scoreboard, bossbars and storage (the global
@@ -136,6 +162,7 @@ impl Game<'_> {
             level: None,
             block: None,
             cart: None,
+            block_name: None,
         }
     }
     /// The server as a source (function ticks and schedules): the world spawn.
@@ -153,6 +180,7 @@ impl Game<'_> {
             level: None,
             block: None,
             cart: None,
+            block_name: None,
         }
     }
     pub(in crate::game) fn target_rotation(&self, t: Target) -> [f32; 2] {
@@ -206,6 +234,50 @@ impl Game<'_> {
             _ => [0.0; 2],
         }
     }
+    /// The target's yaw and pitch in degrees at the start of the current tick
+    /// (`Entity.yRotO`, `xRotO`), or `None` for kinds that do not store a
+    /// previous rotation.
+    pub(in crate::game) fn target_previous_rotation(&self, t: Target) -> Option<[f32; 2]> {
+        match t {
+            // During a guest's turn `Target::Player` is that guest, whose
+            // record stores no previous rotation; `rope_rot_old` is the outer
+            // player's, so it must not answer for the guest.
+            Target::Player if self.lan_acting.is_none() => self
+                .player
+                .as_ref()
+                .map(|_| [self.rope_rot_old.0, self.rope_rot_old.1]),
+            Target::Mob(id) => self
+                .mob_by_id(id)
+                .map(|m| [m.previous_yaw, m.previous_head_pitch]),
+            Target::Projectile(id) => self
+                .creatures
+                .projectiles
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| [a.previous_yaw, a.previous_pitch]),
+            Target::Stand(id) => self
+                .armor_stands
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| [a.previous_yaw, a.previous_pitch]),
+            Target::Boat(id) => self
+                .boats
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| [b.previous_yaw, b.previous_pitch]),
+            Target::Cart(id) => self
+                .carts
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| [c.previous_yaw, c.previous_pitch]),
+            Target::Dragon(id) => self
+                .dragon
+                .as_ref()
+                .filter(|d| d.id == id)
+                .map(|d| [d.previous_yaw, 0.0]),
+            _ => None,
+        }
+    }
     pub(in crate::game) fn target_eye_height(&self, t: Target) -> f64 {
         match t {
             Target::Player => self
@@ -213,16 +285,74 @@ impl Game<'_> {
                 .as_ref()
                 .map_or(1.62, |p| f64::from(p.dimensions.eye_height)),
             Target::Guest(conn) => self.command_guest(conn).map_or(1.62, |g| g.eye_height()),
-            Target::Mob(id) => self
-                .mob_by_id(id)
-                .map_or(0.0, |m| m.eye_y() - m.position.y),
+            Target::Mob(id) => self.mob_by_id(id).map_or(0.0, |m| m.eye_y() - m.position.y),
             // ArmorStand.getDefaultDimensions: a marker's are empty, a small
             // stand's are BABY_DIMENSIONS, whose eye height is 0.9875F.
             Target::Stand(id) => match self.armor_stands.iter().find(|a| a.id == id) {
-                Some(a) if a.marker => 0.0,
-                Some(a) if a.small => f64::from(0.9875f32),
-                _ => self.type_eye_height(&self.target_type(t)),
+                Some(a) => a.eye_height(),
+                None => self.type_eye_height(&self.target_type(t)),
             },
+            Target::Item(id) => self
+                .dropped
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Orb(id) => self
+                .orbs
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Boat(id) => self
+                .boats
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Cart(id) => self
+                .carts
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Projectile(id) => self
+                .creatures
+                .projectiles
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Tnt(id) => self
+                .tnts
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Falling(id) => self
+                .falling
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Rocket(id) => self
+                .rockets
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Trident(id) => self
+                .tridents
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Frame(id) => self
+                .item_frames
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Painting(id) => self
+                .paintings
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
+            Target::Cushion(id) => self
+                .cushions
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| self.type_eye_height(&self.target_type(t)), |e| e.eye_height()),
             // Entity.getEyeHeight: the type's dimensions.
             _ => self.type_eye_height(&self.target_type(t)),
         }
@@ -383,7 +513,7 @@ impl Game<'_> {
             return Err(err("command.failed", &[]));
         }
         match root.literals.first().map(String::as_str) {
-            Some("execute") => self.run_execute(root),
+            Some("execute") if root.command != Some("native_mod_command") => self.run_execute(root),
             Some("return") if root.child.is_some() => self.run_return_run(root),
             _ => {
                 let id = ctx.command.unwrap_or("");

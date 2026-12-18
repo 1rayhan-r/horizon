@@ -33,6 +33,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError};
+pub use payloads::{PreparedBundle, PreparedPayload};
 use std::{
     cell::Cell,
     net::TcpStream,
@@ -113,6 +114,8 @@ struct ConfigurationWatch {
 #[derive(Default)]
 struct WatchState {
     deadline: Option<Instant>,
+    #[cfg(windows)]
+    automatic_left: Duration,
     done: bool,
     fired: bool,
 }
@@ -187,8 +190,35 @@ impl ConfigurationWatch {
                 return;
             }
             s.deadline = deadline;
+            #[cfg(windows)]
+            {
+                s.automatic_left = self.left;
+            }
             wake.notify_one();
         }
+    }
+
+    /// A queued write can start while the automatic clock is paused and still
+    /// be blocked when that clock resumes. Windows keeps the timeout chosen at
+    /// the start of the write. Cap a single send by the remaining allowance even
+    /// then, without charging a prompt or the server's own work to that clock.
+    #[cfg(windows)]
+    fn limit_writes(&self, connection: &mut Connection) -> Result<(), String> {
+        let Some(shared) = self.shared.clone() else {
+            return Ok(());
+        };
+        connection
+            .writer
+            .limit_writes(move || {
+                let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                match state.deadline {
+                    Some(at) => state
+                        .automatic_left
+                        .min(at.saturating_duration_since(Instant::now())),
+                    None => state.automatic_left,
+                }
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// The automatic steps' allowance stops running; `limit` from now holds instead, or no
@@ -755,49 +785,6 @@ impl PlayerSender {
             None => Some(body),
         }
     }
-    /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
-    /// its wire identifier must already be included in `body`.
-    pub fn prepare_payload(
-        &self,
-        body: Vec<u8>,
-        id: &PayloadId,
-    ) -> Result<PreparedPayload, PayloadSendError> {
-        let To::Pool(outbox, _) = &self.to else {
-            return Err(PayloadSendError::Disconnected);
-        };
-        if !outbox.alive() {
-            return Err(PayloadSendError::Disconnected);
-        }
-        let bytes = self
-            .framing
-            .contents_owned(body)
-            .map_err(|e| match e.frame_limit() {
-                Some(d) => PayloadSendError::FrameTooLarge {
-                    id: id.clone(),
-                    stage: match d.stage {
-                        horizon_protocol::frame::FrameSize::Encoded => PayloadFrameStage::Encoded,
-                        horizon_protocol::frame::FrameSize::Uncompressed => {
-                            PayloadFrameStage::Uncompressed
-                        }
-                    },
-                    size: d.size as u64,
-                    limit: d.limit as u64,
-                },
-                None => PayloadSendError::EncodeFailed(e.to_string()),
-            })?;
-        // Bookkeeping for PreparedPayload and the transaction's deferred journal record,
-        // including geometric journal growth (records are at most 256 bytes). This is
-        // retained-memory accounting, not a packet count or application-body cap.
-        let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
-            return Err(PayloadSendError::Backpressure);
-        }
-        Ok(PreparedPayload {
-            sender: self.clone(),
-            bytes: Some(bytes),
-            cost,
-        })
-    }
     pub fn send(&self, body: Vec<u8>) {
         self.send_body(body.into());
     }
@@ -1085,11 +1072,18 @@ impl PlayerSender {
             To::Pool(outbox, _) => outbox.send_from(bodies, None),
         }
     }
-    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    /// Queue a payload (or bundle) that waited for a ruling, with the charge it reserved.
     fn publish_late(&self, payload: LatePayload) {
         if let To::Pool(outbox, _) = &self.to {
             // A refused payload gives its charge back itself, as it drops.
-            outbox.publish(payload.bytes, payload.cost);
+            match payload.body {
+                LatePayloadBody::Single(bytes, cost) => {
+                    outbox.publish(bytes, cost);
+                }
+                LatePayloadBody::Bundle(packets) => {
+                    outbox.publish_many(packets);
+                }
+            }
         }
     }
     /// Give back what a body that is not sent was charged.
@@ -1179,64 +1173,16 @@ fn unshared(held: Vec<Body>) -> Out {
     )
 }
 
-/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, where
+/// A prepared payload or bundle waiting for a ruling to end: its framed bytes, their charge and `at`, where
 /// it sits in the staged order. `at` counts the packets `take_staged` has taken plus the bodies
 /// still held; taking those bodies remaps the held part to packets (see there).
 struct LatePayload {
     at: usize,
-    bytes: Vec<u8>,
-    cost: usize,
+    body: LatePayloadBody,
 }
-
-/// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
-pub struct PreparedPayload {
-    sender: PlayerSender,
-    bytes: Option<Vec<u8>>,
-    cost: usize,
-}
-impl PreparedPayload {
-    /// Publish exactly the bytes prepared earlier, after the transaction commits.
-    pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        let To::Pool(outbox, _) = &self.sender.to else {
-            unreachable!()
-        };
-        {
-            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let bytes = self.bytes.take().expect("prepared bytes");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    bytes,
-                    cost: self.cost,
-                });
-                return Ok(());
-            }
-        }
-        self.sender.deliver_held();
-        let bytes = self.bytes.take().expect("prepared bytes");
-        if outbox.publish(bytes, self.cost) {
-            Ok(())
-        } else {
-            Err(PayloadSendError::Disconnected)
-        }
-    }
-}
-impl Drop for PreparedPayload {
-    fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
-        }
-    }
+enum LatePayloadBody {
+    Single(Vec<u8>, usize),
+    Bundle(Vec<(Vec<u8>, usize)>),
 }
 
 /// Hand every player's held packets to their network threads, waking each
@@ -2076,11 +2022,14 @@ fn serve_login(
     let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
     match result {
         Ok(Some(parts)) => {
+            // Asked while the admission still releases the uuid if the mod's factory panics.
+            let rewriter = super::clientbound_rewriter::clientbound_rewriter_for(uuid);
             admitted.disarm();
             play(
                 c,
                 shared,
                 parts,
+                rewriter,
                 address,
                 typed,
                 counted,
@@ -2160,6 +2109,8 @@ fn login_and_configure(
     // The place is taken already (`try_admit`): from here each step runs to a deadline, its
     // writes included, and the watch closes the connection when one passes.
     let mut watch = ConfigurationWatch::start(c, limits.automatic)?;
+    #[cfg(windows)]
+    watch.limit_writes(c)?;
     let result = configure(
         c,
         shared,
@@ -2170,6 +2121,10 @@ fn login_and_configure(
     );
     if watch.finish() {
         return Err(horizon_protocol::Error::timed_out().to_string());
+    }
+    #[cfg(windows)]
+    if matches!(result, Ok(Some(_))) {
+        c.writer.clear_write_limit().map_err(|e| e.to_string())?;
     }
     result
 }
@@ -2357,8 +2312,10 @@ fn configure(
                     return Err(negotiation_disconnect(c, error));
                 }
                 if payload_transport.epoch().is_none()
-                    && let Err(error) =
-                        payload_transport.accept(payload_negotiation.accepted().unwrap_or_default())
+                    && let Err(error) = payload_transport.accept_negotiated(
+                        payload_negotiation.accepted().unwrap_or_default(),
+                        payload_negotiation.peer_negotiated(),
+                    )
                 {
                     return Err(payload_disconnect(c, error));
                 }
@@ -3051,6 +3008,7 @@ fn play(
     c: Connection,
     shared: &Arc<Shared>,
     parts: Parts,
+    rewriter: Option<Arc<dyn horizon_protocol::connection::ClientboundRewriter>>,
     address: std::net::SocketAddr,
     typed: Option<(Arc<str>, u16)>,
     counted: Option<super::Counted>,
@@ -3175,7 +3133,13 @@ fn play(
     } else {
         READ_TIMEOUT
     };
-    let (socket, reader, writer) = c.detach();
+    let (socket, reader, mut writer) = c.detach();
+    if let Some(rewriter) = rewriter {
+        writer.set_rewriter(
+            rewriter,
+            Some(Arc::new(shared.payload_local.codecs.clone())),
+        );
+    }
     io_pool::adopt(socket, (reader, writer), outbox, session, timeout);
     // The minute's report, if reaching play made it due, waits until the socket is posted.
     if let Some(report) = report {
@@ -3252,6 +3216,11 @@ impl PlayConn {
     }
 }
 impl io_pool::Session for PlayConn {
+    #[cfg(feature = "wire-fixture")]
+    fn fixture_ordinal(&self) -> Option<u64> {
+        // Acceptance order, not the order concurrent login workers finished.
+        self.counted.as_ref().map(|counted| counted.2 + 1)
+    }
     /// Forward the player's packet, or say why it ends the connection: a
     /// required resource pack declined, a rate-limit excess, a cookie response
     /// nobody asked for, a malformed packet.
@@ -3836,8 +3805,8 @@ pub(super) fn frame_body(
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
-    // A client of this release takes the body as it is: no allocation per packet.
-    if !writer.serves_older_client() {
+    // A client of this release no mod rewrites for takes the body as it is: no allocation per packet.
+    if writer.for_client_is_plain() {
         return frame_one(writer, body, out, shared);
     }
     for body in writer.for_client(body)? {
@@ -4351,6 +4320,47 @@ mod tests {
             );
             assert!(took < Duration::from_secs(2), "{took:?}");
         });
+    }
+
+    /// The queue can pick up a frame just as the server pauses for its own work.
+    /// Force that ordering without having to win a race with a second thread.
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_write_stays_bounded_during_a_configuration_pause() {
+        for (encrypted, normal) in [(false, 30), (true, 30), (false, 3)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = Connection::from_stream(
+                std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let mut server = Connection::from_stream(listener.accept().unwrap().0).unwrap();
+            peer.reader
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            if encrypted {
+                peer.enable_encryption(&[7; 16]);
+                server.enable_encryption(&[7; 16]);
+            }
+            let normal = Duration::from_secs(normal);
+            server.writer.set_write_timeout(Some(normal)).unwrap();
+            let mut watch = ConfigurationWatch::start(&server, Duration::from_secs(10)).unwrap();
+            watch.limit_writes(&mut server).unwrap();
+            let mut writer = server.writer.take();
+            for (value, prompt, maximum) in [(1, None, 10), (2, Some(Duration::from_secs(2)), 2)] {
+                watch.pause(prompt);
+                writer.send(&[0, value]).unwrap();
+                assert_eq!(peer.recv().unwrap(), (0, vec![value]));
+                let applied = writer.write_timeout().unwrap().unwrap();
+                assert!(applied <= normal.min(Duration::from_secs(maximum)));
+                watch.resume();
+            }
+            server.writer = writer;
+            assert!(!watch.finish());
+            server.writer.clear_write_limit().unwrap();
+            assert_eq!(server.writer.write_timeout().unwrap(), Some(normal));
+            server.send(&[0, 3]).unwrap();
+            assert_eq!(peer.recv().unwrap(), (0, vec![3]));
+        }
     }
 
     /// A configuration deadline that passed while the configuring thread worked, before the watch
