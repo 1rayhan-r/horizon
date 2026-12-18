@@ -44,9 +44,9 @@ mod activity;
 pub mod advancements;
 mod block_changes;
 pub mod chat;
+mod disguise;
 pub mod word_list;
 pub use word_list::SharedChatGuard;
-mod disguise;
 mod fake_kicks;
 pub(super) mod ghost_blocks;
 mod heard_packet;
@@ -138,6 +138,8 @@ pub struct BodyFlags {
     pub crouching: bool,
     /// `LivingEntity.isAutoSpinAttack`: Riptide's spin.
     pub spin_attack: bool,
+    /// Mod-held pose (`EntityRef::set_pose` with `hold = true`): takes precedence over desired pose.
+    pub held_pose: Option<crate::pose::Pose>,
     /// `Entity.isOnFire`.
     pub on_fire: bool,
     /// `Entity.isInvisible`: the invisibility effect.
@@ -297,12 +299,6 @@ pub enum HostEvent {
     Warn(String),
     /// A server log error (LOGGER.error).
     Error(String),
-    /// The anticheat bans this player (`banned-players.json`, then the ban's kick).
-    Ban {
-        uuid: u128,
-        name: String,
-        reason: String,
-    },
 }
 
 /// The criteria `CriteriaTriggers.TICK` granted one player.
@@ -428,7 +424,7 @@ pub struct Hub {
     /// The type every client is shown an entity as (`entity_set_disguise`), by the entity's UUID.
     disguises: crate::fast_hash::FxHashMap<u128, Arc<str>>,
     /// Entities whose disguise changed: their clients are sent them again.
-    disguise_dirty: Vec<u128>,
+    disguise_dirty: Vec<(u128, u64)>,
     /// Scratch buffers reused by `sync_hidden` to avoid O(N² * |tab_hidden|) scans and per-call allocations.
     tab_hidden_scratch: crate::fast_hash::FxHashSet<u128>,
     hidden_candidates_scratch: Vec<usize>,
@@ -438,7 +434,9 @@ pub struct Hub {
     /// game replaces it on each reload.
     pub loop_context: Arc<LoopContext>,
     pub encoder: ChunkEncoder,
-    pub(in crate::lan) terrain: Option<Box<super::terrain_view::Views>>,
+    /// Per-hub resident terrain encoder cache and worker pool; definitions and per-player
+    /// assignments live in `self.lan.shared.terrain` so every region hub shares them.
+    pub(in crate::lan) terrain_resident: Option<Box<super::terrain_view::Resident>>,
     pub guests: super::guest_list::GuestList,
     pub(super) sync: Arc<SyncData>,
     /// The active world session rule definitions.
@@ -1059,6 +1057,15 @@ impl Hub {
         self.last_clock = from.last_clock;
         self.last_rate = from.last_rate;
         self.mods_loaded = from.mods_loaded;
+        self.encoder.mod_level = from.encoder.mod_level;
+        // The far ring (`max_view_distance`) reaches the players of every region: each region's hub sends
+        // its own players' chunks, so it needs a ring of its own.
+        match (&self.far, &from.far) {
+            (None, Some(ring)) => self.far = Some(ring.sibling()),
+            (Some(_), None) => self.far = None,
+            (Some(own), Some(ring)) if own.max != ring.max => self.far = Some(ring.sibling()),
+            _ => {}
+        }
         // A proxy's hand-overs: the server's settings and stop, and the same table of expected players, so a
         // region exports and releases the players it holds (`player-export`, `player-release`).
         match (&mut self.transfers, &from.transfers) {
@@ -1089,6 +1096,9 @@ impl Hub {
         // The item ledger is the server's, shared: a region books its clicks and turns in it and
         // mints from its counter, exactly as the server hub does (main's antidupe host).
         self.provenance.clone_from(&from.provenance);
+        // Terrain view definitions and per-player assignments live in `lan.shared.terrain`, which
+        // every region shell already shares via `Lan::detached`; each hub keeps its own
+        // `terrain_resident` encoder cache.
         // The region's players are checked on its thread, with the server's settings, flag log and kicks.
         if self.anticheat.is_some() != from.anticheat.is_some() {
             self.anticheat = from.anticheat.as_ref().map(|a| Box::new(a.for_region()));
@@ -1308,7 +1318,7 @@ impl Hub {
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
             chunk_watches: ChunkWatchLog::default(),
-            terrain: None,
+            terrain_resident: None,
             packet_drain: None,
             deferred_payloads: Default::default(),
             pending_kicks: Vec::new(),
@@ -1745,6 +1755,22 @@ impl Hub {
         }
     }
 
+    /// Resolve a placed guest by UUID across any level, preferring an online player, then a
+    /// fake player in `preferred_dimension`, then a placed fake player in another level.
+    pub fn holder_guest_any_level(&self, uuid: u128, preferred_dimension: &str) -> Option<&Guest> {
+        self.holder_guest(uuid, preferred_dimension).or_else(|| {
+            match self.guests.uuid_row_info(uuid)? {
+                (first, 1) => {
+                    let g = &self.guests[first];
+                    g.placed.then_some(g)
+                }
+                (first, _) => self.guests[first..]
+                    .iter()
+                    .find(|g| g.placed && g.uuid == uuid),
+            }
+        })
+    }
+
     /// Placed network players in join order.
     pub fn online_players(&self) -> impl Iterator<Item = &Guest> {
         self.guests
@@ -2136,7 +2162,8 @@ impl Hub {
     /// say_command named after the source, reaching both local guests and
     /// players held by other regions via the shared roster.
     pub fn say(&self, source: &str, text: &str) {
-        self.broadcast_source_chat("say_command", literal(source), literal(text), None, &[]);
+        let bound = self.bind_chat_type("say_command", literal(source), None);
+        self.broadcast_source_chat(&bound, literal(text), None, &[]);
     }
     /// Disconnect a guest with a reason (ServerGamePacketListenerImpl.disconnect), once
     /// ([`Guest::begin_disconnect`]): a guest already on the way out keeps its first reason.
@@ -3235,40 +3262,9 @@ impl Hub {
         self.teleport_relative(i, Some(position), DELTA_X | DELTA_Y | DELTA_Z);
     }
 
-    /// ServerGamePacketListenerImpl.teleport with `relatives`: the rotation
-    /// and motion they name are sent as zero changes.
+    /// Relative axes stay put on a teleport without an explicit offset.
     fn teleport_relative(&mut self, i: usize, position: Option<[f64; 3]>, relatives: i32) {
-        let ticks = self.ticks;
-        self.guests.update(i, |g| {
-            g.teleport_tick = ticks;
-            g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
-            g.pending_move = None;
-            g.movement_boundary = None;
-            if let Some(p) = position {
-                g.position = p;
-                (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
-            }
-            g.last_reported = (g.position, [g.yaw, g.pitch]);
-            // A launch's path starts where its release found the player: after a teleport the
-            // hub has none to follow (the replay judges what is left of the spin).
-            g.riptide_launch = None;
-            g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
-            let id = g.teleport_counter;
-            g.awaiting_teleport = Some((id, g.position));
-            use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
-            g.awaiting_keeps_motion = relatives & (DELTA_X | DELTA_Y | DELTA_Z) != 0;
-            let turn = relatives & (play::relative::Y_ROT | play::relative::X_ROT) != 0;
-            // A relative axis (X, Y, Z: bits 0 to 2) goes as no change (`follow_passage`).
-            let at = std::array::from_fn(|k| [g.position[k], 0.0][(relatives >> k & 1) as usize]);
-            g.send(&C::PlayerPosition(play::PlayerPosition {
-                teleport: id,
-                position: at,
-                delta: [0.0; 3],
-                yaw: if turn { 0.0 } else { g.yaw },
-                pitch: if turn { 0.0 } else { g.pitch },
-                relatives,
-            }));
-        });
+        self.teleport_offset(i, position, relatives, [0.0; 3]);
     }
 
     /// ClientboundSetDefaultSpawnPositionPacket for the level's respawn data:
@@ -3725,11 +3721,18 @@ impl Hub {
                     self.apply_last_seen(i, &c.last_seen, events);
                 }
                 S::ChatAck(c) => self.chat_ack(i, c.offset, events),
+                S::CustomPayload(p)
+                    if p.channel == horizon_protocol::player_displacement::CHANNEL =>
+                {
+                    self.guests
+                        .update(i, |g| g.acknowledge_player_displacement(&p.data));
+                }
                 S::AcceptTeleportation(_)
                 | S::PlayerLoaded(_)
                 | S::ChunkBatchReceived(_)
                 | S::ClientInformation(_)
                 | S::ClientTickEnd(_)
+                | S::DebugSubscriptionRequest(_)
                 | S::KeepAlive(_)
                 | S::PingRequest(_)
                 | S::Pong(_) => {
@@ -3941,9 +3944,10 @@ impl Hub {
 
     pub(super) fn remove_guest(&mut self, i: usize, reason: &str) -> Guest {
         let mut g = self.guests.remove(i);
-        if let Some(terrain) = self.terrain.as_mut() {
-            terrain.players.remove(&g.conn);
-        }
+        // The connection's debug subscriptions die with it, as
+        // `ServerDebugSubscribers.tick` prunes a gone player's entries.
+        g.debug_subscriptions.clear();
+        self.lan.shared.terrain.remove_player(g.conn);
         super::chunk_watch::unwatch_all(&mut self.chunk_watches, &mut g);
         if let Some(m) = g
             .menu
@@ -4368,12 +4372,13 @@ impl Hub {
         }
         let watching = self.chunk_watches.recording();
         let mut batches = Vec::new();
+        let terrain_active = self.terrain_active();
         for i in 0..self.guests.len() {
-            if self.watches(&self.guests[i]) {
-                let moved = self.terrain.is_some()
-                    && self.guests[i].center != Some(self.guests[i].view_chunk());
+            if self.watches(&self.guests[i]) && !self.guests[i].credits_pending {
+                let moved =
+                    terrain_active && self.guests[i].center != Some(self.guests[i].view_chunk());
                 self.update_view(i, watching);
-                if moved || self.terrain.is_some() && self.ticks <= self.guests[i].placed_at + 1 {
+                if moved || terrain_active && self.ticks <= self.guests[i].placed_at + 1 {
                     self.warm_first_terrain(i, world, streaming);
                 }
                 if let Some(batch) = self.next_batch(i, world, streaming) {
@@ -4572,15 +4577,12 @@ impl Hub {
         let (cx, cz) = self.guests[i].view_chunk();
         let r = self.guests[i].view_distance;
         let reach = self.reach(&self.guests[i]);
-        if self.guests[i].center != Some((cx, cz))
-            && let Some(reveals) = self
-                .terrain
-                .as_mut()
-                .and_then(|v| v.players.get_mut(&self.guests[i].conn))
-                .and_then(|levels| levels.get_mut(&self.config.dimension))
-                .map(|selection| &mut selection.reveals)
-        {
-            reveals.retain(|&(x, _, z)| tracked(cx, cz, reach, x >> 4, z >> 4));
+        if self.guests[i].center != Some((cx, cz)) {
+            self.lan.shared.terrain.retain_reveals(
+                self.guests[i].conn,
+                &self.config.dimension,
+                |&(x, _, z)| tracked(cx, cz, reach, x >> 4, z >> 4),
+            );
         }
         self.guests.update(i, |g| {
             if g.center == Some((cx, cz)) {
@@ -4691,13 +4693,14 @@ impl Hub {
             protos: &protos,
             include_far: self.far.is_some(),
         };
-        let mut terrain = self.terrain.as_mut();
+        let mut resident = rules
+            .is_some()
+            .then(|| self.terrain_resident.get_or_insert_with(Default::default));
         let mut terrain_ready = |c: &Chunk| {
             rules.as_ref().is_none_or(|rules| {
-                terrain
+                resident
                     .as_deref_mut()
                     .unwrap()
-                    .resident
                     .get(&encode, rules, (c.x, c.z))
                     .is_some()
             })
@@ -5047,9 +5050,11 @@ impl Hub {
     ) -> EntityState {
         let (sneaking, sprinting, sleeping) = flags;
         let shared = shared_flags(sneaking, sprinting, &body);
-        // Player.getDesiredPose (and updatePlayerPose's crawl): sleeping,
-        // swimming, gliding, Riptide's spin, crouching.
-        let pose = if sleeping {
+        // Player.getDesiredPose (and updatePlayerPose's crawl): held pose first,
+        // then sleeping, swimming, gliding, Riptide's spin, crouching.
+        let pose = if let Some(held) = body.held_pose {
+            held.id()
+        } else if sleeping {
             2
         } else if body.swimming || body.crawling {
             3
@@ -5139,9 +5144,11 @@ impl Hub {
     ) {
         let (sneaking, sprinting, sleeping) = flags;
         let shared = shared_flags(sneaking, sprinting, &body);
-        // Player.getDesiredPose (and updatePlayerPose's crawl): sleeping,
-        // swimming, gliding, Riptide's spin, crouching.
-        let pose = if sleeping {
+        // Player.getDesiredPose (and updatePlayerPose's crawl): held pose first,
+        // then sleeping, swimming, gliding, Riptide's spin, crouching.
+        let pose = if let Some(held) = body.held_pose {
+            held.id()
+        } else if sleeping {
             2
         } else if body.swimming || body.crawling {
             3
@@ -5318,9 +5325,12 @@ impl Hub {
         }
     }
 
-    /// Drops the chunk encoder caches and tracked entity state held by a recycled region shell.
+    /// Drops the chunk encoder caches, per-hub terrain encoder cache, and tracked entity state
+    /// held by a recycled region shell without touching shared terrain view definitions or player
+    /// assignments.
     pub fn reset_region_shell(&mut self) {
         self.encoder.forget_cache();
+        self.clear_terrain_cache();
         self.entities.clear();
     }
 
@@ -5386,21 +5396,19 @@ impl Hub {
         }
         self.entity_placed_scratch = placed;
         // `entity_set_disguise`: the clients are told the entities as the type a mod chose.
-        let base_entities: Vec<&EntityState> =
-            states[..state_len].iter().chain(ctx.entities).collect();
-        let disguised = self.disguised_states(base_entities.iter().copied());
+        let disguised = self.disguised_states(states[..state_len].iter().chain(ctx.entities));
         let mut entities: Vec<&EntityState> = if disguised.is_empty() {
-            base_entities
+            states[..state_len].iter().chain(ctx.entities).collect()
         } else {
             let by_id: crate::fast_hash::FxHashMap<i32, &EntityState> =
                 disguised.iter().map(|d| (d.id, d)).collect();
-            base_entities
+            states[..state_len]
                 .iter()
+                .chain(ctx.entities)
                 .map(|e| by_id.get(&e.id).copied().unwrap_or(e))
                 .collect()
         };
-        // Only this dimension's repairs are taken; another dimension's stay pending.
-        let disguise_dirty = self.take_disguise_dirty_for(&entities);
+        let disguise_dirty = std::mem::take(&mut self.disguise_dirty);
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
             .entities
@@ -5426,6 +5434,13 @@ impl Hub {
         let recording = self.recording();
         let mut gone = std::mem::take(&mut self.entity_gone);
         gone.resize_with(outs.len(), Vec::new);
+        // Who has their camera on which entity: the viewers' ends of a repair are matched against it.
+        let camera_watch: Vec<(i32, u128)> = self
+            .guests
+            .iter()
+            .filter(|g| here(g))
+            .filter_map(|g| Some((g.entity_id, g.camera_target?)))
+            .collect();
         let mut viewers = self.guests.tracking_viewers_and_views(
             here,
             outs.iter_mut()
@@ -5435,13 +5450,32 @@ impl Hub {
             (dimension, &mut views),
         );
         level.range_percent = Some(self.entity_range_percent);
+        let mut lost_cameras = Vec::new();
         if !disguise_dirty.is_empty() {
-            level.repair(&disguise_dirty, &mut viewers);
+            let uuids: Vec<u128> = disguise_dirty.iter().map(|d| d.0).collect();
+            lost_cameras = level.repair(&uuids, &mut viewers);
+            lost_cameras.retain(|lost| camera_watch.contains(lost));
+            // An entity of another dimension keeps its mark until that dimension's pass.
+            self.disguise_dirty
+                .extend(disguise::not_in(&disguise_dirty, &entities, self.ticks));
         }
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.tick(&entities, &self.riding, &mut viewers, |kind| {
             entity_type(types, sync, kind)
         });
+        // A client that lost the entity its camera was on (it was shown as another type) is put back on it once
+        // it has the entity again.
+        for (viewer, uuid) in lost_cameras {
+            if let Some(v) = viewers.iter_mut().find(|v| v.entity_id == viewer)
+                && let Some(camera_id) = v.tracker.id_of(uuid)
+            {
+                v.out.push(
+                    play::Clientbound::SetCamera(play::SetCamera { camera_id })
+                        .encode()
+                        .into(),
+                );
+            }
+        }
         drop(viewers);
         for (g, out) in self.guests.iter().filter(|g| here(g)).zip(outs.iter_mut()) {
             self.hold_sound_removals(g.conn, out);
@@ -6042,9 +6076,11 @@ impl Hub {
             });
         }
         // An action the game runs after this pass has a move queued behind it: the
-        // move waits for the next tick, but the arm swing the client sent right after
-        // the action is still handled with it, as vanilla handles both in this tick
-        // (the swing starts the attack strength again, #7817).
+        // move waits for the next tick, but what the client sent right after the
+        // action, before that move, is still handled with it, as vanilla handles
+        // every packet of the tick in order: the arm swing (it starts the attack
+        // strength again, #7817) and another drop (holding key.drop sends several a
+        // tick; each reads the same position and slot as the one before it, #24560).
         loop {
             if self.discard_closed_input(i) || self.holds_for_move(i) {
                 if self.pause_for_move(i, &mut credits, events) {
@@ -6055,7 +6091,14 @@ impl Hub {
             if *held
                 && !matches!(
                     self.guests[i].inbox.front(),
-                    Some(InboxItem::Packet(S::Punch(_), _) | InboxItem::Raw(_, _))
+                    Some(
+                        InboxItem::Packet(S::Punch(_), _)
+                            | InboxItem::Packet(
+                                S::PlayerAction(play::PlayerAction { action: 4 | 5, .. }),
+                                _
+                            )
+                            | InboxItem::Raw(_, _)
+                    )
                 )
             {
                 break;
@@ -6114,6 +6157,24 @@ impl Hub {
                 | S::SpectatorAction(_)
                 | S::PlayerCommand(_)
                     if !self.guests[i].client_loaded() => {}
+                // While landing on a server trip (matching `move_player`), block
+                // gameplay actions, but preserve sprint-state reports (1 = START_SPRINTING,
+                // 2 = STOP_SPRINTING) and acknowledge discarded predicted block/item
+                // interactions so client predictions do not stay unresolved.
+                S::PlayerAction(p) if self.guests[i].landing => {
+                    if matches!(p.action, 0..=3) {
+                        self.ack(conn, p.sequence);
+                    }
+                }
+                S::UseItemOn(p) if self.guests[i].landing => {
+                    self.ack(conn, p.sequence);
+                }
+                S::UseItem(p) if self.guests[i].landing => {
+                    self.ack(conn, p.sequence);
+                }
+                S::Attack(_) | S::Interact(_) | S::SpectatorAction(_) if self.guests[i].landing => {
+                }
+                S::PlayerCommand(p) if self.guests[i].landing && !matches!(p.action, 1 | 2) => {}
                 // handleAcceptTeleportPacket.
                 S::AcceptTeleportation(p) => {
                     let recording = self.recording();
@@ -6182,6 +6243,13 @@ impl Hub {
                 }
                 S::MovePlayerStatus(p) => {
                     self.move_player(i, None, None, p.flags, ctx, events);
+                }
+                S::CustomPayload(p)
+                    if p.channel == horizon_protocol::player_displacement::CHANNEL =>
+                {
+                    // The echo and ordinary movement arrive on the same play stream.
+                    self.guests
+                        .update(i, |g| g.acknowledge_player_displacement(&p.data));
                 }
                 S::CustomPayload(p)
                     if p.channel == horizon_protocol::passage_sync::CROSS_CHANNEL =>
@@ -6564,6 +6632,15 @@ impl Hub {
             self.kick(conn, invalid_movement());
             return;
         }
+        // A position sent before a server displacement was seen is still in the old
+        // coordinate frame. Rotation-only/status reports already use the current position.
+        if self.guests[i].displacement_expired(self.ticks) {
+            // A missing echo leaves the coordinate frame ambiguous. Resynchronize
+            // rather than applying the same translation to reports indefinitely.
+            self.resend_teleport(i, None);
+            return;
+        }
+        let pos = pos.map(|p| self.guests[i].rebase_player_position(p));
         if self.anticheat.is_some() {
             self.anticheat_moved(i, pos, rot, flags);
         }
@@ -6757,14 +6834,29 @@ impl Hub {
             }
         };
         let (wrongly, refusal, stands) = self.collide(i, to, ctx);
-        if wrongly {
+        // Walking and a displacement may not commute at a wall. An old-frame
+        // report that cannot be rebased legally must not move the server body,
+        // but a teleport for it would discard the client's newer prediction.
+        let stale_at_obstacle = refusal.is_some()
+            && refusal != Some(Cause::Gate)
+            && hearing == Hearing::Heard
+            && has_position
+            && self.guests[i].has_player_displacement();
+        if wrongly && !stale_at_obstacle {
             let line = format!("{} moved wrongly!", self.guests[i].name);
             events.push(HostEvent::Warn(line));
         }
         if let Some(cause) = refusal {
-            self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
-            self.note_pullback(i, cause, start, to, ctx);
-            self.resend_teleport(i, Some(start));
+            self.guests.update(i, |g| {
+                (g.yaw, g.pitch) = (yaw, pitch);
+                if stale_at_obstacle {
+                    g.head_yaw = yaw;
+                }
+            });
+            if !stale_at_obstacle {
+                self.note_pullback(i, cause, start, to, ctx);
+                self.resend_teleport(i, Some(start));
+            }
             return;
         }
         // The anticheat's `ground`: a claim of the ground with nothing to
@@ -6774,10 +6866,6 @@ impl Hub {
         if flags & 1 != 0 && self.anticheat.is_some() {
             use super::anticheat::GroundRefusal;
             match self.anticheat_ground(i, to, stands, ctx, events) {
-                Some(GroundRefusal::Kicked) => {
-                    self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
-                    return;
-                }
                 Some(GroundRefusal::Dropped) => (flags, corrected) = (flags & !1, true),
                 Some(GroundRefusal::Again) => (flags, again) = (flags & !1, true),
                 None => {}
@@ -6934,7 +7022,14 @@ impl Hub {
     ) {
         let Some(uuid) = self
             .update_guest(conn, |g| {
+                let was_spectator = g.spectator();
                 g.change_game_mode(mode);
+                // Leaving spectator (`ServerPlayer.setGameMode`): the worn
+                // armor's location-changed effects run on the next tick even
+                // in the same block on the ground.
+                if was_spectator && !g.spectator() {
+                    g.force_location_effects = true;
+                }
                 // GameType.updatePlayerAbilities: the mode's flags, on the abilities
                 // the fork keeps them in (spectator flies, creative keeps what it had).
                 g.abilities.update_for_mode(mode);
@@ -6989,6 +7084,154 @@ impl Hub {
             return;
         }
         self.refreshing.push((uuid, self.ticks));
+    }
+
+    /// Sends the placed player their own list entry again (`PlayerInfoRemove`, then an add with the
+    /// profile as it is now), so their client takes their own skin from the new properties. False
+    /// when no placed, online guest has `uuid`.
+    pub fn resend_own_profile(&mut self, uuid: u128) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        let g = &self.guests[i];
+        let add = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            actions: Self::INFO_ACTIONS,
+            entries: vec![self.player_info(
+                uuid,
+                &g.name,
+                g.game_mode,
+                g.latency.load(Ordering::Relaxed),
+            )],
+        });
+        let remove = C::PlayerInfoRemove(play::PlayerInfoRemove { uuids: vec![uuid] });
+        self.guests.update(i, |g| {
+            g.send(&remove);
+            g.send(&add);
+        });
+        true
+    }
+
+    /// SkinsRestorer's refresh of the player's own view (Paper: a respawn into the same level, then the
+    /// position, abilities, inventory and health again), so the client builds its own player again with the
+    /// skin of the list entry sent just before (`resend_own_profile`) instead of only after a death. The
+    /// level, chunks and entity stay: `KEEP_ALL_DATA`, as a level change sends it. False for a player who
+    /// is not placed and online.
+    pub fn resend_own_respawn(&mut self, uuid: u128, sea_level: i32) -> bool {
+        let Some(i) = self
+            .guests
+            .iter()
+            .position(|g| g.uuid == uuid && g.placed && g.participates_online())
+        else {
+            return false;
+        };
+        // A player still joining (their client has not reported its level loaded) builds its own player
+        // from the list entry sent just before: a Respawn now would drop the chunks it is loading and leave
+        // it at "Loading terrain" for good.
+        if !self.guests[i].client_loaded() {
+            return true;
+        }
+        // The guest's own level, not the one the hub follows now: they may be in the Nether while the
+        // Overworld is being ticked.
+        let level = self.guests[i].dimension.as_str().to_owned();
+        let info = self.spawn_info_in(i, &level, 0, sea_level);
+        // The client closes its container in `handleRespawn`, as `respawn` and `change_level` close theirs.
+        self.close_container_for(i);
+        self.guests.update(i, |g| {
+            // The client drops its chunk cache on a Respawn: what it was sent is sent again
+            // (`PlayerList.respawn` makes a new ServerPlayer with a new chunk sender).
+            super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
+            g.sent_chunks.clear();
+            g.far_sent_chunks.clear();
+            g.chunk_queue.clear();
+            g.far_queue.clear();
+            // `Tracker::clear` sends nothing, and a same-level respawn keeps the client's entities: they are
+            // removed first (as `respawn_with` does), so one that vanishes before the next tracking pass is
+            // not left standing on the client.
+            for id in g.tracker.ids() {
+                g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
+            }
+            g.tracker.clear();
+            // The client drops every world it viewed on a Respawn that is no travel into one of them
+            // (`enter_respawn_level`): the server forgets them too, and opens again what the areas ask.
+            g.viewed.forget_views();
+            g.center = None;
+            g.center_sent = None;
+            g.send(&C::Respawn(play::Respawn {
+                spawn: info,
+                keep: 3,
+            }));
+            let (cx, cz) = g.chunk();
+            g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x: cx,
+                z: cz,
+            }));
+            g.center_sent = Some((cx, cz));
+        });
+        self.resend_teleport(i, None);
+        self.guests[i].send(&C::GameEvent(play::GameEvent {
+            event: game_event::LEVEL_CHUNKS_LOAD_START,
+            param: 0.0,
+        }));
+        let g = &self.guests[i];
+        g.send(&g.abilities_packet());
+        self.send_inventory(i);
+        let g = &self.guests[i];
+        g.send(&C::SetHeldSlot(play::SetHeldSlot {
+            slot: g.selected as i32,
+        }));
+        self.send_active_effects(i);
+        self.guests.update(i, |g| {
+            // The client's new player starts from the defaults: health, experience and the rest follow.
+            g.sent_health = None;
+            g.sent_xp = None;
+            g.sent_score = 0;
+            g.sent_air = (300, 0.0);
+            g.sent_frozen = 0;
+            g.sent_shoulders = [None; 2];
+            g.sent_stuck = (0, 0);
+            // `PlayerList.respawn` sends the post effects: the new client player starts without them.
+            let list = g.post_effects.clone();
+            g.post_effects_dirty = false;
+            g.send(&C::PostEffects(play::PostEffects { effects: list }));
+        });
+        // The remove and the Respawn dropped the client's player and level attachments: they are queued again, as
+        // `send_level_info` does for the other respawn paths.
+        if self.sync_attachments {
+            let uuid = self.guests[i].uuid;
+            queue_snapshots(
+                &mut self.attachment_snapshots,
+                uuid,
+                [Holder::Level, Holder::Player(uuid)],
+            );
+        }
+        // `PlayerList.respawn` ends with `sendPlayerPermissionLevel`: the new client player has no operator level
+        // yet (the command tree follows from the caller, which asks the permission nodes).
+        self.send_level_event(i);
+        true
+    }
+
+    /// The level the placed, online guest `uuid` is in (`Guest::dimension`), which may not be the one
+    /// the hub follows now.
+    pub fn guest_level(&self, uuid: u128) -> Option<String> {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid && g.placed && g.participates_online())
+            .map(|g| g.dimension.as_str().to_owned())
+    }
+
+    /// The permission level of the player `uuid`: the one a connected guest's record holds (also
+    /// before they are placed), else what the server would give them now. A connectionless fake player
+    /// of a mod holds level 0 whatever its UUID's operator level is, so it does not answer: a real login
+    /// of that UUID gets the default.
+    pub fn permission_of(&self, uuid: u128) -> u8 {
+        self.guests
+            .iter()
+            .find(|g| g.uuid == uuid && g.participates_online())
+            .map_or_else(|| self.default_permission(uuid), |g| g.permission)
     }
 
     /// The level `tracker_hidden` gives a player being sent again (`refresh_player`): out of every
@@ -7499,18 +7742,27 @@ impl Hub {
         self.respawn_with(i, at, rotation, ctx, true);
     }
 
-    /// [`Self::respawn`], with the command tree left out when `send_tree` is false: the game
-    /// then asks the permission nodes with the player in the respawn level and sends the tree
-    /// itself (`send_commands`).
-    pub fn respawn_with(
-        &mut self,
-        i: usize,
-        at: [f64; 3],
-        rotation: Option<[f32; 2]>,
-        ctx: &TickCtx,
-        send_tree: bool,
-    ) {
-        let info = self.spawn_info(i, 0, ctx.sea_level);
+    // A late acceptance from the old level must neither move the player
+    // back nor be mistaken for a second acceptance of the current id.
+    fn begin_landing(g: &mut Guest) {
+        g.landing = true;
+        g.awaiting_teleport = None;
+        g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
+    }
+
+    /// Stage the credits return while the spawn chunks load. Move the tickets
+    /// now, but keep the respawn packets together until the search has a final point.
+    pub fn begin_credits_respawn(&mut self, i: usize, at: [f64; 3]) {
+        self.prepare_respawn(i);
+        self.guests.update(i, |g| {
+            g.level_entered = self.ticks;
+            g.place(at);
+            Self::begin_landing(g);
+            g.credits_pending = true;
+        });
+    }
+
+    fn prepare_respawn(&mut self, i: usize) {
         self.close_container_for(i);
         if self.guests[i].replay.is_some() {
             self.replay_dropped(i);
@@ -7526,21 +7778,22 @@ impl Hub {
             }
             // PlayerList.respawn: into the level in place (the respawn level).
             g.dimension = self.config.dimension.as_str().into();
+            g.clear_player_displacements();
             // A new player: a mod's collision exclusions were the dead one's (arismoko/horizon#3717),
             // and so were the blocks told under its ground claims.
             g.collision_exclusions.clear();
             g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
             // restartClientLoadTimerAfterRespawn: the client loads a whole new level before it
-            // reports it loaded.
+            // reports it loaded. A previous landing hold does not survive respawn.
             g.load_timeout = super::guest::CLIENT_LOADED_TIMEOUT;
             g.loading = true;
+            g.landing = false;
+            g.tp_held = false;
             // The new player hovers over nothing until its chunks come (a respawn out of the End
             // is no death, which would have ended the floating).
             g.client_is_floating = false;
             g.hover_excused = false;
             g.above_ground_ticks = 0;
-            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
-            g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
             // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
             // charge, its launch and the use the hub heard were the dead one's.
             (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
@@ -7569,34 +7822,84 @@ impl Hub {
             g.entity_id
         });
         self.respawned(id);
+    }
+
+    /// `PlayerList.respawn`, with the command tree left out when `send_tree`
+    /// is false: the game then asks the permission nodes in the respawn level.
+    /// The credits route keeps the player alive: no respawn_anchor_deplete
+    /// sound for consuming a charge, nor a dimension teleport's portal event.
+    pub fn respawn_with(
+        &mut self,
+        i: usize,
+        at: [f64; 3],
+        rotation: Option<[f32; 2]>,
+        ctx: &TickCtx,
+        send_tree: bool,
+    ) {
+        let info = self.spawn_info(i, 0, ctx.sea_level);
+        let credits = self.guests[i].credits_pending;
+        if !credits {
+            self.prepare_respawn(i);
+        }
         self.guests.update(i, |g| {
+            if credits {
+                if g.dimension != self.config.dimension {
+                    g.dimension = self.config.dimension.as_str().into();
+                    g.weather_override = None;
+                    g.time_override = None;
+                    g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
+                }
+                g.level_entered = self.ticks;
+                g.credits_pending = false;
+                g.landing = false;
+                g.load_timeout = super::guest::CLIENT_LOADED_TIMEOUT;
+                g.loading = true;
+                g.sent_health = None;
+                g.sent_effects.clear();
+            }
+            // The client's loading and chunk grace start with the Respawn,
+            // not with a possibly long server-side spawn search.
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
+            g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
+            // ClientPacketListener.handleRespawn: neither KEEP_ATTRIBUTES nor
+            // KEEP_NONE copies entity data. Compare against a fresh player,
+            // not the last values published to the previous one (#17123).
+            g.sent_bed = None;
+            g.sent_air = (300, 0.0);
+            g.sent_frozen = 0;
+            g.sent_shared = 0;
             g.sent_pose = crate::pose::Pose::Standing;
-            // PlayerList.respawn: the new tracker sends the hand again
-            // (ServerEntity.java:311-312); the default is what a fresh one holds.
             g.sent_main_hand = 1;
-            // ClientPacketListener.handleRespawn without KEEP_ENTITY_DATA: the client's new player is
-            // built from zero data, so the skin parts its dead one held are gone too. Pairing this
-            // reset with the pose's keeps the outer layer sent again on the next tick; without it the
-            // mask counted as sent and the layer stayed missing until the skin screen (#17123).
             g.sent_skin = 0;
+            g.sent_shoulders = [None; 2];
+            g.sent_stuck = (0, 0);
+            g.sent_score = 0;
             // ServerPlayer.restoreFrom: the game mode again (onUpdateAbilities).
             g.send(&g.abilities_packet());
+        });
+        if credits {
+            // restoreFrom adds each copied effect to the new player.
+            self.sync_effects(i);
+        }
+        self.guests.update(i, |g| {
             // The new player faces the level's respawn direction (snapTo), or
             // the one its TeleportTransition carries.
             [g.yaw, g.pitch] = rotation.unwrap_or(ctx.spawn_angle);
+            g.body_yaw = 0.0;
             g.place(at);
             g.send(&C::Respawn(play::Respawn {
                 spawn: info,
-                keep: 0,
+                // KEEP_ATTRIBUTES only, not a portal's KEEP_ALL_DATA.
+                keep: i8::from(credits),
             }));
             // ClientPacketListener.handleRespawn without KEEP_ENTITY_DATA: the client's new player
             // starts with wasSprinting false. (A level change keeps it: the new player sprints on, or
             // says STOP.)
             g.client_sprinting = false;
-            // The respawned player is a new one, without effects; so is the
-            // client's (ClientPacketListener.handleRespawn).
-            g.effects = Default::default();
-            g.sent_effects.clear();
+            if !credits {
+                g.effects = Default::default();
+                g.sent_effects.clear();
+            }
             g.center = None;
             g.sent_chunks.clear();
             g.far_sent_chunks.clear();
@@ -7620,7 +7923,12 @@ impl Hub {
                 level: xp.1,
                 total: xp.2,
             }));
-            g.sent_xp = Some(xp);
+            g.sent_xp = (!credits).then_some(xp);
+        });
+        if credits {
+            self.send_active_effects(i);
+        }
+        self.guests.update(i, |g| {
             // ServerPlayer.sendPostEffects.
             let list = g.post_effects.clone();
             g.post_effects_dirty = false;
@@ -7726,6 +8034,11 @@ impl Hub {
         ctx: &TickCtx,
         send_tree: bool,
     ) {
+        if self.guests[i].credits_pending {
+            let rotation = [yaw, pitch.unwrap_or(self.guests[i].pitch)];
+            self.respawn_with(i, at, Some(rotation), ctx, send_tree);
+            return;
+        }
         let info = self.spawn_info(i, portal_cooldown, ctx.sea_level);
         self.close_container_for(i);
         self.before_travel(i);
@@ -7738,6 +8051,8 @@ impl Hub {
             super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
             g.dimension = self.config.dimension.as_str().into();
             g.level_entered = self.ticks;
+            g.credits_pending = false;
+            g.clear_player_displacements();
             // A mod's collision exclusions were the old level's (arismoko/horizon#3717).
             g.collision_exclusions.clear();
             // A mod's weather and time for the player were the old level's.
@@ -7781,14 +8096,12 @@ impl Hub {
             self.send_level_event(i);
         }
         if portal {
-            // A teleport still pending from the old level is void: its late
-            // acceptance must not move the player back there.
-            self.guests.update(i, |g| {
-                g.landing = true;
-                g.awaiting_teleport = None;
-                g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
-            });
+            self.guests.update(i, Self::begin_landing);
         } else {
+            self.guests.update(i, |g| {
+                g.landing = false;
+                g.tp_held = false;
+            });
             self.resend_teleport(i, None);
         }
         let g = &self.guests[i];
@@ -7935,6 +8248,7 @@ pub fn guest_body(g: &Guest) -> BodyFlags {
         crawling: m.is_some_and(|m| m.pose == crate::pose::Pose::Swimming && !m.swimming),
         crouching: m.is_some_and(|m| m.pose == crate::pose::Pose::Crouching),
         spin_attack: m.is_some_and(|m| m.auto_spin_attack_ticks > 0),
+        held_pose: m.filter(|m| m.held_pose).map(|m| m.pose),
         on_fire: m.is_some_and(|m| m.fire_ticks > 0),
         // ServerPlayer.updateInvisibilityStatus: a spectator is always invisible.
         invisible: g.effects.get("invisibility").is_some() || g.spectator(),
@@ -8944,12 +9258,22 @@ mod guest_lookup_and_sync_hidden_tests {
             Some(0)
         );
         assert!(hub.holder_guest(55, "minecraft:overworld").is_none());
+        assert_eq!(
+            hub.holder_guest_any_level(55, "minecraft:overworld")
+                .map(|g| g.conn),
+            Some(0)
+        );
         // Single-row fast paths:
         assert_eq!(
             hub.holder_guest(56, "minecraft:the_end").map(|g| g.uuid),
             Some(56)
         );
         assert!(hub.holder_guest(56, "minecraft:overworld").is_none());
+        assert_eq!(
+            hub.holder_guest_any_level(56, "minecraft:overworld")
+                .map(|g| g.uuid),
+            Some(56)
+        );
         assert_eq!(
             hub.holder_guest(57, "minecraft:overworld").map(|g| g.conn),
             Some(12)
