@@ -89,7 +89,7 @@ public final class VanillaRemoteSyncOracle {
     }
 
     static final class Client extends ClientLevel {
-        Client() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
+        Client() { super(null, null, null, null, 0, 0, null, 0); }
         @Override public boolean isClientSide() { return true; }
         @Override public WorldBorder getWorldBorder() { return border; }
         WorldBorder border;
