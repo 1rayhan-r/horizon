@@ -544,7 +544,9 @@ impl ReloadOverlay {
             let alpha = (elapsed(start) / 500.0).min(1.0);
             ((f64::from(alpha).max(0.15) * 255.0).ceil() as u8, alpha)
         };
-        let ease = 1.0 - horizon_core::jmath::pow(0.85, f64::from(delta_ticks)) as f32;
+        // The float 0.85F, widened as the double `Math.pow` takes.
+        let ease =
+            1.0 - horizon_core::jmath::pow(f64::from(0.85_f32), f64::from(delta_ticks)) as f32;
         self.progress = (self.progress + ease * (actual - self.progress)).clamp(0.0, 1.0);
         ReloadFrame {
             progress: self.progress,
