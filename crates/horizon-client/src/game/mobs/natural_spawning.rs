@@ -2012,6 +2012,8 @@ impl<'a> Game<'a> {
         let mut categories = Vec::new();
         #[cfg(feature = "upstream-parallel-mobs")]
         let mut lanes: Option<usize> = None;
+        #[cfg(feature = "upstream-parallel-mobs")]
+        let mut parallel_pending_thunder = false;
         #[cfg(not(feature = "upstream-parallel-mobs"))]
         let lanes: Option<usize> = None;
         let mut last_state = (spawnable, [0i32; 8]);
@@ -2059,21 +2061,27 @@ impl<'a> Game<'a> {
                                 scratch.candidates.len(),
                                 !categories.is_empty(),
                             );
-                            if let Some(lanes) = lanes {
-                                let proposed = parallel::propose(
-                                    &level,
-                                    &s,
-                                    &categories,
-                                    &scratch.candidates,
-                                    lanes,
-                                );
-                                laps.lap("sn_propose");
-                                parallel::commit(&level, &mut s, proposed, &mut pending);
+                            if lanes.is_some() && thundering {
+                                parallel_pending_thunder = true;
                             }
                         }
                         state.insert(s)
                     }
                 };
+                #[cfg(feature = "upstream-parallel-mobs")]
+                if let Some(lane_count) = lanes
+                    && !parallel_pending_thunder
+                {
+                    let proposed = parallel::propose(
+                        &level,
+                        state,
+                        &categories,
+                        &scratch.candidates,
+                        lane_count,
+                    );
+                    laps.lap("sn_propose");
+                    parallel::commit(&level, state, proposed, &mut pending);
+                }
                 if lanes.is_none() {
                     let levels = thundering.then(|| self.tickets.levels());
                     // `ServerChunkCache.tickSpawningChunk`: for each shuffled chunk,
@@ -2116,6 +2124,25 @@ impl<'a> Game<'a> {
                 let rides = std::mem::take(&mut *level.rides.borrow_mut());
                 (created, rides)
             };
+            #[cfg(feature = "upstream-parallel-mobs")]
+            if parallel_pending_thunder {
+                parallel_pending_thunder = false;
+                self.world.random = random;
+                let levels = self.tickets.levels();
+                let chunks: Vec<(i32, i32)> = scratch
+                    .candidates
+                    .iter()
+                    .copied()
+                    .filter(|&(x, z)| levels.random_ticking(x, z))
+                    .collect();
+                self.thunder_pass(&chunks);
+                laps.lap("sn_thunder");
+                random = std::mem::replace(
+                    &mut self.world.random,
+                    horizon_core::random::LevelRandom::for_level(LegacyRandom::new(0)),
+                );
+                continue;
+            }
             if let Some((cx, cz)) = thunder_hit.take() {
                 self.world.random = random;
                 if !pending.is_empty() || !created.is_empty() || !rides.is_empty() {
@@ -2142,17 +2169,7 @@ impl<'a> Game<'a> {
         self.spawn_counts.insert(self.dim, last_state);
         self.regions.last_caps = Some(last_state);
         self.add_spawned(pending, created, rides, false);
-        if lanes.is_some() && thundering {
-            let levels = self.tickets.levels();
-            let chunks: Vec<(i32, i32)> = scratch
-                .candidates
-                .iter()
-                .copied()
-                .filter(|&(x, z)| levels.random_ticking(x, z))
-                .collect();
-            self.thunder_pass(&chunks);
-            laps.lap("sn_thunder");
-        } else {
+        if lanes.is_none() {
             self.tick_fresh_bolts(spawned_bolts_from);
         }
         scratch.candidates.clear();
