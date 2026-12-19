@@ -428,7 +428,8 @@ impl Game<'_> {
         if this.world.game_time % 20 == 0 {
             this.forget_gone_hoppers();
         }
-        let ticking = this.block_ticking_area();
+        // The levels as they are now; the pending-entity set is read in place, not copied per pass.
+        let levels = this.tickets.levels();
         this.spawner_tick_positions.clear();
         this.trial_spawner_tick_positions.clear();
         this.item_columns = Some(Default::default());
@@ -474,7 +475,8 @@ impl Game<'_> {
                 last_chunk_ticking
             } else {
                 last_chunk = chunk;
-                last_chunk_ticking = ticking(pos.0, pos.2);
+                last_chunk_ticking =
+                    block_ticking_at(&levels, &this.world.entities_pending, pos.0, pos.2);
                 last_chunk_ticking
             };
             if !chunk_ticking {
@@ -673,7 +675,7 @@ impl Game<'_> {
     /// block event 1) before it has one, exactly as vanilla's block entity is
     /// there from the start.
     fn tick_shulkers(&mut self) -> Vec<super::piston_push::ShulkerPush> {
-        let ticking = self.block_ticking_area();
+        let levels = self.tickets.levels();
         let mut pushes = Vec::new();
         let mut gone = Vec::new();
         let positions: Vec<[i32; 3]> = self.be_anims.shulkers.keys().copied().collect();
@@ -683,7 +685,7 @@ impl Game<'_> {
                 gone.push(pos);
                 continue;
             };
-            if !ticking(pos[0], pos[2])
+            if !block_ticking_at(&levels, &self.world.entities_pending, pos[0], pos[2])
                 || !self.border.contains(f64::from(pos[0]), f64::from(pos[2]))
             {
                 continue;
@@ -775,12 +777,6 @@ impl Game<'_> {
     /// `LevelChunk.isTicking` (block coordinates): a block-ticking chunk from
     /// every player's tickets (`update_chunk_tickets`), its entities loaded
     /// (`ServerLevel.areEntitiesLoaded`).
-    pub(super) fn block_ticking_area(&self) -> impl Fn(i32, i32) -> bool + use<> {
-        let levels = self.tickets.levels();
-        let pending = self.world.entities_pending.clone();
-        move |x, z| block_ticking_at(&levels, &pending, x, z)
-    }
-    /// Single-position read without copying the pending-entity set.
     pub(super) fn block_ticking_at(&self, x: i32, z: i32) -> bool {
         block_ticking_at(&self.tickets.levels(), &self.world.entities_pending, x, z)
     }
@@ -1569,7 +1565,7 @@ mod slot_mutation_tests {
                 .unwrap(),
         );
         game.update_chunk_tickets();
-        assert!(game.block_ticking_area()(A.0, A.2));
+        assert!(game.block_ticking_at(A.0, A.2));
         for (pos, block) in blocks {
             place(&mut game, *pos, block);
         }
@@ -1589,6 +1585,22 @@ mod slot_mutation_tests {
             Some(BlockEntity::Chest(items)) => items.iter().flatten().map(|s| s.count).sum(),
             other => panic!("no hopper at {pos:?}: {other:?}"),
         }
+    }
+
+    /// `ServerLevel.areEntitiesLoaded`: block entities of a chunk whose entities are not loaded yet
+    /// do not tick, and tick from the pass after the pending set is cleared.
+    #[test]
+    fn block_entities_wait_for_their_chunks_entities() {
+        with_blocks(&[(A, "minecraft:hopper")], |game| {
+            game.world.entities_pending.insert((A.0 >> 4, A.2 >> 4));
+            let mut waiting = Mutate::new(|_| {});
+            game.tick_block_entities_with(&mut waiting).unwrap();
+            assert_eq!(waiting.before, []);
+            game.world.entities_pending.clear();
+            let mut ready = Mutate::new(|_| {});
+            game.tick_block_entities_with(&mut ready).unwrap();
+            assert_eq!(ready.before, [A]);
+        });
     }
 
     /// A slot that removes the entity it is asked about and answers Continue: it does not tick,
