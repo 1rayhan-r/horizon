@@ -8162,6 +8162,16 @@ mod spawn_location_hook_tests {
                 hub.update_guest(12, |g| g.sender = PlayerSender::new(tx, Arc::default()));
                 hub.update_guest(13, |g| g.placed = false);
                 assert!(game.player(13).is_none());
+                // The spawn search can choose a neighbouring chunk. Placement
+                // waits for the 7x7 square around that result.
+                for x in -4..=4 {
+                    for z in -4..=4 {
+                        game.streaming.insert_remote(
+                            &mut game.world,
+                            horizon_client::chunk::Chunk::empty(x, z),
+                        );
+                    }
+                }
                 game.lan_guest_joined(13, &[], [3.0, 64.0, 5.0]);
 
                 let hub = &game.lan.as_ref().unwrap().hub;
