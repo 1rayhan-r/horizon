@@ -801,6 +801,16 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             if shared.state.lock().unwrap().phase != Phase::Running {
                 return Response::error(409, "the game isn't running right now");
             }
+            if line
+                .trim()
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                == Some("restart")
+                && let Err(error) = Config::load(&shared.dir)
+            {
+                return Response::error(409, &format!("Restart refused: {error}"));
+            }
             match engine::Control::connect(&shared.dir)
                 .and_then(|mut c| c.ask(&format!("console {}", line.trim_start_matches('/'))))
             {
@@ -820,6 +830,9 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             Response::json(200, &json!({ "ok": true }))
         }
         ("POST", "/api/v1/restart") => {
+            if let Err(error) = Config::load(&shared.dir) {
+                return Response::error(409, &format!("Restart refused: {error}"));
+            }
             shared.restart.store(true, Ordering::SeqCst);
             Response::json(200, &json!({ "ok": true }))
         }

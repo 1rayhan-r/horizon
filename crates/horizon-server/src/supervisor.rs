@@ -993,6 +993,15 @@ fn supervise(
     if let Some(err) = child.stderr.take() {
         pump(shared, pid, err, true);
     }
+    // Validate with the running supervisor, which can predate the installed
+    // engine. A rejected config must leave the current game and players online.
+    let restart_ready = || match Config::load(&shared.dir) {
+        Ok(_) => true,
+        Err(error) => {
+            note(shared, "ERROR", &format!("Restart refused: {error}"));
+            false
+        }
+    };
     let mut stdin = EngineWriter::new(child.stdin.take());
     let mut stopping: Option<Instant> = None;
     let mut restart = false;
@@ -1030,6 +1039,9 @@ fn supervise(
         }
         while let Ok(line) = console.try_recv() {
             let command = line.trim().trim_start_matches('/');
+            if command.split_whitespace().next() == Some("restart") && !restart_ready() {
+                continue;
+            }
             if command == "horizon:force-stop" {
                 handle_force_stop(shared);
                 restart = false;
@@ -1068,7 +1080,7 @@ fn supervise(
         if signal {
             shared.shutdown.store(true, Ordering::SeqCst);
         }
-        if shared.restart.swap(false, Ordering::SeqCst) && stopping.is_none() {
+        if shared.restart.swap(false, Ordering::SeqCst) && stopping.is_none() && restart_ready() {
             restart = true;
             note(shared, "INFO", "Restarting the server");
             // Before the game stops, so that its kick is not what the players see.
@@ -2001,6 +2013,26 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_config_refuses_console_and_requested_restarts_before_stopping_the_game() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-restart-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("server.toml"), "[server]\nport = 'bad'\n").unwrap();
+        let shared = Shared::with_install(&dir, None);
+        let (sender, console) = mpsc::channel();
+        sender.send("/restart".to_owned()).unwrap();
+        sender.send("list".to_owned()).unwrap();
+        shared.restart.store(true, Ordering::SeqCst);
+        // The game should receive the next command immediately and exit normally.
+        let mut child = game(r#"read line && [ "$line" = list ]"#);
+        let exit = supervise(&shared, &mut child, &console, &mut None);
+        assert!(matches!(exit, Exit::Stopped));
+        assert!(child.wait().unwrap().success());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
