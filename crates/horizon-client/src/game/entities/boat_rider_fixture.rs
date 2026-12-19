@@ -44,6 +44,9 @@ impl Game<'_> {
                 passengers,
             }))?;
         }
+        // No Login ran, so the level the client last heard is unset: name it, or the
+        // same-level respawn below reads as a dimension change and clears every mob.
+        self.remote.as_mut().unwrap().heard_level = Some("minecraft:overworld".into());
         self.handle_packet(C::Respawn(play::Respawn {
             spawn: play::SpawnInfo {
                 dimension_type: 0,

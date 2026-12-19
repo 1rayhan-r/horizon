@@ -1292,7 +1292,7 @@ mod tests {
         wait_for_worker(&reload);
         let start = Instant::now();
         assert!(reload.finished(Some(start)).is_none());
-        reload.overlay.frame(start, 1.0);
+        reload.overlay.frame(start, 1.0, 0.0);
         let before = start + Duration::from_millis(999);
         assert!(reload.finished(Some(before)).is_none());
         let ready = start + Duration::from_secs(1);
