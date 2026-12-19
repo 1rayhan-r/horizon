@@ -2017,6 +2017,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "daily"]
     fn invalid_config_refuses_console_and_requested_restarts_before_stopping_the_game() {
         let dir =
             std::env::temp_dir().join(format!("horizon-restart-check-{}", std::process::id()));

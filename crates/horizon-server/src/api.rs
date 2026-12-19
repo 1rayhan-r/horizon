@@ -1457,8 +1457,14 @@ mod tests {
     #[test]
     fn lifecycle_replies_match_api_v1_goldens() {
         let cases: Value = serde_json::from_str(LIFECYCLE_GOLDENS).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-lifecycle-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
         for case in cases.as_array().unwrap() {
-            let shared = Shared::with_install(Path::new("unused"), None);
+            let shared = Shared::with_install(&dir, None);
             let sample = json!({ "t": 200, "tps": 20, "players": 2 });
             {
                 let mut state = shared.state.lock().unwrap();
@@ -1491,6 +1497,7 @@ mod tests {
             assert_eq!(response.status, case["status"], "{}", case["name"]);
             assert_eq!(body, case["body"], "{}", case["name"]);
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
