@@ -207,6 +207,8 @@ public final class VanillaGameLoopOracle {
         var overlay = new LoadingOverlay(shell, pending, result -> callbacks[0]++, true);
         gui.setOverlay(overlay);
         var progress = field(LoadingOverlay.class, "currentProgress");
+        // 26.4 eases the bar in update(DeltaTracker) by the real time since the last frame.
+        var frames = new DeltaTracker.Timer(20f, c.getAsJsonArray("ops").get(0).getAsJsonArray().get(0).getAsLong(), d -> d);
         try {
             for (var entry : c.getAsJsonArray("ops")) {
                 var op = entry.getAsJsonArray();
@@ -216,6 +218,8 @@ public final class VanillaGameLoopOracle {
                 if (ms >= c.get("done").getAsLong()) pending.work.complete(null);
                 graphics.background = graphics.logo = graphics.bar = -1;
                 overlay.tick();
+                frames.advanceRealTime(ms);
+                overlay.update(frames);
                 overlay.extractRenderState(graphics);
                 out.println("reload " + ms + " " + callbacks[0] + " " + fb(progress.getFloat(overlay))
                     + " " + graphics.background + " " + graphics.logo + " " + graphics.bar + " " + (gui.overlay() == null));
