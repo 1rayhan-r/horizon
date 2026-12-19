@@ -25,6 +25,12 @@ def run_logged(command, build, name, timeout=900, **kwargs):
             runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,
                    stdout=log, stderr=subprocess.STDOUT, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if Path(str(command[0])).name == 'javac':
+                try:
+                    log.flush()
+                    base.print_javac_error_locations(path)
+                except Exception:  # best effort, as below
+                    pass
             if compile_only(command):
                 try:
                     log.flush()

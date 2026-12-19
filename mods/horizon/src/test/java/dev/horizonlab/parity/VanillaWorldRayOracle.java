@@ -86,7 +86,7 @@ public final class VanillaWorldRayOracle {
     static void setField(Object target,Class<?> owner,String name,Object value)throws Exception{var f=owner.getDeclaredField(name);var m=Class.forName("sun.misc.Unsafe").getMethod("objectFieldOffset",java.lang.reflect.Field.class);var off=(Long)m.invoke(unsafe,f);Class.forName("sun.misc.Unsafe").getMethod("putObject",Object.class,long.class,Object.class).invoke(unsafe,target,off,value);}
     public static void main(String[] args)throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();var allocator=Class.forName("sun.misc.Unsafe");var field=allocator.getDeclaredField("theUnsafe");field.setAccessible(true);unsafe=field.get(null);allocate=allocator.getMethod("allocateInstance",Class.class);
-        BuiltInRegistries.FLUID.prepareTagReload(new TagLoader.LoadResult<>(Registries.FLUID,Map.of(FluidTags.WATER,List.of(Fluids.WATER.builtInRegistryHolder(), Fluids.FLOWING_WATER.builtInRegistryHolder())))).apply();var position=Entity.class.getDeclaredField("position");position.setAccessible(true);Path dir=Path.of(args[1]);
+        BuiltInRegistries.FLUID.prepareTagReload(new TagLoader.LoadResult<>(Registries.FLUID,Map.of(FluidTags.WATER,List.of(Fluids.WATER.builtInRegistryHolder())))).apply();var position=Entity.class.getDeclaredField("position");position.setAccessible(true);Path dir=Path.of(args[1]);
         try (var out = new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+"-pick.txt")))) {
             var mob = make(net.minecraft.world.entity.monster.zombie.Zombie.class);
             mob.setYRot(90.0F);
