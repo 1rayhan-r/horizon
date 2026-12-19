@@ -1603,7 +1603,7 @@ impl Game<'_> {
         // Also refresh the entity-ticking gate for every mob before snapshotting.
         let mut climbing = std::mem::take(&mut self.creatures.climb_buf);
         climbing.clear();
-        {
+        if !self.mobs.is_empty() {
             let w = self.mob_world_base(&[]);
             let levels = self.tickets.levels();
             let near = |x: i32, z: i32| {
@@ -1644,7 +1644,13 @@ impl Game<'_> {
         let mut ticked = std::mem::take(&mut self.creatures.ticked);
         ticked.clear();
         // With guests on, each mob sees its nearest player (game/network/lan_mobs.rs).
-        let mut guests = self.lan_guest_views();
+        // No mob ticks on an empty level, so no mob looks at a view: build none.
+        let no_mobs = mobs.is_empty();
+        let mut guests = if no_mobs {
+            Vec::new()
+        } else {
+            self.lan_guest_views()
+        };
         // What stands in a guest's slot while a mob holds that guest's view for
         // its tick (see `lent` below).
         let mut spare = guests.first().map(|g| g.1.clone());
@@ -1711,7 +1717,15 @@ impl Game<'_> {
         }
         lent.give_back(&mut self.world);
         self.last_hurt_by_player = player_credit;
-        if let Some(host) = self.lan.as_mut()
+        if no_mobs {
+            // The bindings of the views an empty pass skipped: no mob is left for
+            // any of them, as when `live` below is empty.
+            if let Some(host) = self.lan.as_mut()
+                && host.hub.has_visible_guest()
+            {
+                host.mob_players.clear();
+            }
+        } else if let Some(host) = self.lan.as_mut()
             && !guests.is_empty()
         {
             // A set: a scan of every mob for each binding is quadratic, and a

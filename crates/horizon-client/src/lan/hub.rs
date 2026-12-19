@@ -1807,6 +1807,13 @@ impl Hub {
     pub fn here(&self, g: &Guest) -> bool {
         g.placed_in(&self.config.dimension)
     }
+    /// Whether a guest would be seen by the mobs of the level in place: the filter
+    /// of `Game::lan_guest_views`, without building the views.
+    pub fn has_visible_guest(&self) -> bool {
+        self.guests
+            .iter()
+            .any(|g| self.here(g) && g.loaded && !g.dead && !g.is_fake())
+    }
     /// How many passes the level in place's entity tracking has run (None before its first).
     pub fn tracking_ticks(&self) -> Option<u32> {
         self.entities
