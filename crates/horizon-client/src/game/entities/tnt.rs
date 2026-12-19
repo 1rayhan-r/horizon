@@ -466,8 +466,7 @@ impl Game<'_> {
         // TntBlock.useItemOn: the fire starter's own sound, drawn after the prime.
         let fire_charge = item == "minecraft:fire_charge";
         let sound = horizon_client::items::fire_starter_sound(fire_charge);
-        let pitch =
-            horizon_client::items::fire_starter_pitch(fire_charge, &mut self.world.random);
+        let pitch = horizon_client::items::fire_starter_pitch(fire_charge, &mut self.world.random);
         self.play_block_use_sound(
             sound,
             [
