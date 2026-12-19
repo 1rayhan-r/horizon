@@ -1695,7 +1695,7 @@ fn a_tall_level_saves_and_loads_its_whole_height() {
         panic!("no WORLD_SURFACE");
     };
     assert_eq!(surface[0] & 0xfff, 2065);
-    assert_eq!(number(saved.tag.get("DataVersion")), Some(5136));
+    assert_eq!(number(saved.tag.get("DataVersion")), Some(5141));
     assert!(saved.tag.get("status").is_some() && saved.tag.get("Status").is_none());
     assert!(
         sections

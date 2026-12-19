@@ -8,7 +8,7 @@ pub const VANILLA_VERSION: &str = "26.4";
 /// `SharedConstants.getProtocolVersion()`.
 pub const PROTOCOL_VERSION: i32 = 778;
 /// `WorldVersion.dataVersion()`: the DataVersion of saved chunks, entities and level.dat.
-pub const DATA_VERSION: i32 = 5136;
+pub const DATA_VERSION: i32 = 5141;
 /// `WorldVersion.packVersion(PackType.CLIENT_RESOURCES)`: (major, minor).
 pub const RESOURCE_PACK_FORMAT: (i64, i64) = (104, 0);
 /// `WorldVersion.packVersion(PackType.SERVER_DATA)`: (major, minor).
