@@ -2101,6 +2101,19 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         chunk: ChunkPos,
+        next_ticking: impl FnMut(&mut L, i32) -> Option<(i32, RandomTickMaskUpdate)>,
+    ) {
+        self.tick_chunk_precipitation(level, ticks, chunk);
+        self.tick_chunk_sections_masked(level, ticks, chunk, next_ticking);
+    }
+    /// [`Self::tick_chunk_random_masked`] after its precipitation draws: the
+    /// section phase of `ServerLevel.tickChunk`, for a caller that ran
+    /// [`Self::tick_chunk_precipitation`] itself.
+    pub fn tick_chunk_sections_masked<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        chunk: ChunkPos,
         mut next_ticking: impl FnMut(&mut L, i32) -> Option<(i32, RandomTickMaskUpdate)>,
     ) {
         let speed = level.game_rules().random_tick_speed;
@@ -2115,7 +2128,6 @@ impl Behaviours {
         // still in flight, as `PistonBaseBlock.checkIfExtend`
         // (PistonBaseBlock.java:108) asks.
         let (min_x, min_z) = (chunk.x * 16, chunk.z * 16);
-        self.tick_chunk_precipitation(level, ticks, chunk);
         let mut from = level.min_y();
         let mut mask = None;
         while let Some((min_y, update)) = next_ticking(level, from) {

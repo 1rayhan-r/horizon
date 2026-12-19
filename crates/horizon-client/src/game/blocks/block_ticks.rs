@@ -409,13 +409,21 @@ impl Game<'_> {
                             level.world.revision,
                             level.world.chunks.membership_revision(),
                         );
+                        let pos = horizon_core::position::ChunkPos::new(x, z);
+                        let mut precipitated = false;
                         if level.random_tick_sections.known_empty((x, z), stamp) {
-                            b.tick_chunk_precipitation(
-                                level,
-                                ticks,
-                                horizon_core::position::ChunkPos::new(x, z),
-                            );
-                            continue;
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                            // Precipitation may have changed a block (water to ice):
+                            // vanilla reads the sections after it, so then run the
+                            // section phase as well, without drawing precipitation again.
+                            if (
+                                level.world.revision,
+                                level.world.chunks.membership_revision(),
+                            ) == stamp
+                            {
+                                continue;
+                            }
+                            precipitated = true;
                         }
                         // The chunk's cached sections, out of the map for this
                         // tick: asking it for the next section (below) is then
@@ -427,8 +435,10 @@ impl Game<'_> {
                         // that section's until a block changes; the mask itself is
                         // retained by tick_chunk_random_masked between callback asks.
                         let mut last: Option<(u64, i32, Option<i32>)> = None;
-                        let pos = horizon_core::position::ChunkPos::new(x, z);
-                        b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
+                        if !precipitated {
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                        }
+                        b.tick_chunk_sections_masked(level, ticks, pos, |level, from| {
                             let revision = level.world.revision;
                             if let Some((r, f, next_y)) = last
                                 && r == revision
