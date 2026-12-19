@@ -1431,6 +1431,47 @@ impl Hub {
     /// [`Self::broadcast`] for a tab list change: the players of the other hubs (the server's, other resident
     /// regions') get it too, from the shared roster.
     pub fn broadcast_tab(&self, packet: &C) {
+        // Even a latency-only update identifies the player by UUID. Keep the common
+        // entries batched and send each hidden entry only to its permitted audience.
+        if let C::PlayerInfoUpdate(update) = packet
+            && update
+                .entries
+                .iter()
+                .any(|e| self.tracker_hidden(e.uuid).is_some())
+        {
+            let mut public = Vec::new();
+            let others = self.lan.shared.roster_others(|c| self.guest(c).is_some());
+            for entry in &update.entries {
+                let uuid = entry.uuid;
+                if self.tracker_hidden(uuid).is_none() {
+                    public.push(entry.clone());
+                    continue;
+                }
+                let single = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                    actions: update.actions,
+                    entries: vec![entry.clone()],
+                });
+                self.broadcast_to(
+                    &single,
+                    self.online_players()
+                        .filter(|g| g.uuid == uuid || self.sees_from(g, uuid)),
+                );
+                for viewer in &others {
+                    if viewer.uuid == uuid || self.sees(viewer.permission, uuid) {
+                        viewer.sender.send(single.encode());
+                    }
+                }
+            }
+            if !public.is_empty() {
+                let common = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                    actions: update.actions,
+                    entries: public,
+                });
+                self.broadcast(&common);
+                self.send_to_roster_others(&common.encode());
+            }
+            return;
+        }
         self.broadcast(packet);
         self.send_to_roster_others(&packet.encode());
     }
@@ -2295,6 +2336,12 @@ impl Hub {
     /// without a grant nor hidden per-viewer via `entity_set_visible_to`).
     pub fn viewer_sees_guest(&self, viewer: &Guest, target: &Guest) -> bool {
         self.sees_from(viewer, target.uuid) && !viewer.tracker.entity_hidden(target.uuid)
+    }
+
+    /// Melee must not deliver a blow or knockback from a vanished attacker.
+    /// Right-click tools only require that the user can see the target.
+    pub fn guests_can_melee(&self, attacker: &Guest, target: &Guest) -> bool {
+        self.viewer_sees_guest(attacker, target) && self.sees_from(target, attacker.uuid)
     }
 
     /// Whether the player `uuid` is being sent again (`refresh_player`), out of everyone's sight.
@@ -7071,14 +7118,19 @@ impl Hub {
         else {
             return;
         };
-        self.broadcast(&C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+        let packet = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
             actions: 4,
             entries: vec![play::PlayerInfo {
                 uuid,
                 game_mode: Some(mode),
                 ..Default::default()
             }],
-        }));
+        });
+        self.broadcast_to(
+            &packet,
+            self.online_players()
+                .filter(|g| g.uuid == uuid || self.sees_from(g, uuid)),
+        );
     }
 
     /// A player's nickname changed (None: their name again): kept for chat,
@@ -7303,15 +7355,7 @@ impl Hub {
         let Some(name) = self.online_name(uuid) else {
             return;
         };
-        let display_name = self.tab_list_name(uuid, &name);
-        self.broadcast(&C::PlayerInfoUpdate(play::PlayerInfoUpdate {
-            actions: 0x20,
-            entries: vec![play::PlayerInfo {
-                uuid,
-                display_name: Some(display_name),
-                ..Default::default()
-            }],
-        }));
+        self.send_display_name(uuid, &name);
     }
 
     /// The name of a player on the server: one of this hub's, or one another hub holds (the shared roster).

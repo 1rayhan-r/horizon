@@ -73,6 +73,8 @@ pub(super) struct PlayerKit {
 
 pub(super) struct LanHost {
     pub hub: Hub,
+    /// Connection whose spawn-location listeners can set visibility before placement.
+    pub(super) placing: Option<u32>,
     /// The mods heard that everyone still here leaves with the server.
     pub players_told_left: bool,
     pub settings: LanSettings,
@@ -139,6 +141,7 @@ impl LanHost {
     pub(super) fn region_shell(&self) -> LanHost {
         LanHost {
             hub: self.hub.region_shell(),
+            placing: None,
             players_told_left: false,
             settings: self.settings,
             play: HashMap::new(),
@@ -1627,6 +1630,7 @@ impl Game<'_> {
         self.world.block_log = Some(Vec::new());
         self.world.light_log = Some(Default::default());
         self.lan = Some(LanHost {
+            placing: None,
             players_told_left: false,
             braked: std::time::Instant::now(),
             hub,
@@ -3963,24 +3967,16 @@ impl Game<'_> {
         if !mod_api::__private::listened(mod_api::HookId::PlayerSpawnLocation) {
             return;
         }
-        let Some((uuid, name, dim, mut position, mut yaw, mut pitch)) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-            .map(|g| {
-                (
-                    g.uuid,
-                    g.name.clone(),
-                    super::Dim::from_name(g.dimension),
-                    g.position,
-                    g.yaw,
-                    g.pitch,
-                )
-            })
-        else {
+        let Some(host) = self.lan.as_mut() else {
             return;
         };
-        let mut level = dim.level();
+        let Some(guest) = host.hub.guest(conn) else {
+            return;
+        };
+        let (uuid, name) = (guest.uuid, guest.name.clone());
+        let mut level = super::Dim::from_name(guest.dimension).level();
+        let (mut position, mut yaw, mut pitch) = (guest.position, guest.yaw, guest.pitch);
+        let previous = host.placing.replace(conn);
         self.native_player_spawn_location(mod_api::__private::PlayerSpawnLocationCall {
             player: uuid,
             name: &name,
@@ -3989,6 +3985,9 @@ impl Game<'_> {
             yaw: &mut yaw,
             pitch: &mut pitch,
         });
+        if let Some(host) = self.lan.as_mut() {
+            host.placing = previous;
+        }
         let Some(to) = super::Dim::from_level(level) else {
             log::warn!("Horizon: a mod placed a joining player in a level the world does not have");
             return;
@@ -4409,8 +4408,7 @@ impl Game<'_> {
             .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
         // The held players are sent the level, so their chunks are kept as the placed ones'.
         self.streaming.extra = host
-            .hub
-            .loading_chunks(|g| super::game_mode::loads_chunks(rule, g.spectator()))
+            .loading_chunks(rule)
             .map(|chunk| (chunk, radius))
             .chain(
                 self.arrival_chunks(self.dim)
@@ -4768,6 +4766,7 @@ mod tests {
         guest.dimension = "minecraft:overworld".into();
         hub.guests.push(guest);
         game.lan = Some(super::LanHost {
+            placing: None,
             hub,
             players_told_left: false,
             braked: std::time::Instant::now(),
@@ -7879,6 +7878,7 @@ mod merchant_packet_tests {
             ));
             hub.guests.push(guest);
             game.lan = Some(super::LanHost {
+                placing: None,
                 hub,
                 players_told_left: false,
                 braked: std::time::Instant::now(),
@@ -8128,6 +8128,51 @@ mod merchant_packet_tests {
 #[cfg(test)]
 mod spawn_location_hook_tests {
     use mod_api::{Hooks, ModEntry, PlayerSpawnLocationEvent, ServerHost};
+
+    struct Vanish;
+    #[mod_api::__subscriptions]
+    impl Hooks for Vanish {
+        fn player_spawn_location(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerSpawnLocationEvent<'_>,
+        ) {
+            let node = mod_api::PermissionNode::new(
+                "staff-tools.vanish.see",
+                mod_api::PermissionValueType::Boolean,
+            );
+            if let Some(player) = host.player(event.player) {
+                player.hide_node(host, Some(&node));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vanished_join_sends_no_announcement_or_tab_entry() {
+        use horizon_client::lan::PlayerSender;
+        use horizon_protocol::packets::play::Clientbound as C;
+        use std::sync::{Arc, mpsc};
+
+        let mods: mod_api::Mods = vec![ModEntry::new("vanish", Box::new(Vanish))].into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                let (tx, rx) = mpsc::channel();
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(12, |g| g.sender = PlayerSender::new(tx, Arc::default()));
+                hub.update_guest(13, |g| g.placed = false);
+                assert!(game.player(13).is_none());
+                game.lan_guest_joined(13, &[], [3.0, 64.0, 5.0]);
+
+                let hub = &game.lan.as_ref().unwrap().hub;
+                assert!(hub.guest(13).unwrap().placed);
+                assert!(hub.guest(12).unwrap().tab_hidden.contains(&13));
+                for packet in crate::game::native_stations_tests::sent(&rx) {
+                    assert!(!matches!(packet, C::SystemChat(_) | C::PlayerInfoUpdate(_)));
+                }
+            });
+        });
+    }
 
     /// Places every joining player at `1, 70, 2` facing 90 degrees.
     struct Lobby;

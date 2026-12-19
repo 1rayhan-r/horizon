@@ -47,6 +47,87 @@ fn drain(rxs: &[&std::sync::mpsc::Receiver<crate::lan::Out>]) {
 }
 
 #[test]
+fn hidden_mode_changes_and_latency_do_not_reveal_the_observers_uuid() {
+    let (mut hub, normal) = hub_with_a_guest();
+    let staff = add_alice(&mut hub);
+    let granted = add_named_guest(&mut hub, 3, "Viewer", 0);
+    let mut remote = hub.region_shell();
+    let far = add_named_guest(&mut remote, 4, "Far", 0);
+    remote.publish_roster();
+    let node = mod_api::PermissionNode::new(
+        "staff-tools.vanish.see",
+        mod_api::PermissionValueType::Boolean,
+    );
+    assert!(hub.set_node_hidden(2, Some(node)));
+    hub.update_guest(3, |g| g.tracker.set_sees_hidden([2].into_iter().collect()));
+    drain(&[&normal, &staff, &granted, &far]);
+    hub.set_game_mode(
+        2,
+        3,
+        &World::new(horizon_world::registry::BlockStateId(0), 0),
+        None,
+    );
+    hub.ticks = 601;
+    hub.end_tick();
+    for (rx, sees) in [
+        (&normal, false),
+        (&staff, true),
+        (&granted, true),
+        (&far, false),
+    ] {
+        let updates = sent(rx);
+        let received = |uuid, action| {
+            updates.iter().any(|packet| {
+                matches!(packet, C::PlayerInfoUpdate(u)
+                    if u.actions == action && u.entries.iter().any(|e| e.uuid == uuid))
+            })
+        };
+        assert!(received(1, 16));
+        assert_eq!(received(2, 4), sees);
+        assert_eq!(received(2, 16), sees);
+    }
+}
+
+#[test]
+fn vanished_whispers_display_on_both_ends_without_a_sender_profile() {
+    let (mut hub, recipient) = hub_with_a_guest();
+    let sender = add_alice(&mut hub);
+    let bystander = add_named_guest(&mut hub, 3, "Bystander", 0);
+    let node = mod_api::PermissionNode::new("staff.see", mod_api::PermissionValueType::Boolean);
+    let message = chat::ChatMessage {
+        sender: 2,
+        index: 0,
+        signature: None,
+        content: "Can you move?".into(),
+        timestamp: 0,
+        salt: 0,
+        last_seen: Vec::new(),
+        unsigned_content: None,
+    };
+    assert!(hub.set_node_hidden(2, Some(node)));
+    drain(&[&recipient, &sender, &bystander]);
+    hub.whisper(1, &[0], Some(message.clone()), &message.content);
+    for (rx, outgoing) in [(&sender, true), (&recipient, false)] {
+        let packets = sent(rx);
+        let [C::DisguisedChat(line)] = packets.as_slice() else {
+            panic!("expected exactly one whisper independent of the sender profile");
+        };
+        assert_eq!(
+            line.message,
+            horizon_protocol::text::literal(&message.content)
+        );
+        assert_eq!(line.chat_type.target.is_some(), outgoing);
+    }
+    assert!(sent(&bystander).is_empty());
+    assert!(hub.set_node_hidden(2, None));
+    hub.whisper(1, &[0], Some(message.clone()), &message.content);
+    for rx in [&sender, &recipient] {
+        assert!(matches!(sent(rx).as_slice(), [C::PlayerChat(line)]
+            if line.sender == 2 && line.content == message.content && line.global_index == 0));
+    }
+}
+
+#[test]
 fn hidden_advancement_broadcast_only_reaches_actor_and_seeing_viewers() {
     let (mut hub, normal_rx) = hub_with_a_guest();
     let alice_rx = add_alice(&mut hub);

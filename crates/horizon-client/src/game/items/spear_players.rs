@@ -137,6 +137,7 @@ impl Game<'_> {
                     && g.loaded
                     && !g.dead
                     && !g.spectator()
+                    && host.hub.guests_can_melee(attacker, g)
                     && !super::spear::shares_root_vehicle(
                         &self.mobs,
                         own,

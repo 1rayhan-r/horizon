@@ -7,6 +7,13 @@ use super::Game;
 use mod_api::{PermissionNode, PermissionValueType, PlayerRef};
 
 impl Game<'_> {
+    /// Staff-tools sets this node through `hide_node` for the duration of vanish.
+    pub(super) fn staff_vanished(&self, uuid: u128) -> bool {
+        self.lan
+            .as_ref()
+            .is_some_and(|host| host.staff_vanished(uuid))
+    }
+
     /// Hides `player` from every player `node` does not grant, or shows them again (None). False
     /// for a node that is not Boolean, a stale world epoch and on a client.
     pub(super) fn player_hide_node(
