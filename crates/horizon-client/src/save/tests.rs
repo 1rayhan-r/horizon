@@ -2528,6 +2528,27 @@ fn a_stamped_world_with_an_old_statistics_file_needs_the_upgrade() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
+fn a_5023_world_is_upgraded_to_26_4_on_opening() {
+    assert_eq!(super::WORLD_DATA_VERSION, 5136);
+    let dir = tempfile::tempdir().unwrap();
+    let level = |v: i32| {
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(v)),
+                ("Version", Tag::compound([("Id", Tag::Int(v))])),
+            ]),
+        )])
+    };
+    super::write_dat(&dir.path().join("level.dat"), level(5023)).unwrap();
+    assert!(super::needs_world_upgrade(dir.path()));
+    super::upgrade_older_world(dir.path()).unwrap();
+    let after = super::read_dat(&dir.path().join("level.dat"))
+        .and_then(|r| super::number(r.get("Data")?.get("DataVersion")));
+    assert_eq!(after, Some(i64::from(super::WORLD_DATA_VERSION)));
+    assert!(!super::needs_world_upgrade(dir.path()));
+}
+#[test]
 fn region_files_kept_open_stay_under_vanillas_cache_size() {
     let open_fds = || std::fs::read_dir("/dev/fd").map_or(0, |d| d.count());
     let dir = std::env::temp_dir().join(format!("horizon-save-fds-{}", std::process::id()));
