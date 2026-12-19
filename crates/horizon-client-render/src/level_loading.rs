@@ -544,6 +544,8 @@ impl ReloadOverlay {
             let alpha = (elapsed(start) / 500.0).min(1.0);
             ((f64::from(alpha).max(0.15) * 255.0).ceil() as u8, alpha)
         };
+        // `DeltaTracker.Timer.getRealtimeDeltaTicks` reads a gap over 7 ticks (a hitch) as half a tick.
+        let delta_ticks = if delta_ticks > 7.0 { 0.5 } else { delta_ticks };
         // The float 0.85F, widened as the double `Math.pow` takes.
         let ease =
             1.0 - horizon_core::jmath::pow(f64::from(0.85_f32), f64::from(delta_ticks)) as f32;
