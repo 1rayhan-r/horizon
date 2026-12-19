@@ -402,6 +402,21 @@ impl Game<'_> {
                 }
                 horizon_client::spans::time("random_ticks", || {
                     for (x, z) in scratch.ticking.drain(..) {
+                        // A chunk read with no randomly ticking section, with no block
+                        // changed and no chunk loaded or unloaded since: only the
+                        // precipitation draws of `tickChunk` are left.
+                        let stamp = (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        );
+                        if level.random_tick_sections.known_empty((x, z), stamp) {
+                            b.tick_chunk_precipitation(
+                                level,
+                                ticks,
+                                horizon_core::position::ChunkPos::new(x, z),
+                            );
+                            continue;
+                        }
                         // The chunk's cached sections, out of the map for this
                         // tick: asking it for the next section (below) is then
                         // no map lookup, and no chunk fetch while no block has
@@ -419,8 +434,7 @@ impl Game<'_> {
                                 && r == revision
                             {
                                 if f <= from && next_y.is_none_or(|y| from <= y) {
-                                    return next_y
-                                        .map(|y| (y, RandomTickMaskUpdate::Keep));
+                                    return next_y.map(|y| (y, RandomTickMaskUpdate::Keep));
                                 }
                                 // The next section up in a chunk no block has
                                 // changed in since it was read: the cursor's
@@ -447,7 +461,17 @@ impl Game<'_> {
                             last = Some((revision, from, next_y));
                             next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
                         });
-                        level.random_tick_sections.put_back((x, z), cursor);
+                        if (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        ) == stamp
+                        {
+                            level
+                                .random_tick_sections
+                                .put_back_at((x, z), cursor, stamp);
+                        } else {
+                            level.random_tick_sections.put_back((x, z), cursor);
+                        }
                     }
                 });
             });
