@@ -1265,7 +1265,7 @@ pub fn main() -> horizon_client::Result<()> {
                 alive: true,
                 health: 20.0,
                 invulnerable: s.piercing_invulnerable,
-                invulnerable_to_piercing_weapon: s.piercing_invulnerable,
+                entity_invulnerable: s.piercing_invulnerable,
                 creative: s.creative,
                 sneaking: false,
                 swimming: false,

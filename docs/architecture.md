@@ -105,6 +105,7 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 | `horizon-client-input` | Key bindings and key names, toggle keys, mouse options, controller settings and glyphs, the clipboard, window options (`keybinds.rs`, `gamepad.rs`, `mouse.rs`, `window.rs`...). Re-exported under the old paths |
 | `horizon-narrator` | Vanilla's narrator (`GameNarrator` over text2speech): platform speech on its own thread and screen-narration state |
 | `horizon-client-render` | The client's world data, rendering and screens (chunks, meshing, light, streaming, `gfx`, HUD, menus, settings), modules that horizon-client re-exports under the same paths. Nothing in it reaches gameplay |
+| `horizon-splitscreen` | Splitscreen's window layouts and Setup map (`split_layout.rs`, `split_map.rs`), re-exported as `horizon_client::split_layout` and `split_map`. Engine layer for now, like its callers; the rest of splitscreen joins it and the crate becomes platform (spec #14206) |
 | `horizon-world` | Vanilla world data with no gameplay loop: NBT, regions, chunks, `datafix/`, `worldgen/`, `level/` (server-side block behaviour, ticks, redstone), entity physics, items, effects, food, damage |
 | `horizon-chunk-store` | Opaque chunk records over a `Vfs` (sector store); serialization and compression happen above it |
 | `horizon-chunk-codec` | Native chunk records for opt-in world storage (delta/native frames); format in the crate's `format.md` |
@@ -127,6 +128,7 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 | `horizon-cosmetics` | Cosmetic items Horizon clients draw on players (off by default): the item format, bones and animations ([cosmetics.md](cosmetics.md)) |
 | `horizon-name-tag` | Own-name-tag extra: your name over your head in third person, plugged in by `horizon-official` ([extras.md](extras.md)) |
 | `horizon-pregen` | Chunk-pregeneration extra: offers `/pregen` in the player's own single-player and LAN worlds ([extras.md](extras.md)) |
+| `horizon-pvp-hud` | PvP & HUD's HUD widgets (keystrokes, CPS, reach, speed, combo, their places): their lines, sizes and layout, re-exported by `horizon-client-render` as `pvp_hud` ([pvp.md](pvp.md)) |
 | `horizon-addresses` | Every built-in address of an outside service vanilla doesn't contact (Horizon layer; [layers.md](layers.md#built-in-addresses)) |
 | `horizon-friends`, `horizon-relay` | Play with Friends: invite codes, encrypted tunnel, the relay ([play-with-friends.md](play-with-friends.md)) |
 | `horizon-mod-package`, `cargo-horizon-mod` | Content mods (`.hmod`: manifest, content fence, no code), the registry index and `.hpack`, and `cargo horizon-mod` (`new`, `build`, `run`, `check`, `registry`) ([mods.md](mods.md)). Code mods are native, built by the launcher ([native-mods.md](native-mods.md)) |

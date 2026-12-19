@@ -16,7 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_protocol::{
-    attachment_sync,
+    attachment_sync, head_rotation_sync,
     item::Stack,
     packets::{
         configuration::{ClientInformation, CustomPayload},
@@ -235,6 +235,8 @@ pub struct GuestMove {
     /// The packet's `horizontalCollision` claim (flags bit 1), for the server
     /// body's `setOnGroundWithMovement`.
     pub horizontal_collision: bool,
+    pub vertical_collision: bool,
+    pub vertical_collision_below: bool,
     pub rests_on_ground: bool,
     pub boundary: Option<MoveBoundary>,
 }
@@ -249,6 +251,9 @@ impl GuestMove {
 pub(super) struct MoveOrigin {
     pub(super) boundary: Option<MoveBoundary>,
     pub(super) teleport: i32,
+    pub(super) horizontal_collision: bool,
+    pub(super) vertical_collision: bool,
+    pub(super) vertical_collision_below: bool,
     pub(super) rests_on_ground: bool,
 }
 
@@ -332,6 +337,9 @@ pub struct Guest {
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
+    /// EWMA latency jitter in milliseconds (updated from `latency` deltas).
+    pub jitter_ms: u16,
+    pub(super) last_latency_ms: i32,
     pub info: ClientInformation,
     pub brand: String,
     pub recipe_sync: super::recipes::PlayerRecipeSync,
@@ -354,6 +362,12 @@ pub struct Guest {
     /// `LivingEntity.yBodyRot`: the server player's stored body yaw.
     pub body_yaw: f32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` from the last accepted move packet or server move.
+    pub horizontal_collision: bool,
+    /// `Entity.verticalCollision` from the last accepted move that checked vertical motion.
+    pub vertical_collision: bool,
+    /// `Entity.verticalCollisionBelow` from the last accepted move that checked vertical motion.
+    pub vertical_collision_below: bool,
     pub game_mode: i32,
     /// `previousPlayerGameType`: the mode left last, which the game mode
     /// switcher goes back to; none until the mode first changes.
@@ -635,6 +649,10 @@ pub struct Guest {
     pub vehicle_effects: Option<(u32, Vec<SentEffect>)>,
     /// What the client believes the inventory menu holds (for change detection).
     pub menu_sent: Vec<Option<ItemStack>>,
+    /// `AbstractContainerMenu.lastSentCarried`: the carried stack the
+    /// client was last told, `None` until the first tell. Seeded with the
+    /// empty stack a fresh client starts with.
+    pub sent_carried: Option<Option<ItemStack>>,
     pub menu_state: i32,
     /// `lastSentHealth`, `lastSentFood` and `lastFoodSaturationZero`.
     pub sent_health: Option<(f32, i32, bool)>,
@@ -1002,6 +1020,8 @@ impl Guest {
             entity_id,
             sender: j.sender,
             latency: j.latency,
+            jitter_ms: 0,
+            last_latency_ms: 0,
             view_distance: i32::from(j.info.view_distance).max(2).min(view_distance),
             info: j.info,
             brand: j.brand,
@@ -1015,6 +1035,9 @@ impl Guest {
             head_yaw: 0.0,
             body_yaw: 0.0,
             on_ground: false,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
             game_mode: SURVIVAL,
             previous_game_mode: None,
             permission: 0,
@@ -1134,6 +1157,7 @@ impl Guest {
             sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
+            sent_carried: Some(None),
             menu_state: 0,
             sent_health: None,
             sent_xp: None,
@@ -1261,6 +1285,14 @@ impl Guest {
     /// offers it).
     pub fn negotiated_attachment_sync(&self) -> bool {
         crate::raw_payloads::negotiated(self.sender.payload_transport(), attachment_sync::CHANNEL)
+    }
+    /// Whether the guest's play epoch has head rotation sync negotiated (a vanilla client
+    /// never offers it).
+    pub fn negotiated_head_rotation_sync(&self) -> bool {
+        crate::raw_payloads::negotiated(
+            self.sender.payload_transport(),
+            head_rotation_sync::CHANNEL,
+        )
     }
     /// Whether the guest's play epoch has both `horizon:general_entity` and
     /// `horizon:attachment_sync` negotiated: only such clients are paired with
@@ -2565,11 +2597,13 @@ fn write_effect_details(effect: &horizon_core::nbt::Tag, w: &mut horizon_protoco
     let flag =
         |key: &str, default: bool| crate::save::number(effect.get(key)).map_or(default, |v| v != 0);
     let visible = flag("show_particles", true);
-    w.varint(
-        crate::save::number(effect.get("amplifier"))
-            .unwrap_or(0)
-            .clamp(0, 255) as i32,
-    );
+    // The saved amplifier is the codec's unsigned byte: a byte of -56 is
+    // 200, as the local potion accessor reads it, not a signed -56.
+    let amplifier = match effect.get("amplifier") {
+        Some(horizon_core::nbt::Tag::Byte(amp)) => i32::from(*amp as u8),
+        other => crate::save::number(other).unwrap_or(0).clamp(0, 255) as i32,
+    };
+    w.varint(amplifier);
     w.varint(crate::save::number(effect.get("duration")).unwrap_or(0) as i32);
     w.bool(flag("ambient", false));
     w.bool(visible);
@@ -3920,12 +3954,13 @@ mod tests {
                 rest: Vec::new(),
             })
         );
-        // A colour, a speed II effect for 600 ticks (the default particles and
-        // icon), an effect the connection has no id for, and a name: with no type.
+        // A colour, an effect for 600 ticks whose saved unsigned amplifier
+        // byte is 200 (the default particles and icon), an effect the
+        // connection has no id for, and a name: with no type.
         let effect = |id: &str| {
             Tag::compound([
                 ("id", Tag::String(id.into())),
-                ("amplifier", Tag::Byte(1)),
+                ("amplifier", Tag::Byte(-56)),
                 ("duration", Tag::Int(600)),
             ])
         };
@@ -3941,7 +3976,7 @@ mod tests {
         // ambient, particles, icon, no hidden effect) then the optional name.
         let mut tail = Writer::new();
         tail.varint(1);
-        for v in [1, 1, 600] {
+        for v in [1, 200, 600] {
             tail.varint(v);
         }
         for b in [false, true, true, false] {
@@ -4126,6 +4161,94 @@ mod tests {
         assert!(g.within_interaction_range(&context, [10, 64, 0], 4.0));
         assert!(!g.within_interaction_range(&context, [10, 64, 1], 4.0));
         assert!(!g.within_interaction_range(&context, [2, 64, 0], 4.0));
+    }
+
+    /// `within_block_range` reads the guest's `BLOCK_INTERACTION_RANGE`
+    /// attribute, not the survival/creative defaults `may_reach_block`
+    /// falls back to without a body: a modified range reaches further at
+    /// the same buffer.
+    #[test]
+    fn within_block_range_reads_the_guests_block_interaction_range() {
+        let Some((_assets, resources)) = resources() else {
+            return;
+        };
+        let mut g = guest_at([0.5, 64.0, 0.5]);
+        // Survival (4.5 + 1 from the eyes): five blocks off horizontally,
+        // not one further.
+        assert!(g.within_block_range([5, 64, 0], 1.0));
+        assert!(!g.within_block_range([6, 64, 0], 1.0));
+        // `/attribute ... block_interaction_range base set 9`.
+        let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        set_base(&mut m, "minecraft:block_interaction_range", 9.0);
+        g.motion = Some(Box::new(m));
+        assert!(g.within_block_range([10, 64, 0], 1.0));
+        assert!(!g.within_block_range([11, 64, 0], 1.0));
+    }
+
+    /// The `reach` cases of tools/test_special_attack_parity.py: the guest
+    /// check against vanilla `Player.isWithinBlockInteractionRange`, one
+    /// `reach <bool>` row per case. Only the harness's run of this binary
+    /// (its env var set) reaches this; without it, it does nothing.
+    #[test]
+    #[ignore = "needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT"]
+    fn reach_cases_without_world_startup() {
+        let Some(spec) = std::env::var_os("HORIZON_REACH_CASES") else {
+            return;
+        };
+        let spec = spec.to_string_lossy();
+        let (input, output) = spec
+            .split_once(',')
+            .expect("HORIZON_REACH_CASES=INPUT,OUTPUT");
+        let text = std::fs::read_to_string(input).expect("reach cases input");
+        let Some((_assets, resources)) = resources() else {
+            panic!("prepared resources required for reach cases");
+        };
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("reach case json");
+            let Some(op) = case.get("reach") else {
+                continue;
+            };
+            let pos = &op["player"];
+            let at = [
+                pos[0].as_f64().unwrap(),
+                pos[1].as_f64().unwrap(),
+                pos[2].as_f64().unwrap(),
+            ];
+            let mut g = guest_at(at);
+            let creative = op["creative"].as_bool().unwrap_or(false);
+            if creative {
+                g.game_mode = CREATIVE;
+            }
+            if op["body"].as_bool().unwrap_or(true) {
+                let mut m = PlayerMotion::new(&resources, Vec3::new(at[0], at[1], at[2])).unwrap();
+                if let Some(base) = op["base"].as_f64() {
+                    set_base(&mut m, "minecraft:block_interaction_range", base);
+                }
+                if creative {
+                    m.set_modifier(
+                        "minecraft:block_interaction_range",
+                        "minecraft:creative_mode_block_range",
+                        0.5,
+                        "add_value",
+                        true,
+                    )
+                    .unwrap();
+                }
+                g.motion = Some(Box::new(m));
+            }
+            let target = &op["pos"];
+            let t = [
+                target[0].as_i64().unwrap() as i32,
+                target[1].as_i64().unwrap() as i32,
+                target[2].as_i64().unwrap() as i32,
+            ];
+            rows.push(format!(
+                "reach {}",
+                g.within_block_range(t, op["buffer"].as_f64().unwrap_or(0.0))
+            ));
+        }
+        std::fs::write(output, rows.join("\n") + "\n").unwrap();
     }
 
     /// A shulker box's `minecraft:container` crosses to a guest, so its

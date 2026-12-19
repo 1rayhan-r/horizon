@@ -152,7 +152,7 @@ fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
     let mut out = Vec::new();
     if let Some(p) = w
         .selected_player()
-        .filter(|p| p.alive && !p.spectator && !p.invulnerable_to_piercing_weapon)
+        .filter(|p| p.alive && !p.spectator && !p.entity_invulnerable)
     {
         // `isPassengerOfSameVehicle` binds the player target too: a player
         // on the attacker's stack (its own root vehicle equals the
@@ -1675,7 +1675,7 @@ mod tests {
         assert!(crate::mobs::world::with_test_world(&others, |w, _types| {
             assert_eq!(whos(w), [Who::Mob(3)], "the flagged mob is no candidate");
             let mut player = crate::mobs::world::test_player(Vec3::ZERO);
-            player.invulnerable_to_piercing_weapon = true;
+            player.entity_invulnerable = true;
             let mut covered = w.clone();
             covered.player = Some(player);
             assert_eq!(

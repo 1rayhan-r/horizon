@@ -287,7 +287,7 @@ pub(super) struct Creatures {
     /// The pre-tick `on_climbable` answers, retained between creature ticks
     /// like `seen_buf`: sized by the mob count, so a fresh `Vec` would
     /// allocate and free it every tick.
-    climb_buf: Vec<bool>,
+    climb_buf: Vec<Option<bool>>,
     /// The dropped-item cells the item passes rebuild each tick, retained
     /// between ticks (through `MobParts::item_areas`): a fresh grid per pass
     /// re-grew its map and per-cell lists every tick.
@@ -575,6 +575,8 @@ impl Game<'_> {
                 p.position.z + w,
             ),
         );
+        let entity_invulnerable =
+            p.health.permanently_invulnerable || p.health.invulnerable_time > 0;
         let own_id = u32::try_from(p.entity_id).ok();
         Some(PlayerView {
             position: p.position,
@@ -586,11 +588,8 @@ impl Game<'_> {
             ],
             alive: !p.health.dead_or_dying(),
             health: p.health.health(),
-            invulnerable: p.invulnerable
-                || p.health.permanently_invulnerable
-                || p.health.invulnerable_time > 0,
-            invulnerable_to_piercing_weapon: p.health.permanently_invulnerable
-                || p.health.invulnerable_time > 0,
+            invulnerable: p.invulnerable || entity_invulnerable,
+            entity_invulnerable,
             creative: self.creative || self.spectator(),
             on_climbable: p.on_climbable,
             sneaking: self.keys.held(Action::Sneak),
@@ -1597,20 +1596,33 @@ impl Game<'_> {
         // is only refreshed by its own push step, so one that has not ticked
         // yet (the first tick after a load, a fresh spawn) or has moved since
         // would be pushed out of a ladder or scaffolding. Refreshed here, from
-        // where each mob stands now, with `isPositionEntityTicking` of the
-        // same position, which `isPushable` refuses on first (mobs never
-        // override `isAlwaysTicking`), before the snapshot others push it by.
+        // where each mob stands now, before the snapshot others push it by.
+        // Only a mob that ticks, or stands within a chunk of one that does, can
+        // be pushed or read this tick; the rest keep theirs until they come in
+        // reach, so their idle chunks are not read every tick.
+        // Also refresh the entity-ticking gate for every mob before snapshotting.
         let mut climbing = std::mem::take(&mut self.creatures.climb_buf);
         climbing.clear();
         {
             let w = self.mob_world_base(&[]);
-            climbing.extend(self.mobs.iter().map(|m| m.on_climbable(&w)));
+            let levels = self.tickets.levels();
+            let near = |x: i32, z: i32| {
+                (-1..=1).any(|dx| (-1..=1).any(|dz| levels.entity_ticking(x + dx, z + dz)))
+            };
+            climbing.extend(self.mobs.iter().map(|m| {
+                let (x, z) = (
+                    m.position.x.floor() as i32 >> 4,
+                    m.position.z.floor() as i32 >> 4,
+                );
+                near(x, z).then(|| m.on_climbable(&w))
+            }));
         }
         let ticking = self.entity_ticking_area();
         for (m, &climbing) in self.mobs.iter_mut().zip(climbing.iter()) {
-            m.on_climbable = climbing;
-            m.entity_ticking =
-                ticking(m.position.x.floor() as i32, m.position.z.floor() as i32);
+            if let Some(climbing) = climbing {
+                m.on_climbable = climbing;
+            }
+            m.entity_ticking = ticking(m.position.x.floor() as i32, m.position.z.floor() as i32);
         }
         self.creatures.climb_buf = climbing;
         let mut snapshot = std::mem::take(&mut self.creatures.seen_buf);
@@ -2793,6 +2805,11 @@ impl Game<'_> {
                         player,
                         ..
                     }
+                    | MobEvent::PiglinAngerTarget {
+                        target: Who::Player,
+                        player,
+                        ..
+                    }
                     | MobEvent::PiglinUniversalAnger { player, .. } = &mut event
                     {
                         *player = conn;
@@ -3608,35 +3625,19 @@ impl Game<'_> {
                     // player target is the one the alerting mob saw when it sent this, not
                     // the receiver's nearest, nor whom an earlier alert in the batch rebound
                     // the alerting mob to.
-                    let previous = self
+                    let previous_angry = self
                         .mobs
                         .iter()
                         .find(|m| m.id == mob)
-                        .and_then(|m| m.ai.target);
+                        .and_then(|m| {
+                            (m.extra.anger > 0)
+                                .then_some(m.extra.piglin.angry_at)
+                                .flatten()
+                        });
                     let accepted = self.set_event_ai_target(mob, Some(target), player);
-                    // A redirected alert uses the accepted target. Only a
-                    // new, huntable hoglin starts a wait and draws its TTL.
-                    if accepted
-                        && let Some(at) = self.mobs.iter().position(|m| {
-                            m.id == mob
-                                && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
-                        })
-                        && let Some(who) = self.mobs[at].ai.target
-                    {
-                        let hunt = previous != Some(who)
-                            && !self.mobs[at].is_baby()
-                            && matches!(who, Who::Mob(id) if self.mobs.iter().any(|t| {
-                                t.id == id
-                                    && t.species() == Species::Hoglin
-                                    && !t.is_baby()
-                                    && !t.extra.cannot_be_hunted
-                            }));
-                        horizon_client::mobs::piglin::set_anger_target(
-                            &mut self.mobs[at],
-                            who,
-                            hunt.then_some(&mut self.world.random),
-                        );
-                    }
+                    // `PiglinAi.setAngerTarget` where the recipient is a
+                    // piglin or brute (see `apply_piglin_anger_target`).
+                    self.apply_piglin_anger_target(mob, previous_angry, accepted);
                 }
                 MobEvent::PiglinAlertTarget(alert) => self.piglin_alert_target(alert),
                 MobEvent::PiglinUniversalAnger {
@@ -3649,6 +3650,11 @@ impl Game<'_> {
                     target,
                     player,
                 } => self.hoglin_attack_target(mob, target, player),
+                MobEvent::PiglinAngerTarget {
+                    mob,
+                    target,
+                    player,
+                } => self.piglin_anger_target(mob, target, player),
                 MobEvent::PiglinHuntWait { mob } => {
                     if let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob) {
                         horizon_client::mobs::piglin::dont_hunt_for_a_while(
@@ -5906,11 +5912,7 @@ impl Game<'_> {
             && let Some(m) = self.mobs.iter().find(|m| m.id == id)
         {
             let victim = self.mob_entity(m);
-            let direct = horizon_client::advancements::EntityView {
-                kind: kind.into(),
-                position: [p.position.x, p.position.y, p.position.z],
-                ..Default::default()
-            };
+            let direct = self.projectile_view(kind, p.position, |g| g.projectile_nbt(p));
             self.player_hit(&victim, "minecraft:thrown", Some(direct), amount);
         }
     }
@@ -6530,7 +6532,7 @@ impl Game<'_> {
         if let Hit::Block { pos, face, .. } = hit
             && face != [0; 3]
         {
-            self.target_block_hit(&ProjectileHitter::of(p), pos, at, face);
+            self.target_block_hit(&ProjectileHitter::of(p), Some(p), pos, at, face);
         }
         if let Hit::Entity {
             who: Who::Mob(id),
@@ -6879,16 +6881,13 @@ impl Game<'_> {
                                 let spectral = p.arrow.as_ref().is_some_and(|a| {
                                     &*a.pickup_item.item == "minecraft:spectral_arrow"
                                 });
-                                let direct = horizon_client::advancements::EntityView {
-                                    kind: if spectral {
-                                        "minecraft:spectral_arrow"
-                                    } else {
-                                        "minecraft:arrow"
-                                    }
-                                    .into(),
-                                    position: [p.position.x, p.position.y, p.position.z],
-                                    ..Default::default()
+                                let kind = if spectral {
+                                    "minecraft:spectral_arrow"
+                                } else {
+                                    "minecraft:arrow"
                                 };
+                                let direct =
+                                    self.projectile_view(kind, p.position, |g| g.projectile_nbt(p));
                                 self.player_hit(&victim, "minecraft:arrow", Some(direct), amount);
                             }
                             // AbstractArrow.onHitEntity: a piercing arrow adds what it
@@ -7120,11 +7119,8 @@ impl Game<'_> {
                             && let Some(m) = self.mobs.iter().find(|m| m.id == id)
                         {
                             let victim = self.mob_entity(m);
-                            let direct = horizon_client::advancements::EntityView {
-                                kind: t.id.into(),
-                                position: [p.position.x, p.position.y, p.position.z],
-                                ..Default::default()
-                            };
+                            let direct =
+                                self.projectile_view(t.id, p.position, |g| g.projectile_nbt(p));
                             self.player_hit(&victim, "minecraft:thrown", Some(direct), t.damage);
                         }
                     }
@@ -11736,6 +11732,7 @@ mod damage_type_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -12619,6 +12616,9 @@ mod shulker_bullet_impact_tests;
 
 #[cfg(test)]
 mod loaded_arrow_shot_tests;
+
+#[cfg(test)]
+mod projectile_nbt_predicate_tests;
 
 #[cfg(test)]
 mod loaded_mob_arrow_permission_tests {

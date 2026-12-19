@@ -1612,14 +1612,8 @@ pub fn client_heightmaps_in(
 }
 /// Vanilla light layer (nibbles, index y<<8|z<<4|x, low nibble first).
 fn nibbles(light: &Light, sky: bool) -> Vec<u8> {
-    let mut out = vec![0u8; 2048];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let value = |j: usize| {
-            let v = light.get(j);
-            if sky { v >> 4 } else { v & 15 }
-        };
-        *byte = value(2 * i) | value(2 * i + 1) << 4;
-    }
+    let mut out = Vec::with_capacity(2048);
+    light.extend_layer(sky, &mut out);
     out
 }
 
@@ -2698,9 +2692,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
             .then_some(first & 15)
     };
     let copy_layer = |layer: &[u8]| {
-        let mut out = Box::new([0u8; 2048]);
-        out.copy_from_slice(layer);
-        out
+        crate::chunk::NibbleRows::from_layer(layer.try_into().expect("a 2048-byte layer"))
     };
     let mut above = [if sky_light { 15 } else { 0 }; 256];
     for (si, (sky, block)) in layers.into_iter().enumerate().rev() {
@@ -2727,7 +2719,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                     // No stored sky: the same 256-byte bottom row over and
                     // over, which is exactly `Light::packed`'s layer here.
                     None => {
-                        let mut layer = Box::new([0u8; 2048]);
+                        let mut layer = [0u8; 2048];
                         for row in layer.as_chunks_mut::<128>().0 {
                             for (out, v) in
                                 row.iter_mut().zip(above.as_chunks::<2>().0.iter().cycle())
@@ -2735,7 +2727,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                                 *out = v[0] | v[1] << 4;
                             }
                         }
-                        layer
+                        crate::chunk::NibbleRows::from_layer(&layer)
                     }
                 };
                 Light::Sky(layer, block_first)
@@ -2765,7 +2757,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                     }
                     _ => unreachable!("both light kinds vary"),
                 }
-                Light::Full(data)
+                Light::full(&data)
             }
         };
         if let Some(sky) = sky {
@@ -6070,11 +6062,13 @@ pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
 /// The players this process has seen join, by name as the user cache
 /// compares them (lower-cased): `PlayerList.placeNewPlayer`'s cache add, kept
 /// for the process. Vanilla checks its name-to-id cache before every other
-/// branch of `convertMobOwnerIfNecessary`, single player included; this is
-/// that cache where no usercache.json is loaded (single player loads none
-/// here, so a name known only from an earlier session's file still misses
-/// and converts offline). A dedicated server answers from its own cache
-/// instead (see `LEGACY_OWNER_RESOLVER`).
+/// branch of `convertMobOwnerIfNecessary`, single player included, and a
+/// join is added to that same cache; this list is the session's adds to it,
+/// ahead of the cache `LEGACY_OWNER_CACHE` reads (the integrated server's
+/// usercache.json, loaded before any chunk loads, so a name known only
+/// from an earlier session's file converts to its cached UUID). A
+/// dedicated server answers from its own cache instead (see
+/// `LEGACY_OWNER_RESOLVER`).
 static KNOWN_PLAYERS: Mutex<Vec<(String, u128)>> = Mutex::new(Vec::new());
 
 /// `PlayerList.placeNewPlayer`'s cache add for a joined player, remembered
@@ -6101,14 +6095,30 @@ fn known_player_uuid(name: &str) -> Option<u128> {
 }
 /// How a legacy owner name becomes its player's UUID when nothing installed
 /// knows better: the known player's UUID if one joined under this name,
-/// else the offline player — vanilla's cache-first order (this session's
-/// joins), then its singleplayer branch. The integrated server's
-/// usercache.json load and the profile-service lookup vanilla's cache
-/// makes are not consulted here (gaps: `rest-019`). A dedicated server
-/// installs its resolver at startup
+/// else the installed user cache's entry for it (the integrated server's
+/// usercache.json, `LEGACY_OWNER_CACHE`), else the offline player —
+/// vanilla's cache-first order (this session's joins are adds to that
+/// cache, so they stand ahead of the file's earlier entries), then its
+/// singleplayer branch. The profile-service lookup vanilla's cache makes
+/// on a miss is not consulted off a dedicated server (gap: `rest-019`).
+/// A dedicated server installs its resolver at startup
 /// (`OldUsersConverter.convertMobOwnerIfNecessary` over its user cache and
 /// the profile service).
 static LEGACY_OWNER_RESOLVER: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(None);
+
+/// The integrated server's name-to-id cache by name, for legacy owners:
+/// `convertMobOwnerIfNecessary`'s cache check, over the usercache.json
+/// `load_integrated_user_cache` loaded (and its joins keep filling).
+/// Read live, so an expired entry misses here as vanilla's cache drops
+/// it. Consulted only when no dedicated resolver is installed.
+static LEGACY_OWNER_CACHE: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(None);
+
+/// `Services.create`'s integrated name-to-id cache, for legacy owner names.
+pub fn install_legacy_owner_cache(cache: fn(&str) -> Option<u128>) {
+    *LEGACY_OWNER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+}
 
 /// `DedicatedServer.initServer`'s installation of the legacy-owner resolver.
 pub fn install_legacy_owner_resolver(resolver: fn(&str) -> Option<u128>) {
@@ -6125,9 +6135,17 @@ fn legacy_owner_uuid(name: &str) -> Option<u128> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match resolver {
         Some(resolve) => resolve(name),
-        None => Some(
-            known_player_uuid(name).unwrap_or_else(|| horizon_protocol::crypto::offline_uuid(name)),
-        ),
+        None => {
+            // Copied out like the resolver, for the same reason.
+            let cache = *LEGACY_OWNER_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(
+                known_player_uuid(name)
+                    .or_else(|| cache.and_then(|find| find(name)))
+                    .unwrap_or_else(|| horizon_protocol::crypto::offline_uuid(name)),
+            )
+        }
     }
 }
 /// `EntityReference.readWithOldOwnerConversion` for a `TamableAnimal` or
@@ -6542,10 +6560,20 @@ impl Level {
             (false, m) => m.clamp(0, 3),
         }
     }
+    /// Read level.dat (or its `.dat_old` fallback) without loading any player
+    /// into the game: a probe read, for the world's name, settings or enabled
+    /// features. Vanilla's summary and feature-flag reads
+    /// (`LevelStorageSource.makeLevelSummary`, `parseFeatureFlagsFromSummary`)
+    /// never reach `PlayerDataStorage.load`, so this copies no unreadable
+    /// player file aside — listing worlds or probing flags mints no copies.
+    /// The actual world opening is `Level::read_with_registry`.
     pub fn read(dir: &Path) -> Option<Self> {
-        Self::read_root(dir, read_level_dat(dir)?, Default::default(), true)
+        Self::read_root(dir, read_level_dat(dir)?, Default::default(), false)
     }
-    /// Load a world using its session rule definitions.
+    /// Load a world using its session rule definitions: the actual world
+    /// opening, whose player-file read is vanilla `PlayerDataStorage.load`'s
+    /// (`load_owner`): an unreadable named player file is copied aside before
+    /// its `.dat_old` is tried.
     pub fn read_with_registry(
         dir: &Path,
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
@@ -6568,10 +6596,13 @@ impl Level {
             false,
         )
     }
-    /// `backup_unreadable`: an actual load backs a player file that does not
-    /// read up aside first (vanilla `load`); a summary read (the world list)
-    /// writes nothing — the broken file stays broken, so listing must not
-    /// copy it once per visit.
+    /// `backup_unreadable`: only an actual player load backs a player file
+    /// that does not read up aside first (vanilla `PlayerDataStorage.load`,
+    /// reached by the world opening and by `load_owner`/`load` for the
+    /// joining player). Probe reads — `read_summary` (the world list) and
+    /// `read` (feature-flag and settings probes) — write nothing: the broken
+    /// file stays broken until a real load, so listing or probing a world
+    /// must not copy it once per visit.
     fn read_root(
         dir: &Path,
         root: Tag,
@@ -6703,8 +6734,10 @@ impl Level {
         // own file, not another player's (`PlayerList.loadPlayerData`): `load_owner` does.
         let uuid = uuid_from_tag(data.get("singleplayer_uuid"));
         let player_dir = dir.join("players").join("data");
-        // `PlayerDataStorage.load`: the player's file; if it does not read, copy it aside
-        // (`<uuid>_corrupted_<time>.dat`) before its `.dat_old` is tried, as the guest load does.
+        // `PlayerDataStorage.load` (actual loads only, `backup_unreadable`): the player's
+        // file; if it does not read, copy it aside (`<uuid>_corrupted_<time>.dat`) before
+        // its `.dat_old` is tried, as the guest load does. Probe reads try the same files
+        // for their settings and copy nothing.
         let owner = uuid.and_then(|u| {
             let name = uuid_text(u);
             let main = player_dir.join(format!("{name}.dat"));
@@ -7219,8 +7252,8 @@ impl Level {
             .join("data")
             .join(format!("{}.dat", uuid_text(uuid)));
         // Safety net for a destination no load backed up (a legacy world whose
-        // `Data.Player` names this file, which `Level::read` never tried to
-        // read): copy an unreadable file aside before replacing it. A file the
+        // `Data.Player` names this file, which `read_with_registry` never tried
+        // to read): copy an unreadable file aside before replacing it. A file the
         // load already copied is not copied again (same bytes, see
         // `back_up_unreadable_player`).
         back_up_unreadable_player(&player_file);

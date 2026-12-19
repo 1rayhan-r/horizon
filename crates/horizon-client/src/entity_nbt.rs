@@ -118,6 +118,42 @@ fn hidden_effect_nbt(effect: &crate::effects::EffectInstance) -> Tag {
     }
     Tag::compound(fields)
 }
+/// `LivingEntity.addAdditionalSaveData`'s `active_effects` list
+/// (`MobEffectInstance.CODEC`): each active effect with its flags and modeled
+/// weaker instance, as `mob_to_nbt` and `armor_stand_to_nbt` save it.
+fn effects_nbt(
+    effects: &[crate::mobs::StoredEffect],
+    chains: &[crate::effects::EffectInstance],
+    hidden_effects: &[&'static str],
+    ambient_effects: &[&'static str],
+) -> Vec<Tag> {
+    effects
+        .iter()
+        .map(|effect| {
+            let show_icon = effect.show_icon;
+            let (effect, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
+            let shown = !hidden_effects.contains(&effect);
+            let ambient = ambient_effects.contains(&effect);
+            let mut e = vec![("id", string(crate::brewing::namespaced(effect)))];
+            // The codec leaves out an amplifier of 0 (its default).
+            if amplifier != 0 {
+                e.push(("amplifier", Tag::Byte(amplifier.clamp(0, 255) as u8 as i8)));
+            }
+            e.push(("duration", Tag::Int(duration)));
+            if ambient {
+                e.push(("ambient", Tag::Byte(1)));
+            }
+            if !shown {
+                e.push(("show_particles", Tag::Byte(0)));
+            }
+            e.push(("show_icon", Tag::Byte(i8::from(show_icon))));
+            if let Some(hidden) = chains.iter().find(|e| e.id == effect) {
+                e.push(("hidden_effect", hidden_effect_nbt(hidden)));
+            }
+            Tag::compound(e)
+        })
+        .collect()
+}
 
 /// A saved effect's `amplifier` (`MobEffectInstance.Details`): Codec.BYTE uses boxed
 /// Number.byteValue, then UNSIGNED_BYTE interprets the resulting byte as 0..255. A
@@ -962,30 +998,16 @@ pub fn mob_to_nbt(
     if m.extra.effects.is_empty() {
         remove_map(map, "active_effects");
     } else {
-        let effects = m.extra.effects.iter().map(|effect| {
-            let show_icon = effect.show_icon;
-            let (effect, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
-            let shown = !m.extra.hidden_effects.contains(&effect);
-            let ambient = m.extra.ambient_effects.contains(&effect);
-            let mut e = vec![("id", string(crate::brewing::namespaced(effect)))];
-            // The codec leaves out an amplifier of 0 (its default).
-            if amplifier != 0 {
-                e.push(("amplifier", Tag::Byte(amplifier.clamp(0, 255) as u8 as i8)));
-            }
-            e.push(("duration", Tag::Int(duration)));
-            if ambient {
-                e.push(("ambient", Tag::Byte(1)));
-            }
-            if !shown {
-                e.push(("show_particles", Tag::Byte(0)));
-            }
-            e.push(("show_icon", Tag::Byte(i8::from(show_icon))));
-            if let Some(hidden) = m.extra.effect_chains.iter().find(|e| e.id == effect) {
-                e.push(("hidden_effect", hidden_effect_nbt(hidden)));
-            }
-            Tag::compound(e)
-        });
-        put_map(map, "active_effects", Tag::List(effects.collect()));
+        put_map(
+            map,
+            "active_effects",
+            Tag::List(effects_nbt(
+                &m.extra.effects,
+                &m.extra.effect_chains,
+                &m.extra.hidden_effects,
+                &m.extra.ambient_effects,
+            )),
+        );
     }
     put_map(
         map,
@@ -2365,9 +2387,27 @@ fn mob_from_nbt_at(
     m.extra.death_table_seed = number(tag.get("DeathLootTableSeed")).unwrap_or(0);
     refs::read_last_hurt_by(&mut m, tag);
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
-    // target come back with the mob.
+    // target come back with the mob. `anger_end_time` by `getLong` wins;
+    // absent, the legacy `AngerTime` by `getInt` is ticks remaining, turned
+    // into an end time by `setTimeToRemainAngry` once a clock is known (see
+    // `neutral_anger::finish_load_anger`); both absent, -1.
     if persistent_anger(m.species()) {
-        m.extra.anger_end = number(tag.get("anger_end_time")).unwrap_or(-1);
+        match number(tag.get("anger_end_time")) {
+            Some(end) => {
+                m.extra.anger_end = end;
+                m.extra.anger_time = None;
+            }
+            None => match tag.get("AngerTime").and_then(int_value) {
+                Some(remaining) => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = Some(i64::from(remaining));
+                }
+                None => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = None;
+                }
+            },
+        }
         // Anger at an entity other than the player is anger at a mob that may
         // not be resolved yet (`EntityReference`): kept as its UUID beside
         // the `Who::Mob(0)` sentinel, and still not `isAngryAtAllPlayers`.
@@ -4251,30 +4291,6 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     if let Tag::Compound(map) = &mut tag {
         a.equipment.store(map);
     }
-    // LivingEntity.addAdditionalSaveData: `active_effects` only when there
-    // are any. (Hidden chains are not modeled on stands.)
-    if let Tag::Compound(map) = &mut tag {
-        if a.effects.is_empty() {
-            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
-        } else {
-            let effects = a.effects.iter().map(|effect| {
-                let mut e = vec![("id", string(crate::brewing::namespaced(effect.id)))];
-                if effect.amplifier != 0 {
-                    e.push((
-                        "amplifier",
-                        Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
-                    ));
-                }
-                e.push(("duration", Tag::Int(effect.duration)));
-                if a.hidden_effects.contains(&effect.id) {
-                    e.push(("show_particles", Tag::Byte(0)));
-                }
-                e.push(("show_icon", Tag::Byte(i8::from(effect.show_icon))));
-                Tag::compound(e)
-            });
-            map.insert("active_effects".into(), Tag::List(effects.collect()));
-        }
-    }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
     for (key, value) in [
         ("Small", a.small),
@@ -4361,6 +4377,21 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
             ]));
         }
         put_live_attributes(map, &a.live);
+        // LivingEntity.addAdditionalSaveData (through ArmorStand's): the
+        // stand's active effects, only when there are any.
+        if a.effects.is_empty() {
+            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        } else {
+            map.insert(
+                "active_effects".into(),
+                Tag::List(effects_nbt(
+                    &a.effects,
+                    &a.effect_chains,
+                    &a.hidden_effects,
+                    &a.ambient_effects,
+                )),
+            );
+        }
     }
     tag
 }
@@ -4410,7 +4441,7 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     }
     a.live.load(tag.get("attributes"), |_| true);
     // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the
-    // last entry of an effect winning (hidden chains are not modeled).
+    // last entry of an effect winning (as the mob load reads them).
     if let Some(Tag::List(effects)) = tag.get("active_effects") {
         for e in effects {
             let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
@@ -4419,14 +4450,24 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
             let effect = crate::brewing::namespaced(def.id);
             let duration = number(e.get("duration")).unwrap_or(0) as i32;
             let amplifier = saved_amplifier(e);
+            // Details.CODEC: `show_particles` defaults to true, `show_icon` to `show_particles`.
             let particles = number(e.get("show_particles")) != Some(0);
             let mut stored = crate::mobs::StoredEffect::new(effect, duration, amplifier);
             stored.show_icon = number(e.get("show_icon")).map_or(particles, |v| v != 0);
             a.effects.retain(|x| x.id != effect);
             a.effects.push(stored);
+            a.effect_chains.retain(|x| x.id != effect);
+            if let Some(hidden) = e.get("hidden_effect") {
+                a.effect_chains.push(hidden_effect_from_nbt(effect, hidden));
+            }
             a.hidden_effects.retain(|h| *h != effect);
             if !particles {
                 a.hidden_effects.push(effect);
+            }
+            // Details.CODEC: `ambient` defaults to false.
+            a.ambient_effects.retain(|h| *h != effect);
+            if number(e.get("ambient")).is_some_and(|v| v != 0) {
+                a.ambient_effects.push(effect);
             }
         }
     }

@@ -564,7 +564,7 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
-        invulnerable_to_piercing_weapon: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
