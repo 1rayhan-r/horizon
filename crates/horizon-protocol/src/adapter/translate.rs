@@ -25,6 +25,11 @@ pub(super) mod v1_21_1;
 mod v1_21_3;
 mod v1_21_4;
 mod v1_21_5;
+mod v26_4;
+
+pub(super) fn game_rule_up(payload: &[u8]) -> Result<Vec<u8>> {
+    v26_4::game_rule_up(payload)
+}
 
 pub(super) fn old_experience_orb(session: &Session, payload: &[u8]) -> Result<(i32, Vec<u8>)> {
     v1_21_4::experience_orb(session, payload)
@@ -501,6 +506,8 @@ pub fn serverbound(
         }
     }
     match (state, id) {
+        // 26.4.1 names the rule by registry id; every older release by identifier.
+        (State::Play, sb::SET_GAME_RULE) => renumbered(id, v26_4::game_rule_down(payload)?),
         (State::Play, sb::CONTAINER_BUTTON_CLICK)
             if session.version.at_most(ServerVersion::V1_20_3) =>
         {

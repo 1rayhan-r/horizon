@@ -509,6 +509,8 @@ impl ClientSession {
                 w.bytes(r.rest());
                 w.data
             }
+            // 26.4.1 named a game rule by registry id; the client names it by identifier.
+            (State::Play, sb::SET_GAME_RULE) => super::translate::game_rule_up(&payload)?,
             (State::Play, sb::SET_CARRIED_ITEM) => {
                 self.hold(i32::from(Reader::new(&payload).i16()?));
                 payload

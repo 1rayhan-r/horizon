@@ -280,8 +280,8 @@ while each operator still reads their own command's answer.
 
 ### Older clients: `accept_older_clients`
 
-By default, the server accepts only 26.4 clients. Set `accept_older_clients = true` to let clients from
-1.20.5 through 26.3 join a dedicated server. The server list then shows a compatible version to each of those
+By default, the server accepts only 26.4.1 clients. Set `accept_older_clients = true` to let clients from
+1.20.5 through 26.4 join a dedicated server. The server list then shows a compatible version to each of those
 clients. Horizon translates packet layouts and registry IDs for each connection.
 
 Compatibility is still in progress (#10404). Older clients may show a substitute for content their version
