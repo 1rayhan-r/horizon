@@ -8683,7 +8683,7 @@ impl Game<'_> {
                 .as_mut()
                 .unwrap()
                 .overlay
-                .frame(Instant::now(), progress);
+                .frame(Instant::now(), progress, self.frame_ticks);
             (!canceled).then(|| {
                 let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
                 let (style, logo) = Self::native_loading_overlay_brand(
