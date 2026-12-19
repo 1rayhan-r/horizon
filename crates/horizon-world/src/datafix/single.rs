@@ -229,7 +229,7 @@ mod block_state_guard_tests {
 
     #[test]
     fn the_current_version_comes_back_unchanged() {
-        assert_eq!(upgrade_block_state(5141, state()), Ok(state()));
+        assert_eq!(upgrade_block_state(5136, state()), Ok(state()));
     }
 
     #[test]
