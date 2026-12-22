@@ -714,6 +714,7 @@ pub fn transient(m: &Mob, a: Attr) -> Option<(f64, Op)> {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::ZombifiedPiglin => Some((0.5, Op::AddMultipliedBase)),
         Species::Piglin => Some((f64::from(0.2f32), Op::AddMultipliedBase)),
@@ -942,7 +943,7 @@ fn base_with_modifiers(m: &Mob, a: Attr) -> f64 {
 }
 /// `AttributeInstance.setBaseValue`.
 pub fn set_base(m: &mut Mob, a: Attr, v: f64) {
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     match s.bases.iter_mut().find(|(x, _)| *x == a) {
         Some(b) => b.1 = v,
         None => s.bases.push((a, v)),
@@ -982,7 +983,7 @@ pub fn add_modifier(
     op: Op,
 ) {
     let id = id.into();
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     let new = Modifier {
         attr: a,
         id: id.clone(),
@@ -1006,7 +1007,7 @@ pub fn has_transient_modifier(m: &Mob, a: Attr, id: &str) -> bool {
 /// `addOrUpdateTransientModifier` for a mod: the modifier counts in the value
 /// and is synced, but is not saved.
 pub fn add_transient_modifier(m: &mut Mob, a: Attr, id: &str, amount: f64, op: Op) {
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     s.transient.retain(|x| x.attr != a || x.id != id);
     s.transient.push(Modifier {
         attr: a,
@@ -1143,7 +1144,7 @@ fn clamp_health(m: &mut Mob) {
 pub fn mark_max_absorption_dirty(m: &mut Mob) {
     m.extra
         .attributes
-        .get_or_insert_with(Box::default)
+        .get_or_insert_default()
         .max_absorption_dirty = true;
 }
 /// `LivingEntity.refreshDirtyAttributes`, near the end of `LivingEntity.tick`:
@@ -1224,6 +1225,7 @@ fn zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -1764,6 +1766,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                         _ => "minecraft:iron_shovel",
                     };
                     set_item(m, MAINHAND, weapon);
+                }
+            }
+            S::Frostbite => {
+                // `Frostbite.populateDefaultEquipmentSlots`: no armour or melee
+                // weapon, one in four with the ice ball it throws.
+                if self.float() > 0.75 {
+                    set_item(m, MAINHAND, "minecraft:ice_ball");
                 }
             }
             S::Drowned => {
@@ -2614,7 +2623,9 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                 m.extra.variant3 = c;
                 Some(g)
             }
-            S::Zombie | S::ZombifiedPiglin => self.zombie(m, g, reason),
+            // RangedZombie inherits Zombie.finalizeSpawn; its own
+            // populateDefaultEquipmentSlots gives the ice ball.
+            S::Zombie | S::ZombifiedPiglin | S::Frostbite => self.zombie(m, g, reason),
             S::ZombieVillager => {
                 // `ZombieVillager.finalizeSpawn` chooses the villager type and
                 // nothing else: the profession came from the constructor.
@@ -3299,7 +3310,11 @@ mod tests {
         kind.id = "minecraft:wolf".into();
         kind.species = Species::Wolf;
         kind.max_health = 8.0;
-        kind.attributes = Arc::new([(Attr::MaxHealth.id().to_owned(), 8.0)].into());
+        kind.attributes = Arc::new(
+            [(Attr::MaxHealth.id().to_owned(), 8.0)]
+                .into_iter()
+                .collect(),
+        );
         let kind = Arc::new(kind);
         // A fresh wild wolf, an owner-only load, a wild load's stored 8,
         // a newly tamed wolf's 40, and a saved custom tame maximum.

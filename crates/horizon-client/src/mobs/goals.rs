@@ -316,7 +316,6 @@ impl Mob {
         let z = self.random.next_int_bound(2 * h + 1).unwrap_or(0) - h;
         [x, y, z]
     }
-    #[allow(clippy::too_many_arguments)]
     fn random_direction_within(
         &mut self,
         min: f64,
@@ -628,7 +627,6 @@ impl Mob {
     /// HoverRandomPos.getPos: a stable spot within the radians of a
     /// direction, raised a random `hover_min..=hover_max` blocks above the
     /// solid ground it is in, out of water and free of path maluses.
-    #[allow(clippy::too_many_arguments)]
     pub fn hover_random_pos(
         &mut self,
         w: &MobWorld,
@@ -1050,7 +1048,9 @@ impl Mob {
         }
     }
     /// TargetingConditions.forCombat().test for the player: alive, not
-    /// creative, within range scaled by visibility, optionally visible.
+    /// creative or invulnerable (the ability, the `Invulnerable` flag or its
+    /// window, as `PlayerView.invulnerable` folds them), within range scaled
+    /// by visibility, optionally visible.
     pub fn can_target_player(&mut self, w: &MobWorld, range: f64, check_sight: bool) -> bool {
         let Some(p) = w.selected_player() else {
             return false;
@@ -1059,7 +1059,7 @@ impl Mob {
             return false;
         }
         // TargetingConditions.isCombat: never an ally or a hidden player.
-        if p.creative || p.hidden || p.allies.contains(&self.id) {
+        if p.creative || p.invulnerable || p.hidden || p.allies.contains(&self.id) {
             return false;
         }
         self.player_in_range(w, range, check_sight, true)
@@ -1270,6 +1270,9 @@ impl Goal for Panic {
         m.ai.panicking = false;
     }
 }
+#[cfg(test)]
+#[path = "melee_timing_tests.rs"]
+mod melee_timing_tests;
 #[path = "goals/stroll.rs"]
 mod stroll;
 pub use stroll::Stroll;
@@ -1479,6 +1482,54 @@ pub struct MeleeAttack {
     pub baby_interval: Option<i32>,
     /// The sound played after each strike (a fox's bite).
     pub bite: Option<&'static str>,
+    /// A strike counter with a delay and a hit tick instead of a cooldown
+    /// (`AnimationAttackGoal`); see [`MeleeTiming`].
+    pub timing: Option<MeleeTiming>,
+    /// `AnimationAttackGoal.counter`: 0 idle, else the tick of the swing.
+    counter: i32,
+    /// `AnimationAttackGoal.timeout`: ticks the target has been out of reach.
+    timeout: i32,
+}
+/// A melee strike that lands at a tick of an attack animation, as a mod's
+/// `AnimationAttackGoal(mob, speed, followUnseen, attackDelay, attackTick)`:
+/// a target within `reach_sqr` starts a counter at 1, the counter runs
+/// until it reaches `delay` and then goes back to 0, and the hit is dealt on
+/// the tick the counter equals `hit_tick` (while the target is in reach). A
+/// `hit_tick` of `delay` or more never hits, as in the original.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeleeTiming {
+    /// `attackDelay`: ticks of one swing.
+    pub delay: i32,
+    /// `attackTick`: the tick of the swing that deals the hit.
+    pub hit_tick: i32,
+    /// Squared distance between the two positions that counts as in reach
+    /// (`getMeleeAttackRangeSqr`).
+    pub reach_sqr: f64,
+}
+/// The goal stops continuing after this many ticks out of reach.
+const TIMED_MELEE_GIVE_UP: i32 = 60;
+impl MeleeTiming {
+    /// One tick of `AnimationAttackGoal`'s counter. `near` is whether the
+    /// target is within reach. Returns whether the hit lands this tick.
+    pub fn step(&self, counter: &mut i32, timeout: &mut i32, near: bool) -> bool {
+        let mut hit = false;
+        if near {
+            if *counter == 0 {
+                *counter += 1;
+            }
+            hit = *counter == self.hit_tick && self.hit_tick < self.delay;
+            *timeout = 0;
+        } else {
+            *timeout += 1;
+        }
+        if *counter != 0 {
+            *counter += 1;
+        }
+        if *counter >= self.delay {
+            *counter = 0;
+        }
+        hit
+    }
 }
 impl MeleeAttack {
     pub fn new(speed: f64, follow_unseen: bool) -> Self {
@@ -1495,7 +1546,16 @@ impl MeleeAttack {
             interval: 20,
             baby_interval: None,
             bite: None,
+            timing: None,
+            counter: 0,
+            timeout: 0,
         }
+    }
+    /// `AnimationAttackGoal`: the hit comes at `timing.hit_tick` of a swing
+    /// that lasts `timing.delay` ticks, not from a cooldown.
+    pub fn timed(mut self, timing: MeleeTiming) -> Self {
+        self.timing = Some(timing);
+        self
     }
     pub fn zombie(mut self) -> Self {
         self.zombie = true;
@@ -1549,6 +1609,9 @@ impl Goal for MeleeAttack {
         if !t.alive {
             return false;
         }
+        if self.timing.is_some() && self.timeout >= TIMED_MELEE_GIVE_UP {
+            return false;
+        }
         if !self.follow_unseen {
             return !m.ai.nav.is_done();
         }
@@ -1577,6 +1640,7 @@ impl Goal for MeleeAttack {
         self.recalc = 0;
         self.until_attack = 0;
         self.raise_arm = 0;
+        self.timeout = 0;
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(t) = m.target_info(cx.w)
@@ -1623,7 +1687,12 @@ impl Goal for MeleeAttack {
             self.recalc = adjusted(true, self.recalc);
         }
         self.until_attack = (self.until_attack - 1).max(0);
-        if self.polar_bear {
+        if let Some(timing) = self.timing {
+            let near = m.distance_sqr(t.position) < timing.reach_sqr;
+            if timing.step(&mut self.counter, &mut self.timeout, near) {
+                super::ai::do_hurt_target(m, who, cx);
+            }
+        } else if self.polar_bear {
             let cooldown = adjusted(true, self.interval);
             super::polar_bear::check_and_perform_attack(
                 &mut self.until_attack,
@@ -2933,7 +3002,8 @@ impl Goal for EatBlock {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let chance = reduced(if m.is_baby() { 50 } else { 1000 });
-        if m.random.next_int_bound(chance).unwrap_or(1) != 0 {
+        let delta = super::dab::ai_step_ticks(m);
+        if m.random.next_int_bound(chance).unwrap_or(chance) >= delta {
             return false;
         }
         let (x, y, z) = (
@@ -3143,6 +3213,18 @@ impl MoveToBlock {
             ..Default::default()
         }
     }
+    /// Count down `next_start` by the elapsed AI ticks (1 when DAB is off).
+    /// Returns `true` while the cooldown is still waiting.
+    pub fn cooling_down(&mut self, m: &Mob) -> bool {
+        if self.next_start > 0 {
+            self.next_start -= super::dab::ai_step_ticks(m);
+            if self.next_start >= 0 {
+                return true;
+            }
+            self.next_start = 0;
+        }
+        false
+    }
     /// `canUse` with a custom `nextStartTick` delay.
     pub fn can_use(
         &mut self,
@@ -3151,8 +3233,7 @@ impl MoveToBlock {
         next: i32,
         valid: impl Fn(&MobWorld, [i32; 3]) -> bool,
     ) -> bool {
-        if self.next_start > 0 {
-            self.next_start -= 1;
+        if self.cooling_down(m) {
             return false;
         }
         self.next_start = next;
@@ -3272,15 +3353,17 @@ impl MoveToBlock {
         let d2 = (m.position.x - t[0]).powi(2)
             + (m.position.y - t[1]).powi(2)
             + (m.position.z - t[2]).powi(2);
+        let delta = super::dab::ai_step_ticks(m);
         if d2 >= accepted * accepted {
             self.reached = false;
-            self.try_ticks += 1;
-            if self.try_ticks % 40 == 0 {
+            let prev = self.try_ticks;
+            self.try_ticks += delta;
+            if self.try_ticks.div_euclid(40) > prev.div_euclid(40) {
                 m.nav_move_to(w, [t[0], t[1] - 0.5, t[2]], self.speed);
             }
         } else {
             self.reached = true;
-            self.try_ticks -= 1;
+            self.try_ticks -= delta;
         }
     }
 }
@@ -4111,6 +4194,31 @@ mod peaceful_targets_tests {
                 );
                 assert!(!wolf.can_target_player(&peaceful, 16.0, false), "peaceful");
                 assert!(!wolf.can_keep_target_player(&peaceful, 16.0), "peaceful");
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `TargetingConditions.forCombat().test` for the player: an invulnerable
+    /// player (the `Invulnerable` flag or its window) is no combat target,
+    /// as a creative one is not.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_player_is_no_for_combat_target() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                w.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
+                let kind = Arc::new(types.types["minecraft:wolf"].clone());
+                let mut wolf = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                assert!(wolf.can_target_player(&w, 16.0, false), "normal");
+
+                let mut covered = w.clone();
+                covered.player.as_mut().unwrap().invulnerable = true;
+                assert!(
+                    !wolf.can_target_player(&covered, 16.0, false),
+                    "invulnerable"
+                );
             }),
             "vanilla data is missing"
         );

@@ -247,12 +247,9 @@ impl Game<'_> {
     }
     /// The active camera's yaw and pitch as `DisplayRenderer` reads them
     /// (`Camera.yRot` / `Camera.xRot`), covering a spectated entity's view,
-    /// third-person front mirroring, a bed's view, a mod's camera pose, and
-    /// Studio freecam rather than the local player's own look.
+    /// third-person front mirroring, a bed's view and a mod's camera pose
+    /// rather than the local player's own look.
     fn display_camera_angles(&self) -> [f32; 2] {
-        if self.studio.flying() {
-            return [self.studio.freecam.yaw, self.studio.freecam.pitch];
-        }
         let (yaw, pitch) = self
             .posed_rotation
             .unwrap_or((self.view.y_rot, self.view.x_rot));
@@ -715,10 +712,8 @@ mod tests {
             let spawn = SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 0,
                 game_type: 3,
                 previous_game_type: None,
-                debug: false,
                 flat: true,
                 last_death: None,
                 portal_cooldown: 0,
@@ -760,6 +755,7 @@ mod tests {
                 path: PositionPath::Linear([0.0, 64.0, 0.0]),
                 yaw: 90.0,
                 pitch: -15.0,
+                head_yaw: 90.0,
                 on_ground: false,
             }))
             .unwrap();
@@ -847,16 +843,6 @@ mod tests {
             assert!(
                 (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
                 "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
-            );
-
-            // Studio freecam takes precedence over player and posed angles.
-            game.studio.freecam.active = true;
-            game.studio.freecam.yaw = -90.0;
-            game.studio.freecam.pitch = 0.0;
-            let freecam = centroid(game);
-            assert!(
-                (freecam.x - 4.0).abs() < 0.25 && freecam.z.abs() < 0.5,
-                "display should sit 4 blocks along +X for freecam yaw -90, got {freecam:?}"
             );
         });
     }

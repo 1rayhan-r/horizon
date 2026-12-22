@@ -280,7 +280,7 @@ fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
 }
 /// The owner's position, eye height and spectator flag when tame.
 fn owner(m: &Mob, w: &MobWorld) -> Option<(Vec3, f64, bool)> {
-    let p = owner_view(m, w)?;
+    let p = owner_view(m, w).filter(|p| !p.hidden)?;
     Some((p.position, p.eye[1], p.spectator))
 }
 /// Whether the player the mob sees is the one saved as its owner (with
@@ -1811,8 +1811,10 @@ fn can_sit_on(w: &MobWorld, p: [i32; 3]) -> bool {
         // and the copper golems' own count.
         "minecraft:chest" => {
             let key = (p[0], p[1], p[2]);
+            // The golems' openers are kept at the chest's stored position.
+            let stored = w.world.block_entities.stored(key);
             !w.lid_openers.contains_key(&key)
-                && w.world.chest_openers.get(&key).is_none_or(|o| o.0 < 1)
+                && w.world.chest_openers.get(&stored).is_none_or(|o| o.0 < 1)
         }
         // A bed's foot only (`BedBlock.PART != HEAD`).
         _ => w.prop(p[0], p[1], p[2], "part") != Some("head"),
@@ -2080,14 +2082,13 @@ pub fn feline(p: &mut Poses, s: &State, st: &Feline) {
         if !baby {
             p.xrot("body", PI / 2.0);
         }
+        p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
         if sprinting {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
             p.xrot("right_hind_leg", (pos * 0.6662 + 0.3).mcos() * sp);
             p.xrot("left_front_leg", (pos * 0.6662 + PI + 0.3).mcos() * sp);
             p.xrot("right_front_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("tail2", 1.727_876_1 + PI / 10.0 * pos.mcos() * sp);
         } else {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
             p.xrot("right_hind_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("left_front_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("right_front_leg", (pos * 0.6662).mcos() * sp);
@@ -2289,6 +2290,31 @@ mod tests {
             eprintln!("skipped: no extracted vanilla data");
         }
     }
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_only_follows_its_owner_after_vanish_ends() {
+        let ran = crate::mobs::world::with_test_world(&[], |world, _| {
+            let mut world = world.clone();
+            let mut player = crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5));
+            let mut pet = wolf();
+            set_tame(&mut pet, true);
+            pet.extra.owner = Some(player.uuid);
+            let mut goal = FollowOwner::new(1.0, 10.0, 2.0);
+            let mut fixture = crate::health::TestLevel::new(0);
+            for hidden in [true, false] {
+                player.hidden = hidden;
+                world.player = Some(player.clone());
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut fixture.level(),
+                    events: &mut Vec::new(),
+                };
+                assert_eq!(goal.can_use(&mut pet, &mut cx), !hidden);
+            }
+        });
+        assert!(ran, "requires extracted vanilla data");
+    }
+
     /// A stone slab thick enough that the morning-gift hop's target height
     /// (the centre's block y plus -2..=2) always has teleportable ground
     /// below it within the loaded chunks.

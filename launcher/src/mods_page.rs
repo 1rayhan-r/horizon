@@ -19,6 +19,7 @@ use horizon_port_pack::check::Check;
 use java_instance::Target;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 /// The kinds, as the Mods page's tabs: name and icon.
 const KINDS: [(PackKind, &str, &str); 5] = [
@@ -55,36 +56,46 @@ pub(super) enum Event {
     Updates(u64, HashMap<(SourceId, String), UpdateOffer>),
     /// A Java mod's check: its jar read, or why it couldn't be.
     Checked((SourceId, String), Result<Box<Check>, String>),
-    /// What a Horizon registry project says before install: signed or not, what it may do.
-    About(u64, HashMap<String, Vec<String>>),
+    /// The search generation spans all pages, including when More beats a download.
+    About(Weak<()>, String, Option<horizon::fit::About>),
     /// Registry files taken down that the launcher turned off.
     TakenDown(Vec<String>),
     /// What the automatic updates did (`horizon::auto`).
     AutoUpdated(Vec<String>),
     /// A project page's part, an image or a filter's values (`mods_project`).
     Loaded(super::mods_project::Loaded),
-    /// The palette's registry mods for its search of that number.
-    Palette(u64, Vec<Project>),
+    /// A search token expires on query change, close or instance/build change.
+    Palette(Weak<()>, Vec<Project>, HashMap<String, horizon::fit::Offer>),
 }
 
 pub(super) struct UpdateOffer {
     installed_version: String,
-    number: String,
+    offer: installed::Offer,
 }
 
 fn current_offers(
     found: HashMap<(SourceId, String), UpdateOffer>,
     installed: &installed::Installed,
-) -> HashMap<(SourceId, String), String> {
+) -> HashMap<(SourceId, String), installed::Offer> {
     found
         .into_iter()
         .filter_map(|((source, id), offer)| {
             installed
                 .find(source, &id)
                 .filter(|entry| entry.version == offer.installed_version)
-                .map(|_| ((source, id), offer.number))
+                .map(|_| ((source, id), offer.offer))
         })
         .collect()
+}
+
+/// Whether Update all updates `entry`.
+fn goes_forward(
+    updates: &HashMap<(SourceId, String), installed::Offer>,
+    entry: &installed::Entry,
+) -> bool {
+    updates
+        .get(&(entry.source, entry.project.clone()))
+        .is_some_and(|offer| !offer.back)
 }
 
 fn confirm_pack(tx: &Sender<Event>, title: String, reason: &str, action: &'static str) -> bool {
@@ -97,6 +108,54 @@ fn confirm_pack(tx: &Sender<Event>, title: String, reason: &str, action: &'stati
     })
     .is_ok()
         && answer.recv().unwrap_or(false)
+}
+
+/// Whether to put the older version `number` in place of `old`, all in the title: Linux's dialog
+/// cuts a long detail off.
+fn go_back_question(old: &installed::Entry, number: &str) -> String {
+    trf(
+        "Go back from {mod} {installed} to {version}? This can lose what {installed} added to your worlds, such as its blocks and items.",
+        &[
+            ("mod", old.title.as_str()),
+            ("installed", old.number.as_str()),
+            ("version", number),
+        ],
+    )
+}
+
+/// Installs with `put`, which stops where a mod would go back to an older version: `ask`
+/// decides about each, and only what the player agreed to is
+/// replaced. `offered` is the step back that was asked for, known before anything is downloaded.
+fn install_asking(
+    offered: Option<(&installed::Entry, &str)>,
+    ask: &dyn Fn(&installed::Entry, &str) -> bool,
+    put: &dyn Fn(horizon::Refusal<'_>) -> Result<Vec<installed::Entry>, String>,
+) -> Result<Vec<installed::Entry>, String> {
+    let mut agreed: Vec<(String, String)> = Vec::new();
+    let mut next = offered.map(|(old, to)| (old.clone(), to.to_owned()));
+    loop {
+        if let Some((old, to)) = next.take() {
+            if !ask(&old, &to) {
+                return Err(tr("Installation canceled.").into());
+            }
+            agreed.push((old.project, to));
+        }
+        let stopped = std::cell::RefCell::new(None);
+        let done = put(&|old, to| {
+            if agreed
+                .iter()
+                .any(|(id, number)| *id == old.project && number == to)
+            {
+                return None;
+            }
+            *stopped.borrow_mut() = Some((old.clone(), to.to_owned()));
+            Some(horizon::only_older(old, to))
+        });
+        next = stopped.into_inner();
+        if next.is_none() {
+            return done;
+        }
+    }
 }
 
 /// The save folder distinguishes worlds with the same in-game name.
@@ -213,7 +272,10 @@ pub(super) struct Mods {
     /// The project being installed, and the line and fraction of its download.
     pub(super) busy: Option<(String, String, f32)>,
     pub(super) message: Option<Result<String, String>>,
-    pub(super) updates: HashMap<(SourceId, String), String>,
+    /// The last auto-update or takedown report: while it is the message, it stays on the page
+    /// to be read rather than passing as a toast.
+    report: Option<String>,
+    pub(super) updates: HashMap<(SourceId, String), installed::Offer>,
     update_check: u64,
     /// Generation of the latest background installed-list reload: results
     /// of older reloads are dropped.
@@ -252,8 +314,10 @@ pub(super) struct Mods {
     dep_statuses: std::cell::RefCell<Option<(String, Vec<installed::DependencyStatus>)>>,
     /// Java mods' checks, by source and project.
     pub(super) checks: HashMap<(SourceId, String), Checking>,
-    /// Horizon registry projects' trust and capabilities, by id ([`horizon::trust_and_capabilities`]).
-    pub(super) about: HashMap<String, Vec<String>>,
+    /// Missing while checking; None when the registry could not be read.
+    about: HashMap<String, Option<horizon::fit::About>>,
+    discovery: Arc<()>,
+    pub(super) palette_offers: HashMap<String, horizon::fit::Offer>,
     /// The project page, filters and images.
     pub(super) browse: super::mods_project::Browse,
     pub(super) tx: Sender<Event>,
@@ -408,6 +472,7 @@ impl Mods {
             world_picker_open: false,
             busy: None,
             message: None,
+            report: None,
             native_state: Default::default(),
             native_routes: Default::default(),
             native_update: Default::default(),
@@ -426,6 +491,8 @@ impl Mods {
             shown: None,
             checks: HashMap::new(),
             about: HashMap::new(),
+            discovery: Arc::default(),
+            palette_offers: HashMap::new(),
             browse: Default::default(),
             tx,
             rx,
@@ -511,6 +578,8 @@ impl Mods {
     }
 
     fn start_search(&mut self, keep: bool) {
+        self.discovery = Arc::default();
+        self.about.clear();
         let query = self.new_query();
         self.page = 0;
         self.auto_scan = true;
@@ -572,6 +641,7 @@ impl Mods {
     }
 
     fn reset_search(&mut self) {
+        self.discovery = Arc::default();
         self.asked = false;
         self.about.clear();
         self.browse.open = None;
@@ -601,6 +671,7 @@ impl Mods {
         if changed {
             self.reset_browse_context();
             self.update_check += 1;
+            self.palette_offers.clear();
             self.instance_id = instance_id;
             self.home = home;
             self.java = java;
@@ -660,14 +731,35 @@ impl Mods {
         self.source() == SourceId::Modrinth && self.java.is_none() && self.kind != PackKind::Shader
     }
 
+    pub(super) fn about(&self, p: &Project) -> Option<&horizon::fit::About> {
+        (p.source == SourceId::Horizon)
+            .then(|| self.about.get(&p.id)?.as_ref())
+            .flatten()
+    }
+
+    pub(super) fn fit_label(&self, p: &Project) -> Option<&'static str> {
+        if p.source != SourceId::Horizon || p.kind != PackKind::Mod {
+            return None;
+        }
+        Some(match self.about.get(&p.id) {
+            None => tr("Checking"),
+            Some(None) => tr("Unchecked"),
+            Some(Some(about)) if about.checking => tr("Checking"),
+            Some(Some(about)) => about.verdict.label(),
+        })
+    }
+
     fn can_filter_build(&self) -> bool {
         self.source() == SourceId::Horizon
             && self.java.is_none()
             && matches!(self.kind, PackKind::Mod | PackKind::Shader)
     }
 
-    /// Whether a Java mod's check is still to come before it can be installed.
+    /// Whether a mod's check is still to come before it can be installed.
     pub(super) fn checking(&self, p: &Project) -> bool {
+        if p.kind == PackKind::Mod && p.source == SourceId::Horizon {
+            return !self.about.contains_key(&p.id) || self.about(p).is_some_and(|a| a.checking);
+        }
         self.java_for(p.kind).is_none()
             && p.kind == PackKind::Mod
             && p.source != SourceId::Horizon
@@ -683,8 +775,23 @@ impl Mods {
         let show_other_apis = self.can_filter_build()
             && self.kind == PackKind::Shader
             && !self.browse.filters.works_on;
+        // Registry gaps stay visible while being checked and on failure: the player can
+        // inspect the target and the other releases even when Install isn't available.
+        // One that turned out not to fit leaves, unless the player lifts the filter.
         shown(&self.results, self.everything || show_other_apis, |p| {
-            self.support(p)
+            let ruled_out = self.browse.filters.works_on
+                && self
+                    .about(p)
+                    .is_some_and(|a| a.verdict == horizon::fit::Verdict::Incompatible);
+            if p.kind == PackKind::Mod
+                && !ruled_out
+                && p.source == SourceId::Horizon
+                && can_install_in(p.kind, p.source, self.java.as_ref())
+            {
+                p.support()
+            } else {
+                self.support(p)
+            }
         })
     }
 
@@ -712,7 +819,24 @@ impl Mods {
             return Support::Works;
         }
         let metadata = p.support();
-        if p.kind != PackKind::Mod || p.source == SourceId::Horizon || !metadata.installable() {
+        if p.kind == PackKind::Mod && p.source == SourceId::Horizon && metadata.installable() {
+            return match self.about(p) {
+                Some(about) if about.offer.is_some() => match about.verdict {
+                    horizon::fit::Verdict::Untested => Support::Partial(
+                        tr("The next build tries it, and switches it off if that fails.").into(),
+                    ),
+                    _ => Support::Works,
+                },
+                Some(about) if about.verdict == horizon::fit::Verdict::Incompatible => {
+                    Support::No(trf("{mod} doesn't fit this game.", &[("mod", &p.title)]))
+                }
+                _ if self.checking(p) => Support::No(tr("Checking…").into()),
+                _ => Support::No(
+                    tr("Horizon couldn't verify this release against the selected build.").into(),
+                ),
+            };
+        }
+        if p.kind != PackKind::Mod || !metadata.installable() {
             return metadata;
         }
         match self.checks.get(&(p.source, p.id.clone())) {
@@ -952,9 +1076,21 @@ impl Launcher {
             changed = true;
             let m = &mut self.mods;
             match event {
-                Event::Palette(search, found) => {
-                    if let Some(p) = self.palette.as_mut().filter(|p| p.search == search) {
-                        p.mods = found;
+                Event::Palette(search, mut found, offers) => {
+                    // A follow-latest update can land even outside the Mods page.
+                    if search.strong_count() == 0 {
+                        continue;
+                    }
+                    self.mods_load();
+                    found.retain(|project| {
+                        offers.contains_key(&project.id) || self.mods.entry(project).is_some()
+                    });
+                    if self
+                        .palette
+                        .as_mut()
+                        .is_some_and(|p| p.accept_mods(&search, found))
+                    {
+                        self.mods.palette_offers = offers;
                     }
                 }
                 Event::Found(search, offset, result) if search == m.search => {
@@ -1063,21 +1199,23 @@ impl Launcher {
                     m.results_list.reset();
                 }
                 Event::Loaded(l) => loaded.push(l),
-                Event::About(search, about) if search == m.search => {
-                    // Rows grow by a line: measure them again (`cull`).
-                    m.about.extend(about);
-                    m.results_list.reset();
+                Event::About(search, id, about) => {
+                    if search.upgrade().is_some() {
+                        m.about.insert(id, about);
+                        m.results_list.reset();
+                    }
                 }
-                Event::About(..) => {}
                 Event::AutoUpdated(lines) => {
                     if !lines.is_empty() {
-                        m.message = Some(Ok(lines.join("\n")));
+                        m.report = Some(lines.join("\n"));
+                        m.message = m.report.clone().map(Ok);
                         m.reload_pending = true;
                         m.installed_list.reset();
                     }
                 }
                 Event::TakenDown(lines) => {
-                    m.message = Some(Ok(lines.join("\n")));
+                    m.report = Some(lines.join("\n"));
+                    m.message = m.report.clone().map(Ok);
                     m.reload_pending = true;
                     m.installed_list.reset();
                 }
@@ -1152,35 +1290,106 @@ impl Launcher {
     }
 
     fn fetch_mods_page(&mut self, offset: usize) {
+        let instance = self.selected_instance().cloned();
         let m = &mut self.mods;
         let source = m.source();
         let Some(mut query) = m.begin_page(offset) else {
             return;
         };
         let (tx, search) = (m.tx.clone(), m.search);
+        let discovery = Arc::downgrade(&m.discovery);
+        let retained = (offset == 0 && source == SourceId::Horizon)
+            .then(|| m.shown.as_ref().map(|p| p.id.clone()))
+            .flatten();
         std::thread::spawn(move || {
-            let instance =
-                (source == SourceId::Horizon).then(horizon_launcher::instances::selected);
+            let instance = instance.or_else(|| {
+                (source == SourceId::Horizon).then(horizon_launcher::instances::selected)
+            });
+            let _game = instance
+                .as_ref()
+                .filter(|_| source == SourceId::Horizon)
+                .map(|i| horizon_launcher::game_shader_api::for_home(&i.home));
             if let Some(i) = &instance {
                 query.for_instance(source, i);
             }
             let result = browser::source(source)
                 .ok_or_else(|| trf("{source} isn't set up.", &[("source", source.label())]))
                 .and_then(|s| s.search_page(&query));
-            let about: HashMap<String, Vec<String>> = match (&result, &instance) {
-                (Ok(page), Some(instance)) => page
-                    .projects
-                    .iter()
-                    .map(|p| {
-                        let lines = horizon::trust_and_capabilities(&p.id, Some(instance));
-                        (p.id.clone(), lines)
-                    })
-                    .collect(),
-                _ => HashMap::new(),
+            let ids: Vec<_> = match (&result, source) {
+                (Ok(page), SourceId::Horizon) if page.projects.is_empty() => {
+                    // picked_project keeps the last card. Its previous worker expired
+                    // with the old query, so this search owns its check as well.
+                    retained.into_iter().collect()
+                }
+                (Ok(page), SourceId::Horizon) => {
+                    page.projects.iter().map(|p| p.id.clone()).collect()
+                }
+                _ => Vec::new(),
             };
-            let _ = tx.send(Event::Found(search, offset, result));
-            if !about.is_empty() {
-                let _ = tx.send(Event::About(search, about));
+            if tx.send(Event::Found(search, offset, result)).is_err()
+                || ids.is_empty()
+                || discovery.strong_count() == 0
+            {
+                return;
+            }
+            let browser = horizon::fit::Browser::new(
+                instance.as_ref().filter(|_| query.kind == PackKind::Mod),
+            )
+            .ok();
+            let mut gaps = Vec::new();
+            for id in ids {
+                if discovery.strong_count() == 0 {
+                    return;
+                }
+                let about = browser.as_ref().and_then(|b| b.about(&id, false));
+                if about.as_ref().is_some_and(|a| a.checking) {
+                    gaps.push(id.clone());
+                }
+                if tx.send(Event::About(discovery.clone(), id, about)).is_err() {
+                    return;
+                }
+            }
+            // Publish all the local answers before a slow download can hold up the page.
+            if let Some(browser) = browser.as_ref().filter(|_| !gaps.is_empty()) {
+                browser.prepare();
+            }
+            for id in gaps {
+                if discovery.strong_count() == 0 {
+                    break;
+                }
+                let about = browser.as_ref().and_then(|b| b.about(&id, true));
+                if tx.send(Event::About(discovery.clone(), id, about)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Checks the registry mod `project`, opened from another one's page, as its search would
+    /// have: without an answer its page offers nothing.
+    pub(super) fn check_opened(&self, project: &Project) {
+        let m = &self.mods;
+        let check = project.source == SourceId::Horizon && project.kind == PackKind::Mod;
+        if !check || m.about.contains_key(&project.id) {
+            return;
+        }
+        let (tx, id) = (m.tx.clone(), project.id.clone());
+        let discovery = Arc::downgrade(&m.discovery);
+        let instance = self.selected_instance().cloned();
+        std::thread::spawn(move || {
+            let instance = instance.unwrap_or_else(horizon_launcher::instances::selected);
+            let _game = horizon_launcher::game_shader_api::for_home(&instance.home);
+            let browser = horizon::fit::Browser::new(Some(&instance)).ok();
+            let about = browser.as_ref().and_then(|b| b.about(&id, false));
+            let gap = about.as_ref().is_some_and(|a| a.checking);
+            let _ = tx.send(Event::About(discovery.clone(), id.clone(), about));
+            if let Some(browser) = browser.filter(|_| gap && discovery.strong_count() > 0) {
+                browser.prepare();
+                let _ = tx.send(Event::About(
+                    discovery,
+                    id.clone(),
+                    browser.about(&id, true),
+                ));
             }
         });
     }
@@ -1380,6 +1589,10 @@ impl Launcher {
         let java = self.mods.java.clone();
         let home = self.mods.home();
         std::thread::spawn(move || {
+            // One for all of them: each would read the game's mod calls again.
+            let _game = java
+                .is_none()
+                .then(|| horizon_launcher::game_shader_api::for_home(&home));
             let mut found = HashMap::new();
             for e in entries {
                 // A Horizon row whose file is missing offers Remove, not an update. (A Java
@@ -1391,15 +1604,16 @@ impl Launcher {
                     continue;
                 };
                 let newer = match &java {
-                    Some(target) => java_instance::update_for(&*source, target, &e),
-                    None => installed::update_for(&*source, &e),
+                    Some(target) => java_instance::update_for(&*source, target, &home, &e),
+                    None => installed::update_for(&*source, &home, &e),
                 };
                 if let Ok(Some(v)) = newer {
+                    let offer = installed::Offer::new(&e, &v);
                     found.insert(
                         (e.source, e.project),
                         UpdateOffer {
                             installed_version: e.version,
-                            number: v.number,
+                            offer,
                         },
                     );
                 }
@@ -1409,7 +1623,8 @@ impl Launcher {
     }
 
     /// What Update all updates and what its button counts: each installed pack a newer version
-    /// was found for, but not a Horizon mod whose file is gone now (its row offers Remove).
+    /// was found for, but not a Horizon mod whose file is gone now (its row offers Remove), nor
+    /// one that could only go back to an older version (its row offers that).
     pub(super) fn mods_updatable(&self) -> Vec<&installed::Entry> {
         if self.mods.updates.is_empty() {
             return Vec::new();
@@ -1419,11 +1634,7 @@ impl Launcher {
             .mods
             .installed
             .iter()
-            .filter(|e| {
-                self.mods
-                    .updates
-                    .contains_key(&(e.source, e.project.clone()))
-            })
+            .filter(|e| goes_forward(&self.mods.updates, e))
             .filter(|e| self.mods.java.is_some() || !installed::file_missing(&home, e))
             .collect();
         todo.dedup_by(|a, b| a.source == b.source && a.project == b.project);
@@ -1507,7 +1718,7 @@ impl Launcher {
                             Some(target) => {
                                 java_instance::install(&*source, target, &p, &home, &step)
                             }
-                            None => installed::install(&*source, &p, true, &home, &step),
+                            None => installed::update(&*source, &p, &home, &step),
                         }
                     });
                 match updated {
@@ -1605,10 +1816,29 @@ impl Launcher {
                 }
             }
         }
+        let mut offer = None;
+        if source == SourceId::Horizon && kind == PackKind::Mod {
+            offer = match &request {
+                InstallRequest::Browse(p) | InstallRequest::Companion(p) => {
+                    self.mods.about(p).and_then(|a| a.offer.clone())
+                }
+                InstallRequest::Palette(_) => self.mods.palette_offers.get(id).cloned(),
+                InstallRequest::Installed(..) => None,
+            };
+            if offer.is_none() && !matches!(request, InstallRequest::Installed(..)) {
+                self.mods.message = Some(Err(tr(
+                    "Horizon couldn't verify this release against the selected build.",
+                )
+                .into()));
+                return;
+            }
+        }
         // The first native mod: the trust notice, before anything is installed.
         let first_native = source == SourceId::Horizon
             && self.settings.native_mods_allowed_at.is_none()
-            && horizon::is_native_mod(id);
+            && offer
+                .as_ref()
+                .map_or_else(|| horizon::is_native_mod(id), horizon::fit::Offer::native);
         if first_native {
             self.pending_consent = Some(PendingConsent::Install(request));
             self.content_scroll
@@ -1629,7 +1859,22 @@ impl Launcher {
             trf("Asking {source}…", &[("source", source.label())]),
             0.,
         ));
-        self.mods.updates.remove(&(source, id.clone()));
+        // A new install: its fill starts from nothing, not where the last one stopped.
+        motion::forget("mods-detail-wait");
+        motion::forget(&format!("mods-row-install-{id}"));
+        // An older version than the installed one is only installed once the player says so.
+        let update = known.is_none();
+        let key = (source, id.clone());
+        let offered = self.mods.updates.get(&key).filter(|_| update);
+        let back = offered.filter(|offer| offer.back).and_then(|offer| {
+            let mut entries = self.mods.installed.iter();
+            let entry = entries.find(|e| e.source == source && e.project == id)?;
+            Some((entry.clone(), offer.number.clone()))
+        });
+        // Offered until it is installed: the player can still say no.
+        if back.is_none() {
+            self.mods.updates.remove(&key);
+        }
         let everything = self.mods.everything || self.mods.browse.filters.other_version();
         // A modpack is ported for the selected version as soon as it is imported.
         let resources = self
@@ -1746,8 +1991,8 @@ impl Launcher {
                             tr("Play it from the list above.")
                         ));
                     }
-                    let done = match reviewed_pack {
-                        Some(review) => {
+                    let done = match (reviewed_pack, offer) {
+                        (Some(review), _) => {
                             if !review.confirm_optional_mods(|version, reason| {
                                 let title = trf(
                                     "Install {pack} {version} in {instance}?",
@@ -1765,7 +2010,28 @@ impl Launcher {
                                 &*source, review, &home, &progress,
                             )
                         }
-                        None => installed::install(&*source, &p, everything, &home, &progress),
+                        (None, None) if update && back.is_none() => {
+                            installed::update(&*source, &p, &home, &progress)
+                        }
+                        (None, offer) => {
+                            let ask = |old: &installed::Entry, to: &str| {
+                                confirm_pack(&tx, go_back_question(old, to), "", tr("Go back"))
+                            };
+                            let put = |refusal: horizon::Refusal<'_>| match &offer {
+                                Some(offer) => {
+                                    horizon::fit::install(offer, &home, refusal, &progress)
+                                }
+                                None => installed::install_forward(
+                                    &*source, &p, everything, &home, refusal, &progress,
+                                ),
+                            };
+                            let offered = back.as_ref().map(|(old, to)| (old, to.as_str()));
+                            let done = install_asking(offered, &ask, &put)?;
+                            if back.is_some() {
+                                let _ = tx.send(Event::UpdateApplied(home.clone(), key));
+                            }
+                            Ok(done)
+                        }
                     }?;
                     let (main, deps) = split_installed_names(&done, &p.id);
                     let mods = done
@@ -1845,10 +2111,12 @@ impl Launcher {
             .when(!t.glass, |d| d.w(px(320.)))
             .h(px(theme::FIELD + 4.))
             .px(px(12.))
-            .overflow_hidden()
-            .border_2()
-            .border_color(if focused { t.accent } else { t.outline })
-            .bg(t.well)
+            .cut_straight()
+            .bg(if focused {
+                t.accent.opacity(0.12)
+            } else {
+                t.well
+            })
             .text_size(px(theme::UI.px))
             .cursor_text()
             .child(if t.glass {
@@ -1892,7 +2160,6 @@ impl Launcher {
             field
                 .h(px(44.))
                 .px(px(14.))
-                .border_0()
                 .rounded(px(radius::ROW))
                 .bg(crate::glass_ui::white(if focused {
                     fill::FIELD_FOCUS
@@ -1920,6 +2187,12 @@ impl Launcher {
         // that fit change, so look for updates again.
         let plays = self.selected().cloned();
         let build_changed = self.mods.set_build(plays);
+        if target_changed || (self.mods.java.is_none() && build_changed) {
+            if let Some(palette) = &mut self.palette {
+                palette.reset_mods();
+            }
+            self.mods.palette_offers.clear();
+        }
         if self.mods.loaded && !target_changed && self.mods.java.is_none() && build_changed {
             self.mods.updates.clear();
             self.mods_check_updates();
@@ -2042,23 +2315,30 @@ impl Launcher {
 
     /// The palette's search (`glass_palette`): up to four of Horizon's registry mods for `text`,
     /// answered as [`Event::Palette`]. None for a Java instance, which takes Modrinth's files.
-    pub(super) fn palette_mods(&mut self, text: &str, search: u64) {
-        self.mods_load();
+    pub(super) fn palette_mods(&mut self, text: String, search: Weak<()>) {
         if self.mods.java.is_some() {
             return;
         }
+        let instance = self.selected_instance().cloned();
         let tx = self.mods.tx.clone();
-        let mut query = Query {
-            limit: 4,
-            ..Query::new(text, PackKind::Mod)
-        };
+        let installed = self
+            .mods
+            .installed
+            .iter()
+            .filter(|e| e.source == SourceId::Horizon && e.kind == PackKind::Mod)
+            .map(|e| e.project.clone())
+            .collect();
         std::thread::spawn(move || {
-            query.for_instance(SourceId::Horizon, &horizon_launcher::instances::selected());
-            let found = browser::source(SourceId::Horizon)
-                .ok_or_else(|| "not set up".to_string())
-                .and_then(|s| s.search(&query))
+            if search.strong_count() == 0 {
+                return;
+            }
+            let _game = instance
+                .as_ref()
+                .map(|i| horizon_launcher::game_shader_api::for_home(&i.home));
+            let (found, offers) = horizon::fit::Browser::new(instance.as_ref())
+                .map(|b| b.palette(&text, &installed))
                 .unwrap_or_default();
-            let _ = tx.send(Event::Palette(search, found));
+            let _ = tx.send(Event::Palette(search, found, offers));
         });
     }
 
@@ -2304,6 +2584,9 @@ impl Launcher {
                     ),
             );
         }
+        // A short done line is said as a toast ([`Self::mods_message_tick`]), over the page: it
+        // moves nothing here. A report, a long result and a failure stay on the page until
+        // something replaces them.
         match &self.mods.message {
             Some(Ok(done)) => out.push(
                 plate(&t)
@@ -2316,6 +2599,21 @@ impl Launcher {
             None => {}
         }
         out
+    }
+
+    /// From the drain: a short done line goes to the toast, which eases in and out over the
+    /// page instead of pushing the list down. A report or a result the toast would cut short
+    /// stays on the page ([`toasts`]).
+    pub(super) fn mods_message_tick(&mut self) -> bool {
+        let m = &self.mods;
+        if !matches!(&m.message, Some(Ok(done)) if toasts(done) && m.report.as_ref() != Some(done))
+        {
+            return false;
+        }
+        if let Some(Ok(done)) = self.mods.message.take() {
+            crate::glass_toast::say(done);
+        }
+        true
     }
 
     /// Re-read local/GitHub files when the folder changes, not on every frame.
@@ -2426,11 +2724,18 @@ impl Launcher {
             let dep_status = &dep_statuses[i];
             let key = (e.source, e.project.clone());
             let is_native = self.mods.java.is_none() && native_status::is_native_file(&e.file);
-            let mut right = div().flex().items_center().gap(px(8.));
-            if let Some(number) = self.mods.updates.get(&key) {
+            // Many buttons take a second line rather than the mod's name.
+            let mut right = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .max_w(gpui::relative(0.6));
+            if let Some(offer) = self.mods.updates.get(&key) {
                 let mut update = button(
                     SharedString::from(format!("mods-update-{}", e.project)),
-                    trf("Update to {version}", &[("version", number)]),
+                    offer.label(),
                     Kind::Secondary,
                     &t,
                 );
@@ -2651,6 +2956,7 @@ impl Launcher {
                     icons[i].clone().map(gpui::ImageSource::from),
                     &e.title,
                     40.,
+                    slot_radius(),
                     &t,
                 )),
                 e.title.clone(),
@@ -2756,7 +3062,7 @@ impl Launcher {
         let scroll = self.content_scroll.handle.clone();
         let row = |i: usize| {
             let project = self.mods.results[shown[i]].clone();
-            let icon = self.mods_icon(&project, 56.);
+            let icon = self.mods_icon(&project, 56., 0.);
             let p = &project;
             let m = &self.mods;
             let busy = m.busy.as_ref().map(|b| b.0.as_str());
@@ -2768,7 +3074,7 @@ impl Launcher {
                 Support::No(_) => t.muted,
             };
             let mut right = div().flex().items_center().gap(px(8.)).child(blocks::badge(
-                support.label(),
+                m.fit_label(p).unwrap_or_else(|| support.label()),
                 color,
                 &t,
             ));
@@ -2850,10 +3156,8 @@ impl Launcher {
                         .map(|r| div().text_color(t.ink_soft).child(r.to_string())),
                 )
                 .children(
-                    m.about
-                        .get(&p.id)
-                        .filter(|_| p.source == SourceId::Horizon)
-                        .map(|lines| div().text_color(t.ink_soft).child(lines.join(" · "))),
+                    m.about(p)
+                        .map(|about| div().text_color(t.ink_soft).child(about.lines.join(" · "))),
                 );
             let open = p.clone();
             let name = div()
@@ -3100,8 +3404,21 @@ fn reviews_resource_pack(kind: PackKind, source: SourceId, java: Option<&Target>
     java.is_none() && kind == PackKind::ResourcePack && source == SourceId::Modrinth
 }
 
+/// Whether a done line fits the toast whole: one line, short enough not to be cut off in the
+/// top bar. A longer result (a modpack's summary and what it left off) stays on the page.
+fn toasts(done: &str) -> bool {
+    !done.contains('\n') && done.chars().count() <= 80
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_short_line_passes_as_a_toast() {
+        assert!(toasts("Installed Sodium"));
+        assert!(!toasts("Updated Sodium\nCouldn't update Iris: offline"));
+        assert!(!toasts(&"Installed Sodium, Iris, Lithium and ".repeat(4)));
+    }
+
     use super::*;
 
     #[gpui::test]
@@ -3124,6 +3441,75 @@ mod tests {
         });
     }
 
+    fn offer(number: &str, back: bool) -> installed::Offer {
+        installed::Offer {
+            number: number.into(),
+            back,
+        }
+    }
+
+    #[test]
+    fn a_mod_only_goes_back_to_the_version_the_player_agreed_to() {
+        let app = horizon_entry("app", "2.0.0");
+        let run = |yes: bool| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let ask = |old: &installed::Entry, to: &str| {
+                asked.borrow_mut().push(go_back_question(old, to));
+                yes
+            };
+            let done = install_asking(None, &ask, &|refusal| match refusal(&app, "1.4.0") {
+                Some(why) => Err(why),
+                None => Ok(vec![horizon_entry("app", "1.4.0")]),
+            });
+            let asked = asked.into_inner();
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].contains("2.0.0") && asked[0].contains("1.4.0"));
+            done
+        };
+        assert!(run(false).is_err());
+        assert_eq!(run(true).unwrap()[0].version, "1.4.0");
+    }
+
+    #[test]
+    fn update_all_leaves_out_a_step_back() {
+        let offered = named_version("1.0.0");
+        for (installed, label, all) in [
+            ("2.0.0", "Install 1.0.0 for this Horizon version", false),
+            ("0.9.0", "Update to 1.0.0", true),
+        ] {
+            let entry = horizon_entry("app", installed);
+            let offer = installed::Offer::new(&entry, &offered);
+            assert_eq!(offer.label(), label);
+            let updates = HashMap::from([((SourceId::Horizon, "app".to_owned()), offer)]);
+            assert_eq!(goes_forward(&updates, &entry), all, "{installed}");
+        }
+    }
+
+    fn horizon_entry(id: &str, version: &str) -> installed::Entry {
+        serde_json::from_value(serde_json::json!({
+            "source": "horizon", "kind": "mod", "project": id, "slug": id,
+            "title": "App", "version": version, "number": version,
+            "file": format!("horizon-mods/{id}.hmod"), "checksum": "", "page": ""
+        }))
+        .unwrap()
+    }
+
+    fn named_version(number: &str) -> browser::Version {
+        browser::Version {
+            id: number.into(),
+            number: number.into(),
+            published: String::new(),
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            files: Vec::new(),
+            required: Vec::new(),
+            optional: Vec::new(),
+            dependencies: Vec::new(),
+            pinned: Vec::new(),
+            blocked: None,
+        }
+    }
+
     #[test]
     fn stale_discovery_keeps_only_offers_for_the_still_installed_versions() {
         let entries = ["updated", "unchanged"].map(|id| serde_json::json!({
@@ -3140,14 +3526,14 @@ mod tests {
                     (SourceId::Modrinth, id.into()),
                     UpdateOffer {
                         installed_version: "v1".into(),
-                        number: "2".into(),
+                        offer: offer("2", false),
                     },
                 )
             })
             .collect();
         assert_eq!(
             current_offers(found, &installed),
-            HashMap::from([((SourceId::Modrinth, "unchanged".into()), "2".into())])
+            HashMap::from([((SourceId::Modrinth, "unchanged".into()), offer("2", false))])
         );
     }
 
@@ -3160,11 +3546,15 @@ mod tests {
     }
 
     fn project(kind: PackKind, source: SourceId) -> Project {
+        named_project(kind, source, "example", "Example")
+    }
+
+    fn named_project(kind: PackKind, source: SourceId, id: &str, title: &str) -> Project {
         Project {
             source,
-            id: "example".into(),
-            slug: "example".into(),
-            title: "Example".into(),
+            id: id.into(),
+            slug: id.into(),
+            title: title.into(),
             summary: String::new(),
             author: String::new(),
             downloads: 0,
@@ -3276,6 +3666,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_registry_gap_stays_visible_but_cannot_be_installed_while_checking_or_unchecked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            let mut p = project(PackKind::Mod, SourceId::Horizon);
+            p.loaders.push(horizon::LOADER.into());
+            p.game_versions.push(browser::GAME.into());
+            mods.results.push(p.clone());
+            assert_eq!(mods.shown(), [0]);
+            assert!(mods.checking(&p));
+            assert!(!mods.support(&p).installable());
+            assert_eq!(mods.fit_label(&p), Some("Checking"));
+            mods.about.insert(p.id.clone(), None);
+            assert!(!mods.checking(&p));
+            assert!(!mods.support(&p).installable());
+            assert_eq!(mods.fit_label(&p), Some("Unchecked"));
+            assert_eq!(mods.shown(), [0]);
+            let old = Arc::downgrade(&mods.discovery);
+            mods.set_target(Some("other".into()), None, None);
+            assert!(old.upgrade().is_none());
+            assert!(mods.checking(&p));
+        });
+    }
+
+    #[gpui::test]
+    fn late_palette_results_cannot_replace_the_reopened_or_retargeted_commands(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::glass_palette::Palette;
+        cx.update(|cx| {
+            let result = || vec![project(PackKind::Mod, SourceId::Horizon)];
+            let stale = Palette::new(cx.focus_handle()).begin_mods("example");
+            let mut palette = Palette::new(cx.focus_handle());
+            let current = palette.begin_mods("example");
+            assert!(palette.accept_mods(&current, result()));
+            assert!(!palette.accept_mods(&stale, Vec::new()));
+            assert_eq!(palette.mods[0].title, "Example");
+            palette.reset_mods();
+            assert!(!palette.accept_mods(&current, result()));
+            assert!(palette.mods.is_empty());
+            let old = palette.begin_mods("example");
+            palette.begin_mods("other");
+            assert!(!palette.accept_mods(&old, result()));
+            assert!(palette.mods.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn palette_install_is_independent_of_the_active_pack_tab(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let mut mods = Mods::new(cx);
@@ -3313,7 +3752,7 @@ mod tests {
                 row.loaders.push(horizon::LOADER.into());
                 row.game_versions.push(browser::GAME.into());
                 mods.results.push(row);
-                mods.about.insert("example".into(), vec!["old".into()]);
+                mods.about.insert("example".into(), None);
                 mods.next_offset = Some(2 * PAGE);
                 assert!(mods.picked_project().is_some());
                 let search = mods.search;
@@ -3505,21 +3944,9 @@ mod tests {
     #[test]
     fn show_everything_lists_what_doesnt_run() {
         let project = |id: &str| Project {
-            source: SourceId::Modrinth,
-            id: id.into(),
-            slug: id.into(),
-            title: id.into(),
-            summary: String::new(),
-            author: String::new(),
-            downloads: 0,
-            page: String::new(),
-            icon: None,
-            license: String::new(),
-            kind: PackKind::Mod,
             game_versions: vec!["26.3".into()],
             loaders: vec!["fabric".into()],
-            built_for: None,
-            blocked: None,
+            ..named_project(PackKind::Mod, SourceId::Modrinth, id, id)
         };
         let results: Vec<Project> = ["fabric-api", "ferrite-core", "sodium", "fresh"]
             .into_iter()
@@ -3533,6 +3960,41 @@ mod tests {
         };
         assert_eq!(shown(&results, false, support), [1, 3]);
         assert_eq!(shown(&results, true, support), [0, 1, 2, 3]);
+    }
+
+    #[gpui::test]
+    fn java_instance_hides_horizon_shaders_unless_show_everything_is_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            let shader = Project {
+                source: SourceId::Horizon,
+                id: "aurora".into(),
+                slug: "aurora".into(),
+                title: "Aurora".into(),
+                summary: String::new(),
+                author: String::new(),
+                downloads: 0,
+                page: String::new(),
+                icon: None,
+                license: String::new(),
+                kind: PackKind::Shader,
+                game_versions: vec!["26.3".into()],
+                loaders: vec!["horizon".into()],
+                built_for: None,
+                blocked: None,
+            };
+            mods.kind = PackKind::Shader;
+            mods.results = vec![shader];
+            mods.java = Some(Target {
+                minecraft: "1.21.1".into(),
+                loader: Some("fabric".into()),
+            });
+            assert!(mods.shown().is_empty());
+            mods.everything = true;
+            assert_eq!(mods.shown(), [0]);
+        });
     }
 
     #[test]
@@ -3584,21 +4046,14 @@ mod tests {
             mods.source = SourceId::Modrinth;
 
             let compatible = Project {
-                source: SourceId::Modrinth,
-                id: "faithful".into(),
-                slug: "faithful".into(),
-                title: "Faithful".into(),
-                summary: String::new(),
-                author: String::new(),
-                downloads: 0,
-                page: String::new(),
-                icon: None,
-                license: String::new(),
-                kind: PackKind::ResourcePack,
                 game_versions: vec!["26.3".into()],
                 loaders: vec!["minecraft".into()],
-                blocked: None,
-                built_for: None,
+                ..named_project(
+                    PackKind::ResourcePack,
+                    SourceId::Modrinth,
+                    "faithful",
+                    "Faithful",
+                )
             };
 
             // Fresh default search on page 1 (offset 0) with no compatible results

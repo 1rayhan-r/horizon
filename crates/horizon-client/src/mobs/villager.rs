@@ -394,6 +394,9 @@ pub struct Ext {
     /// `[entities] villager_lobotomize`: whether the last check found the villager stuck
     /// (`villager_lobotomy`). Not saved; `None` until the first check.
     pub lobotomized: Option<bool>,
+    /// `[entities] villager_lobotomize`: cached next recheck/restock timestamps
+    /// (`villager_lobotomy`). Not saved; `None` until the first check.
+    pub lobotomy: Option<lobotomy::State>,
 }
 pub mod lobotomy;
 pub fn ext(m: &Mob) -> Option<&Ext> {
@@ -937,8 +940,8 @@ pub fn meet(
     let mine = requested_items(&mobs[a], table);
     let wanted: Vec<&str> = theirs
         .iter()
+        .filter(|item| !mine.contains(item))
         .map(String::as_str)
-        .filter(|i| !mine.iter().any(|item| item == *i))
         .collect();
     if !wanted.is_empty()
         && let Some(s) =
@@ -1565,6 +1568,7 @@ mod tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: full,
             sturdy_full: 0,
             classes: Arc::from([]),
@@ -1586,7 +1590,8 @@ mod tests {
                 states: vec![
                     flat_state("minecraft:air", false),
                     flat_state("minecraft:grass_block", true),
-                ],
+                ]
+                .into(),
                 air: BlockStateId(0),
                 woods: Default::default(),
                 sign_texts: Default::default(),

@@ -708,6 +708,7 @@ impl Game<'_> {
         let (player, name) = (self.own_uuid(), self.own_profile_name());
         let mut result = s.result.clone();
         self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        self.native_prepare_smithing_result(player, &name, s.pos, &s.inputs, &mut result);
         s.result = result;
     }
     /// `slotsChanged` / `createResult` for the open station.
@@ -788,7 +789,6 @@ impl Game<'_> {
                     s.inputs[1].as_ref(),
                     s.inputs[2].as_ref(),
                 );
-                s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
             }
             // The menu engine keeps the merchant's result (Game::menu_session).
             Kind::Merchant => {}
@@ -799,6 +799,7 @@ impl Game<'_> {
         }
         if s.kind == Kind::Smithing && self.remote.is_none() {
             self.prepare_smithing_answer(&mut s);
+            s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
         }
         self.station = Some(s);
     }
@@ -1790,7 +1791,6 @@ impl Game<'_> {
         )
     }
 
-    #[allow(clippy::needless_question_mark)] // TODO(arismoko/horizon#2273)
     pub(in crate::game) fn item_resource_tooltip(
         &self,
         stack: &ItemStack,
@@ -1799,16 +1799,14 @@ impl Game<'_> {
     ) -> Option<Vec<mod_api::TooltipElement>> {
         self.items().get(&stack.item)?;
         let mod_callbacks = IN_TOOLTIP_CALLBACK.with(|depth| depth.get() == 0);
-        Some(
-            self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
-                .into_iter()
-                .map(|(text, color)| {
-                    text.try_into_api()
-                        .map(|text| mod_api::TooltipElement::Text(text, color))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
-        )
+        self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
+            .into_iter()
+            .map(|(text, color)| {
+                text.try_into_api()
+                    .map(|text| mod_api::TooltipElement::Text(text, color))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
     }
 
     fn build_stack_tooltip_lines(

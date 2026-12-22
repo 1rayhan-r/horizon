@@ -272,8 +272,10 @@ pub(super) fn apply(
             (Species::Camel | Species::CamelHusk, 20, Value::Long(tick)) => {
                 camel::set_synced_pose_tick(m, *tick);
             }
-            // Vex.DATA_FLAGS_ID: charging in bit 0.
-            (Species::Vex, 16, Value::Byte(flags)) => m.extra.flag = flags & 1 != 0,
+            // DATA_FLAGS_ID bit 0 means charging for a Vex and charged (burning) for a Blaze.
+            (Species::Vex | Species::Blaze, 16, Value::Byte(flags)) => {
+                m.extra.flag = flags & 1 != 0
+            }
             // GlowSquid.DATA_DARK_TICKS_REMAINING (after AgeableMob's two).
             (Species::GlowSquid, 18, Value::Int(ticks)) => {
                 horizon_client::mobs::aquatic::set_dark_ticks(m, *ticks);
@@ -350,18 +352,15 @@ pub(super) fn apply(
             (Species::Enderman, 16, Value::Id(state)) => {
                 m.extra.carried = (*state > 0).then_some(BlockStateId(*state as u32));
             }
-            // Zombie.DATA_DROWNED_CONVERSION_ID (after DATA_BABY_ID and
-            // DATA_SPECIAL_TYPE_ID): the conversion's shaking.
-            (Species::Zombie | Species::Husk, 18, Value::Bool(converting)) => {
-                m.extra.counter2 = i32::from(*converting);
-            }
-            // Skeleton.DATA_STRAY_CONVERSION_ID (the first entry after Mob's):
-            // the freezing conversion's shaking.
-            (Species::Skeleton, 16, Value::Bool(converting)) => {
+            // Shaking during conversion. Zombie.DATA_DROWNED_CONVERSION_ID follows
+            // DATA_BABY_ID and DATA_SPECIAL_TYPE_ID. Skeleton.DATA_STRAY_CONVERSION_ID
+            // is the first entry after Mob's.
+            (Species::Zombie | Species::Husk, 18, Value::Bool(converting))
+            | (Species::Skeleton, 16, Value::Bool(converting)) => {
                 m.extra.counter2 = i32::from(*converting);
             }
             // ZombieVillager.DATA_CONVERTING_ID (before its villager data).
-            (Species::ZombieVillager, 19, Value::Bool(converting)) => {
+            (Species::ZombieVillager, 20, Value::Bool(converting)) => {
                 zombie_villager::set_converting(m, *converting);
             }
             // AbstractVillager.DATA_UNHAPPY_COUNTER (after AgeableMob's two):
@@ -375,8 +374,6 @@ pub(super) fn apply(
             | (Species::Piglin | Species::PiglinBrute, 16, Value::Bool(immune)) => {
                 m.extra.flag2 = *immune;
             }
-            // Blaze.DATA_FLAGS_ID: charged 1, which makes it burn.
-            (Species::Blaze, 16, Value::Byte(flags)) => m.extra.flag = flags & 1 != 0,
             // Turtle.HAS_EGG and LAYING_EGG (after AgeableMob's two).
             (Species::Turtle, 18, Value::Bool(has_egg)) => m.extra.flag = *has_egg,
             (Species::Turtle, 19, Value::Bool(laying)) => m.extra.flag2 = *laying,
@@ -410,9 +407,9 @@ pub(super) fn apply(
                 m.extra.variant2 = (*spell).max(0) as u8;
             }
             // Villager.DATA_VILLAGER_DATA and ZombieVillager's (after
-            // Zombie's three): what VillagerProfessionLayer draws.
+            // Zombie's four): what VillagerProfessionLayer draws.
             (Species::Villager, 19, Value::Ids(data))
-            | (Species::ZombieVillager, 20, Value::Ids(data)) => villager_data(m, data, builtin),
+            | (Species::ZombieVillager, 21, Value::Ids(data)) => villager_data(m, data, builtin),
             // Mannequin.DATA_PROFILE (after Avatar's two): whose skin it
             // wears; update_remote_skins resolves it like a tab player's.
             (Species::Mannequin, 17, Value::Profile(profile)) => {
@@ -682,6 +679,75 @@ mod tests {
         assert_eq!(horizon_client::mobs::sync::pose_id(&mob), 7);
     }
 
+    /// 26.4 put Zombie.DATA_FROSTBITE_CONVERSION_ID at 19, so ZombieVillager
+    /// reads converting at 20 and villager data at 21 (26.3 was 19/20).
+    #[test]
+    fn zombie_villager_data_uses_26_4_indexes() {
+        use crate::game::villager_client::server_meta_sync;
+        use horizon_client::{
+            lan::data::SyncData,
+            mobs::{villager::ResolvedProfessions, zombie_villager},
+        };
+        use horizon_protocol::registry::Ids;
+
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:villager_type".into(),
+            Ids::from_names(vec!["minecraft:plains".into()]),
+        );
+        sync.builtin.registries.insert(
+            "minecraft:villager_profession".into(),
+            Ids::from_names(vec!["minecraft:none".into()]),
+        );
+        let professions = ResolvedProfessions::vanilla();
+        let mut mob = fixture_mob("minecraft:zombie_villager");
+        // The fixture wire registry only assigns an id to none.
+        mob.extra.profession = Default::default();
+
+        let meta_of = |mob: &Mob| {
+            let (mut meta, mut defaults) = (Vec::new(), Vec::new());
+            server_meta_sync(
+                mob,
+                &sync,
+                Vec::new(),
+                (None, 0),
+                &mut meta,
+                &mut defaults,
+                &professions,
+            );
+            (meta, defaults)
+        };
+
+        let (meta, defaults) = meta_of(&mob);
+        assert!(
+            meta.iter().any(|(index, kind, value)| {
+                *index == 21 && *kind == s::VILLAGER_DATA && matches!(value, Value::Ids(_))
+            }),
+            "villager data at 21: {meta:?}"
+        );
+        assert!(
+            !meta
+                .iter()
+                .any(|(index, kind, _)| *index == 20 && *kind == s::VILLAGER_DATA),
+            "no villager data at 20: {meta:?}"
+        );
+        assert!(
+            defaults.iter().any(|(index, kind, value)| {
+                *index == 20 && *kind == s::BOOLEAN && matches!(value, Value::Bool(false))
+            }),
+            "converting default at 20: {defaults:?}"
+        );
+
+        zombie_villager::set_converting(&mut mob, true);
+        let (meta, _) = meta_of(&mob);
+        assert!(
+            meta.iter().any(|(index, kind, value)| {
+                *index == 20 && *kind == s::BOOLEAN && matches!(value, Value::Bool(true))
+            }),
+            "converting at 20: {meta:?}"
+        );
+    }
+
     #[test]
     fn named_villager_outfits_are_tracked_only_for_horizon_clients() {
         use crate::game::villager_client::{receive, server_meta_sync};
@@ -713,7 +779,7 @@ mod tests {
         let chunks = [(0, 0)].into_iter().collect();
         for (kind, index) in [
             ("minecraft:villager", 19),
-            ("minecraft:zombie_villager", 20),
+            ("minecraft:zombie_villager", 21),
         ] {
             let (mut server, mut client) = (fixture_mob(kind), fixture_mob(kind));
             // Zombie villagers roll a random profession at construction; the
@@ -1717,11 +1783,11 @@ mod tests {
             )],
         );
         assert_eq!(name(&m), ("desert", "librarian", 123456));
-        // A zombie villager's data comes after Zombie's three entries.
+        // A zombie villager's data comes after Zombie's four entries.
         let mut z = mob("minecraft:zombie_villager").unwrap();
         apply(
             &mut z,
-            &[(20, s::VILLAGER_DATA, Value::Ids(vec![desert, farmer, 3]))],
+            &[(21, s::VILLAGER_DATA, Value::Ids(vec![desert, farmer, 3]))],
         );
         assert_eq!(name(&z), ("desert", "farmer", 3));
     }
@@ -1967,7 +2033,7 @@ mod tests {
                 steer: true,
                 ..Default::default()
             });
-            equine::ridden_step(&mut m, &context);
+            equine::ridden_step(&mut m, &context, None);
             // tickBoost post-increments, then boostFactor reads boostTime 1.
             let boost = 1.0 + FACTOR * (1.0_f32 / TOTAL as f32 * std::f32::consts::PI).msin();
             let expected = (0.25_f64 * steer) as f32 * boost;

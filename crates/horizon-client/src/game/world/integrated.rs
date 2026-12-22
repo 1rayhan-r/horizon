@@ -31,9 +31,9 @@ use horizon_protocol::{crypto::offline_uuid, text::translatable};
 use std::{
     net::TcpListener,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -136,6 +136,12 @@ struct Flags {
     /// included: the window lists its station menus by them, as the server
     /// takes the owner's buttons by them (`stonecutter_table`).
     stations: Mutex<Option<Arc<horizon_client::stations::StationData>>>,
+    /// Epoch bumped by the server thread when the window must drop its far-terrain
+    /// `Lod` and pending `LodRequest` (e.g. before removing vanilla native stores during
+    /// `reset_vanilla`), plus the acknowledgement state the window signals once cleared.
+    lod_evict_epoch: AtomicU64,
+    lod_evict_ack: Mutex<u64>,
+    lod_evict_done: Condvar,
 }
 
 impl Flags {
@@ -172,6 +178,57 @@ impl Flags {
         }
         true
     }
+
+    /// Ask the window thread to drop its far-terrain `Lod` and pending `LodRequest`,
+    /// waiting up to `timeout` (or until `stop` is requested) for it to acknowledge.
+    pub(super) fn evict_client_lod(&self, timeout: Duration) -> bool {
+        let target = self.lod_evict_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let deadline = Instant::now() + timeout;
+        let mut ack = self
+            .lod_evict_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *ack < target && !self.stop.load(Ordering::Acquire) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, result) = self
+                .lod_evict_done
+                .wait_timeout(ack, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ack = guard;
+            if result.timed_out() && *ack < target {
+                return false;
+            }
+        }
+        *ack >= target
+    }
+
+    /// Run `clear` on the window thread if the server thread bumped `lod_evict_epoch`
+    /// since the last acknowledgement, then wake the waiting server thread.
+    #[cfg(test)]
+    pub(super) fn service_lod_eviction(&self, clear: impl FnOnce()) {
+        let target = self.lod_evict_epoch.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        let already = *self
+            .lod_evict_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if already >= target {
+            return;
+        }
+        clear();
+        let mut ack = self
+            .lod_evict_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *ack < target {
+            *ack = target;
+        }
+        self.lod_evict_done.notify_all();
+    }
 }
 
 // Signal even if serve returns an error or unwinds; no game data is touched here.
@@ -186,6 +243,52 @@ impl Drop for Finished {
 /// Work the window hands its server thread (`MinecraftServer.execute`).
 type Task = Box<dyn FnOnce(&mut Game<'_>) + Send>;
 
+type FarSource = Arc<dyn horizon_client::streaming::LodSource>;
+
+/// A single lookup for this visit to a level. A busy server may answer
+/// after CALL_TIMEOUT. Keep the receiver until it answers or we leave.
+pub(super) struct LodRequest {
+    pub(super) dim: Dim,
+    reply: Receiver<Option<FarSource>>,
+    retry_at: Instant,
+}
+
+impl LodRequest {
+    fn poll(
+        slot: &mut Option<Self>,
+        dim: Dim,
+        now: Instant,
+        ask: impl FnOnce(Sender<Option<FarSource>>),
+    ) -> Option<FarSource> {
+        if let Some(pending) = slot
+            && pending.dim == dim
+        {
+            match pending.reply.try_recv() {
+                Ok(Some(source)) => {
+                    *slot = None;
+                    return Some(source);
+                }
+                Err(TryRecvError::Empty) => return None,
+                // The level might not be installed yet. Limit retries only
+                // after a miss, never replace a request still in flight.
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    if now < pending.retry_at {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (tx, reply) = channel();
+        *slot = Some(Self {
+            dim,
+            reply,
+            retry_at: now + Duration::from_millis(250),
+        });
+        ask(tx);
+        None
+    }
+}
+
 /// The window's handle on its server thread.
 pub(super) struct Integrated {
     flags: Arc<Flags>,
@@ -198,6 +301,50 @@ pub(super) struct Integrated {
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
+    /// If the server thread bumped `lod_evict_epoch` since the last acknowledgement,
+    /// returns the target epoch for the window to clear and acknowledge.
+    pub(super) fn pending_lod_eviction(&self) -> Option<u64> {
+        let target = self.flags.lod_evict_epoch.load(Ordering::Acquire);
+        if target == 0 {
+            return None;
+        }
+        let already = *self
+            .flags
+            .lod_evict_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (already < target).then_some(target)
+    }
+
+    /// Acknowledge a far-terrain eviction epoch after `Game::clear_lod` has finished.
+    pub(super) fn ack_lod_eviction(&self, target: u64) {
+        let mut ack = self
+            .flags
+            .lod_evict_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *ack < target {
+            *ack = target;
+        }
+        self.flags.lod_evict_done.notify_all();
+    }
+
+    pub(super) fn poll_lod_source(
+        &self,
+        dim: Dim,
+        pending: &mut Option<LodRequest>,
+    ) -> Option<FarSource> {
+        if self.stopped() {
+            *pending = None;
+            return None;
+        }
+        LodRequest::poll(pending, dim, Instant::now(), |tx| {
+            self.post(move |game| {
+                let _ = tx.send(game.lod_source_in(dim));
+            });
+        })
+    }
+
     /// Queue every change, even if the currently published tree still has the requested state:
     /// an earlier update may be waiting for a busy server thread.
     fn queue_pregen_option(&self, enabled: bool) {
@@ -448,6 +595,12 @@ impl Serving {
     /// The window reads this as `MinecraftServer.isCurrentlySaving`.
     pub(super) fn set_saving(&self, saving: bool) {
         self.flags.saving.store(saving, Ordering::Relaxed);
+    }
+
+    /// Ask the integrated window to drop its far-terrain `Lod` and pending `LodRequest`
+    /// so shared `SaveDir` / native store handles are released before terrain erasure.
+    pub(in crate::game) fn evict_client_lod(&self, timeout: Duration) -> bool {
+        self.flags.evict_client_lod(timeout)
     }
 }
 enum Publish {
@@ -1050,11 +1203,8 @@ impl Game<'_> {
         startup::time("server.wait_rest", || self.join_world_rest())?;
         self.perf.world_opening();
         let open_step = startup::step("server.open_world");
-        self.finish_open_world(prepared)?;
+        self.finish_open_world_with_sync(prepared, opening.sync)?;
         drop(open_step);
-        if let Some(sync) = opening.sync {
-            startup::time("server.sync_adopt", || sync.adopt(&self.pack_files()));
-        }
         let saved = Box::new(self.level.clone());
         // IntegratedServer runs the server mods; the window the client mods.
         startup::time("server.start_mods", || self.start_mods());
@@ -1067,7 +1217,8 @@ impl Game<'_> {
             default_game_mode: self.level.mode(),
             // Only the owner until it is opened to the LAN.
             guest_commands: false,
-            force_game_mode: false,
+            // `IntegratedServer.forceGameMode` starts true.
+            force_game_mode: true,
             hardcore: self.level.hardcore,
             view_distance,
             simulation_distance: self.settings.simulation_distance.max(2),
@@ -1132,7 +1283,7 @@ impl Game<'_> {
         let settings = LanSettings {
             port: 0,
             guest_commands: false,
-            force_game_mode: false,
+            force_game_mode: true,
         };
         startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
         let commands = self.allow_commands();
@@ -1474,7 +1625,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        match pending {
+        let opened = match pending {
             Publish::Open(listener, settings) => {
                 if let Err(e) = host.hub.lan.listen_on(listener, true) {
                     log::error!("Horizon: Open to LAN: {e}");
@@ -1485,6 +1636,7 @@ impl Game<'_> {
                 host.hub.config.guest_commands = settings.guest_commands && allow_commands;
                 // The levels, the kept node answers and the node sight follow, as on any op change.
                 self.resend_commands_filtered();
+                true
             }
             Publish::Close => {
                 host.hub.lan.stop_listening();
@@ -1505,7 +1657,13 @@ impl Game<'_> {
                         translatable("multiplayer.disconnect.server_shutdown", &[]),
                     );
                 }
+                false
             }
+        };
+        if opened {
+            // `IntegratedServer.publishServer(scope, allowCommands, port)`:
+            // `setGuestCommandAccess` updates the permissions, then the modes.
+            self.update_game_mode_based_on_permission();
         }
     }
     /// The world options screen's state, read on the server.
@@ -1569,7 +1727,6 @@ impl Game<'_> {
 }
 
 /// The server thread: a game of its own over the shared resources.
-#[allow(clippy::too_many_arguments)]
 fn serve(
     res: &Arc<Resources>,
     pack: PackResources,
@@ -1734,6 +1891,23 @@ impl Game<'_> {
     }
 }
 
+#[cfg(test)]
+fn test_server(
+    tasks: Sender<Task>,
+    flags: Arc<Flags>,
+    thread: Option<JoinHandle<()>>,
+) -> Integrated {
+    Integrated {
+        flags,
+        thread,
+        emergency_save: None,
+        tasks,
+        world_name: String::new(),
+        save_folder: String::new(),
+        rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
+    }
+}
+
 /// A window's handle on a server that is `game` itself, with no thread: for a
 /// test of what the server publishes to its window.
 #[cfg(test)]
@@ -1747,16 +1921,12 @@ pub(super) fn serve_in_place(game: &mut Game<'_>) -> Integrated {
         pending: None,
         load: LoadPhase::default(),
     });
-    Integrated {
-        flags,
-        thread: None,
-        emergency_save: None,
-        tasks,
-        world_name: String::new(),
-        save_folder: String::new(),
-        rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-    }
+    test_server(tasks, flags, None)
 }
+
+#[cfg(test)]
+#[path = "integrated/default_gamemode_tests.rs"]
+mod default_gamemode_tests;
 
 #[cfg(test)]
 pub(super) fn with_export_clock(test: impl FnOnce(&Integrated)) {
@@ -1767,6 +1937,76 @@ pub(super) fn with_export_clock(test: impl FnOnce(&Integrated)) {
 pub(super) mod tests {
     use super::*;
     use mod_api::prelude::*;
+
+    #[test]
+    fn a_late_lod_source_is_used_without_queuing_another_lookup() {
+        struct Source;
+        impl horizon_client::streaming::LodSource for Source {
+            fn sampler(self: Arc<Self>) -> Box<dyn horizon_client::streaming::LodSampler> {
+                unreachable!()
+            }
+        }
+        let mut pending = None;
+        let now = Instant::now();
+        let later = now + CALL_TIMEOUT + Duration::from_secs(1);
+        let mut reply = None;
+        let dim = Dim::Overworld;
+        assert!(LodRequest::poll(&mut pending, dim, now, |tx| reply = Some(tx)).is_none());
+        assert!(
+            LodRequest::poll(&mut pending, dim, later, |_| panic!("duplicate lookup")).is_none()
+        );
+        let source: FarSource = Arc::new(Source);
+        reply.unwrap().send(Some(source.clone())).unwrap();
+        let received =
+            LodRequest::poll(&mut pending, dim, later, |_| panic!("lost reply")).unwrap();
+        assert!(Arc::ptr_eq(&received, &source));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_split_guest_cannot_drain_edits_while_the_owner_waits_for_its_lod_source() {
+        use horizon_client::{chunk::Chunk, lan::handoff};
+        use horizon_core::LevelName;
+
+        super::super::native_entity_refs::tests::with_client_game(|guest| {
+            let _pipe = super::super::native_client_session::tests::logged_client(guest);
+            guest.options.split_guest = true;
+            let dim = Dim::Overworld;
+            let mut pending = None;
+            let mut reply = None;
+            let now = Instant::now();
+            assert!(LodRequest::poll(&mut pending, dim, now, |tx| reply = Some(tx)).is_none());
+            let edit = Arc::new(Chunk::empty(31, 19));
+            handoff::changed(LevelName::OVERWORLD, &edit);
+            guest.update_world();
+            assert!(guest.remote.is_some());
+            reply
+                .unwrap()
+                .send(Some(guest.streaming.lod_source()))
+                .unwrap();
+            assert!(LodRequest::poll(&mut pending, dim, now, |_| panic!("lost reply")).is_some());
+            let edits = handoff::take_changed(dim.id());
+            assert!(edits.iter().any(|chunk| Arc::ptr_eq(chunk, &edit)));
+        });
+    }
+
+    #[test]
+    fn a_missing_lod_level_is_retried_and_old_replies_are_retired() {
+        let mut pending = None;
+        let now = Instant::now();
+        let dim = Dim::Overworld;
+        assert!(LodRequest::poll(&mut pending, dim, now, |tx| tx.send(None).unwrap()).is_none());
+        assert!(LodRequest::poll(&mut pending, dim, now, |_| panic!("immediate retry")).is_none());
+        let later = now + Duration::from_secs(1);
+        let mut old = None;
+        assert!(LodRequest::poll(&mut pending, dim, later, |tx| old = Some(tx)).is_none());
+        let mut end = None;
+        assert!(LodRequest::poll(&mut pending, Dim::End, later, |tx| end = Some(tx)).is_none());
+        assert!(old.unwrap().send(None).is_err());
+        drop(pending);
+        assert!(end.unwrap().send(None).is_err());
+    }
 
     fn jail() -> mod_api::PermissionNode {
         mod_api::PermissionNode::new("test.jail", mod_api::PermissionValueType::Boolean)
@@ -1955,15 +2195,7 @@ pub(super) mod tests {
         let previous = std::panic::take_hook();
         horizon_client::crash::install(home.clone(), "client");
         let (tasks, receiver) = channel::<Task>();
-        let mut server = Integrated {
-            emergency_save: None,
-            flags: Arc::new(Flags::default()),
-            thread: None,
-            tasks,
-            world_name: String::new(),
-            save_folder: String::new(),
-            rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-        };
+        let mut server = test_server(tasks, Arc::new(Flags::default()), None);
         assert!(server.post(|_| {
             let _guard = horizon_client::crash::enter_native_mod(horizon_client::crash::ModCall {
                 id: "example:posted",
@@ -2282,15 +2514,7 @@ pub(super) mod tests {
     #[test]
     fn pregen_toggle_back_is_queued_while_server_is_busy() {
         let (tasks, waiting_server) = channel();
-        let server = Integrated {
-            emergency_save: None,
-            flags: Arc::new(Flags::default()),
-            thread: None,
-            tasks,
-            world_name: String::new(),
-            save_folder: String::new(),
-            rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-        };
+        let server = test_server(tasks, Arc::new(Flags::default()), None);
         // The receiver deliberately does not run either task between the updates. In particular,
         // the dispatcher can still show the old value when the owner toggles back.
         server.queue_pregen_option(true);
@@ -2334,15 +2558,11 @@ pub(super) mod tests {
         let flags = Arc::new(Flags::default());
         let (release, wait) = channel();
         let (tasks, _) = channel();
-        let server = Integrated {
-            emergency_save: None,
-            flags: flags.clone(),
-            thread: Some(std::thread::spawn(move || wait.recv().unwrap())),
+        let server = test_server(
             tasks,
-            world_name: String::new(),
-            save_folder: String::new(),
-            rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-        };
+            flags.clone(),
+            Some(std::thread::spawn(move || wait.recv().unwrap())),
+        );
         server.request_stop();
         assert!(flags.stop.load(Ordering::Relaxed));
         assert!(!server.stopped());
@@ -2355,17 +2575,13 @@ pub(super) mod tests {
         let flags = Arc::new(Flags::default());
         let saving = flags.clone();
         let (tasks, _) = channel();
-        let server = Integrated {
-            emergency_save: None,
+        let server = test_server(
+            tasks,
             flags,
-            thread: Some(std::thread::spawn(move || {
+            Some(std::thread::spawn(move || {
                 *saving.failure.lock().unwrap() = Some("disk write failed".into());
             })),
-            tasks,
-            world_name: String::new(),
-            save_folder: String::new(),
-            rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
-        };
+        );
         assert_eq!(server.stop().unwrap_err().to_string(), "disk write failed");
     }
 }

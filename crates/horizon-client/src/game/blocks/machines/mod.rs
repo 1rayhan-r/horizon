@@ -100,8 +100,10 @@ impl HopperState {
 
 impl Game<'_> {
     pub(super) fn hopper_cooldown(&self, pos: Pos) -> i32 {
+        // Kept, and saved, at the stored position: `pos` may name any alias.
+        let pos = self.world.block_entities.stored(pos);
         self.hoppers
-            .get(&self.world.block_entities.stored(pos))
+            .get(&pos)
             .map_or_else(
                 || {
                     self.world
@@ -807,13 +809,8 @@ impl StampedItemColumns {
 }
 
 fn bone_meal_stack() -> &'static ItemStack {
-    static STACK: std::sync::LazyLock<ItemStack> = std::sync::LazyLock::new(|| ItemStack {
-        stack_id: horizon_core::provenance::StackId::NONE,
-        item: "minecraft:bone_meal".into(),
-        count: 1,
-        damage: 0,
-        extra: None,
-    });
+    static STACK: std::sync::LazyLock<ItemStack> =
+        std::sync::LazyLock::new(|| ItemStack::new("minecraft:bone_meal", 1));
     &STACK
 }
 
@@ -1006,6 +1003,8 @@ impl Game<'_> {
     /// [`Self::container_changed`] at one position: the chunk is modified and the
     /// container's comparators re-read it.
     fn container_changed_at(&mut self, pos: Pos) {
+        // A hopper asleep below reads this container.
+        self.world.block_entities.wake_below(&pos);
         self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         self.with_level(|b, level, ticks| {
             b.container_changed(level, ticks, BlockPos::new(pos.0, pos.1, pos.2))
@@ -1327,6 +1326,98 @@ impl Game<'_> {
         }
         let state = self.world.block(pos.0, pos.1, pos.2);
         self.hopper_try_move_items_with_state(pos, state);
+        self.sleep_idle_hopper(pos, state);
+    }
+    /// Puts the hopper at `pos` to sleep when nothing it can reach could change
+    /// without waking it: it is switched off by redstone (`state_changed` wakes
+    /// it), or it is empty and has no container (block, minecart or boat) above
+    /// to take from. Items that land in its suck area wake it
+    /// (`wake_hoppers_near_items`), and so does a change to the block above or
+    /// to the container there (`BlockEntities::wake_below`, `container_changed`).
+    /// A minecart or boat reaching it wakes it too (`wake_hoppers_near_vehicles`).
+    /// It stays awake while a mod answers for entity containers, has a
+    /// `prepare_hopper_transfer` subscriber, or has a hopper beside or above it;
+    /// a hopper placed there later wakes it (`BlockEntities::wake_neighbours`).
+    fn sleep_idle_hopper(&mut self, pos: Pos, state: BlockStateId) {
+        if self
+            .hoppers
+            .get(&self.world.block_entities.stored(pos))
+            .is_some_and(|h| h.cooldown > 0)
+            // `prepare_hopper_transfer` runs for every attempt of an enabled
+            // hopper, empty ones too: a subscriber keeps its hoppers awake.
+            || mod_api::__private::listened(mod_api::HookId::PrepareHopperTransfer)
+        {
+            return;
+        }
+        let above = (pos.0, pos.1 + 1, pos.2);
+        let c = self.containers();
+        let facts = self.res.facts();
+        // A hopper feeding this one from the side or from above reads when this
+        // one ticked (`tickedGameTime`), disabled or not: keep it ticking.
+        let hopper_beside = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
+            .iter()
+            .any(|(dx, dy, dz)| {
+                horizon_client::block_entity_types::factory_block(
+                    &facts
+                        .get(self.world.block(pos.0 + dx, pos.1 + dy, pos.2 + dz))
+                        .name,
+                ) == "minecraft:hopper"
+            });
+        let enabled = c.prop(state, "enabled") != Some("false");
+        let busy = enabled
+            && match c.view(pos, false) {
+                None => true,
+                Some(view) => {
+                    !c.is_empty(&view)
+                        || !self.carts.is_empty()
+                        || !self.boats.is_empty()
+                        || mod_api::has_entity_providers(&ENTITY_AUTOMATION)
+                        || c.hopper_insertion_view(above).is_some()
+                }
+            };
+        if hopper_beside || busy {
+            return;
+        }
+        if enabled && self.item_part_at(above, Direction::Down).is_some() {
+            return;
+        }
+        self.world.block_entities.sleep(pos);
+    }
+    /// Wakes the sleeping hoppers whose suck area (`Hopper.SUCK_AABB`) a dropped
+    /// item's box reaches, before the pickups and again before the hoppers tick.
+    pub(super) fn wake_hoppers_near_items(&mut self) {
+        let entities = &mut self.world.block_entities;
+        if entities.any_asleep() {
+            for item in &self.dropped {
+                Self::wake_hoppers_reaching(entities, item.bounds());
+            }
+        }
+    }
+    /// Wakes the sleeping hoppers a minecart or boat could be taken from: those
+    /// whose container cell above, or suck area, the vehicle's box reaches.
+    /// Runs before the block entities tick.
+    pub(super) fn wake_hoppers_near_vehicles(&mut self) {
+        let entities = &mut self.world.block_entities;
+        if entities.any_asleep() {
+            let carts = self.carts.iter().map(|c| c.bounds());
+            for b in carts.chain(self.boats.iter().map(|b| b.bounds())) {
+                Self::wake_hoppers_reaching(entities, b);
+            }
+        }
+    }
+    /// Wakes the block entities (hoppers) whose block or the two above it meet `b`.
+    fn wake_hoppers_reaching(
+        entities: &mut horizon_client::block_entities::BlockEntities,
+        b: horizon_core::geometry::Aabb,
+    ) {
+        let (lo, hi) = (b.min_position(), b.max_position());
+        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
+            for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+                for y in lo.y.floor() as i32 - 1..=hi.y.floor() as i32 {
+                    entities.wake(&(x, y, z));
+                }
+            }
+        }
     }
     /// Drops the cooldowns of hoppers whose block entity is gone.
     pub(super) fn forget_gone_hoppers(&mut self) {
@@ -1378,6 +1469,7 @@ impl Game<'_> {
     /// `Hopper.SUCK_AABB` runs `tryMoveItems` with that item as the pickup, in
     /// the entity phase, before the hopper's own tick counts its cooldown down.
     pub(super) fn hoppers_catch_items(&mut self, item_ticks: &FxHashMap<u32, Option<Vec3>>) {
+        self.wake_hoppers_near_items();
         let mut i = 0;
         while i < self.dropped.len() {
             let item = &self.dropped[i];
@@ -2236,15 +2328,11 @@ impl Game<'_> {
     /// stamp, so any write since they were built (an item's move, an
     /// explosion's push, a command, a pickup) makes them scan, then rebuild.
     fn cart_suck_items(&mut self, hopper: &View, min: [f64; 3], max: [f64; 3]) -> bool {
-        if !self
-            .pickup_columns
-            .get_or_insert_with(Default::default)
-            .may_reach_area(
-                &self.dropped,
-                (min[0].floor() as i32, max[0].floor() as i32),
-                (min[2].floor() as i32, max[2].floor() as i32),
-            )
-        {
+        if !self.pickup_columns.get_or_insert_default().may_reach_area(
+            &self.dropped,
+            (min[0].floor() as i32, max[0].floor() as i32),
+            (min[2].floor() as i32, max[2].floor() as i32),
+        ) {
             return false;
         }
         self.suck_item_entities(None, hopper, min, max)
@@ -2332,14 +2420,14 @@ impl Game<'_> {
         }
         let Some(slot) = slot else {
             self.dispenser_event(1001, key, 0);
-            if !dropper {
-                self.post_block_game_event(
-                    "minecraft:block_activate",
-                    [pos.x, pos.y, pos.z],
-                    None,
-                    Some(state),
-                );
-            }
+            // 26.4 `DispenserBlock.dispenseFrom` emits BLOCK_ACTIVATE on an empty
+            // dispense for droppers too.
+            self.post_block_game_event(
+                "minecraft:block_activate",
+                [pos.x, pos.y, pos.z],
+                None,
+                Some(state),
+            );
             return Ok(());
         };
         let Some(facing) = self
@@ -2683,17 +2771,10 @@ mod brewing_fuel_transfer_tests {
     #[test]
     #[ignore = "daily"]
     fn a_hopper_keeps_one_cooldown_at_every_alias() {
-        #[derive(Debug)]
-        struct RepeatX4;
-        impl horizon_core::chunk_alias::ChunkAlias for RepeatX4 {
-            fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
-                [cx.rem_euclid(4), cz]
-            }
-        }
         with_game(|game| {
             game.world
                 .set_alias(horizon_core::chunk_alias::LevelAlias::new(Some(
-                    std::sync::Arc::new(RepeatX4),
+                    std::sync::Arc::new(horizon_core::chunk_alias::RepeatX(4)),
                 )));
             let pos = hopper_under_a_resting_item(game, 1);
             game.hoppers_catch_items(&FxHashMap::from_iter([(2, None)]));
@@ -2978,6 +3059,56 @@ mod brewing_fuel_transfer_tests {
             let stack = containers.get(&collected, 0).unwrap();
             assert_eq!(stack.item.as_ref(), "minecraft:stone");
             assert_eq!(stack.count, 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_idle_hopper_sleeps_and_wakes_for_what_it_could_take() {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let pos = (8, 64, 8);
+            let above = (8, 65, 8);
+            let block = |game: &mut Game<'_>, at: Pos, name: &str| {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                game.world.set(at.0, at.1, at.2, state).unwrap();
+            };
+            block(game, pos, "minecraft:hopper");
+            game.world
+                .block_entities
+                .insert(pos, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
+            game.tick_hopper(pos);
+            assert!(game.world.block_entities.is_asleep(&pos));
+            // A chest filled above wakes it, and it takes from the chest.
+            block(game, above, "minecraft:chest");
+            game.world
+                .block_entities
+                .insert(above, BlockEntity::Chest(vec![None; 27]));
+            assert!(!game.world.block_entities.is_asleep(&pos));
+            game.tick_hopper(pos);
+            assert!(
+                !game.world.block_entities.is_asleep(&pos),
+                "a chest is above"
+            );
+            game.world.block_entities.sleep(pos);
+            if let Some(BlockEntity::Chest(slots)) = game.world.block_entities.get_mut(&above) {
+                slots[0] = Some(ItemStack::new("minecraft:stone", 3));
+            }
+            game.container_changed(above);
+            assert!(!game.world.block_entities.is_asleep(&pos));
+            game.hoppers.get_mut(&pos).unwrap().cooldown = 0;
+            game.hopper_try_move_items(pos);
+            let containers = game.containers();
+            let view = containers.view(pos, false).unwrap();
+            assert_eq!(containers.get(&view, 0).unwrap().count, 1);
+            // A provider whose answer changed above wakes it.
+            game.world.block_entities.sleep(pos);
+            game.after_commit_here(crate::game::transactions::After::Capabilities(above));
+            assert!(!game.world.block_entities.is_asleep(&pos));
         });
     }
 
@@ -3444,13 +3575,7 @@ mod mod_container_tests {
     /// bookshelf slot of 64 offered, a chest slot 64 and then the rest of 64.
     #[test]
     fn a_slot_takes_up_to_its_containers_limit() {
-        let books = |count| ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:book".into(),
-            count,
-            damage: 0,
-            extra: None,
-        };
+        let books = |count| ItemStack::new("minecraft:book", count);
         let limit = |kind| {
             let view = View {
                 parts: vec![((0, 0, 0), 6)],
@@ -3562,16 +3687,6 @@ mod part_front_tests {
     use mod_api::BlockUpdateFlags;
     use std::sync::Arc;
 
-    fn stack(item: &str, count: u32) -> ItemStack {
-        ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: item.into(),
-            count,
-            damage: 0,
-            extra: None,
-        }
-    }
-
     /// A crafter facing west into a pipe that hands on east, back into the crafter: the four
     /// sticks land in its grid, and using up the planks takes none of them.
     #[test]
@@ -3610,8 +3725,8 @@ mod part_front_tests {
                 Ok(true)
             );
             if let Some(BlockEntity::Crafter(c)) = game.world.block_entities.get_mut(&(2, 64, 8)) {
-                c.items[3] = Some(stack("minecraft:oak_planks", 1));
-                c.items[6] = Some(stack("minecraft:oak_planks", 1));
+                c.items[3] = Some(ItemStack::new("minecraft:oak_planks", 1));
+                c.items[6] = Some(ItemStack::new("minecraft:oak_planks", 1));
             }
             let dropped = game.dropped.len();
             game.dispense_from(BlockPos::new(2, 64, 8), crafter)
@@ -3670,7 +3785,7 @@ mod part_front_tests {
             );
             if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(2, 64, 8))
             {
-                items[0] = Some(stack("minecraft:stick", 2));
+                items[0] = Some(ItemStack::new("minecraft:stick", 2));
             }
             let dropped = game.dropped.len();
             game.dispense_from(BlockPos::new(2, 64, 8), dropper)
@@ -3747,7 +3862,7 @@ mod part_front_tests {
                 if let Some(BlockEntity::Chest(items)) =
                     game.world.block_entities.get_mut(&(0, 64, z))
                 {
-                    items[4] = Some(stack("minecraft:stick", 2));
+                    items[4] = Some(ItemStack::new("minecraft:stick", 2));
                 }
                 game.dispense_from(BlockPos::new(0, 64, z), dropper)
                     .unwrap();
@@ -3777,8 +3892,8 @@ mod part_front_tests {
                 if let Some(BlockEntity::Crafter(c)) =
                     game.world.block_entities.get_mut(&(0, 64, z))
                 {
-                    c.items[0] = Some(stack("minecraft:oak_planks", 1));
-                    c.items[3] = Some(stack("minecraft:oak_planks", 1));
+                    c.items[0] = Some(ItemStack::new("minecraft:oak_planks", 1));
+                    c.items[3] = Some(ItemStack::new("minecraft:oak_planks", 1));
                 }
                 let items = game.dropped.len();
                 game.dispense_from(BlockPos::new(0, 64, z), crafter)

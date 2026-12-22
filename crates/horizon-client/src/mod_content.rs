@@ -1066,6 +1066,7 @@ struct NewItem {
     crafting_remainder: Option<String>,
     block: Option<String>,
     arm_pose: Option<horizon_mod_package::content::ArmPose>,
+    shrink_after_ticks: Option<std::num::NonZeroU16>,
     /// Explicit standing/wall placement: wall block, attachment direction, hanging sign.
     wall_pair: Option<(String, &'static str, bool)>,
     /// Own mod block id for a generated `BlockItem`, so `block-behaviours.json`
@@ -1106,6 +1107,20 @@ struct Plan<'a> {
     names: BTreeMap<String, String>,
     /// Resolved `suspicious_stew_effects` declared by mod blocks, keyed by block id.
     stew_effects: BTreeMap<String, Vec<(String, i32)>>,
+}
+
+/// Freeze the component types native mods register, from network id `first`, for the wire
+/// codec and for the item patch decoder alike. Recipes decode component patches as their
+/// content loads, so both must know the names before any content is read.
+pub fn install_components(
+    first: i32,
+    names: Vec<String>,
+) -> std::result::Result<(), horizon_protocol::item::custom::InstallError> {
+    horizon_protocol::item::custom::install(first, names)?;
+    horizon_items::item_data::component_values::register_native_component_types(
+        horizon_protocol::item::custom::entries().map(|(_, name)| name),
+    );
+    Ok(())
 }
 
 /// Component types present in the vanilla item table.
@@ -1815,6 +1830,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: None,
                     block: None,
                     arm_pose: None,
+                    shrink_after_ticks: None,
                     wall_pair: b.decl.wall_block.as_ref().map(|wall| {
                         let hanging_sign = b.decl.template.ends_with("_hanging_sign");
                         let attachment = if hanging_sign
@@ -1849,6 +1865,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: i.crafting_remainder.clone(),
                     block: i.block.clone(),
                     arm_pose: i.arm_pose,
+                    shrink_after_ticks: i.shrink_after_ticks,
                     wall_pair: None,
                     generated_block: None,
                     template: i.block.is_none().then(|| i.template.clone()),
@@ -2030,7 +2047,7 @@ impl<'a> Plan<'a> {
                         row.set("outline", J::Arr(boxes));
                         row.set("outline_edges", J::Arr(shape_edges(shape)));
                     }
-                    if b.decl.scaffolding_collision {
+                    if b.decl.collides_as_scaffolding() {
                         row.set("full_collision", J::Bool(false));
                     } else if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
                         let shape = &shapes[state_index];
@@ -2688,7 +2705,7 @@ impl<'a> Plan<'a> {
         if collision {
             let mut scaffolding = Vec::new();
             for block in &self.blocks {
-                if block.decl.scaffolding_collision {
+                if block.decl.collides_as_scaffolding() {
                     for offset in 0..block.order.len() {
                         scaffolding.push((block.rename.first as usize + offset) as i32);
                     }
@@ -3274,8 +3291,16 @@ pub fn biome_modifiers_over_packs(
     };
     let mut warnings = Vec::new();
     let mut modifiers = Vec::new();
-    for [m, file, text] in saved.modifiers.iter().chain(declared) {
+    for [m, file, text] in &saved.modifiers {
         modifiers.extend(biomes::Modifier::read(m, file, text, &mut warnings)?);
+    }
+    for [m, file, text] in declared {
+        modifiers.extend(biomes::Modifier::read_declared(
+            m,
+            file,
+            text,
+            &mut warnings,
+        )?);
     }
     // What the generator reads without the modifiers over the packs.
     let packed = packs.apply("biomes", read(BIOMES)?);
@@ -3375,7 +3400,8 @@ impl Overlay<'_> {
             if rel == Path::new(horizon_core::prepared_files::FILE_NAME) {
                 continue;
             }
-            link(&self.base.join(&rel), &self.out.join(&rel))?;
+            let target = self.base.join(&rel);
+            link(target.as_path(), self.out.join(rel).as_path())?;
         }
         Ok(())
     }
@@ -3427,9 +3453,7 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
     overlay.out.join(rel)
 }
 #[cfg(unix)]
-fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)
-}
+use std::os::unix::fs::symlink as link;
 #[cfg(not(unix))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     if target.is_dir() {

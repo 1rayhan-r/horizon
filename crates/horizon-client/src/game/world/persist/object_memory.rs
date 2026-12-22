@@ -406,7 +406,7 @@ impl Game<'_> {
                 id,
                 position,
                 previous: position,
-                velocity: entity_nbt::motion(&tag),
+                velocity: entity_nbt::loaded_motion(&tag),
                 fuse,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
                 support: Default::default(),
@@ -415,6 +415,7 @@ impl Game<'_> {
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 // PrimedTnt.readAdditionalSaveData: 4 by default,
                 // kept to 0..128.
                 power: entity_nbt::tnt_power(&tag),

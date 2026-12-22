@@ -4,19 +4,27 @@
 //! included. A call the mod doesn't know (one added after it was built) is no refusal: the
 //! game never subscribes the mod to it, and a direct call answers that the mod has none.
 use crate::Refusal;
-use std::collections::{BTreeSet, HashMap};
+use horizon_mod_package::manifest::UsedCalls;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A table of calls, as a mod answers `CALLS`: each call's key, its hash, and whether it is one
 /// of the mod's exports.
 pub(crate) type Table = mod_api::wire::CallsAnswer;
 
-static GAME: std::sync::LazyLock<HashMap<&'static str, (u64, bool)>> =
-    std::sync::LazyLock::new(|| {
-        mod_api::call_layouts()
-            .into_iter()
-            .map(|(key, hash, export)| (key, (hash, export)))
-            .collect()
-    });
+type Calls = HashMap<&'static str, (u64, bool)>;
+
+fn calls(table: Vec<(&'static str, u64, bool)>) -> Calls {
+    (table.into_iter())
+        .map(|(key, hash, export)| (key, (hash, export)))
+        .collect()
+}
+
+static GAME: std::sync::LazyLock<Calls> =
+    std::sync::LazyLock::new(|| calls(mod_api::call_layouts()));
+
+/// The game's calls as a mod of one of `WASM_COMPATIBLE_CORES` hashes them.
+static BEFORE_CODECS: std::sync::LazyLock<Calls> =
+    std::sync::LazyLock::new(|| calls(mod_api::call_layouts_before_codecs()));
 
 /// A hand-written guest's `horizon_hook` body that answers the game's `CALLS` question as a mod
 /// built against this game whose imports are `keys` would, and runs `body` (leaving an `i64`)
@@ -114,45 +122,111 @@ fn shim_name(owner: &str, method: &str) -> &'static str {
         .unwrap_or_else(|| panic!("{owner}::{method} is no import"))
 }
 
-/// Checks a mod's table against the game's: each call in `imported` (by key, `Owner::method`)
-/// must match, and each export the mod has must still be the game's, unchanged. Answers the ids
-/// of the game's exports the mod doesn't have, sorted.
+/// The game's calls as a mod answering core `layout` hashes them, or `None` when it reads and
+/// writes other bytes than this build: neither its own core nor a published one's whose transport
+/// is the same.
+pub(crate) fn of_core(layout: u64) -> Option<&'static Calls> {
+    use horizon_mod_package::manifest::WASM_COMPATIBLE_CORES as COMPATIBLE_CORES;
+    if layout == *mod_api::wire::LAYOUT {
+        return Some(&GAME);
+    }
+    (COMPATIBLE_CORES.iter().any(|core| core.compiled == layout)).then(|| &*BEFORE_CODECS)
+}
+
+/// What the game answers differently for a mod built against an earlier version of the API.
+#[derive(Default)]
+pub(crate) struct Older {
+    /// The ids of the game's exports the mod doesn't have, sorted.
+    pub missing: Vec<u32>,
+    /// The ids of the mod's exports the game has since changed, sorted. The game never calls one.
+    pub changed: Vec<u32>,
+    /// The mod's exports the game has since changed or dropped, by key.
+    pub changed_keys: BTreeSet<String>,
+    /// The mod's imports the game has since changed, by key: calling one stops the mod.
+    pub stale: BTreeSet<String>,
+}
+
+/// Whether `uses`, the calls the mods' sources name, is known and lacks `call`.
+pub(crate) fn unused(call: &str, uses: Option<&UsedCalls>) -> bool {
+    uses.is_some_and(|uses| !uses.may_use(call))
+}
+
+/// Checks a mod's table against `game`, the game's own: each call in `imported` and `unlinked` (by key,
+/// `Owner::method`; `unlinked` maps those the game changed or, `false`, doesn't have) and each
+/// export of the mod. Every mod imports and exports its whole SDK, so a call the game changed
+/// refuses the mod only if `uses`, the calls its source names, has it. Without that list any
+/// changed call does, and a changed query for what a handler subscribes to always does.
 pub(crate) fn check(
+    game: &Calls,
     table: &[(String, u64, bool)],
     imported: &BTreeSet<String>,
-) -> Result<Vec<u32>, Refusal> {
+    unlinked: &BTreeMap<String, bool>,
+    uses: Option<&UsedCalls>,
+) -> Result<Older, Refusal> {
     let mine: HashMap<&str, (u64, bool)> = table
         .iter()
         .map(|(key, hash, export)| (key.as_str(), (*hash, *export)))
         .collect();
-    let refusal = |call: &str, changed| Refusal::Call {
-        call: call.to_owned(),
-        changed,
+    let tolerate = |call: &str, changed| {
+        if unused(call, uses) {
+            Ok(())
+        } else {
+            Err(Refusal::Call {
+                call: call.to_owned(),
+                changed,
+            })
+        }
     };
+    let mut older = Older::default();
+    for (call, changed) in unlinked {
+        tolerate(call, *changed)?;
+    }
     for call in imported {
         // Linking found the import under this name, so the game has it.
-        if mine.get(call.as_str()) != GAME.get(call.as_str()) {
-            return Err(refusal(call, true));
+        if mine.get(call.as_str()) != game.get(call.as_str()) {
+            tolerate(call, true)?;
+            older.stale.insert(call.clone());
+        }
+    }
+    // Asked what a handler subscribes to, a mod without the answer would run with every callback
+    // of it silently off, so an unused query is no reason to load it.
+    for &(owner, query) in crate::boundary::SUBSCRIPTION_QUERIES {
+        let has = table.iter().any(|(key, _, export)| {
+            *export && key.split_once("::").is_some_and(|(of, _)| of == owner)
+        });
+        if has && mine.get(query) != game.get(query) {
+            return Err(Refusal::Call {
+                call: query.to_owned(),
+                changed: true,
+            });
         }
     }
     // By the mod's own word for what it exports: one the game dropped, its trait's last
     // included, would never run.
     for (key, hash, _) in table.iter().filter(|(.., export)| *export) {
-        match GAME.get(key.as_str()) {
-            Some(&(game, true)) if game == *hash => {}
-            Some(&(_, true)) => return Err(refusal(key, true)),
-            _ => return Err(refusal(key, false)),
+        let changed = match game.get(key.as_str()) {
+            Some(&(same, true)) if same == *hash => continue,
+            Some(&(_, true)) => true,
+            _ => false,
+        };
+        tolerate(key, changed)?;
+        older.changed_keys.insert(key.clone());
+    }
+    for (id, name) in crate::boundary::EXPORT_NAMES {
+        if !game.get(name).is_some_and(|(_, export)| *export) {
+            continue;
+        }
+        if older.changed_keys.contains(*name) {
+            older.changed.push(*id);
+        } else if !mine.contains_key(name) {
+            older.missing.push(*id);
         }
     }
-    let mut missing: Vec<u32> = crate::boundary::EXPORT_NAMES
-        .iter()
-        .filter(|(_, name)| GAME.get(name).is_some_and(|(_, export)| *export))
-        .filter(|(_, name)| !mine.contains_key(name))
-        .map(|(id, _)| *id)
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
-    Ok(missing)
+    for ids in [&mut older.missing, &mut older.changed] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    Ok(older)
 }
 
 /// The key an import is checked under: its name without the signature hash.

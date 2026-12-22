@@ -446,6 +446,10 @@ impl Game<'_> {
             menu_state_id: 0,
             use_target: None,
             menu_extra: None,
+            inventory_extra_slots: Vec::new(),
+            inventory_extra_generation: 0,
+            inventory_extra_press: None,
+            inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -485,6 +489,7 @@ impl Game<'_> {
             skin_textures: HashMap::new(),
             own_profile: OwnProfile::Idle,
             skins: HashMap::new(),
+            skin_slim: Default::default(),
             skins_revision: 0,
             published_skins: None,
             listed: Default::default(),
@@ -529,6 +534,7 @@ impl Game<'_> {
             overworld_clock: None,
             clock_game_time: 0,
             chunk_center: (0, 0),
+            chunk_slots: Default::default(),
             backlog: VecDeque::new(),
             backlog_since: None,
             server_links: Vec::new(),
@@ -725,6 +731,10 @@ impl Game<'_> {
             menu_state_id: 0,
             use_target: None,
             menu_extra: None,
+            inventory_extra_slots: Vec::new(),
+            inventory_extra_generation: 0,
+            inventory_extra_press: None,
+            inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -764,6 +774,7 @@ impl Game<'_> {
             skin_textures: HashMap::new(),
             own_profile: OwnProfile::Idle,
             skins: HashMap::new(),
+            skin_slim: Default::default(),
             skins_revision: 0,
             published_skins: None,
             listed: Default::default(),
@@ -808,6 +819,7 @@ impl Game<'_> {
             overworld_clock: None,
             clock_game_time: 0,
             chunk_center: (0, 0),
+            chunk_slots: Default::default(),
             backlog: VecDeque::new(),
             backlog_since: None,
             server_links: Vec::new(),
@@ -922,6 +934,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             self.native_client_disconnecting();
         }
+        self.close_udp_sockets();
         if let Some(mut r) = self.remote.take() {
             self.sky_darken_memo.set(None);
             r.session.disconnect();

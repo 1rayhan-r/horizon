@@ -170,7 +170,7 @@ mod drop_motion_tests {
     use super::drop_motion;
     use horizon_core::random::{LegacyRandom, RandomSource};
 
-    /// Vanilla's own `Mth` and `LegacyRandomSource(7)` running
+    /// Vanilla 26.4's own `Mth` and `LegacyRandomSource(7)` running
     /// `createItemStackToDrop`'s arithmetic: three throws along the view,
     /// then two scattered drops, bit for bit, then the random's next int.
     #[test]
@@ -191,14 +191,14 @@ mod drop_motion_tests {
                 37.5,
                 -21.25,
                 [
-                    -4627867408251048793,
+                    -4627866413966119769,
                     4597245257657090048,
                     // Vanilla's `Math.sin` is HotSpot's intrinsic, which rounds this
                     // one a bit lower on AArch64 than on x86-64 (`jmath`).
                     if cfg!(target_arch = "aarch64") {
-                        4597448471913462162
+                        4597448182003169682
                     } else {
-                        4597448471913462163
+                        4597448182003169683
                     },
                 ],
             ),
@@ -206,9 +206,9 @@ mod drop_motion_tests {
                 -123.4,
                 60.0,
                 [
-                    4593476083220988603,
-                    -4626282285467959296,
-                    -4631965182103987462,
+                    4593474584277402299,
+                    -4626281767924400128,
+                    -4631966169946465542,
                 ],
             ),
         ];
@@ -226,9 +226,9 @@ mod drop_motion_tests {
                 -4661085178024689664,
             ],
             [
-                4600899508711194624,
+                4600899750303105024,
                 4596373779801702400,
-                -4629159495333838848,
+                -4629160881534533632,
             ],
         ];
         for want in scattered {
@@ -381,7 +381,7 @@ pub fn water_splash_effect(
         random,
         splash,
     };
-    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000);
+    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000, None);
 }
 struct ItemWater<'a, F> {
     position: Vec3,
@@ -1408,7 +1408,6 @@ impl ExperienceOrb {
     /// [`Self::tick`], its move also stopped by `entities`: the boxes of the
     /// entities that `canBeCollidedWith` it (`EntityGetter.getEntityCollisions`).
     /// Also gives the move it made, whose fall bookkeeping the caller finishes.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among(
         &mut self,
         world: &World,
@@ -1443,7 +1442,6 @@ impl ExperienceOrb {
 
     /// `ExperienceOrb.tick` as in `tick_among`, consulting the hook at
     /// each actual hurt. A silent orb has no sound callback or pitch draw.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among_with_hook(
         &mut self,
         mut world: &mut World,
@@ -1477,7 +1475,6 @@ impl ExperienceOrb {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tick_among_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
         world: &mut W,
@@ -2294,6 +2291,18 @@ pub struct ArmorStand {
     /// `LivingEntity.fallFlyTicks`: ticks spent fall-flying, counted after
     /// `aiStep`; not saved, so a loaded stand starts at 0.
     pub fall_fly_ticks: i32,
+    /// `Entity.tickCount`: advanced once per tick the stand ticks (in a
+    /// ticking chunk), before its effects tick, so an infinite effect's
+    /// `MobEffectInstance.tickServer` reads the same count vanilla's does
+    /// (`count % interval` phase). Not saved; a loaded stand starts at 0.
+    pub age: i32,
+    /// The attribute modifiers its active effects hold on its live map, as
+    /// (attribute, modifier id) pairs: a mod effect's declared ids are not
+    /// in the vanilla table the modifier reconcile removes by, so the
+    /// reconcile records what it applied here and removes by it when the
+    /// effect goes. Rebuilt by the reconcile from the active effects;
+    /// not saved (the packed modifiers themselves are, in `attributes`).
+    pub effect_modifiers: Vec<(&'static str, String)>,
     pub id: u32,
     pub position: Vec3,
     /// `Entity.xo`, `yo`, `zo`: the position at the start of the tick, which
@@ -2708,9 +2717,8 @@ impl ArmorStand {
     /// Whether `tick_effects` would change anything this tick: a finite
     /// effect counts down, a spent one (0, or a loaded negative other than
     /// -1) drops, and an infinite one still counts its hidden chain down.
-    /// An infinite effect whose hidden chain has nothing left to count
-    /// down is the only fixed point, so a stand carrying just that need
-    /// not be touched (see the counters gate in `tick_one_armor_stand`).
+    /// An infinite effect only wakes the stand for periodic work or a
+    /// hidden chain that has time left to count down.
     pub fn effects_will_tick(&self) -> bool {
         fn chain_will_tick(effect: &crate::effects::EffectInstance) -> bool {
             (effect.duration != -1 && effect.duration != 0 && effect.duration != i32::MIN)
@@ -2718,6 +2726,18 @@ impl ArmorStand {
         }
         self.effects.iter().any(|e| {
             e.duration != -1
+                || match e.id {
+                    "minecraft:regeneration" => {
+                        self.health > 0.0
+                            && self.age % 50i32.wrapping_shr(e.amplifier as u32).max(1) == 0
+                    }
+                    "minecraft:instant_health" => self.health > 0.0 && self.age >= 1,
+                    "minecraft:absorption" => self.absorption_amount <= 0.0,
+                    _ => {
+                        e.registry_index.is_some()
+                            && horizon_client_core::potions::is_mod_effect(e.id)
+                    }
+                }
                 || self
                     .effect_chains
                     .iter()
@@ -2725,19 +2745,62 @@ impl ArmorStand {
                     .is_some_and(chain_will_tick)
         })
     }
-    /// `LivingEntity.tickEffects`' counting for a stand: each finite effect
-    /// counts down with its hidden chain, a spent one promotes its hidden
-    /// instance or drops. Only the counting runs here; the periodic
-    /// `applyEffectTick` applications are not modelled for a stand.
-    pub fn tick_effects(&mut self) {
+    /// `LivingEntity.tickEffects` for a stand, as `mobs::ai::tick_effects`
+    /// runs it for a mob: each effect's periodic application first (with the
+    /// duration it entered the tick with as the count, `age` for an infinite
+    /// one), then the counting down with its hidden chain, a spent one
+    /// promoting its hidden instance or dropping. `max_health` is the
+    /// stand's `getMaxHealth()` for this tick (its live map's max health).
+    ///
+    /// Of the damaging periodic effects only the healing ones land on a
+    /// stand: regeneration heals 1 and instant health heals `4 << amplifier`
+    /// (a stand is not undead, so `HealOrHarmMobEffect` heals it). Poison,
+    /// wither and instant damage ask `hurtServer` with magic or wither
+    /// damage, which `ArmorStand.hurtServer` refuses — neither type is in
+    /// `CAN_BREAK_ARMOR_STAND` or `ALWAYS_KILLS_ARMOR_STANDS` (nor the
+    /// explosion, ignites or burns tags) — so they tick no damage here.
+    pub fn tick_effects(&mut self, max_health: f32) {
+        let max_health = max_health.max(0.0);
         for slot in 0..self.effects.len() {
             let effect = self.effects[slot].id;
+            let amplifier = self.effects[slot].amplifier;
             // `hasRemainingDuration`: infinite (-1) or positive. Anything
             // else (0, or a loaded negative such as i32::MIN) ticks nothing
             // (not even the hidden chain) and the retain below drops it;
             // decrementing it would wrap MIN to MAX.
             let duration = self.effects[slot].duration;
             if duration != -1 && duration <= 0 {
+                continue;
+            }
+            let infinite = duration == -1;
+            let count = if infinite {
+                self.age
+            } else {
+                self.effects[slot].duration
+            };
+            let interval = |base: i32| base.wrapping_shr(amplifier as u32).max(1);
+            // AbsorptionMobEffect.applyEffectTick (asked on every tick):
+            // false once the absorption is used up, so tickServer drops the
+            // effect before it counts down (its hidden chain goes with it).
+            let mut expired = false;
+            match effect {
+                // RegenerationMobEffect.applyEffectTick: heals 1.
+                "minecraft:regeneration" if count % interval(50) == 0 && self.health > 0.0 => {
+                    self.health = (self.health + 1.0).clamp(0.0, max_health);
+                }
+                // InstantenousMobEffect: a healing instant applies on every
+                // tick it has time left, as the mob tick applies it.
+                "minecraft:instant_health" if count >= 1 && self.health > 0.0 => {
+                    let heal = 4i32.wrapping_shl(amplifier as u32).max(0) as f32;
+                    self.health = (self.health + heal).clamp(0.0, max_health);
+                }
+                "minecraft:absorption" if self.absorption_amount <= 0.0 => {
+                    expired = true;
+                }
+                _ => {}
+            }
+            if expired {
+                self.effects[slot].duration = 0;
                 continue;
             }
             if let Some(hidden) = self.effect_chains.iter_mut().find(|e| e.id == effect) {
@@ -2807,6 +2870,8 @@ impl ArmorStand {
             air_supply: 300,
             fall_flying: false,
             fall_fly_ticks: 0,
+            age: 0,
+            effect_modifiers: Vec::new(),
             id,
             position,
             previous: position,
@@ -2849,11 +2914,11 @@ impl ArmorStand {
             size_answer: None,
         }
     }
-    /// `ArmorStand.setYBodyRot`: writes `yBodyRotO`, `yRotO`, `yHeadRot`, and
-    /// `yHeadRotO` to `yaw`, leaving `yBodyRot` itself untouched.
+    /// `ArmorStand.setYBodyRot` (26.4 `snapToYRot`): writes `yBodyRot`, `yBodyRotO`,
+    /// `yHeadRot`, and `yHeadRotO` to `yaw`, leaving `yRot` itself untouched.
     pub fn set_body_yaw(&mut self, yaw: f32) {
+        self.body_yaw = yaw;
         self.previous_body_yaw = yaw;
-        self.previous_yaw = yaw;
         self.head_yaw = yaw;
         self.previous_head_yaw = yaw;
     }
@@ -3278,7 +3343,6 @@ impl ArmorStand {
     /// [`ArmorStand::tick_move`], with `after_move` run where `Entity.move` calls
     /// `checkFallDamage`: after the move, before a collided axis loses its speed (and before
     /// the travel's drag and gravity), so a current it adds is treated as the mob's is.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_move_looking(
         &mut self,
         scene: &mut crate::collisions::SceneCollisions,
@@ -3656,6 +3720,40 @@ impl ArmorStand {
 mod experience_tests;
 
 #[cfg(test)]
+fn dropped_item(at: Vec3, stack: ItemStack) -> ItemEntity {
+    ItemEntity {
+        random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+        attachment_lifetime: Default::default(),
+        fall_distance: 0.0,
+        rotation: [0.0, 0.0],
+        join: Default::default(),
+        section_order: 0,
+        no_gravity: false,
+        id: 1,
+        thrower: None,
+        target: None,
+        stack,
+        health: 5,
+        fire_ticks: 0,
+        position: at,
+        previous: at,
+        velocity: Vec3::ZERO,
+        on_ground: false,
+        support: Default::default(),
+        vertical_collision: false,
+        horizontal_collision: false,
+        age: 0,
+        pickup_delay: 0,
+        bob_offset: 0.0,
+        ticks: 0,
+        needs_sync: false,
+        stuck: Vec3::ZERO,
+        was_touching_water: false,
+        size_answer: None,
+    }
+}
+
+#[cfg(test)]
 mod fire_environment_tests {
     use super::*;
     #[test]
@@ -3687,42 +3785,7 @@ mod fire_environment_tests {
                 assets.registry.default_state("minecraft:lava").unwrap(),
             )
             .unwrap();
-        let make = |id: &str| ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from(id),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        };
+        let make = |id: &str| dropped_item(at, ItemStack::new(id, 1));
         let mut protected = make("minecraft:oak_planks");
         let mut heard = Vec::new();
         let result = protected.environment_tick_with_hook(
@@ -3914,36 +3977,7 @@ mod destroyed_bundle_environment_tests {
             ItemStack::new("minecraft:stone", 3),
             ItemStack::new("minecraft:diamond", 1),
         ];
-        let mut bundle = ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack,
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        };
+        let mut bundle = dropped_item(at, stack);
         // 5 health against 4 a tick: the first tick leaves 1 and nothing out.
         let first = bundle.environment_tick(&world, facts, &can_hurt, false);
         assert!(first.alive && first.spilled.is_empty());
@@ -4022,40 +4056,11 @@ mod merge_tests {
     fn item(id: &str, count: u32, x: f64, age: i32) -> ItemEntity {
         let at = Vec3::new(x, 64.0, 0.5);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
             id: 0,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from(id),
-                count,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: age.max(0) as u32,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new(id, count))
         }
     }
     fn max_stack(stack: &ItemStack) -> u32 {
@@ -4718,40 +4723,10 @@ mod honey_slide_tests {
     pub(super) fn falling_item(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) -> ItemEntity {
         let at = Vec3::new(x, y, z);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
             velocity: Vec3::new(vx, vy, vz),
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age: 10,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: 10,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -5019,40 +4994,10 @@ mod slime_bounce_tests {
     fn grounded_item() -> ItemEntity {
         let at = Vec3::new(0.5, 2.0, 0.5);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age: 10,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: 10,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -5085,7 +5030,7 @@ mod slime_bounce_tests {
         let mut item = super::honey_slide_tests::falling_item(0.5, 64.0, 0.5, 0.1, 0.2, -0.1);
         let world = World::new(horizon_world::registry::BlockStateId(0), 0);
         let facts = BlockFacts {
-            states: Vec::new(),
+            states: Default::default(),
             contacts: Default::default(),
             air: horizon_world::registry::BlockStateId(0),
             woods: Default::default(),
@@ -6244,36 +6189,7 @@ mod item_destroyed_tests {
             .iter()
             .map(|(id, count)| ItemStack::new(id, *count))
             .collect();
-        ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack,
-            health: 5,
-            fire_ticks: 0,
-            position: Vec3::new(8.5, 64.0, 8.5),
-            previous: Vec3::new(8.5, 64.0, 8.5),
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        }
+        dropped_item(Vec3::new(8.5, 64.0, 8.5), stack)
     }
 
     /// `BundleItem.onDestroyed` (`ItemStack.onDestroyed` → `dropContents`):
@@ -6375,7 +6291,7 @@ mod stand_effect_tests {
         assert!(stand.add_effect_with("minecraft:speed", 200, 0, true, false));
         assert!(stand.add_effect_with("minecraft:unluck", -1, 0, false, true));
         assert_eq!(stand.effect_chains.len(), 1);
-        stand.tick_effects();
+        stand.tick_effects(20.0);
         assert_eq!(
             stand
                 .effects
@@ -6384,7 +6300,7 @@ mod stand_effect_tests {
                 .map(|e| e.duration),
             Some(1)
         );
-        stand.tick_effects();
+        stand.tick_effects(20.0);
         // The spent strong instance is replaced by its hidden weaker one,
         // which itself counted down with it (200 -> 198).
         let speed = stand
@@ -6406,6 +6322,128 @@ mod stand_effect_tests {
             "an infinite effect never counts down"
         );
     }
+
+    /// `RegenerationMobEffect` on a stand: heals 1 when the entering
+    /// duration is a multiple of `50 >> amplifier`, clamped to the max
+    /// health; an infinite regeneration heals on the stand's tick count.
+    #[test]
+    fn regeneration_heals_a_stand_on_its_interval_and_clamps() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:regeneration", 51, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 10.0, "51 is no multiple of 50");
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0, "healed at duration 50");
+        stand.health = 19.5;
+        stand.effects[0].duration = 100;
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 20.0, "the heal stops at the max health");
+        // Amplifier 1 halves the interval to 25 ticks.
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:regeneration", 25, 1, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0);
+
+        // An infinite effect times by the stand's tick count (`age`), which
+        // the game tick advances whether or not an effect is active: at
+        // tick count 49 there is no heal, at 50 there is.
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.age = 49;
+        stand.add_effect_with("minecraft:regeneration", -1, 0, false, true);
+        assert!(!stand.effects_will_tick());
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 10.0, "no heal at tick count 49");
+        stand.age = 50;
+        assert!(stand.effects_will_tick());
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 11.0, "healed at tick count 50");
+    }
+
+    /// `HealOrHarmMobEffect` on a stand: instant health heals `4 << amplifier`
+    /// on every tick the effect has time left; instant damage's magic hurt is
+    /// refused by `ArmorStand.hurtServer`, as poison's and wither's are.
+    #[test]
+    fn instant_health_heals_a_stand_but_the_harmful_periodics_do_not_hurt_it() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.health = 10.0;
+        stand.add_effect_with("minecraft:instant_health", 3, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 14.0);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 18.0);
+        stand.tick_effects(20.0);
+        assert_eq!(stand.health, 20.0, "clamped at the max health");
+        assert!(stand.effects.is_empty(), "spent after its 3 ticks");
+
+        for (effect, duration) in [
+            ("minecraft:poison", 25),
+            ("minecraft:wither", 40),
+            ("minecraft:instant_damage", 5),
+        ] {
+            let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+            stand.health = 10.0;
+            stand.add_effect_with(effect, duration, 0, false, true);
+            stand.tick_effects(20.0);
+            assert_eq!(
+                stand.health, 10.0,
+                "{effect} at its hurting tick leaves the stand's health alone"
+            );
+        }
+    }
+
+    /// `AbsorptionMobEffect` on a stand: with no absorption amount left its
+    /// tickServer drops the effect before it counts down; with some left it
+    /// counts down like any other effect.
+    #[test]
+    fn an_absorption_effect_without_absorption_left_drops() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.add_effect_with("minecraft:absorption", 10, 0, false, true);
+        stand.tick_effects(20.0);
+        assert!(stand.effects.is_empty(), "dropped on its first tick");
+
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.absorption_amount = 4.0;
+        stand.add_effect_with("minecraft:absorption", 10, 0, false, true);
+        stand.tick_effects(20.0);
+        assert_eq!(
+            stand
+                .effects
+                .iter()
+                .find(|e| e.id == "minecraft:absorption")
+                .map(|e| e.duration),
+            Some(9)
+        );
+    }
+
+    /// `hasRemainingDuration` on a stand: a loaded non-positive finite
+    /// duration (here `i32::MIN`) ticks nothing — no decrement (which would
+    /// wrap to MAX), no hidden-chain countdown — and the retain drops the
+    /// effect with its chain, as vanilla's tickServer returning false does.
+    #[test]
+    fn a_spent_duration_ticks_out_instead_of_wrapping() {
+        let mut stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        stand.effects.push(crate::mobs::StoredEffect::new(
+            "minecraft:speed",
+            i32::MIN,
+            0,
+        ));
+        stand
+            .effect_chains
+            .push(crate::effects::EffectInstance::new(
+                "minecraft:speed",
+                100,
+                0,
+            ));
+        stand.tick_effects(20.0);
+        assert!(
+            stand.effects.is_empty() && stand.effect_chains.is_empty(),
+            "the spent effect and its hidden chain drop together"
+        );
+    }
+
     /// The stand tick's counters gate: an infinite effect with no hidden
     /// chain ticking behind it changes nothing, so the stand stays
     /// untouched; a finite hidden chain behind an infinite effect, a
@@ -6434,6 +6472,15 @@ mod stand_effect_tests {
         let mut spent = ArmorStand::new(3, Vec3::ZERO, 0.0);
         assert!(spent.add_effect_with("minecraft:speed", 0, 0, false, true));
         assert!(spent.effects_will_tick());
+
+        let mut absorption = ArmorStand::new(4, Vec3::ZERO, 0.0);
+        assert!(absorption.add_effect_with("minecraft:absorption", -1, 0, false, true));
+        assert!(
+            absorption.effects_will_tick(),
+            "depleted absorption must drop"
+        );
+        absorption.absorption_amount = 4.0;
+        assert!(!absorption.effects_will_tick());
     }
 }
 #[cfg(test)]
@@ -6528,40 +6575,8 @@ mod dropped_item_light_tests {
 
     fn item(previous_y: f64, y: f64) -> ItemEntity {
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: Vec3::new(0.5, y, 0.5),
             previous: Vec3::new(0.5, previous_y, 0.5),
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(Vec3::new(0.5, y, 0.5), ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -6614,7 +6629,6 @@ mod dropped_item_light_tests {
         assert_eq!(falling.light_probe(1.0)[1].floor(), 65.0);
         // Across x and z too, not just down.
         let sliding = ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
             position: Vec3::new(1.5, 64.0, 0.5),
             previous: Vec3::new(0.5, 64.0, 0.5),
             ..item(64.0, 64.0)
@@ -6632,7 +6646,6 @@ mod dropped_item_light_tests {
         assert_eq!(cold.render_light(light(15, 0)), (15 * 16) as u32);
         assert_eq!(cold.render_light(light(0, 9)), ((9 * 16) << 8) as u32);
         let burning = ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
             fire_ticks: 160,
             ..item(64.0, 64.0)
         };
@@ -7797,34 +7810,9 @@ mod orb_lava_shape_tests {
         };
 
         let mut item = ItemEntity {
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            health: 5,
-            fire_ticks: 0,
-            id: 1,
-            stack: ItemStack::new("minecraft:stone", 1),
-            thrower: None,
-            target: None,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            fall_distance: 0.0,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            no_gravity: false,
-            vertical_collision: false,
-            horizontal_collision: false,
             random: EntityRandom::own(crate::random_source::entity()),
-            support: Default::default(),
-            size_answer: None,
+            ..dropped_item(Vec3::ZERO, ItemStack::new("minecraft:stone", 1))
         };
         let item_v = item.vanilla_dims();
         item.size_answer = doubled(item_v);
@@ -7968,6 +7956,7 @@ mod lava_cauldron_probe_tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: false,
             sturdy_full: 0,
             classes: Arc::from([]),

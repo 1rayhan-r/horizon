@@ -3,7 +3,7 @@ use super::*;
 /// Route each player event to the player selected when it was emitted.
 /// Untagged events go to the tick's guest binding, or to the player a goal
 /// switched to (`MobEvent::SeePlayer`) from that marker on.
-fn route_player_events(
+pub(super) fn route_player_events(
     events: &mut Vec<MobEvent>,
     from: usize,
     mut seen_guest: Option<u32>,
@@ -94,7 +94,7 @@ pub(super) struct BorrowedMobTick<'a> {
     pub(super) guest_events: &'a mut Vec<(u32, u32, MobEvent)>,
     pub(super) player_credit:
         &'a mut std::collections::HashMap<u32, super::super::combat::PlayerCredit>,
-    pub(super) path_writes: &'a mut Vec<((i32, i32, i32), u32, u32)>,
+    pub(super) path_writes: &'a mut Vec<((i32, i32, i32), u32, u32, i64)>,
     pub(super) gone: &'a mut Vec<(u32, Vec3, f64, f64, Option<Mob>)>,
     pub(super) lent: horizon_client::health::LentLevel,
     pub(super) laps: &'a mut horizon_client::spans::Laps,
@@ -198,6 +198,7 @@ impl Game<'_> {
         let mut cursor = 0;
         let mut retained_through = 0;
         let mut resuming = false;
+        let mut processed_writes = 0;
         // An invalid removed vehicle is retried once at this rider's own
         // eligible entity tick, never from the later global positioning pass.
         let mut retried_rider = None;
@@ -476,7 +477,7 @@ impl Game<'_> {
                     let mut pinned = resuming && resume_pinned;
                     let seen_guest = if resuming {
                         resume_guest
-                    } else if guests.is_empty() {
+                    } else if guests.is_empty() && bindings.is_empty() {
                         None
                     } else {
                         let bound = bindings.get(&m.id).copied();
@@ -659,7 +660,6 @@ impl Game<'_> {
                         continue;
                     }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
-                    horizon_client::mobs::blocks_changed(m, &path_changes);
                     if !resuming
                         && let Some((id, _)) = mobs[i].last_hurt_mob
                     {
@@ -707,6 +707,9 @@ impl Game<'_> {
                             .map(|stand_in| std::mem::replace(&mut guests[k].1, stand_in)),
                         (Some(_), None) => None,
                     };
+                    if let (Some(conn), Some(view)) = (seen_guest, &active_player) {
+                        m.ai.guest_identity = Some((conn, view.uuid));
+                    }
                     let active_identity = match seen_guest {
                         None => base.player_identity,
                         Some(conn) => self.guest_identity(conn),
@@ -748,6 +751,14 @@ impl Game<'_> {
                     };
                     w.section_writer = live_section_observer.clone();
                     w.controlling_player_movement = controlling_player_movement;
+                    if resuming {
+                        // Only writes made during the pause are new to this mob.
+                        let writes = &path_writes[processed_writes..];
+                        let changes = horizon_client::mobs::collision_changes(&w, writes);
+                        horizon_client::mobs::blocks_changed(m, &w, &changes);
+                    } else {
+                        horizon_client::mobs::blocks_changed(m, &w, &path_changes);
+                    }
                     let credit_expiring = if resuming {
                         resume_credit_expiring
                     } else {
@@ -1055,11 +1066,20 @@ impl Game<'_> {
             retained_through = cursor;
             if compact {
                 mobs.retain(|m| {
-                    index
+                    let kept = index
                         .get(&m.id)
                         .and_then(|&slot| keep.get(slot as usize))
                         .copied()
-                        .unwrap_or(true)
+                        .unwrap_or(true);
+                    if !kept {
+                        let reason = if m.alive() {
+                            mod_api::LeaveReason::Discarded
+                        } else {
+                            mod_api::LeaveReason::Killed
+                        };
+                        self.note_leave(m.id, reason, None);
+                    }
+                    kept
                 });
             }
             let stable_slots = !compact && self.mobs.is_empty();
@@ -1152,6 +1172,7 @@ impl Game<'_> {
                 })
                 .unwrap_or_default();
             spare = guests.first().map(|g| g.1.clone());
+            processed_writes = path_writes.len();
             if let Some(writes) = self.world.path_writes.as_mut() {
                 path_writes.append(writes);
             }
@@ -1204,6 +1225,23 @@ impl Game<'_> {
         }
         laps.lap("creature_loop");
         if dispatch_panic.is_none() {
+            // A mob dropped from the list leaves the level: `KILLED` when it
+            // died, else `DISCARDED` as `Entity.discard`.
+            for mob in &mobs {
+                let kept = index
+                    .get(&mob.id)
+                    .and_then(|&slot| keep.get(slot as usize))
+                    .copied()
+                    .unwrap_or(true);
+                if !kept {
+                    let reason = if mob.alive() {
+                        mod_api::LeaveReason::Discarded
+                    } else {
+                        mod_api::LeaveReason::Killed
+                    };
+                    self.note_leave(mob.id, reason, None);
+                }
+            }
             if !self.persist.off_level.is_empty() {
                 let mounted: std::collections::HashSet<_> = mobs
                     .iter()
@@ -1456,35 +1494,8 @@ mod hoglin_routing_tests {
 }
 
 #[cfg(test)]
-mod alert_routing_tests {
-    use super::*;
-
-    /// Player 12 hit zombified piglin 9001 and player 13 hit 9002 before one tick. 9001's
-    /// tick alerts 9002, and 9002's alerts 9003. The batch is delivered after the tick, so
-    /// 9001's alert has rebound 9002 to player 12 by the time 9002's alert is applied; vanilla
-    /// hands each alerted mob `getLastHurtByMob()` as it alerts, so 9003 still goes for 13.
-    #[test]
-    fn two_attackers_in_one_tick_each_alert_carries_its_own() {
-        let mut events = Vec::new();
-        for (source, seen, alerted) in [(9001, Some(12), 9002), (9002, Some(13), 9003)] {
-            let from = events.len();
-            events.push(MobEvent::SetTarget {
-                mob: alerted,
-                target: Who::Player,
-                player: None,
-            });
-            route_player_events(&mut events, from, seen, &[], &mut Vec::new(), source);
-        }
-        let carried: Vec<(u32, Option<u32>)> = events
-            .iter()
-            .map(|e| match e {
-                MobEvent::SetTarget { mob, player, .. } => (*mob, *player),
-                other => panic!("an alert stays an alert: {other:?}"),
-            })
-            .collect();
-        assert_eq!(carried, [(9002, Some(12)), (9003, Some(13))]);
-    }
-}
+#[path = "alert_routing_tests.rs"]
+mod alert_routing_tests;
 
 #[cfg(test)]
 #[path = "mob_tick_access_tests.rs"]

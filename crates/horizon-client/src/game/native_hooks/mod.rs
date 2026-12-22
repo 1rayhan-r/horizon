@@ -19,7 +19,7 @@ use mod_api::{
 
 use super::native_data_maps::DataMapType;
 use super::{
-    Game, GameLevel, LevelDimension, Screen,
+    Game, GameLevel, LevelDimension, ReplacedScreen, Screen,
     execution_role::{self, ExecutionRole},
     mod_api_host::{self, LevelView},
     native_block_entity_draw::BlockEntityDraw,
@@ -99,8 +99,8 @@ use mod_api::{
 };
 use mod_api::{
     BlockKey, DebugEntry, DebugRenderer, EffectKey, GuiLayer, HiddenParts, HttpOutcome, HttpTicket,
-    MapDecorationType, ParticleGroup, PosedParts, RuntimeSprite, SkullModel, TaskId,
-    TextureAtlasRegistration,
+    MapDecorationType, ParticleGroup, PlayerBodyPose, PosedParts, RuntimeSprite, SkullModel,
+    TaskId, TextureAtlasRegistration,
 };
 pub(crate) use mod_api::{
     BlockRim, ClientPacket, ClientPayload, ColoredLight, ContainerLootFilled, ExplosionStart,
@@ -152,6 +152,8 @@ use {
 
 include!(concat!(env!("OUT_DIR"), "/native_hook_modules.rs"));
 pub(in crate::game) use add_attribute_tooltips::HookedAttributeTooltips;
+#[cfg(test)]
+pub(in crate::game) use base::parse_recipe_fluid_ingredient;
 pub(in crate::game) use bounce_restitution::install_block_contact_hooks;
 pub(in crate::game) use client_gui_state::ToastHolds;
 pub(in crate::game) use client_toasts::ModToasts;

@@ -220,6 +220,8 @@ pub enum ProjectileKind {
         critical: bool,
     },
     Snowball,
+    /// `IceBall`: a `ThrowableBallProjectile` that damages by its speed.
+    IceBall,
     Egg,
     EnderPearl,
     SmallFireball,
@@ -294,6 +296,7 @@ impl ProjectileKind {
         match self {
             Self::Arrow { .. } | Self::Trident { .. } => 0.5,
             Self::Snowball
+            | Self::IceBall
             | Self::Egg
             | Self::EnderPearl
             | Self::LlamaSpit
@@ -314,6 +317,7 @@ impl ProjectileKind {
             Self::Arrow { .. } => "minecraft:arrow",
             Self::Trident { .. } => "minecraft:trident",
             Self::Snowball => "minecraft:snowball",
+            Self::IceBall => "minecraft:ice_ball",
             Self::Egg => "minecraft:egg",
             Self::EnderPearl => "minecraft:ender_pearl",
             Self::SmallFireball => "minecraft:small_fireball",
@@ -535,7 +539,7 @@ pub trait ProjectileWorld {
         false
     }
     /// `velocity` after the currents of the water and the lava the box
-    /// touches (`EntityFluidInteraction.applyCurrentTo`): a projectile is
+    /// touches (`EntityFluidInteraction.applyCurrentsTo`): a projectile is
     /// pushed by fluids like any entity (`Entity.isPushedByFluid`).
     fn pushed_by_currents(&self, _bounds: Aabb, velocity: Vec3) -> Vec3 {
         velocity
@@ -1061,6 +1065,7 @@ impl Projectile {
         matches!(
             self.kind,
             ProjectileKind::Snowball
+                | ProjectileKind::IceBall
                 | ProjectileKind::Egg
                 | ProjectileKind::EnderPearl
                 | ProjectileKind::LlamaSpit
@@ -1332,6 +1337,7 @@ impl Projectile {
         let throwable = matches!(
             self.kind,
             ProjectileKind::Snowball
+                | ProjectileKind::IceBall
                 | ProjectileKind::Egg
                 | ProjectileKind::EnderPearl
                 | ProjectileKind::Potion(..)
@@ -1486,6 +1492,7 @@ impl Projectile {
     pub fn thrown_default_item(&self) -> Option<&'static str> {
         match &self.kind {
             ProjectileKind::Snowball
+            | ProjectileKind::IceBall
             | ProjectileKind::Egg
             | ProjectileKind::EnderPearl
             | ProjectileKind::ExperienceBottle => Some(self.kind.id()),
@@ -2390,6 +2397,13 @@ impl Projectile {
         let alive = self.position.y >= w.below_world_y();
         (alive, Hit::None)
     }
+    /// `IceBall.getDamage`: `ceil(clamp(speed * 1.3, 0, 2.1474836E9))`, the
+    /// speed and the product in float as vanilla computes them.
+    pub fn ice_ball_damage(&self) -> f32 {
+        let v = self.velocity;
+        let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() as f32;
+        (speed * 1.3).clamp(0.0, 2.147_483_6e9).ceil()
+    }
     /// AbstractArrow.onHitEntity damage: ceil(speed * base) plus crit bonus.
     pub fn arrow_damage(&mut self) -> f32 {
         let ProjectileKind::Arrow { base_damage, .. } = self.kind else {
@@ -2439,6 +2453,7 @@ impl Projectile {
     pub fn item_sprite(&self) -> Option<&'static str> {
         Some(match &self.kind {
             ProjectileKind::Snowball => "item/snowball",
+            ProjectileKind::IceBall => "item/ice_ball",
             ProjectileKind::Egg => "item/egg",
             ProjectileKind::EnderPearl => "item/ender_pearl",
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
@@ -2473,6 +2488,16 @@ impl Projectile {
         }
     }
 }
+
+#[cfg(test)]
+const UNTARGETED_BULLET: ProjectileKind = ProjectileKind::ShulkerBullet {
+    target: None,
+    dir: None,
+    steps: 0,
+    delta: [0.0; 3],
+    seed: 0,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2917,6 +2942,21 @@ mod tests {
     }
 
     #[test]
+    fn ice_ball_damage_is_its_speed_times_1_3_rounded_up() {
+        // IceBall.getDamage: Mth.ceil(clamp(length * 1.3F, 0, Integer.MAX_VALUE)).
+        for (velocity, expected) in [
+            (Vec3::new(0.0, 0.0, 0.0), 0.0),
+            (Vec3::new(0.5, 0.0, 0.0), 1.0),
+            (Vec3::new(1.0, 0.0, 0.0), 2.0),
+            (Vec3::new(0.0, 0.0, 2.0), 3.0),
+        ] {
+            let mut ball = Projectile::new(ProjectileKind::IceBall, Vec3::ZERO, None);
+            ball.velocity = velocity;
+            assert_eq!(ball.ice_ball_damage(), expected, "velocity {velocity:?}");
+        }
+    }
+
+    #[test]
     fn snowball_falls_with_throwable_gravity_and_drag() {
         let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.0, 100.0, 0.0), None);
         p.velocity = Vec3::new(1.0, 0.0, 0.0);
@@ -3056,17 +3096,7 @@ mod tests {
     /// reports `isOnFire` false, fire or not.
     #[test]
     fn a_burning_shulker_bullet_burns_up_on_the_on_fire_tick() {
-        let mut p = Projectile::new(
-            ProjectileKind::ShulkerBullet {
-                target: None,
-                dir: None,
-                steps: 0,
-                delta: [0.0; 3],
-                seed: 0,
-            },
-            Vec3::new(0.5, 120.0, 0.5),
-            None,
-        );
+        let mut p = Projectile::new(UNTARGETED_BULLET, Vec3::new(0.5, 120.0, 0.5), None);
         p.fire_ticks = 300;
         assert!(!p.on_fire(), "ShulkerBullet.isOnFire is always false");
         let (keep, hit) = p.tick(&Empty(vec![]));
@@ -3081,17 +3111,7 @@ mod tests {
     /// `isOnFire`, and no block ignited it), so the next tick's flag is off.
     #[test]
     fn a_shulker_bullet_off_the_damage_ticks_loses_its_fire() {
-        let mut p = Projectile::new(
-            ProjectileKind::ShulkerBullet {
-                target: None,
-                dir: None,
-                steps: 0,
-                delta: [0.0; 3],
-                seed: 0,
-            },
-            Vec3::new(0.5, 120.0, 0.5),
-            None,
-        );
+        let mut p = Projectile::new(UNTARGETED_BULLET, Vec3::new(0.5, 120.0, 0.5), None);
         p.fire_ticks = 99;
         let w = Empty(vec![]);
         let (keep, _) = p.tick(&w);
@@ -3109,19 +3129,7 @@ mod tests {
     /// before its hit lands; in water it is simply extinguished.
     #[test]
     fn a_shulker_bullet_in_fire_or_lava_burns_up_but_water_puts_it_out() {
-        let bullet = |at: Vec3| {
-            Projectile::new(
-                ProjectileKind::ShulkerBullet {
-                    target: None,
-                    dir: None,
-                    steps: 0,
-                    delta: [0.0; 3],
-                    seed: 0,
-                },
-                at,
-                None,
-            )
-        };
+        let bullet = |at: Vec3| Projectile::new(UNTARGETED_BULLET, at, None);
         let mut in_fire = bullet(Vec3::new(0.5, 99.5, 0.5));
         let (keep, hit) = in_fire.tick(&Fire {
             targets: vec![],
@@ -3165,17 +3173,7 @@ mod tests {
     #[test]
     fn a_shulker_bullet_in_lava_on_its_first_tick_burns_up_before_moving() {
         let bullet = |age: u32| {
-            let mut p = Projectile::new(
-                ProjectileKind::ShulkerBullet {
-                    target: None,
-                    dir: None,
-                    steps: 0,
-                    delta: [0.0; 3],
-                    seed: 0,
-                },
-                Vec3::new(0.5, 120.0, 0.5),
-                None,
-            );
+            let mut p = Projectile::new(UNTARGETED_BULLET, Vec3::new(0.5, 120.0, 0.5), None);
             p.velocity = Vec3::new(0.3, 0.0, 0.0);
             p.fire_ticks = 300;
             p.age = age;
@@ -3688,19 +3686,7 @@ mod tests {
     /// NoGravity), then the move, no drag. 20 ticks from y 110 fall 8.4.
     #[test]
     fn a_shulker_bullet_without_a_target_falls_unless_no_gravity() {
-        let bullet = || {
-            Projectile::new(
-                ProjectileKind::ShulkerBullet {
-                    target: None,
-                    dir: None,
-                    steps: 0,
-                    delta: [0.0; 3],
-                    seed: 0,
-                },
-                Vec3::new(0.5, 110.0, 0.5),
-                None,
-            )
-        };
+        let bullet = || Projectile::new(UNTARGETED_BULLET, Vec3::new(0.5, 110.0, 0.5), None);
         let w = Empty(vec![]);
         let mut falling = bullet();
         let mut held = bullet();
@@ -4258,13 +4244,7 @@ mod render_light_tests {
     /// by the base class, and an ordinary arrow keeps the level's light.
     #[test]
     fn only_the_full_bright_projectiles_override_the_block_light() {
-        let bullet = shot(ProjectileKind::ShulkerBullet {
-            target: None,
-            dir: None,
-            steps: 0,
-            delta: [0.0; 3],
-            seed: 0,
-        });
+        let bullet = shot(UNTARGETED_BULLET);
         assert_eq!(bullet.block_light_override(), Some(15));
         assert_eq!(
             shot(ProjectileKind::SmallFireball).block_light_override(),

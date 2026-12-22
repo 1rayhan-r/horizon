@@ -549,7 +549,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 None
             }
-            Class::AmethystCluster => Some(table.set_dir(wl(default), p.facing, ctx.face)),
+            Class::AbstractCrystalCluster | Class::AmethystCluster => {
+                Some(table.set_dir(wl(default), p.facing, ctx.face))
+            }
             Class::Anvil => Some(table.set_dir(default, p.facing, clockwise(horizontal))),
             Class::BambooStalk => {
                 if self.fluid_at(pos).kind() != crate::fluid::FluidKind::Empty {
@@ -752,22 +754,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::Bell => {
                 let face = ctx.face;
-                if axis_of(face) == Axis::Y {
+                let state = if axis_of(face) == Axis::Y {
                     let attachment = if face == Direction::Down {
                         "ceiling"
                     } else {
                         "floor"
                     };
-                    let state = table.set_dir(
+                    table.set_dir(
                         table.set_text(default, p.attachment, attachment),
                         p.facing,
                         horizontal,
-                    );
-                    if self.can_survive(state, pos) {
-                        Some(state)
-                    } else {
-                        None
-                    }
+                    )
                 } else {
                     let double = match axis_of(face) {
                         Axis::X => {
@@ -779,7 +776,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                                 && self.sturdy(rel(pos, Direction::South), Direction::North)
                         }
                     };
-                    let mut state = table.set_text(
+                    let state = table.set_text(
                         table.set_dir(default, p.facing, face.opposite()),
                         p.attachment,
                         if double { "double_wall" } else { "single_wall" },
@@ -788,17 +785,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         return Some(Some(state));
                     }
                     let floor = self.sturdy(below(pos), Direction::Up);
-                    state = table.set_text(
-                        state,
-                        p.attachment,
-                        if floor { "floor" } else { "ceiling" },
-                    );
-                    if self.can_survive(state, pos) {
-                        Some(state)
-                    } else {
-                        None
-                    }
-                }
+                    table.set_text(state, p.attachment, if floor { "floor" } else { "ceiling" })
+                };
+                self.can_survive(state, pos).then_some(state)
             }
             Class::BigDripleaf => {
                 let below_state = self.below_state(pos);
@@ -1162,15 +1151,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     Some(b.default_of(body))
                 }
             }
-            Class::Kelp => {
-                let fluid = self.fluid_at(pos);
-                if b.is_water_fluid(fluid.kind()) && fluid.is_full() {
-                    sup!()
-                } else {
-                    None
-                }
-            }
-            Class::Seagrass => {
+            Class::Kelp | Class::Seagrass => {
                 let fluid = self.fluid_at(pos);
                 if b.is_water_fluid(fluid.kind()) && fluid.is_full() {
                     sup!()
@@ -1306,6 +1287,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Snowy => {
                 let snowy = b.in_set(self.above_state(pos), &t.snow);
                 Some(table.set_bool(default, p.snowy, snowy))
+            }
+            Class::Icicle => {
+                // `IcicleBlock.getStateForPlacement`: the speleothem state with
+                // ATTACHED set when this is a start position (a stalactite whose
+                // above neighbour is not the same block, or a stalagmite whose
+                // below neighbour is not), read at the clicked position.
+                let Some(state) = sup!() else {
+                    return Some(None);
+                };
+                let tip = table.dir(state, p.vertical_direction);
+                let with_dir = |dir: Direction| {
+                    b.hot_tags
+                        .speleothems
+                        .as_deref()
+                        .is_some_and(|tag| b.in_set(state, tag))
+                        && b.instance_of(state, Class::Speleothem)
+                        && tip == Some(dir)
+                };
+                let attached = (with_dir(Direction::Down)
+                    && !b.is_block(self.state(rel(pos, Direction::Up)), block))
+                    || (with_dir(Direction::Up)
+                        && !b.is_block(self.state(rel(pos, Direction::Down)), block));
+                Some(table.set_bool(state, p.attached, attached))
             }
             Class::Speleothem => {
                 let Some(vertical) = ctx.nearest_looking_vertical() else {

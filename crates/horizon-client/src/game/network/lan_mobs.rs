@@ -67,11 +67,26 @@ pub(super) fn player_for(
     // 100 ticks of `getLastHurtByMob`: while it lasts, the mob keeps that
     // player, not whoever is nearest.
     let angry = m.extra.angry_at == Some(Who::Player)
+        || (m.extra.anger > 0 && m.extra.piglin.angry_at == Some(Who::Player))
         || (m.species() == Species::Bee
             && horizon_client::mobs::bee::get(m).and_then(|b| b.angry_at) == Some(Who::Player));
     let targeting = m.ai.target == Some(Who::Player)
         || angry
-        || m.ai.last_hurt_by == Some(Who::Player) && m.age as i32 - m.ai.last_hurt_by_time <= 100;
+        || m.ai.last_hurt_by == Some(Who::Player)
+            && (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time) <= 100;
+    // Keep an absent guest's slot empty until the goals release it. A new
+    // connection can take that slot only for the same UUID. An explicit
+    // rebind (e.g. another player hitting the mob) supersedes this memory.
+    if targeting && let Some(conn) = bound {
+        if let Some((old, uuid)) = m.ai.guest_identity
+            && old == conn
+            && !guests.iter().any(|(id, _)| *id == conn)
+            && let Some((new, _)) = guests.iter().find(|(_, v)| v.uuid == uuid)
+        {
+            return (Some(*new), true);
+        }
+        return (Some(conn), true);
+    }
     // A tame wolf, cat or parrot sees its owner (`TamableAnimal.getOwner`), while they
     // are in play, whoever is nearer. Not while it targets or was just hurt by
     // a player: then `Who::Player` is that attacker, whoever it is, and the
@@ -274,7 +289,6 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
 /// helps whoever owns it (`OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`), and
 /// the window's own player is a guest of its server thread.
 fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3], hidden: bool) -> PlayerView {
-    v.hero = false;
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = horizon_client::lan::playerdata::uuid_ints(uuid);
     v.allies = Default::default();
@@ -408,7 +422,7 @@ impl Game<'_> {
             m.flying = g.abilities.flying;
             m.flying_speed = g.abilities.flying_speed;
             m.fall_flying = g.fall_flying;
-            m.client_loaded = g.client_loaded();
+            m.client_loaded = g.client_loaded() && !g.restart_protected();
             m.collision_exclusions.clone_from(&g.collision_exclusions);
         }
         let (position_yaw, selected) = ((g.yaw, g.pitch), g.selected);
@@ -548,21 +562,24 @@ impl Game<'_> {
         }
     }
 
-    /// [`Self::each_guest_hit_except`] for what reaches only the players whose box
-    /// meets `area`: the same guests in the same (row) order for every guest `f` can change, with the guests whose
-    /// box cannot meet `area` (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out
-    /// before their turn is entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose
-    /// turn is running keeps its place whatever its row says (its body is the one in play). A mace's smash entered every
-    /// guest of the level.
+    /// Run a hit as each potential victim when no attacker-side veto is needed.
     pub(super) fn each_guest_hit_meeting_except(
         &mut self,
         area: Aabb,
         except: Option<u32>,
         mut f: impl FnMut(&mut Self),
     ) {
+        for conn in self.guests_meeting_except(area, except) {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
+    /// Guests in hub order whose boxes may meet the area. Always include
+    /// the acting guest, whose current body can differ from its indexed box.
+    pub(super) fn guests_meeting_except(&self, area: Aabb, except: Option<u32>) -> Vec<u32> {
         let acting = self.lan_acting;
         let Some(host) = self.lan.as_ref() else {
-            return;
+            return Vec::new();
         };
         let guests = &host.hub.guests;
         let mut rows: Vec<usize> = Vec::new();
@@ -590,9 +607,7 @@ impl Game<'_> {
                 .all(|g| !g.bounds().intersects(area)),
             "a guest left out of the area's loop meets it"
         );
-        for conn in conns {
-            self.guest_hit_by(conn, &mut f);
-        }
+        conns
     }
 
     /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
@@ -637,7 +652,9 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
         };
-        guest_block_trigger_boxes(&host.hub.guests, &host.hub.config.dimension)
+        guest_block_trigger_boxes(&host.hub.guests, &host.hub.config.dimension, |uuid| {
+            self.staff_vanished(uuid)
+        })
     }
     /// Everything `with_level_players` lists from the guests, in one pass over the
     /// simulation guests instead of one scan per list (a level call's guest lists
@@ -661,7 +678,7 @@ impl Game<'_> {
         let mut hooks = Vec::new();
         let mut containers = Vec::new();
         for g in host.hub.guests.simulation_iter() {
-            if !host.hub.here(g) || g.spectator() {
+            if !host.hub.here(g) || g.spectator() || self.staff_vanished(g.uuid) {
                 continue;
             }
             fire.push(g.position);
@@ -691,32 +708,41 @@ impl Game<'_> {
         host.hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
+            .filter(|g| {
+                host.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && !g.spectator()
+                    && !self.staff_vanished(g.uuid)
+            })
             .map(|g| (g.position, g.on_ground, g.entity_id as u32))
             .collect()
     }
 
+    /// Omit vanished players before ray intersection, so the projectile continues
+    /// to the first real target instead of stopping at an invulnerable guest.
+    fn projectile_guests(&self) -> impl Iterator<Item = &horizon_client::lan::guest::Guest> {
+        self.lan.iter().flat_map(|host| {
+            host.hub.guests.iter().filter(move |g| {
+                host.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && !g.spectator()
+                    && !host.hub.hidden.contains_key(&g.uuid)
+            })
+        })
+    }
+
     /// The guests a projectile can hit, under their entity ids.
     pub(super) fn lan_projectile_targets(&self) -> Vec<(Who, Aabb)> {
-        let Some(host) = self.lan.as_ref() else {
-            return Vec::new();
-        };
-        host.hub
-            .guests
-            .iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
+        self.projectile_guests()
             .map(|g| (Who::Mob(g.entity_id as u32), guest_bounds(g)))
             .collect()
     }
 
     /// Whether `lan_projectile_targets` lists any guest.
     pub(super) fn lan_has_projectile_targets(&self) -> bool {
-        self.lan.as_ref().is_some_and(|host| {
-            host.hub
-                .guests
-                .iter()
-                .any(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
-        })
+        self.projectile_guests().next().is_some()
     }
 
     /// Whether `tick_projectiles_now` gathers the guests' boxes at the first projectile that asks for them
@@ -777,8 +803,9 @@ impl Game<'_> {
 impl Game<'_> {
     /// Hurt a guest: `f` runs as them, and the knockback it gave reaches
     /// their client. A hurt marks the velocity (Entity.markHurt), which goes
-    /// out once the guest's server copy has travelled (`guest_server_tick`);
-    /// a push with no hurt goes out at once.
+    /// out in the guest's tick with the velocity the hit gave it, before
+    /// that travel decays it (`guest_server_tick`); a push with no hurt
+    /// goes out at once.
     pub(super) fn guest_hit_by<R>(
         &mut self,
         conn: u32,
@@ -849,14 +876,14 @@ pub(super) struct Present {
 }
 
 impl Game<'_> {
-    /// Every guest in the world (`ServerLevel.getPlayers` past the host).
+    /// Guests visible to passive detectors, including vaults, allays and trial spawners.
     pub(super) fn lan_present(&self) -> Vec<Present> {
         let guests = self
             .lan
             .iter()
             .flat_map(|h| h.hub.guests.simulation_iter().filter(|g| h.hub.here(g)));
         guests
-            .filter(|g| g.loaded)
+            .filter(|g| g.loaded && !self.staff_vanished(g.uuid))
             .map(|g| {
                 let [x, y, z] = g.position;
                 // The acting guest's effects are on the game while their turn runs.
@@ -908,10 +935,17 @@ pub(super) fn guest_bounds(g: &horizon_client::lan::guest::Guest) -> Aabb {
 fn guest_block_trigger_boxes(
     guests: &horizon_client::lan::guest_list::GuestList,
     dimension: &str,
+    vanished: impl Fn(u128) -> bool,
 ) -> Vec<([f64; 3], [f64; 3])> {
     guests
         .simulation_iter()
-        .filter(|g| g.placed_in(dimension) && g.loaded && g.body_present() && !g.spectator())
+        .filter(|g| {
+            g.placed_in(dimension)
+                && g.loaded
+                && g.body_present()
+                && !g.spectator()
+                && !vanished(g.uuid)
+        })
         .map(|g| {
             let b = g.bounds();
             let (lo, hi) = (b.min_position(), b.max_position());
@@ -1084,7 +1118,7 @@ mod tests {
                 None
             );
             // A targeted guest in the same state: kept too.
-            let mut guest = host.clone();
+            let mut guest = host;
             guest.position = Vec3::new(18.0, 64.0, 0.0);
             let near = view(2.0, false);
             assert_eq!(
@@ -1152,63 +1186,100 @@ mod tests {
         );
     }
 
+    fn make_mob(species: Species, id: &str) -> Mob {
+        let kind = std::sync::Arc::new(horizon_client::mobs::MobType {
+            shadow: None,
+            id: id.into(),
+            species,
+            width: 1.4,
+            height: 2.7,
+            eye_height: 2.2,
+            category: "misc".into(),
+            max_health: 100.0,
+            speed: 0.25,
+            flying_speed: 0.4,
+            attack_damage: 15.0,
+            attack_knockback: 1.0,
+            follow_range: 16.0,
+            step_height: 1.0,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            knockback_resistance: 1.0,
+            jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
+            attributes: std::sync::Arc::default(),
+            item_stack_limits: Default::default(),
+            attribute_bounds: Default::default(),
+            gravity: 0.08,
+            safe_fall_distance: 3.0,
+            fall_damage_multiplier: 1.0,
+            water_efficiency: 0.0,
+            water_slowdown: 0.8,
+            air_speed: 0.02,
+            baby_scale: 0.5,
+            head_rot_speed: 10.0,
+            max_head_x_rot: 40.0,
+            max_head_y_rot: 75.0,
+            ambient_interval: 120,
+            flags: Default::default(),
+            model: std::sync::Arc::new(horizon_client::mobs::Part {
+                name: "root".into(),
+                pose: [0.0; 9],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            }),
+            layers: Default::default(),
+            texture: String::new(),
+            brain: horizon_client::mobs::Brain::Passive,
+            anim: horizon_client::mobs::anim::Anim::Rabbit,
+            sounds: [""; 3],
+            sound_overrides: Default::default(),
+            food: std::sync::Arc::default(),
+            tempt: std::sync::Arc::default(),
+            passenger_attachments: Vec::new(),
+        });
+        Mob::new(1, kind, MOB, 0.0)
+    }
+
+    #[test]
+    fn combat_follows_the_attacker_across_reconnects() {
+        let mut attacker = view(12.0, false);
+        attacker.uuid = [1, 2, 3, 4];
+        let bystander = view(1.0, false);
+        for species in [
+            Species::IronGolem,
+            Species::Wolf,
+            Species::ZombifiedPiglin,
+            Species::Piglin,
+            Species::Zombie,
+        ] {
+            let mut m = make_mob(species, "minecraft:test");
+            m.ai.guest_identity = Some((7, attacker.uuid));
+            m.ai.hurt_by(Who::Player, 1);
+            m.age = 2;
+            let mut guests = vec![(8, bystander.clone())];
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(7));
+            guests.push((9, attacker.clone()));
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(9));
+            assert_eq!(player_for(&m, None, &guests, Some(8)).0, Some(8));
+            m.age = 200;
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(8));
+            if species == Species::Piglin {
+                m.extra.piglin.angry_at = Some(Who::Player);
+                m.extra.anger = 300;
+            } else if species == Species::Zombie {
+                m.ai.target = Some(Who::Player);
+            } else {
+                m.extra.angry_at = Some(Who::Player);
+            }
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(9));
+            guests[1].1.creative = true;
+            assert_eq!(player_for(&m, None, &guests, Some(9)).0, Some(9));
+        }
+    }
+
     #[test]
     fn hidden_attacker_retaliation_does_not_transfer_to_bystander() {
-        let make_mob = |species: Species, id: &str| {
-            let kind = std::sync::Arc::new(horizon_client::mobs::MobType {
-                shadow: None,
-                id: id.into(),
-                species,
-                width: 1.4,
-                height: 2.7,
-                eye_height: 2.2,
-                category: "misc".into(),
-                max_health: 100.0,
-                speed: 0.25,
-                flying_speed: 0.4,
-                attack_damage: 15.0,
-                attack_knockback: 1.0,
-                follow_range: 16.0,
-                step_height: 1.0,
-                armor: 0.0,
-                armor_toughness: 0.0,
-                knockback_resistance: 1.0,
-                jump_strength: 0.42,
-                spawn_reinforcements: 0.0,
-                attributes: std::sync::Arc::default(),
-                item_stack_limits: Default::default(),
-                attribute_bounds: Default::default(),
-                gravity: 0.08,
-                safe_fall_distance: 3.0,
-                fall_damage_multiplier: 1.0,
-                water_efficiency: 0.0,
-                water_slowdown: 0.8,
-                air_speed: 0.02,
-                baby_scale: 0.5,
-                head_rot_speed: 10.0,
-                max_head_x_rot: 40.0,
-                max_head_y_rot: 75.0,
-                ambient_interval: 120,
-                flags: Default::default(),
-                model: std::sync::Arc::new(horizon_client::mobs::Part {
-                    name: "root".into(),
-                    pose: [0.0; 9],
-                    polygons: Vec::new(),
-                    children: Vec::new(),
-                }),
-                layers: Default::default(),
-                texture: String::new(),
-                brain: horizon_client::mobs::Brain::Passive,
-                anim: horizon_client::mobs::anim::Anim::Rabbit,
-                sounds: [""; 3],
-                sound_overrides: Default::default(),
-                food: std::sync::Arc::default(),
-                tempt: std::sync::Arc::default(),
-                passenger_attachments: Vec::new(),
-            });
-            Mob::new(1, kind, MOB, 0.0)
-        };
-
         let mut hidden_attacker = view(8.0, false);
         hidden_attacker.hidden = true;
         let visible_bystander = view(2.0, false);
@@ -1593,7 +1664,7 @@ mod tests {
         alive_spectator.game_mode = SPECTATOR;
         guests.push(alive_spectator);
 
-        let boxes = guest_block_trigger_boxes(&guests, "minecraft:overworld");
+        let boxes = guest_block_trigger_boxes(&guests, "minecraft:overworld", |_| false);
         let centers: Vec<i32> = boxes
             .iter()
             .map(|(lo, hi)| ((lo[0] + hi[0]) * 0.5).floor() as i32)

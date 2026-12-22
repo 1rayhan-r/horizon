@@ -66,13 +66,15 @@ fn ravager_steering_follows_resolved_raiders_tag() {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: false,
             sturdy_full: 0,
             classes: Arc::from([]),
             outline: Arc::from([]),
             outline_edges: Arc::from([]),
             map_color: 0,
-        }],
+        }]
+        .into(),
         contacts: Default::default(),
         air: BlockStateId(0),
         woods: Default::default(),
@@ -257,6 +259,7 @@ fn ravager_steering_follows_resolved_raiders_tag() {
         asks_baby_spawn: false,
         asks_is_ladder: false,
         border: None,
+        compact_tickets: None,
         section_writer: None,
     };
 

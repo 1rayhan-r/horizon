@@ -9,7 +9,7 @@ use crate::{
     world::World,
 };
 use horizon_core::{
-    geometry::{Aabb, Direction, Vec3, VoxelShape, traverse_blocks, trig},
+    geometry::{Aabb, Direction, Vec3, VoxelShape, trig},
     position::BlockPos,
     random::RandomSource,
 };
@@ -79,24 +79,42 @@ pub(crate) fn fire_living_jump(context: &LoopContext, entity: u32, kind: &str, v
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
 /// Mods may change it. Fires on replayed ticks too, so a listener must be a pure function of its inputs.
 #[inline(never)]
-pub fn native_living_jump_power(context: &LoopContext, entity: u32, kind: &str, power: &mut f32) {
-    crate::native_client_hooks::living_jump_power(context, entity, kind, power);
+pub fn native_living_jump_power(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    living: &dyn mod_api::LivingEntityView,
+    power: &mut f32,
+) {
+    crate::native_client_hooks::living_jump_power(context, entity, kind, living, power);
 }
 
 /// A living entity's movement speed is about to drive its travel (beyond NeoForge: there is no
 /// counterpart). Mods may change it. Fires on replayed ticks too, so a listener must be a pure
 /// function of its inputs.
 #[inline(never)]
-pub fn native_living_speed(context: &LoopContext, entity: u32, kind: &str, speed: &mut f32) {
-    crate::native_client_hooks::living_speed(context, entity, kind, speed);
+pub fn native_living_speed(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    living: &dyn mod_api::LivingEntityView,
+    speed: &mut f32,
+) {
+    crate::native_client_hooks::living_speed(context, entity, kind, living, speed);
 }
 
 /// A living entity's airborne acceleration is about to be used (beyond NeoForge: there is no
 /// counterpart). Mods may change it. Fires on replayed ticks too, so a listener must be a pure
 /// function of its inputs.
 #[inline(never)]
-pub fn native_living_flying_speed(context: &LoopContext, entity: u32, kind: &str, speed: &mut f32) {
-    crate::native_client_hooks::living_flying_speed(context, entity, kind, speed);
+pub fn native_living_flying_speed(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    living: &dyn mod_api::LivingEntityView,
+    speed: &mut f32,
+) {
+    crate::native_client_hooks::living_flying_speed(context, entity, kind, living, speed);
 }
 
 /// The player's swim admission for a fluid being tested by the movement loop.
@@ -322,7 +340,7 @@ pub enum MotionEvent {
         enabled: bool,
     },
     Health(crate::health::HealthEvent),
-    /// `LivingEntity.handleDamageEvent`: the hurt sound the player hears.
+    /// `LivingEntity.makeSound`'s hurt or death sound: the others hear it, not this player.
     HurtSound(&'static str),
     /// `Entity.lavaHurt`'s broadcast GENERIC_BURN after a landed lava hit.
     LavaBurn {
@@ -391,7 +409,8 @@ pub enum MotionEvent {
     /// wither rose; the server adds its Wither unless peaceful.
     InsideWitherRose,
     /// An `entity_inside` part's `EntityWrite::AddEffect`: the server adds the
-    /// effect, unless peaceful.
+    /// effect (`LivingEntity.addEffect`) on every difficulty, creative players
+    /// included (a spectator never sweeps blocks: `isAffectedByBlocks`).
     InsideEffect {
         id: &'static str,
         duration: i32,
@@ -569,6 +588,9 @@ pub struct PlayerMotion {
     /// `LocalPlayer.isSlowDueToUsingItem`: an item in use whose `use_effects`
     /// do not allow sprinting.
     pub item_use_slows_sprint: bool,
+    /// The ground the last tick on it pushed off from holds less than a normal block does (ice,
+    /// slime): momentum carries far on it.
+    pub slippery: bool,
     /// `LocalPlayer.moveTowardsClosestSpace`'s new x and z speeds this tick,
     /// worked out by the caller (which knows the blocks); applied before the
     /// move.
@@ -794,9 +816,10 @@ impl PlayerMotion {
     pub fn is_fully_frozen(&self) -> bool {
         self.ticks_frozen >= Self::TICKS_REQUIRED_TO_FREEZE
     }
-    /// `LivingEntity.canFreeze`: not a spectator, no freeze-immune armor.
+    /// `LivingEntity.canFreeze`: not a spectator, no freeze-immune armor, and
+    /// not on fire (`Entity.canFreeze`).
     pub fn can_freeze(&self) -> bool {
-        !self.spectator && !self.freeze_immune
+        !self.spectator && !self.freeze_immune && self.fire_ticks <= 0
     }
     /// What powder snow's contextual collision asks of the player.
     pub fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject<'static> {
@@ -1437,6 +1460,13 @@ impl MotionWorld<'_, '_, '_> {
     /// ServerboundPlayerCommandPacket comes before the tick's move).
     pub fn replayed_tick(&mut self, keys: crate::sprint::Keys, sprinting: bool) -> Result<()> {
         self.player.replaying = true;
+        // `MobEffectInstance.tickClient`: the client's effects count down, and the server's
+        // copy the replay wears says nothing of it until they change.
+        for effect in &mut self.player.status.active_effects {
+            if effect.duration > 0 {
+                effect.duration -= 1;
+            }
+        }
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
             Ok(false) => self.local_tick(keys, false, |world, keys, in_water| {
@@ -1907,7 +1937,14 @@ impl MotionWorld<'_, '_, '_> {
                 || self.fluid_at(near_surface).kind() != horizon_world::fluid::FluidKind::Empty
             {
                 let blend = if look_y < -0.2 { 0.085 } else { 0.06 };
-                self.player.velocity.y += (look_y - self.player.velocity.y) * blend;
+                // addDeltaMovement(0, (lookY - y) * blend, 0): a nonfinite
+                // delta or sum leaves the velocity standing.
+                let v = self.player.velocity;
+                let delta = Vec3::new(0.0, (look_y - v.y) * blend, 0.0);
+                let sum = Vec3::new(v.x + delta.x, v.y + delta.y, v.z + delta.z);
+                if delta.is_finite() && sum.is_finite() {
+                    self.player.velocity = sum;
+                }
             }
         }
         let flying_y = (!passenger && self.player.flying).then_some(self.player.velocity.y);
@@ -1952,15 +1989,28 @@ impl MotionWorld<'_, '_, '_> {
         }
         let p = &mut *self.player;
         let (position, ground, collision) = (p.position, p.ground, p.collision);
-        let (history, fall_distance, steps) =
-            (std::mem::take(&mut p.history), p.fall_distance, p.steps);
+        // The travel starts from an empty history and its records are dropped after:
+        // a kept empty one (cleared, its capacity stays) saves a regrow every tick.
+        let (history, fall_distance, steps) = (
+            std::mem::replace(&mut p.history, SERVER_TRAVEL_HISTORY.take()),
+            p.fall_distance,
+            p.steps,
+        );
+        // The copy's landing must not end the wind charge impulse context:
+        // a burst at jump touchdown launches the real player, whose landing
+        // still measures from the impact point (#25258).
+        let impulse = p.impulse;
         let events = p.events.len();
         p.server_copy = true;
         let travelled = self.player_travel(Vec3::ZERO);
         let p = &mut *self.player;
         p.server_copy = false;
         (p.position, p.ground, p.collision) = (position, ground, collision);
-        (p.history, p.fall_distance, p.steps) = (history, fall_distance, steps);
+        let mut scratch = std::mem::replace(&mut p.history, history);
+        scratch.clear();
+        SERVER_TRAVEL_HISTORY.set(scratch);
+        (p.fall_distance, p.steps) = (fall_distance, steps);
+        p.impulse = impulse;
         // The wall hit is the server's own: its sound and damage events stay.
         let kept: Vec<_> = p
             .wall_hit_events
@@ -2039,7 +2089,8 @@ impl MotionWorld<'_, '_, '_> {
             p.auto_spin_attack_ticks = 0;
         }
     }
-    /// `hurtServer(damageSources().freeze(), 1)` for a fully frozen player.
+    /// `hurtServer(damageSources().freeze(), hasEffect(FREEZING) ? 1.5 : 1)`
+    /// for a fully frozen player.
     fn freeze_damage(&mut self) -> Result<()> {
         let id = self
             .resources
@@ -2047,8 +2098,14 @@ impl MotionWorld<'_, '_, '_> {
             .damage
             .id("minecraft:freeze")
             .ok_or("missing freeze damage type")?;
+        // LivingEntity.aiStep: the freezing effect makes freeze damage 1.5.
+        let amount = if self.player.status.freezing {
+            1.5
+        } else {
+            1.0
+        };
         self.player.events.push(MotionEvent::Health(
-            crate::health::HealthEvent::FreezeDamage(1.0),
+            crate::health::HealthEvent::FreezeDamage(amount),
         ));
         let rules = self.scene.health_rules;
         self.player.hurt(
@@ -2062,7 +2119,7 @@ impl MotionWorld<'_, '_, '_> {
             self.health,
             rules,
             id,
-            1.0,
+            amount,
         )?;
         Ok(())
     }
@@ -2104,7 +2161,9 @@ impl MotionWorld<'_, '_, '_> {
     /// `LivingEntity.aiStep`'s ServerLevel-only freezing step, after block
     /// contact. Both the frozen count and the speed modifier are synced.
     fn server_freezing(&mut self) -> Result<()> {
-        if !self.player.in_powder_snow || !self.player.can_freeze() {
+        if !self.player.can_freeze()
+            || (!self.player.in_powder_snow && !self.player.status.freezing)
+        {
             self.player.ticks_frozen = (self.player.ticks_frozen - 2).max(0);
         }
         self.player.remove_frost()?;
@@ -2138,10 +2197,10 @@ impl MotionWorld<'_, '_, '_> {
     fn inside_quiet_holds(&mut self, at: Vec3) -> bool {
         let (key, facts) = self.inside_quiet_key(at);
         let bounds = self.player.dimensions.bounds(at);
-        match self.player.inside_quiet.as_mut() {
-            Some(quiet) => quiet.holds(&*self.scene, bounds, key, facts),
-            None => false,
-        }
+        self.player
+            .inside_quiet
+            .as_mut()
+            .is_some_and(|quiet| quiet.holds(&*self.scene, bounds, key, facts))
     }
     /// Keeps that the cells around this body's box at `at` hold only air.
     fn keep_inside_quiet(&mut self, at: Vec3) {
@@ -2197,6 +2256,7 @@ impl MotionWorld<'_, '_, '_> {
                 }
             }
         }
+        let had_history = !self.player.history.records().is_empty();
         movements.clear();
         if from.is_none() {
             movements.extend(self.player.history.records().iter().copied());
@@ -2377,6 +2437,9 @@ impl MotionWorld<'_, '_, '_> {
             });
         }
         let planned_list = effects.take_planned();
+        // `applyEffectsFromBlocks` sums the tick's movement records for the
+        // fall update it runs after the inside blocks.
+        let fall_dy: f64 = movements.iter().map(|m| m.to.y - m.from.y).sum();
         drop(Restore(movements, visited, effects));
         sweep_result?;
         // `applyAndClear`: the plan applies in order, in this tick, until the
@@ -2403,6 +2466,21 @@ impl MotionWorld<'_, '_, '_> {
                 PlannedInside::Effect(_) => {}
                 PlannedInside::Write(write) => self.apply_entity_write(write)?,
             }
+        }
+        // `Entity.applyEffectsFromBlocks`: after the inside blocks, a locally
+        // authoritative entity's fall from this tick's recorded moves is
+        // updated and checked. A server's player gets its fall check per
+        // client move instead (the ServerStuck/ServerDamage passes keep
+        // theirs out of here).
+        if pass == BlockPass::Client
+            && had_history
+            && self.locally_authoritative()?
+            && !self.touching_unloaded_chunk()?
+        {
+            let on_ground = self.player.ground.on_ground;
+            let pos = self.legacy_on_position()?;
+            let state = self.block(pos);
+            self.check_fall_damage(fall_dy, on_ground, state, pos)?;
         }
         Ok(())
     }
@@ -3112,6 +3190,64 @@ impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
         self.no_player_collision(bounds)
     }
 }
+impl MotionWorld<'_, '_, '_> {
+    /// `Entity.touchingUnloadedChunk`: the player's box inflated by one
+    /// block reaches a chunk with no resident column here.
+    fn touching_unloaded_chunk(&mut self) -> Result<bool> {
+        let half = f64::from(self.player.dimensions.width) / 2.0 + 1.0;
+        let at = self.player.position;
+        let section = |v: f64| (v as i32) >> 4;
+        let (x0, x1) = (
+            section((at.x - half).floor()),
+            section((at.x + half).ceil()),
+        );
+        let (z0, z1) = (
+            section((at.z - half).floor()),
+            section((at.z + half).ceil()),
+        );
+        Ok(!(x0..=x1).all(|x| (z0..=z1).all(|z| self.scene.chunks.contains_key(&(x, z)))))
+    }
+    /// `Entity.updateFallDistanceAndCheckFallDamage` for the player: the
+    /// move's drop accumulates (in double) and scales by the fluids
+    /// multiplier, then the landing check runs (`ServerPlayer`'s smash
+    /// particles first, then `LivingEntity`'s and the base handling). Since
+    /// 26.4 this runs from `applyEffectsFromBlocks`, not from `Entity.move`;
+    /// a server's player still gets it per client move from `guest_body`.
+    pub fn check_fall_damage(
+        &mut self,
+        dy: f64,
+        grounded: bool,
+        state: BlockStateId,
+        position: BlockPos,
+    ) -> Result<()> {
+        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
+        // distance every tick, so landing under either does not hurt.
+        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
+            self.player.fall_distance = 0.0;
+        }
+        horizon_world::fall_damage::accumulate_fall_distance(self, dy)?;
+        // LivingEntity.checkFallDamage: a landing runs onChangedBlock.
+        if grounded && self.player.fall_distance > 0.0 {
+            self.player.location_effects.landed = true;
+        }
+        if self.player.spawn_extra_particles_on_fall && grounded && self.player.fall_distance > 0.0
+        {
+            self.player.events.push(MotionEvent::SmashLanding {
+                state,
+                position,
+                fall_distance: self.player.fall_distance,
+            });
+            self.player.spawn_extra_particles_on_fall = false;
+        }
+        self.player.events.push(MotionEvent::Landing {
+            dy,
+            grounded,
+            state,
+            position,
+        });
+        horizon_world::living_landing::check_living_fall_damage(self, grounded, state, position)
+    }
+}
 impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     fn no_physics(&self) -> bool {
@@ -3183,30 +3319,6 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         let max_step = self.player.attribute("minecraft:step_height")? as f32;
         self.resolve_player_movement(movement, max_step)
     }
-    fn fall_distance(&self) -> f64 {
-        self.player.fall_distance
-    }
-    fn fall_reset_clip(&mut self, from: Vec3, to: Vec3) -> Result<bool> {
-        // ClipContext.Block.FALLDAMAGE_RESETTING: tagged reset blocks are a full
-        // block, not their collider; ClipContext.Fluid.WATER: the water's shape.
-        // Both shapes are queried for every visited block (the water's first
-        // query fixes its cached shape), either one hitting ends the ray.
-        let hit = traverse_blocks(from, to, 1_000_000, |p| {
-            let water = match self.water_clip(from, to, p) {
-                Ok(hit) => hit,
-                Err(e) => return Some(Err(e)),
-            };
-            let name = &self.assets.registry.state(self.block(p)).unwrap().name;
-            let reset = self.resources.fall_reset.contains(name)
-                && VoxelShape::block().clip(from, to, p).is_some();
-            (water || reset).then_some(Ok(()))
-        })?;
-        hit.transpose().map(|h| h.is_some())
-    }
-    fn reset_fall_distance(&mut self) -> Result<()> {
-        self.player.fall_distance = 0.0;
-        Ok(())
-    }
     fn movement_history(&mut self) -> &mut MovementHistory {
         &mut self.player.history
     }
@@ -3257,58 +3369,6 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     }
     fn block_state(&mut self, p: BlockPos) -> Result<BlockStateId> {
         Ok(self.block(p))
-    }
-    fn on_ground(&mut self) -> Result<bool> {
-        Ok(self.player.ground.on_ground)
-    }
-    /// `Entity.touchingUnloadedChunk`: the player's box inflated by one
-    /// block reaches a chunk with no resident column here.
-    fn touching_unloaded_chunk(&mut self) -> Result<bool> {
-        let half = f64::from(self.player.dimensions.width) / 2.0 + 1.0;
-        let at = self.player.position;
-        let section = |v: f64| (v as i32) >> 4;
-        let (x0, x1) = (
-            section((at.x - half).floor()),
-            section((at.x + half).ceil()),
-        );
-        let (z0, z1) = (
-            section((at.z - half).floor()),
-            section((at.z + half).ceil()),
-        );
-        Ok(!(x0..=x1).all(|x| (z0..=z1).all(|z| self.scene.chunks.contains_key(&(x, z)))))
-    }
-    fn check_fall_damage(
-        &mut self,
-        dy: f64,
-        grounded: bool,
-        state: BlockStateId,
-        position: BlockPos,
-    ) -> Result<()> {
-        // LivingEntity.checkFallDamage: a landing runs onChangedBlock.
-        // (Slow Falling and Levitation reset the fall distance in aiStep,
-        // before travel: `dry_tick`.)
-        if grounded && self.player.fall_distance > 0.0 {
-            self.player.location_effects.landed = true;
-        }
-        if self.player.spawn_extra_particles_on_fall && grounded && self.player.fall_distance > 0.0
-        {
-            self.player.events.push(MotionEvent::SmashLanding {
-                state,
-                position,
-                fall_distance: self.player.fall_distance,
-            });
-            self.player.spawn_extra_particles_on_fall = false;
-        }
-        self.player.events.push(MotionEvent::Landing {
-            dy,
-            grounded,
-            state,
-            position,
-        });
-        horizon_world::living_landing::check_living_fall_damage(self, dy, grounded, state, position)
-    }
-    fn removed(&mut self) -> Result<bool> {
-        Ok(false)
     }
     fn can_simulate(&mut self) -> Result<bool> {
         Ok(true)
@@ -3617,10 +3677,12 @@ impl LivingMotionWorld for MotionWorld<'_, '_, '_> {
         Ok(())
     }
     fn adjust_jump_power(&mut self, mut power: f32) -> f32 {
+        let view = crate::health::LiveEntityView::player(self.player, None);
         native_living_jump_power(
             self.loop_context,
             self.player.entity_id as u32,
             "minecraft:player",
+            &view,
             &mut power,
         );
         power
@@ -3659,7 +3721,7 @@ impl LivingMotionWorld for MotionWorld<'_, '_, '_> {
         self.player.needs_sync = true;
     }
     fn no_gravity(&mut self) -> Result<bool> {
-        Ok(false)
+        Ok(self.player.no_gravity)
     }
     fn gravity_attribute(&mut self) -> Result<f64> {
         self.player.attribute("minecraft:gravity")
@@ -4087,6 +4149,13 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
         }
         Ok(())
     }
+}
+
+thread_local! {
+    /// The empty movement history `server_travel` runs its copy of the body on, kept between
+    /// ticks so its records do not allocate afresh each time.
+    static SERVER_TRAVEL_HISTORY: std::cell::Cell<MovementHistory> =
+        const { std::cell::Cell::new(MovementHistory::new()) };
 }
 
 #[cfg(test)]

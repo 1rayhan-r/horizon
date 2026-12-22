@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 mod transaction;
-pub(super) use transaction::{checked, move_new, staging, write_atomic};
+pub(super) use transaction::{checked, move_new, staging, write_atomic, FileChange};
 
 pub(crate) const MANIFEST: &str = "mod-browser.json";
 /// The folders the browser installs into: an entry's `file` is always inside one of them.
@@ -53,6 +53,10 @@ pub struct Entry {
     /// Required dependency project/mod IDs recorded at install time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_deps: Vec<String>,
+    /// Required dependencies pinned to one version, project id to version id, recorded at
+    /// install time (a Java instance's Modrinth mods): the installer keeps them at that version.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pinned_deps: std::collections::BTreeMap<String, String>,
 }
 
 /// Whether `file` names something inside one of the folders the browser installs into, made of
@@ -285,7 +289,7 @@ fn select_version<'a>(
 ) -> Result<&'a Version, String> {
     use crate::i18n::trf;
     pick(project.kind, versions, everything).ok_or_else(|| {
-        match versions.iter().find_map(|v| v.blocked.as_deref()) {
+        match versions.iter().find_map(Version::why_blocked).as_deref() {
             Some(why) => trf(
                 "{pack} can't be installed from here: {why}",
                 &[("pack", &project.title), ("why", why)],
@@ -455,6 +459,35 @@ pub fn install(
     )
 }
 
+/// [`install`] for an update: a registry mod is never replaced by an older version of it.
+pub fn update(
+    source: &dyn Source,
+    project: &Project,
+    home: &Path,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    let refusal = &|old: &Entry, number: &str| Some(super::horizon::only_older(old, number));
+    install_forward(source, project, true, home, refusal, progress)
+}
+
+/// [`install`], but where it would put an older version of a registry mod in place of the
+/// installed one, it stops with what `refusal` says.
+pub fn install_forward(
+    source: &dyn Source,
+    project: &Project,
+    everything: bool,
+    home: &Path,
+    refusal: super::horizon::Refusal<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    if project.source == SourceId::Horizon && project.kind == Kind::Mod {
+        let _game = crate::game_shader_api::for_home(home);
+        let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+        return super::horizon::install_forward(project, home, refusal, progress);
+    }
+    install(source, project, everything, home, progress)
+}
+
 /// Downloads each step's file into `home`, in the folder `folder` names for its kind, and lists
 /// it: what was already there at that version is kept, an older version replaced.
 pub(super) fn put(
@@ -539,7 +572,11 @@ pub(super) fn put(
             verdict: None,
             skipped: Vec::new(),
             namespaces: Vec::new(),
-            required_deps: step.version.required.clone(),
+            required_deps: (step.version.required.iter())
+                .chain(step.version.pinned.iter().map(|(id, _)| id))
+                .cloned()
+                .collect(),
+            pinned_deps: step.version.pinned.iter().cloned().collect(),
         };
         debug_assert!(path.ends_with(name));
         installed
@@ -641,13 +678,50 @@ pub fn forget_missing(home: &Path, entry: &Entry) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The newer version `entry` can be updated to, if any.
-pub fn update_for(source: &dyn Source, entry: &Entry) -> Result<Option<Version>, String> {
+/// The version `entry` of game folder `home` can be updated to, if any: a newer one, or an older
+/// one in place of a registry mod the game refuses ([`super::horizon::update_for`]).
+pub fn update_for(
+    source: &dyn Source,
+    home: &Path,
+    entry: &Entry,
+) -> Result<Option<Version>, String> {
+    if entry.source == SourceId::Horizon && entry.kind == Kind::Mod {
+        return super::horizon::update_for(home, entry);
+    }
     let project = source.project(&entry.project)?;
     let versions = source.versions(&project)?;
     Ok(pick(project.kind, &versions, true)
         .filter(|v| v.id != entry.version)
         .cloned())
+}
+
+/// What [`update_for`] found for an installed mod or pack, as its row shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub number: String,
+    /// An older version, for a build the game refuses: the player goes back to it by that name.
+    /// Update all and `mods update` leave it alone.
+    pub back: bool,
+}
+
+impl Offer {
+    pub fn new(entry: &Entry, version: &Version) -> Self {
+        // Only the registry's versions have an order: elsewhere the source says what is newer.
+        let back = super::horizon::goes_back(entry, &version.id);
+        Offer {
+            number: version.number.clone(),
+            back,
+        }
+    }
+
+    /// Its button.
+    pub fn label(&self) -> String {
+        let version = [("version", self.number.as_str())];
+        match self.back {
+            true => crate::i18n::trf("Install {version} for this Horizon version", &version),
+            false => crate::i18n::trf("Update to {version}", &version),
+        }
+    }
 }
 
 /// Downloads a modpack's file, checked, into `folder` (kept there: the import reads it).

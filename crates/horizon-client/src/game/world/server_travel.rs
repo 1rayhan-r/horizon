@@ -7,7 +7,7 @@
 //! another level: a Respawn packet keeping all data, then a teleport to the
 //! exit once the destination has loaded around them.
 
-use super::end::GatewayJob;
+use super::end::{GatewayJob, end_arrival_transition};
 use super::nether_portal::{Exit, ExitSearch, PLAYER_DELAY, Plan};
 use super::persist::OffLevel;
 use super::respawn_anchor::RespawnConfig;
@@ -1538,15 +1538,16 @@ impl Game<'_> {
 
     /// TeleportTransition.createDefault and missingRespawnBlock: the player
     /// waits at the world spawn for its chunks, then PlayerSpawnFinder puts
-    /// it on a free column within the respawn radius.
+    /// it on a free column within the respawn radius. The spawn's level is
+    /// `findRespawnDimension`'s, and its point the border-adjusted one.
     pub(super) fn world_spawn_trip(&mut self, conn: u32, missing: Option<RespawnConfig>) {
-        let Some([x, y, z]) = self.level.world_spawn else {
+        let Some([x, y, z]) = self.border_adjusted_world_spawn() else {
             return;
         };
         self.server_trips.retain(|t| !t.is(conn));
         self.server_trips.push(Trip {
             conn,
-            dim: Dim::Overworld,
+            dim: self.world_spawn_dimension(),
             source: self.dim,
             target: Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5),
             end: false,
@@ -1568,14 +1569,19 @@ impl Game<'_> {
         });
     }
 
-    /// TeleportTransition.missingRespawnBlock: the world spawn, in the
-    /// Overworld.
+    /// TeleportTransition.missingRespawnBlock: the world spawn, in its own
+    /// level.
     fn respawn_at_world_spawn(&mut self, conn: u32, missing: RespawnConfig) {
-        // The shared spawn, with the End exit's one fallback (`fallback_spawn`): neither set
-        // lands at the same origin column a vehicle out of the End lands at, never a second
-        // default of its own.
-        let s = super::end::fallback_spawn(self.spawn, self.level.world_spawn);
-        let at = [s.x, s.y, s.z];
+        // The world spawn, moved inside the border when it lies outside; with none set, the
+        // shared spawn with the End exit's one fallback (`fallback_spawn`): it lands at the same
+        // origin column a vehicle out of the End lands at, never a second default of its own.
+        let at = match self.border_adjusted_world_spawn() {
+            Some([x, y, z]) => [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+            None => {
+                let s = super::end::fallback_spawn(self.spawn, None);
+                [s.x, s.y, s.z]
+            }
+        };
         // A resident region handing the player off to another level (or another region of the
         // Overworld) loses the guest in `run_level_teleports` below; carry the world-spawn
         // search on the guest (`AfterArrival::WorldSpawnTrip`) so the game that ends up holding
@@ -1591,10 +1597,10 @@ impl Game<'_> {
         }
         self.level_teleports.push(LevelTeleport {
             conn,
-            dim: Dim::Overworld,
+            dim: self.world_spawn_dimension(),
             from: None,
             at,
-            rotation: None,
+            rotation: Some(self.level.world_spawn_angle),
             vehicle: None,
             hurt: None,
         });
@@ -1810,9 +1816,17 @@ impl Game<'_> {
                 self.server_trips.remove(k);
                 continue;
             };
+            // The world spawn is the border-adjusted one of the level in place
+            // (`Level.getWorldBorderAdjustedRespawnData`).
+            let target = if trip.world_spawn {
+                let [x, y, z] = self.world_spawn_position();
+                Vec3::new(x, y, z)
+            } else {
+                trip.target
+            };
             let (cx, cz) = (
-                (trip.target.x.floor() as i32) >> 4,
-                (trip.target.z.floor() as i32) >> 4,
+                (target.x.floor() as i32) >> 4,
+                (target.z.floor() as i32) >> 4,
             );
             if trip.holds_movement() {
                 self.lan.as_mut().unwrap().hub.guests.update(i, |g| {
@@ -1865,8 +1879,15 @@ impl Game<'_> {
                         (at, yaw)
                     }
                     _ => {
+                        // TeleportTransition.missingRespawnBlock: the respawn
+                        // data's angles, which ServerPlayer.teleport sets whole;
+                        // the world-spawn trip below keeps them.
+                        let [spawn_yaw, spawn_pitch] = self.level.world_spawn_angle;
                         if let Some(host) = self.lan.as_mut() {
                             host.hub.missing_respawn_block(trip.conn);
+                            host.hub
+                                .guests
+                                .update(i, |g| (g.yaw, g.pitch) = (spawn_yaw, spawn_pitch));
                         }
                         if self
                             .lan
@@ -1890,9 +1911,13 @@ impl Game<'_> {
                     }
                 }
             } else if trip.world_spawn {
-                // PlayerSpawnFinder.findSpawn around the world spawn.
-                let suggestion =
-                    [trip.target.x, trip.target.y, trip.target.z].map(|v| v.floor() as i32);
+                // PlayerSpawnFinder.findSpawn around the world spawn, whose
+                // respawn data's angle is where the player faces.
+                let suggestion = [target.x, target.y, target.z].map(|v| v.floor() as i32);
+                let spawn_angle = self.level.world_spawn_angle;
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.guests.update(i, |g| g.pitch = spawn_angle[1]);
+                }
                 match self.search_spawn(suggestion, &mut trip.finder) {
                     // The respawn already put the player on this column:
                     // vanilla teleports once, so no second move.
@@ -1927,7 +1952,7 @@ impl Game<'_> {
                         }
                         continue;
                     }
-                    Ok(at) => (at, yaw),
+                    Ok(at) => (at, spawn_angle[0]),
                     Err(chunk) => {
                         self.spawn_wait.push((trip.dim, chunk));
                         self.server_trips.insert(k, trip);
@@ -1960,17 +1985,33 @@ impl Game<'_> {
             } else if trip.end {
                 let own_point = !self.rides_out_of_the_end(trip.conn, trip.vehicle);
                 let guest_arrival = self.as_guest(trip.conn, |g| {
-                    g.end_arrival(trip.target, &mut trip.finder, own_point)
+                    end_arrival_transition(g, trip.target, &mut trip.finder, own_point)
                 });
                 let arrival = match guest_arrival {
                     Some(arrival) => arrival,
-                    None => self.end_arrival(trip.target, &mut trip.finder, own_point),
+                    None => end_arrival_transition(self, trip.target, &mut trip.finder, own_point),
                 };
                 match arrival {
-                    Ok(Some((at, turned))) => {
+                    Ok(Some(arrival)) => {
+                        if arrival.missing_respawn_block
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            // TeleportTransition.missingRespawnBlock, sent by
+                            // ServerPlayer.teleport before the move: the
+                            // client says "You have no home bed or charged
+                            // anchor".
+                            host.hub.missing_respawn_block(trip.conn);
+                        }
+                        // ServerPlayer.teleport sets the transition's whole
+                        // rotation: a bed's or anchor's level pitch.
+                        if let Some(pitch) = arrival.pitch
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            host.hub.guests.update(i, |g| g.pitch = pitch);
+                        }
                         // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
-                        self.place_portal_ticket(Self::chunk_of(at));
-                        (at, turned.unwrap_or(yaw))
+                        self.place_portal_ticket(Self::chunk_of(arrival.at));
+                        (arrival.at, arrival.yaw.unwrap_or(yaw))
                     }
                     Ok(None) => {
                         self.server_trips.insert(k, trip);
@@ -3206,7 +3247,7 @@ mod transfer_lifetime_tests {
 
 #[cfg(test)]
 pub(super) mod credits_respawn_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+    use crate::game::Game;
     use horizon_client::lan::{
         Joined, NetConfig, PlayerSender,
         guest::{Guest, SPECTATOR},
@@ -3223,35 +3264,12 @@ pub(super) mod credits_respawn_tests {
     #[ignore = "daily"]
     fn the_credits_respawn_waits_for_the_client_to_load() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         let scratch = std::env::temp_dir().join(format!(
             "horizon-credits-respawn-{}-{}",
             std::process::id(),
@@ -3542,6 +3560,10 @@ pub(super) use spectators::{Along, CameraTravel};
 mod spectator_tests;
 
 #[cfg(test)]
+#[path = "server_travel/end_exit_tests.rs"]
+mod end_exit_tests;
+
+#[cfg(test)]
 #[path = "server_travel/hold_tests.rs"]
 mod hold_tests;
 
@@ -3559,6 +3581,10 @@ pub(super) mod pearl_owner;
 #[cfg(test)]
 #[path = "server_travel/pearl_owner_tests.rs"]
 mod pearl_owner_tests;
+
+#[cfg(test)]
+#[path = "server_travel/respawn_data_tests.rs"]
+mod respawn_data_tests;
 
 #[cfg(test)]
 #[path = "server_travel/pose_tests.rs"]

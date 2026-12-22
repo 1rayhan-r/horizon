@@ -1635,6 +1635,49 @@ impl SweptEntity {
     }
 }
 
+/// An entity's read-only state during `living_incoming_damage`: the hurt entity, as it stood when
+/// the hit reached the hook. A snapshot like [`SweptEntity`], because the entity is in
+/// the middle of its own tick and its reads cannot be reached through a handle.
+#[derive(Clone, Copy, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct HitEntity {
+    /// Its entity id (the id the event carries).
+    pub id: i32,
+    /// Current world position in blocks (`Entity.position`).
+    pub position: [f64; 3],
+    /// Health (`LivingEntity.getHealth`).
+    pub health: f32,
+    /// Maximum health (`LivingEntity.getMaxHealth`).
+    pub max_health: f32,
+    /// Absorption hearts (`LivingEntity.getAbsorptionAmount`), which take a hit before
+    /// health does.
+    pub absorption: f32,
+    /// Alive (`LivingEntity.isAlive`): false for a dying entity mid death animation.
+    pub alive: bool,
+}
+
+impl HitEntity {
+    // hidden: the engine builds this snapshot from the entity its hit is about.
+    #[doc(hidden)]
+    pub fn new(
+        id: i32,
+        position: horizon_core::geometry::Vec3,
+        health: f32,
+        max_health: f32,
+        absorption: f32,
+        alive: bool,
+    ) -> Self {
+        Self {
+            id,
+            position: [position.x, position.y, position.z],
+            health,
+            max_health,
+            absorption,
+            alive,
+        }
+    }
+}
+
 /// Access vanilla's `Level.random`, so draws come in vanilla's order.
 pub trait LevelRandomHost: LevelHost {
     // hidden: native dispatch bridge for damage callbacks; mods use `level.hit()`.
@@ -1724,6 +1767,39 @@ pub trait LivingReads {
 pub struct LivingView<'a> {
     reads: &'a dyn LivingReads,
     party: LivingParty,
+}
+
+/// Read-only live view of a living entity, lent to heal and motion hooks
+/// (`living_heal`, `living_jump_power`, `living_speed`, `living_flying_speed`).
+///
+/// Every method reads directly from the entity's live storage without copying
+/// or mutating it. Available to both native and WebAssembly mods.
+///
+/// On the server's replay of a player's movement, health and absorption are those of when the
+/// replay began, so motion listeners should not depend on them.
+pub trait LivingEntityView {
+    /// The entity's network id (`Entity.getId`).
+    fn id(&self) -> u32;
+    /// The entity's type key (`Entity.getType`), when its registry id is known.
+    fn kind(&self) -> Option<crate::EntityTypeKey>;
+    /// The entity's current health (`LivingEntity.getHealth`).
+    fn health(&self) -> Option<f32>;
+    /// The entity's absorption amount (`LivingEntity.getAbsorptionAmount`).
+    fn absorption(&self) -> Option<f32>;
+    /// The entity's maximum health (`LivingEntity.getMaxHealth`).
+    fn max_health(&self) -> Option<f32>;
+    /// The entity's instance of `effect` (`LivingEntity.getEffect`).
+    fn effect(&self, effect: crate::EffectKey) -> Option<crate::ActiveEffect>;
+    /// All active effects on the entity (`LivingEntity.getActiveEffects`).
+    fn effects(&self) -> Option<Vec<crate::ActiveEffect>>;
+    /// Whether the entity currently has `effect` (`LivingEntity.hasEffect`).
+    fn potion_affected(&self, effect: crate::EffectKey) -> bool;
+    /// Effective computed value of attribute `id` (`LivingEntity.getAttributeValue`).
+    fn attribute_value(&self, id: &str) -> Option<f64>;
+    /// Base value of attribute `id` (`LivingEntity.getAttributeBaseValue`).
+    fn attribute_base_value(&self, id: &str) -> Option<f64>;
+    /// Whether a mob's AI is disabled (`Mob.isNoAi`); `None` for non-mobs.
+    fn no_ai(&self) -> Option<bool>;
 }
 
 impl<'a> LivingView<'a> {
@@ -1929,6 +2005,26 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// `LevelRef::level_event` takes the same `id` and `data`.
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
+    }
+    /// Sets off a blast as `LevelRef::explode` does, for a hook that holds only this host
+    /// (a block behaviour inside a level write): the blast cannot run inside the write, so
+    /// it is queued like a level event and goes off as `Level.explode(source, ...)` when the
+    /// write is done and its queued level events play, in the order queued. `source` is the
+    /// exploding entity, or none; the causing entity comes from it, as for
+    /// `LevelRef::explode`. True means queued, not exploded: a blast whose source or
+    /// settings are refused when it runs explodes nothing and tells no hook. False, with
+    /// nothing queued, off an authoritative server, for a centre or radius that is not
+    /// finite or is over 64, or a centre in a chunk that is not loaded.
+    fn explode(
+        &mut self,
+        _source: Option<EntityRef>,
+        _center: [f64; 3],
+        _radius: f32,
+        _fire: bool,
+        _interaction: ExplosionInteraction,
+        _settings: ExplosionSettings,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::explode")
     }
     /// Tell the neighbours of `pos` that a block changed there, as `LevelRef::update_neighbors`
     /// does from a server hook: `Neighbours` (`Level.updateNeighborsAt`),

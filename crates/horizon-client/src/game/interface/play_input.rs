@@ -34,7 +34,6 @@ fn toggle_slot(key: KeyCode) -> Option<usize> {
 
 /// Update held-key and toggle state for a translated gameplay key.
 /// Returns `true` when the press should continue to `key_pressed`.
-#[allow(clippy::too_many_arguments)]
 fn apply_mapped_key_state(
     key: KeyCode,
     pressed: bool,
@@ -104,35 +103,6 @@ fn release_export_mapping(
     }
     toggles.0[slot].set_down(false, options[slot]);
     Some(slot)
-}
-
-fn studio_replay_shortcut(key: KeyCode) -> bool {
-    matches!(
-        key,
-        KeyCode::Escape
-            | KeyCode::KeyP
-            | KeyCode::KeyF
-            | KeyCode::KeyT
-            | KeyCode::KeyM
-            | KeyCode::Home
-            | KeyCode::KeyL
-            | KeyCode::KeyK
-            | KeyCode::Delete
-    )
-}
-
-fn studio_freecam_movement_key(key: KeyCode) -> bool {
-    matches!(
-        key,
-        KeyCode::KeyW
-            | KeyCode::KeyA
-            | KeyCode::KeyS
-            | KeyCode::KeyD
-            | KeyCode::KeyE
-            | KeyCode::KeyQ
-            | KeyCode::Space
-            | KeyCode::ControlRight
-    )
 }
 
 /// A gameplay tick's stick: the move vector, the one-tick square-movement opt-out, and the keys a
@@ -381,15 +351,11 @@ impl Game<'_> {
                 self.keys.release(&key, source);
                 return Ok(false);
             }
-            if studio_replay_shortcut(key) {
-                if !repeat {
-                    self.key_pressed(key, raw)?;
-                }
-                return Ok(false);
+            // The replay's own keys (`replay_key`); nothing else reaches the recorded player.
+            if matches!(key, KeyCode::Escape | KeyCode::KeyP) && !repeat {
+                self.key_pressed(key, raw)?;
             }
-            if !studio_freecam_movement_key(key) || !self.studio.flying() {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         let toggle_options = [self.settings.toggle_crouch, self.settings.toggle_sprint];
         let held_elsewhere = !pressed
@@ -918,7 +884,6 @@ mod tests {
     use super::{
         HashSet, HeldKeys, KeyCode, ModifiersState, MouseButton, Source, ToggleKeys,
         apply_mapped_key_state, release_export_mapping, release_export_modifiers,
-        studio_freecam_movement_key, studio_replay_shortcut,
     };
 
     #[test]
@@ -967,35 +932,6 @@ mod tests {
         assert!(keys.held_by(&KeyCode::KeyA, Source::Agent));
         assert!(!toggles.is_down(2));
         assert!(toggles.is_down(3));
-    }
-
-    #[test]
-    fn replay_shortcuts_are_distinct_from_freecam_movement() {
-        for key in [
-            KeyCode::Escape,
-            KeyCode::KeyP,
-            KeyCode::KeyF,
-            KeyCode::KeyT,
-            KeyCode::KeyM,
-            KeyCode::Home,
-            KeyCode::KeyL,
-            KeyCode::KeyK,
-            KeyCode::Delete,
-        ] {
-            assert!(studio_replay_shortcut(key));
-        }
-        for key in [
-            KeyCode::KeyW,
-            KeyCode::KeyA,
-            KeyCode::KeyS,
-            KeyCode::KeyD,
-            KeyCode::KeyE,
-            KeyCode::KeyQ,
-        ] {
-            assert!(studio_freecam_movement_key(key));
-            assert!(!studio_replay_shortcut(key));
-        }
-        assert!(!studio_freecam_movement_key(KeyCode::KeyI));
     }
 
     #[test]

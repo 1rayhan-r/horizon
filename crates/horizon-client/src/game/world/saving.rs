@@ -1,7 +1,7 @@
 //! The save screen freezes simulation, but keeps pumping window events while
 //! snapshots are prepared in small batches and the region workers drain.
 use super::{ClientQuit, Game, loading_frame};
-use horizon_client::{Result, hud::HudBatch, text::Text};
+use horizon_client::{Result, fast_hash::FxHashSet, hud::HudBatch, text::Text};
 use mod_api::{ClosingSaveOperation, ClosingSaveStage};
 use std::{
     collections::{HashSet, VecDeque},
@@ -20,6 +20,19 @@ pub(super) struct ClosingSave {
     stage: Stage,
     disconnect_reason: Option<Text>,
 }
+/// Snapshots of the `owed` columns are saved as not lit. The level's own chunks are left as
+/// they are.
+fn unlit(
+    chunks: &mut [std::sync::Arc<horizon_client::chunk::Chunk>],
+    owed: &FxHashSet<(i32, i32)>,
+) {
+    for chunk in chunks {
+        if chunk.lit && owed.contains(&(chunk.x, chunk.z)) {
+            std::sync::Arc::make_mut(chunk).lit = false;
+        }
+    }
+}
+
 impl ClosingSave {
     pub(super) fn disconnecting(&self) -> bool {
         self.disconnect_reason.is_some()
@@ -28,7 +41,10 @@ impl ClosingSave {
 
 enum Stage {
     Generation,
-    Chunks(VecDeque<(i32, i32)>),
+    /// The chunks left to snapshot, and the columns that owed light when the stage began. No
+    /// tick, streaming update or light result runs while a closing save is pending, so that set
+    /// holds for the whole stage.
+    Chunks(VecDeque<(i32, i32)>, FxHashSet<(i32, i32)>),
     Entities(VecDeque<(i32, i32)>),
     Writes,
     Server,
@@ -360,6 +376,17 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// The columns whose light is behind their blocks (`Streaming::owed_light`), marked to be
+    /// saved: a draining save writes them without `isLightOn`, so loading lights them again.
+    /// Nothing is lit here: blocks reach the disk without waiting for light.
+    fn mark_owed_light(&mut self) -> FxHashSet<(i32, i32)> {
+        let owed = self.streaming.owed_light(&self.world);
+        for &key in &owed {
+            self.world.mark_dirty(key);
+        }
+        owed
+    }
+
     /// `true` means the window can exit. The session lock stays in Game until
     /// every snapshot has been queued and every writer has synced its files.
     pub(super) fn poll_closing_save(&mut self) -> Result<bool> {
@@ -406,8 +433,10 @@ impl Game<'_> {
                                 if self.streaming.submit_protos(protos) {
                                     self.sync_dirty_tick_chunks();
                                     self.restore_failed_chunks();
+                                    let owed = self.mark_owed_light();
                                     save.stage = Stage::Chunks(
                                         self.world.modified.iter().copied().collect(),
+                                        owed,
                                     );
                                 }
                                 break;
@@ -416,12 +445,13 @@ impl Game<'_> {
                     }
                     Ok(false)
                 }
-                Stage::Chunks(keys) => {
+                Stage::Chunks(keys, owed) => {
                     let poi_claims = self.poi_claim_snapshot();
                     let started = Instant::now();
                     for _ in 0..SNAPSHOTS_PER_FRAME {
                         let Some(&key) = keys.front() else { break };
-                        let chunks = self.with_entities(self.world.chunks.get(&key));
+                        let mut chunks = self.with_entities(self.world.chunks.get(&key));
+                        unlit(&mut chunks, owed);
                         self.native_full_chunk_snapshots(&chunks);
                         self.save.save_later_with_poi_claims(
                             &chunks,
@@ -473,6 +503,8 @@ impl Game<'_> {
                     }
                     self.restore_failed_chunks();
                     self.save.ensure_durable()?;
+                    self.check_player_saves()?;
+                    self.message = Some(("Saved the game".into(), Instant::now()));
                     Ok(true)
                 }
             }
@@ -580,7 +612,7 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         );
         let progress = match save.stage {
-            Stage::Chunks(_) => Some(0.25),
+            Stage::Chunks(..) => Some(0.25),
             Stage::Entities(_) => Some(0.5),
             Stage::Writes => Some(0.9),
             _ => None,
@@ -599,7 +631,7 @@ impl Game<'_> {
             };
             let stage = match save.stage {
                 Stage::Generation => ClosingSaveStage::Generation,
-                Stage::Chunks(_) => ClosingSaveStage::Chunks,
+                Stage::Chunks(..) => ClosingSaveStage::Chunks,
                 Stage::Entities(_) => ClosingSaveStage::Entities,
                 Stage::Writes => ClosingSaveStage::Writes,
                 Stage::Server => ClosingSaveStage::Server,
@@ -690,7 +722,7 @@ impl Game<'_> {
     /// Eager saves and asynchronous passes take their dirty keys before the
     /// encoder runs. Retry rejected snapshots that are still resident on the
     /// next level save, not on every tick.
-    fn restore_failed_chunks(&mut self) -> HashSet<(i32, i32)> {
+    pub(super) fn restore_failed_chunks(&mut self) -> HashSet<(i32, i32)> {
         let failed = self.save.failed_chunk_writes();
         for &key in &failed {
             if self.world.chunks.contains_key(&key) {
@@ -801,6 +833,11 @@ impl Game<'_> {
         }
         self.sync_dirty_tick_chunks();
         self.restore_failed_chunks();
+        let owed = if drain {
+            self.mark_owed_light()
+        } else {
+            FxHashSet::default()
+        };
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
         let census = self.collect_chunk_provenance(keys.iter().copied());
         // The level's attachments stay with the server's game (`World::lend` leaves them).
@@ -810,7 +847,8 @@ impl Game<'_> {
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
         }
-        let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
+        let mut chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
+        unlit(&mut chunks, &owed);
         self.native_full_chunk_snapshots(&chunks);
         let poi_claims = self.poi_claim_snapshot();
         if !self.region_write_allowed() {
@@ -847,7 +885,11 @@ impl Game<'_> {
             if !self.region_write_allowed() {
                 return Err(super::region_saves::RegionAbandoned.into());
             }
-            let result = self.save.flush();
+            let result = if durable {
+                self.save.flush()
+            } else {
+                self.save.flush_columns(&keys)
+            };
             let failed = self.restore_failed_chunks();
             result?;
             if let Some(mut census) = census {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io;
 use {
     crate::{
-        DATA_VERSION,
+        WORLD_DATA_VERSION,
         compression::invalid,
         registry::{BlockRegistry, BlockStateId},
         tick_data,
@@ -199,13 +199,12 @@ impl PalettedContainer {
             }
             let next_bits = bits_for_palette(self.palette.len() + 1, self.min_bits);
             if next_bits != self.bits() {
-                let mut next = PackedStorage::new(next_bits, self.entries)
-                    .map_err(|e| invalid(e.to_string()))?;
-                if let Some(previous) = &self.storage {
-                    for i in 0..self.entries {
-                        next.set(i, previous.get(i).unwrap()).unwrap();
-                    }
-                }
+                let next = if let Some(previous) = &self.storage {
+                    Self::widen_storage(previous, self.entries, next_bits)?
+                } else {
+                    PackedStorage::new(next_bits, self.entries)
+                        .map_err(|e| invalid(e.to_string()))?
+                };
                 self.storage = Some(next);
             }
             // The pushed value is the one just compared against every slot,
@@ -221,6 +220,26 @@ impl PalettedContainer {
                 .map_err(|e| invalid(e.to_string()))?;
         }
         Ok(old)
+    }
+
+    // Keep the 16 KiB scratch buffer off the common single-entry `set` stack frame.
+    #[inline(never)]
+    fn widen_storage(
+        previous: &PackedStorage,
+        entries: usize,
+        next_bits: u8,
+    ) -> io::Result<PackedStorage> {
+        let mut stack = [0u32; 4096];
+        let heap;
+        let ids: &[u32] = if entries <= stack.len() {
+            let slice = &mut stack[..entries];
+            previous.unpack_into(slice);
+            slice
+        } else {
+            heap = previous.unpack();
+            &heap
+        };
+        PackedStorage::pack_from(next_bits, ids).map_err(|e| invalid(e.to_string()))
     }
 
     /// Maps unpacked cell indices into a minimal first-use palette, hashing each
@@ -270,22 +289,55 @@ impl PalettedContainer {
         palette
     }
 
+    /// Scans packed 4-bit words in entry order to determine the first-use palette permutation,
+    /// stopping early as soon as all `palette_len` slots have been observed.
+    fn first_use_order_u4(
+        words: &[u64],
+        entries: usize,
+        palette_len: usize,
+    ) -> ([u8; 16], [usize; 16], usize, bool) {
+        let mut old_to_new = [u8::MAX; 16];
+        let mut new_order = [0usize; 16];
+        let mut new_len = 0usize;
+        let mut identity = true;
+        let mut remaining = entries;
+        'outer: for &word in words {
+            let count = remaining.min(16);
+            let mut w = word;
+            for _ in 0..count {
+                let old = (w & 0xF) as usize;
+                w >>= 4;
+                if old_to_new[old] == u8::MAX {
+                    old_to_new[old] = new_len as u8;
+                    new_order[new_len] = old;
+                    if new_len != old {
+                        identity = false;
+                    }
+                    new_len += 1;
+                    if new_len == palette_len {
+                        break 'outer;
+                    }
+                }
+            }
+            remaining -= count;
+            if remaining == 0 {
+                break;
+            }
+        }
+        let mut remap16 = [0u8; 16];
+        for i in 0..16 {
+            if old_to_new[i] != u8::MAX {
+                remap16[i] = old_to_new[i];
+            }
+        }
+        (remap16, new_order, new_len, identity)
+    }
+
     /// Packs cell ids into storage words in bulk: entries never split across
     /// words and the tail word's unused bits stay zero, exactly as a
     /// zero-initialised [`PackedStorage`] written entry by entry produces.
     fn pack_words(ids: &[u32], bits: u8) -> Vec<u64> {
-        let per_word = 64 / usize::from(bits);
-        let mut words = Vec::with_capacity(ids.len().div_ceil(per_word));
-        for chunk in ids.chunks(per_word) {
-            let mut word = 0u64;
-            let mut shift = 0u32;
-            for &id in chunk {
-                word |= u64::from(id) << shift;
-                shift += u32::from(bits);
-            }
-            words.push(word);
-        }
-        words
+        PackedStorage::pack_words(bits, ids).expect("palette bit width must be in 1..=32")
     }
 
     /// Rebuild a minimal palette in first-use order, preserving every entry.
@@ -294,6 +346,29 @@ impl PalettedContainer {
             self.palette.truncate(1);
             return Ok(());
         };
+        if storage.bits() == 4 && self.palette.len() <= 16 && self.aliases.is_none() {
+            let (remap16, new_order, new_len, identity) =
+                Self::first_use_order_u4(storage.words(), self.entries, self.palette.len());
+            let bits = bits_for_palette(new_len, self.min_bits);
+            if new_len == self.palette.len() && bits == 4 && identity {
+                return Ok(());
+            }
+            if bits == 0 {
+                let only = self.palette[new_order[0]].clone();
+                self.palette = vec![only];
+                self.storage = None;
+                return Ok(());
+            }
+            if bits == 4 {
+                let new_palette = new_order[..new_len]
+                    .iter()
+                    .map(|&old| self.palette[old].clone())
+                    .collect();
+                self.storage.as_mut().unwrap().remap_u4_in_place(&remap16);
+                self.palette = new_palette;
+                return Ok(());
+            }
+        }
         let mut stack = [0u32; 4096];
         let mut heap;
         let indices: &mut [u32] = if self.entries <= stack.len() {
@@ -346,6 +421,39 @@ impl PalettedContainer {
             map.insert(key("palette"), Tag::List(vec![self.palette[0].clone()]));
             return Tag::Compound(map);
         };
+        if storage.bits() == 4 && self.palette.len() <= 16 && self.aliases.is_none() {
+            let (remap16, new_order, new_len, identity) =
+                Self::first_use_order_u4(storage.words(), self.entries, self.palette.len());
+            let bits = bits_for_palette(new_len, self.min_bits);
+            if bits == 0 || bits == 4 {
+                let palette = new_order[..new_len]
+                    .iter()
+                    .map(|&old| self.palette[old].clone())
+                    .collect();
+                map.insert(key("palette"), Tag::List(palette));
+                if bits == 4 {
+                    let words: Vec<i64> = if identity && self.entries.is_multiple_of(16) {
+                        storage.words().iter().map(|&w| w as i64).collect()
+                    } else {
+                        let mut remapped = vec![0u64; storage.words().len()];
+                        horizon_simd::pack::remap_u4_words(
+                            storage.words(),
+                            &remap16,
+                            &mut remapped,
+                        );
+                        let rem = self.entries % 16;
+                        if rem != 0
+                            && let Some(last) = remapped.last_mut()
+                        {
+                            *last &= (1u64 << (rem * 4)) - 1;
+                        }
+                        remapped.into_iter().map(|w| w as i64).collect()
+                    };
+                    map.insert(key("data"), Tag::LongArray(words));
+                }
+                return Tag::Compound(map);
+            }
+        }
         // A section's cells fit the stack buffer a section-sized unpack
         // needs; only an oversized container pays for the heap copy.
         let mut stack = [0u32; 4096];
@@ -507,9 +615,9 @@ impl ChunkData {
         let Some(Tag::Int(version)) = root.tag.get("DataVersion") else {
             return Err(invalid("chunk is missing DataVersion"));
         };
-        if *version != DATA_VERSION {
+        if *version != WORLD_DATA_VERSION {
             return Err(invalid(format!(
-                "expected DataVersion {DATA_VERSION}, got {version}; data fixing is not implemented"
+                "expected DataVersion {WORLD_DATA_VERSION}, got {version}; data fixing is not implemented"
             )));
         }
         // `SerializableChunkData.parse` reads `getListOrEmpty("sections")`, so a
@@ -862,11 +970,11 @@ impl<'r> BlockSection<'r> {
             return Ok(section);
         }
         let dedup_bits = bits_for_palette(dedup_palette.len(), 4);
-        let mut dedup_storage =
-            PackedStorage::new(dedup_bits, 4096).map_err(|e| invalid(e.to_string()))?;
-        for (i, &old_id) in indices.iter().enumerate() {
-            dedup_storage.write(i, remap[old_id as usize]);
+        for id in &mut indices {
+            *id = remap[*id as usize];
         }
+        let dedup_storage =
+            PackedStorage::pack_from(dedup_bits, &indices).map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
             last: 0,
             palette: dedup_palette,
@@ -900,6 +1008,14 @@ impl<'r> BlockSection<'r> {
     pub(crate) fn fill_states(&self, out: &mut [u32; 4096]) {
         match &self.storage {
             None => out.fill(self.palette[0].0),
+            Some(storage) if storage.bits() == 4 => {
+                let len = self.palette.len().min(16);
+                let mut map = [0u32; 16];
+                for (dst, &state) in map.iter_mut().zip(&self.palette[..len]) {
+                    *dst = state.0;
+                }
+                horizon_simd::unpack::unpack_u4_mapped_u32(storage.words(), &map[..len], out);
+            }
             Some(storage) => {
                 storage.unpack_into(out);
                 for v in out.iter_mut() {
@@ -921,6 +1037,21 @@ impl<'r> BlockSection<'r> {
     pub(crate) fn uniform_state(&self) -> Option<BlockStateId> {
         self.storage.is_none().then(|| self.palette[0])
     }
+    /// Raw packed storage (`bits`, `words`) plus palette and live counts for a
+    /// non-uniform section, or `None` when the section is uniform.
+    #[inline]
+    pub(crate) fn packed_palette(&self) -> Option<(u8, &[u64], &[BlockStateId], &[u16])> {
+        let storage = self.storage.as_deref()?;
+        Some((storage.bits(), storage.words(), &self.palette, &self.counts))
+    }
+    // Keep the 16 KiB scratch buffer off the common single-block write path.
+    #[inline(never)]
+    fn widen(storage: &PackedStorage, bits: u8) -> io::Result<PackedStorage> {
+        let mut ids = [0u32; 4096];
+        storage.unpack_into(&mut ids);
+        PackedStorage::pack_from(bits, &ids).map_err(|e| invalid(e.to_string()))
+    }
+
     pub fn set(&mut self, index: usize, state: BlockStateId) -> io::Result<BlockStateId> {
         if index >= 4096 {
             return Err(invalid("section index out of bounds"));
@@ -977,11 +1108,7 @@ impl<'r> BlockSection<'r> {
                     let id = self.palette.len() as u32;
                     let next_bits = bits_for_palette(self.palette.len() + 1, 4);
                     if next_bits != self.bits() {
-                        let mut storage = PackedStorage::new(next_bits, 4096)
-                            .map_err(|e| invalid(e.to_string()))?;
-                        for i in 0..4096 {
-                            storage.write(i, self.storage.as_ref().unwrap().read(i));
-                        }
+                        let storage = Self::widen(storage, next_bits)?;
                         slot = storage.slot_of(index);
                         self.storage = Some(Box::new(storage));
                     }
@@ -1129,6 +1256,44 @@ impl<'r> BlockSection<'r> {
         let Some(storage) = &self.storage else {
             return Ok(());
         };
+        if storage.bits() == 4 && self.palette.len() <= 16 {
+            let live_slots = self.counts.iter().filter(|&&c| c != 0).count();
+            if live_slots <= 1 {
+                let live = self.counts.iter().position(|&c| c != 0).unwrap_or(0);
+                let state = self.palette[live];
+                self.palette = vec![state];
+                self.counts = vec![4096];
+                self.last = 0;
+                self.storage = None;
+                if let Some(free) = &mut self.free {
+                    free.clear();
+                }
+                return Ok(());
+            }
+            let (remap16, new_order, new_len, identity) =
+                PalettedContainer::first_use_order_u4(storage.words(), 4096, live_slots);
+            let mut new_palette = Vec::with_capacity(new_len);
+            let mut new_counts = Vec::with_capacity(new_len);
+            for &old in &new_order[..new_len] {
+                new_palette.push(self.palette[old]);
+                new_counts.push(self.counts[old]);
+            }
+            debug_assert!(
+                new_len == live_slots
+                    && new_counts.iter().map(|&c| u32::from(c)).sum::<u32>() == 4096,
+                "BlockSection::counts out of sync with packed storage"
+            );
+            if !identity {
+                self.storage.as_mut().unwrap().remap_u4_in_place(&remap16);
+            }
+            self.last = 0;
+            self.palette = new_palette;
+            self.counts = new_counts;
+            if let Some(free) = &mut self.free {
+                free.clear();
+            }
+            return Ok(());
+        }
         let mut indices = [0u32; 4096];
         storage.unpack_into(&mut indices);
         let mut old_to_new = vec![u32::MAX; self.palette.len()];
@@ -1152,10 +1317,8 @@ impl<'r> BlockSection<'r> {
         self.storage = if bits == 0 {
             None
         } else {
-            let mut packed = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
-            for (i, &id) in indices.iter().enumerate() {
-                packed.write(i, id);
-            }
+            let packed =
+                PackedStorage::pack_from(bits, &indices).map_err(|e| invalid(e.to_string()))?;
             Some(Box::new(packed))
         };
         // `new_palette` is never empty: the section held 4,096 cells.

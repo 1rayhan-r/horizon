@@ -361,7 +361,7 @@ impl Game<'_> {
             ("data", self.raiding.raids.to_nbt()),
             (
                 "DataVersion",
-                horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
+                horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
             ),
         ]);
         if self.region_write_allowed()
@@ -446,7 +446,7 @@ impl Game<'_> {
     /// player's effect tick: Bad Omen inside a village becomes Raid Omen,
     /// whose last tick starts or extends a raid where it began.
     pub(super) fn omen_tick(&mut self, e: &EffectInstance) -> OmenTick {
-        if self.spectator() || self.player.is_none() {
+        if self.spectator() || self.current_staff_vanished() || self.player.is_none() {
             return OmenTick::Continue;
         }
         let Some(pos) = self.player_block() else {
@@ -498,6 +498,7 @@ impl Game<'_> {
         amplifier: Option<i32>,
     ) -> Option<i32> {
         if self.spectator()
+            || self.current_staff_vanished()
             || !self
                 .ui
                 .rules
@@ -552,7 +553,22 @@ impl Game<'_> {
         if e.captain.is_some() && !e.has_raid {
             e.has_raid = self.raid_at_mob(m);
         }
+        e.custom_data = Some(self.mob_custom_data(m));
         e
+    }
+    /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity
+    /// (empty when it has none), as `custom_data_of` answers.
+    pub(super) fn mob_custom_data(&self, m: &Mob) -> horizon_core::nbt::Tag {
+        horizon_core::nbt::Tag::Compound(
+            self.persist
+                .raw
+                .get(&m.id)
+                .and_then(|raw| match raw.get("data") {
+                    Some(horizon_core::nbt::Tag::Compound(data)) => Some(data.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        )
     }
     /// `/raid start`: a raid in the local village at the given omen level.
     /// `RaidCommand.start` reaches it through `Raids.createOrExtendRaid`, so

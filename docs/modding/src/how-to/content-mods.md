@@ -6,10 +6,7 @@ Create a project, edit its JSON files, then build and run it.
 ## Create and package your mod
 
 ```sh
-# A prebuilt binary for Linux x86_64/aarch64, macOS x86_64/arm64 or Windows x86_64:
-cargo binstall --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-# Or build it from source, without cargo-binstall:
-cargo install --git https://github.com/horizon-rust/horizon cargo-horizon-mod
+cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
 cargo horizon-mod new my-mod        # a content mod: manifest, one block with its model, loot and recipe
 cd my-mod
 cargo horizon-mod run               # build my-mod.hmod, then start the game with it turned on
@@ -326,6 +323,10 @@ worldgen/feature block-property checks; unset inherits the template. The held-ow
 inherits the template's rule. Setting the field replaces the template's rule outright (even a leaves or bars
 rule), so leaf and ice graphics modes then follow the declared rule instead of the template class.
 
+`redstone_conductor` sets `BlockBehaviour.Properties.isRedstoneConductor` (`true` or `false`) in both the block
+behaviour flags (redstone simulation, block-state queries, chests, minecarts) and mob data flags; unset inherits the
+template.
+
 `dynamic_light: true` makes a block's light depend on where it is, not only on its state
 (`IBlockExtension.hasDynamicLightEmission`): a lamp that glows only on a powered rail, a crystal brighter deeper
 down. Its parts answer `BlockPart::light_emission` with the light a cell emits, and `light` (or `state_light`) is
@@ -476,7 +477,8 @@ of the block the collision of vanilla's supported scaffolding: a full top face t
 entity is above it and not sneaking down, and nothing inside, so entities pass through and can descend.
 The flagged states are also climbable, like scaffolding, without adding the block to
 `#minecraft:climbable`. For movement, the flag takes the place of `collision_shapes`; the outline,
-rendering and lighting are unchanged.
+rendering and lighting are unchanged. A block whose template is `minecraft:scaffolding` gets the flag
+without declaring it, since scaffolding's collision depends on who touches it and has no other rule.
 
 `"suspicious_stew_effects"` (native: `suspicious_stew_effects: Vec<SuspiciousStewEffect>` on
 `mod_api::Block`) declares the suspicious stew effects supplied by the block (`SuspiciousEffectHolder`):
@@ -1129,8 +1131,10 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
 (`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
-(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
-(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
+(`data/horizon/tags/block/golem_heads.json`), sources added to vanilla's atlases
+(`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them, and a vanilla item's model
+definition (`assets/minecraft/items/<item>.json`, flat, one file per vanilla item), which changes how that item is
+drawn; the models and textures it names may be the mod's own or vanilla's.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 
 Some Java mods ship their files under other names than their mod id (Towns and Towers, mod id `t_and_t`, under
@@ -1169,7 +1173,7 @@ Tags merge as a data pack's do. Every mod's file for one tag (vanilla's `data/mi
 `"replace": true` first drops what came before it, vanilla's entries and the earlier mods', and the mods after it
 add theirs, as a higher data pack does. Since the result depends on load order, the game says so in the log:
 "mod towns replaces data/minecraft/tags/worldgen/biome/has_structure/village_plains.json: vanilla's entries and those
-of adds are left out, ...". Only tags and `assets/minecraft/atlases/` files may use the `minecraft` namespace; other content stays in owned namespaces.
+of adds are left out, ...". Only tags, `assets/minecraft/atlases/` files and `assets/minecraft/items/<item>.json` item definitions may use the `minecraft` namespace; other content stays in owned namespaces.
 
 **Connecting a block to fences, walls or panes**
 
@@ -1344,6 +1348,15 @@ smallest group above its largest, a spawn cost that is not finite, a climate num
 0xFFFFFF and a temperature modifier other than `none` or `frozen` refuse the mods at startup, naming the mod.
 Declared modifiers apply when the world loads, through the same content loader as file modifiers, to both the
 generator and the game's biome table, including when no data pack is enabled.
+
+A declared modifier may also carry a `selector: Some(BiomeSelector { include, exclude, all })` beside its
+`biomes` list (`biomes` may then be empty). A biome matches when it is in `biomes`, in `include`, or `all` is
+set, and it is not in `exclude`; exclusion by id or tag wins over every inclusion, including `all`. The
+selector resolves against the world's final biomes and merged tags when the tables build, so biomes other mods
+and packs add are matched without being listed. An included biome or tag the world lacks is skipped with a log
+line, an excluded one the world lacks is inert, and a selector matching nothing logs that it resolved empty. A defined
+exclusion tag that cannot fully expand skips the whole modifier with a log line instead of applying it more broadly. The
+selector is code-declared only: a data file naming `horizon:biome_selector` is skipped with a warning.
 
 A modifier changes a biome that already generates. To add a mod's own biomes to the Overworld or the Nether, a code mod
 declares a **biome region** instead: `Registrar::declare_biome_region(path, region)` takes a `BiomeRegion` (its

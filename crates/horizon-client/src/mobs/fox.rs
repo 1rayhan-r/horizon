@@ -695,13 +695,14 @@ pub fn consumed_before_effects(
         16,
     );
     // `FoodProperties.onConsume`, the food component's `ConsumableListener`: the
-    // consumable's sound again, at full volume. A fox is no player, so it eats
-    // no food and does not burp; `Level.playSound` is no `Entity.playSound`, so
-    // a silent fox's food is still heard.
-    if food.is_some() {
+    // consumable's sound again, at full volume, when it has one (26.4's
+    // optional sound). A fox is no player, so it eats no food and does not burp.
+    if food.is_some()
+        && let Some(sound) = &consumable.sound
+    {
         let pitch = m.random.triangle_float(1.0, 0.4);
         let at = [m.position.x, m.position.y, m.position.z];
-        events.push(MobEvent::SoundId(consumable.sound.clone(), at, 1.0, pitch));
+        events.push(MobEvent::SoundId(sound.clone(), at, 1.0, pitch));
     }
 }
 
@@ -744,14 +745,11 @@ impl EmissionWorld for Eater<'_> {
         );
         Ok(())
     }
-    fn overrides_consume_sound(&self) -> bool {
-        self.consume_sound.is_some()
-    }
-    fn consume_sound(&mut self, stack: crate::items::ItemStack) -> Result<String, Infallible> {
-        let sound = self
-            .consume_sound
-            .expect("only a mob that overrides its consume sound is asked for it");
-        Ok(sound(&stack))
+    fn consume_sound_override(
+        &mut self,
+        stack: crate::items::ItemStack,
+    ) -> Result<Option<String>, Infallible> {
+        Ok(self.consume_sound.map(|sound| sound(&stack)))
     }
     /// `Entity.playSound`: at the mob's feet, and nothing from a silent mob.
     fn play_sound(&mut self, sound: String, volume: f32, pitch: f32) -> Result<(), Infallible> {
@@ -2412,7 +2410,7 @@ mod seek_shelter_tests {
     /// in a fixed-time dimension (bright outside is then never true).
     fn seeks_shelter(others: &[Seen], end: bool) -> Option<bool> {
         let mut out = None;
-        let ran = with_built_test_world(others, village_with_shade, |w, types| {
+        with_built_test_world(others, village_with_shade, |w, types| {
             let mut world = w.clone();
             if end {
                 world.dimension_type =
@@ -2432,7 +2430,6 @@ mod seek_shelter_tests {
             };
             out = Some(goal.can_use(&mut fox, &mut cx));
         });
-        let _ = ran;
         out
     }
 

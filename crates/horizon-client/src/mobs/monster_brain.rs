@@ -990,10 +990,10 @@ impl B {
                 }
             }
             B::LookAtTargetSink(t) => {
-                let visible = match mem(m).look_target.value() {
-                    Some(look) => tracker_visible(m, cx.w, look),
-                    None => false,
-                };
+                let visible = mem(m)
+                    .look_target
+                    .value()
+                    .is_some_and(|look| tracker_visible(m, cx.w, look));
                 if now > t.end || !visible {
                     self.do_stop(m, cx);
                 } else if let Some(at) = mem(m).look_target.value().and_then(|l| l.position(cx.w)) {
@@ -1446,28 +1446,15 @@ fn sorted(mut v: Vec<(i32, Act, B)>) -> Vec<Entry> {
 /// The parts' behaviors for this brain (arismoko/horizon#824): each joins the list with its
 /// activity and priority, refused where this brain has no such activity.
 fn attach_behaviors(mob_id: &str, list: &mut Vec<Entry>) {
-    struct Reg<'a> {
-        list: &'a mut Vec<Entry>,
-        mob_id: &'a str,
-    }
-    impl mod_api::BehaviorRegistrarBackend for Reg<'_> {
-        fn add_behavior(
-            &mut self,
-            r: mod_api::RegisteredBehavior,
-        ) -> Result<(), mod_api::BehaviorRefusal> {
-            let act = act_of(r.activity)?;
-            self.list.push(Entry {
-                prio: r.priority,
-                act,
-                b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
-            });
-            Ok(())
-        }
-        fn mob_id(&self) -> &str {
-            self.mob_id
-        }
-    }
-    super::mod_behaviors::attach(mob_id, &mut Reg { list, mob_id });
+    super::mod_behaviors::attach_with(mob_id, |r| {
+        let act = act_of(r.activity)?;
+        list.push(Entry {
+            prio: r.priority,
+            act,
+            b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
+        });
+        Ok(())
+    });
 }
 
 /// This brain's slot for a mod-api activity.

@@ -1290,10 +1290,7 @@ impl Special {
                     return None;
                 }
                 let mut out = result.over(target_stack, 0);
-                let explosion = out
-                    .data_mut()
-                    .firework_explosion
-                    .get_or_insert_with(FireworkExplosion::default);
+                let explosion = out.data_mut().firework_explosion.get_or_insert_default();
                 explosion.fade = colors;
                 out
             }
@@ -1327,8 +1324,14 @@ impl Special {
             crate::item_data::drop_prototype_values(&mut made, prototype);
         }
         made.tidy();
-        // ItemStackTemplate.validate: oversized stacks become empty.
-        (made.count > 0 && made.count <= ctx.max_stack(&made.item)).then_some(made)
+        // ItemStackTemplate.validate (`ItemStack.validateStrict`): oversized
+        // or broken (damage at max_damage) stacks become empty.
+        let info = ctx.facts(&made);
+        let max_damage = made.max_damage(info);
+        let broken = max_damage > 0
+            && made.effective_damage(info) >= max_damage
+            && !made.carries_component(info, "minecraft:unbreakable");
+        (made.count > 0 && made.count <= ctx.max_stack(&made.item) && !broken).then_some(made)
     }
 }
 #[derive(Clone, Debug)]
@@ -3246,13 +3249,7 @@ pub(crate) mod tests {
         let parse = |s: &str| {
             Ingredient::parse(&serde_json::from_str::<Value>(s).unwrap(), &items).unwrap()
         };
-        let stack = |n: &str| ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: n.into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let stack = |n: &str| ItemStack::new(n, 1);
         let compound = parse(
             r#"{"type":"neoforge:compound","children":["minecraft:oak_planks","minecraft:birch_planks"]}"#,
         );
@@ -3344,13 +3341,10 @@ pub(crate) mod tests {
                 category: "misc".into(),
                 group: String::new(),
                 kind: kinds[i % 4].into(),
-                ingredient: ingredient(
-                    &(0..1 + i % 12)
+                ingredient: Ingredient::of(
+                    (0..1 + i % 12)
                         .map(|k| format!("minecraft:item_{}", (i * 7 + k * 13) % 400))
-                        .collect::<Vec<_>>()
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
+                        .collect(),
                 ),
                 result: ItemStack::new("minecraft:stone", 1),
                 experience: 0.1,
@@ -3892,6 +3886,26 @@ pub(crate) mod tests {
         assert_eq!(data.banner_patterns.len(), 1);
         // A shield that already has patterns cannot be decorated again.
         assert!(run(&recipe, &[banner, out]).is_none());
+    }
+    #[test]
+    fn shield_decoration_of_a_broken_shield_makes_nothing() {
+        let recipe = Special::ShieldDecoration {
+            banner: ingredient(&["minecraft:red_banner"]),
+            target: ingredient(&["minecraft:shield"]),
+            result: Template::parse(&serde_json::json!("minecraft:shield")).unwrap(),
+        };
+        let banner = patterned("minecraft:red_banner");
+        let mut shield = ItemStack::new("minecraft:shield", 1);
+        shield.damage = 5;
+        shield
+            .data_mut()
+            .other
+            .push(("minecraft:max_damage".to_owned(), Tag::Int(5)));
+        // ItemStackTemplate.validateStrict rejects the broken result stack.
+        assert!(run(&recipe, &[banner.clone(), shield.clone()]).is_none());
+        // One short of broken decorates.
+        shield.damage = 4;
+        assert!(run(&recipe, &[banner, shield]).is_some());
     }
     #[test]
     fn shapeless_matching_assigns_each_stack_one_ingredient() {

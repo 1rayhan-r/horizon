@@ -71,6 +71,9 @@ pub(super) fn load_world_rest(
                 (&sources, &recipes),
             )
         });
+        Arc::get_mut(&mut stations.professions)
+            .expect("new station table")
+            .bind_poi_tags(root, overlay)?;
         stations.trades.professions = stations.professions.clone();
         Ok((
             items,
@@ -355,6 +358,20 @@ pub(super) fn load_world_rest(
         nether_environment,
         end_environment,
         behaviours: behaviours?,
+        spawn_mob_types: mob_types
+            .iter()
+            .map(|(k, t)| {
+                (
+                    k.clone(),
+                    (
+                        t.species,
+                        t.width as f32,
+                        t.height as f32,
+                        horizon_client::mobs::spawn_selection::Category::from_name(&t.category),
+                    ),
+                )
+            })
+            .collect(),
         mob_types,
         mob_data,
         player_type,

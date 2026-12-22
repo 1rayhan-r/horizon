@@ -2,9 +2,9 @@
 //! threads can mesh and light immutable snapshots while the game thread edits
 //! (copy-on-write through `Arc::make_mut`).
 use horizon_core::nbt::{Compound, Tag};
-use horizon_core::paletted::{PalettedContainer, Strategy};
+use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
 use horizon_world::registry::BlockStateId;
-use std::sync::atomic::{AtomicI16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod block_entity;
@@ -150,12 +150,33 @@ impl LevelShapes {
             "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
         ) || self.extra.iter().any(|level| level.id == id)
     }
-    /// The dimension type of the level `id`: a vanilla level's is its own name.
+    /// The dimension type of the level `id`: a vanilla level's is its own name, unless its stem
+    /// names another.
     pub fn dimension_type<'a>(&self, id: &'a str) -> &'a str {
-        self.extra
-            .iter()
-            .find(|level| level.id == id)
-            .map_or(id, |level| level.dimension_type)
+        self.dimension_type_over(id, |level| {
+            horizon_world::dimension_type::DimensionFacts::of_level(level)
+                .id
+                .as_str()
+        })
+    }
+    fn dimension_type_over<'a>(
+        &self,
+        id: &'a str,
+        built_in: impl FnOnce(horizon_core::LevelKey) -> &'static str,
+    ) -> &'a str {
+        match id {
+            "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end" => {
+                match horizon_core::LevelKey::parse(id) {
+                    Ok(level) => built_in(level),
+                    Err(_) => id,
+                }
+            }
+            _ => self
+                .extra
+                .iter()
+                .find(|level| level.id == id)
+                .map_or(id, |level| level.dimension_type),
+        }
     }
     pub fn get_mut(&mut self, id: &str) -> &mut LevelShape {
         match id {
@@ -263,8 +284,11 @@ impl Default for ColumnLayout {
     }
 }
 
-/// Biomes are 4x4x4 containers with 16-bit IDs, including saved placeholders.
+/// Biomes are 4x4x4 containers with 16-bit IDs, including saved placeholders: a biome per
+/// quart cell, which `BiomeManager.getBiome`'s zoom reads (single player, servers through 26.3).
 pub const BIOME_STRATEGY: Strategy = Strategy::biomes(16);
+/// A 26.4 server's biomes: a biome per block, zoomed by the server, read as they are.
+pub const BLOCK_BIOME_STRATEGY: Strategy = Strategy::block_biomes(16);
 
 /// Bits of the block states' global palette: 16 for vanilla's 35,723 states
 /// (what vanilla servers and clients send), more when content mods add states
@@ -380,18 +404,15 @@ fn global_any_at_least(blocks: &PalettedContainer, limit: u64) -> bool {
         })
 }
 
-/// Frees `columns` (`count` of them) on a short-lived thread of its own
-/// when there are many: a teleport or a dimension change drops a few
-/// thousand columns at once, and freeing their sections took the frame
-/// 15-20 ms. A few are freed here.
+/// Frees `columns` (`count` of them) on the persistent background freeing
+/// worker when there are many: a teleport, dimension change, or high render
+/// distance border crossing drops dozens to thousands of columns at once, and
+/// freeing their sections took the frame 15-20 ms. A few are freed inline here.
 pub fn free_columns<T: Send + 'static>(columns: T, count: usize) {
     if count < 64 {
         return;
     }
-    // Should the thread not start, the closure drops `columns` here.
-    let _ = std::thread::Builder::new()
-        .name("Chunk freeing".into())
-        .spawn(move || drop(columns));
+    crate::background_free::defer(columns);
 }
 
 /// Sizes the block states' global palette for a registry of `states`.
@@ -433,10 +454,11 @@ pub fn prune_shared_uniform() {
 }
 
 /// One allocation per kind of uniform section (a single block, a single
-/// biome, one light value and the block palette's global bit width), shared
+/// biome, one light value, the block palette's global bit width and whether
+/// biomes are per block, as 26.4 servers send them), shared
 /// by every column that has it. A tall column is mostly such sections: air
 /// with full sky light above the terrain. Edits copy them (`Arc::make_mut`).
-type UniformKey = (u32, u32, u8, u8);
+type UniformKey = (u32, u32, u8, u8, bool);
 type SharedSections = crate::fast_hash::FxHashMap<UniformKey, Arc<Section>>;
 static SHARED: std::sync::RwLock<Option<SharedSections>> = std::sync::RwLock::new(None);
 
@@ -453,13 +475,14 @@ fn uniform_key(s: &Section) -> Option<UniformKey> {
         s.biomes.uniform()?,
         light,
         s.blocks.strategy().global_bits,
+        s.biomes.strategy().kind == Kind::BlockBiomes,
     ))
 }
 
 /// The shared all-air, biome-0, full-sky-light section.
 fn shared_empty_section() -> Arc<Section> {
     if let Ok(shared) = SHARED.read() {
-        let key = (0, 0, 0xF0, block_state_bits());
+        let key = (0, 0, 0xF0, block_state_bits(), false);
         if let Some(one) = shared.as_ref().and_then(|map| map.get(&key)) {
             return Arc::clone(one);
         }
@@ -467,12 +490,9 @@ fn shared_empty_section() -> Arc<Section> {
     let Ok(mut shared) = SHARED.write() else {
         return Arc::new(Section::default());
     };
-    let key = (0, 0, 0xF0, block_state_bits());
-    let map = shared.get_or_insert_with(Default::default);
-    Arc::clone(
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Section::default())),
-    )
+    let key = (0, 0, 0xF0, block_state_bits(), false);
+    let map = shared.get_or_insert_default();
+    Arc::clone(map.entry(key).or_default())
 }
 
 fn insert_shared_uniform(sections: &mut [Arc<Section>], expected_generation: Option<u64>) {
@@ -491,7 +511,7 @@ fn insert_shared_uniform(sections: &mut [Arc<Section>], expected_generation: Opt
     {
         return;
     }
-    let shared = shared.get_or_insert_with(Default::default);
+    let shared = shared.get_or_insert_default();
     for section in sections {
         let Some(k) = uniform_key(section) else {
             continue;
@@ -587,10 +607,8 @@ impl Light {
     }
     /// Both kinds kept per block, whether or not they vary (tests and fixtures that need the form).
     pub fn full(light: &[u8; 4096]) -> Self {
-        Self::Full(Box::new(FullLight {
-            sky: NibbleRows::from_high(light),
-            block: NibbleRows::from_low(light),
-        }))
+        let (sky, block) = NibbleRows::from_high_and_low(light);
+        Self::Full(Box::new(FullLight { sky, block }))
     }
     fn classify(light: &[u8; 4096]) -> (bool, bool, u8) {
         let first = light[0];
@@ -620,10 +638,7 @@ impl Light {
             Self::Uniform(v) => out.fill(*v),
             Self::Sky(rows, block) => rows.copy_run(at, out, 4, *block, false),
             Self::Block(rows, sky) => rows.copy_run(at, out, 0, *sky << 4, false),
-            Self::Full(full) => {
-                full.sky.copy_run(at, out, 4, 0, false);
-                full.block.copy_run(at, out, 0, 0, true);
-            }
+            Self::Full(full) => NibbleRows::copy_both_runs(&full.sky, &full.block, at, out),
         }
     }
     /// The packed light of every block, in index order.
@@ -637,23 +652,30 @@ impl Light {
             }
         }
     }
-    /// One kind of light as `DataLayer` bytes appended to `out` (2,048 of them).
-    pub fn extend_layer(&self, sky: bool, out: &mut Vec<u8>) {
+    /// One kind of light as `DataLayer` bytes into `out` (2,048 bytes, zero allocation).
+    pub fn write_layer(&self, sky: bool, out: &mut [u8; 2048]) {
         let rows = match (self, sky) {
             (Self::Sky(rows, _), true) | (Self::Block(rows, _), false) => rows,
             (Self::Full(full), true) => &full.sky,
             (Self::Full(full), false) => &full.block,
             (Self::Uniform(v), _) => {
                 let v = if sky { v >> 4 } else { v & 15 };
-                out.resize(out.len() + 2048, v | v << 4);
+                out.fill(v | (v << 4));
                 return;
             }
             (Self::Sky(_, v), false) | (Self::Block(_, v), true) => {
-                out.resize(out.len() + 2048, v | v << 4);
+                out.fill(v | (v << 4));
                 return;
             }
         };
-        rows.extend_layer(out);
+        rows.write_layer(out);
+    }
+    /// One kind of light as `DataLayer` bytes appended to `out` (2,048 of them).
+    pub fn extend_layer(&self, sky: bool, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + 2048, 0);
+        let dst: &mut [u8; 2048] = (&mut out[start..]).try_into().expect("resized by 2048");
+        self.write_layer(sky, dst);
     }
     /// Whether any block's packed light has a bit of `mask` set.
     pub fn any(&self, mask: u8) -> bool {
@@ -743,6 +765,11 @@ const MAX_PENDING_WRITES: usize = 4096;
 struct Heights {
     heights: OnceLock<Box<[AtomicI16; 256]>>,
     stale: [AtomicU64; 4],
+    /// The height all 256 columns hold, as `UNIFORM | height as u16`, or 0: not known to be
+    /// one height. It answers a read from the chunk record alone, where reading `heights` for
+    /// a random column is a cache miss (every natural spawn attempt's). Set only along with
+    /// `heights`, and dropped by any write that can move a column.
+    uniform: AtomicU32,
     /// The heights came from a chunk packet rather than the sections.
     packet: bool,
     /// The packet log overflowed and was dropped (`write`): stale columns derive
@@ -772,6 +799,7 @@ impl Heights {
             return;
         }
         *self.stale[i >> 6].get_mut() |= 1 << (i & 63);
+        *self.uniform.get_mut() = 0;
         if self.packet {
             let overflow = {
                 let pending = self.pending_mut();
@@ -797,6 +825,7 @@ impl Heights {
     /// them by `Heightmap.update`.
     fn install(&mut self, heights: [i16; 256], dimension_min_y: i32) {
         self.heights = OnceLock::new();
+        *self.uniform.get_mut() = uniform_height(heights.iter().copied());
         let _ = self.heights.set(Box::new(heights.map(AtomicI16::new)));
         for stale in &mut self.stale {
             *stale.get_mut() = 0;
@@ -835,11 +864,25 @@ impl Clone for Heights {
             let _ = copy.heights.set(Box::new(std::array::from_fn(|i| {
                 AtomicI16::new(heights[i].load(Ordering::Relaxed))
             })));
+            // Only along with the heights: a copy without them would take writes without
+            // dropping it (another reader may be building them now).
+            copy.uniform = AtomicU32::new(self.uniform.load(Ordering::Relaxed));
         }
         if let Some(pending) = pending {
             *copy.pending_mut() = pending.clone();
         }
         copy
+    }
+}
+/// Marks [`Heights::uniform`] as holding a height.
+const UNIFORM: u32 = 1 << 16;
+/// [`Heights::uniform`] for a map of these heights.
+fn uniform_height(mut heights: impl Iterator<Item = i16>) -> u32 {
+    let first = heights.next().unwrap_or_default();
+    if heights.all(|h| h == first) {
+        UNIFORM | u32::from(first as u16)
+    } else {
+        0
     }
 }
 #[inline(always)]
@@ -867,6 +910,35 @@ impl Default for Section {
     }
 }
 impl Section {
+    /// Index in the resident biome palette for a section-local block index.
+    pub fn biome_at_block(&self, index: usize) -> u32 {
+        let index = if self.biomes.strategy().entries() == 64 {
+            (index >> 6 & 48) | (index >> 4 & 12) | (index >> 2 & 3)
+        } else {
+            index
+        };
+        self.biomes.get(index)
+    }
+
+    /// A biome per quart cell (y, then z, then x): the stored cells, or for a section holding a biome
+    /// per block, the biome of each cell's block `4 * q + 2` on every axis, where 26.4's zoom
+    /// keeps the cell's own biome.
+    pub fn quart_biomes(&self, out: &mut [u32; 64]) {
+        if self.biomes.strategy().entries() == 64 {
+            self.biomes.unpack(out);
+            return;
+        }
+        if let Some(v) = self.biomes.uniform() {
+            out.fill(v);
+            return;
+        }
+        for (q, cell) in out.iter_mut().enumerate() {
+            let (x, z, y) = (q & 3, q >> 2 & 3, q >> 4);
+            *cell = self
+                .biomes
+                .get((4 * y + 2) << 8 | (4 * z + 2) << 4 | (4 * x + 2));
+        }
+    }
     #[inline(always)]
     pub fn get(&self, i: usize) -> u32 {
         self.blocks.get(i)
@@ -1315,9 +1387,22 @@ impl Chunk {
     }
     /// One column's height in `map`: the whole map built on its first read, a column a write
     /// marked found again down that column alone.
+    #[inline]
     fn height(&self, map: &Heights, x: i32, z: i32, counts: impl Fn(u32) -> bool) -> i32 {
-        let heights = map.heights.get_or_init(|| self.prime(&counts));
-        let i = column(x, z);
+        let uniform = map.uniform.load(Ordering::Relaxed);
+        if uniform != 0 {
+            return i32::from(uniform as u16 as i16);
+        }
+        self.column_of(map, column(x, z), counts)
+    }
+    /// [`Self::height`] of column `i` from `map`'s heights.
+    fn column_of(&self, map: &Heights, i: usize, counts: impl Fn(u32) -> bool) -> i32 {
+        let heights = map.heights.get_or_init(|| {
+            let heights = self.prime(&counts);
+            let uniform = uniform_height(heights.iter().map(|h| h.load(Ordering::Relaxed)));
+            map.uniform.store(uniform, Ordering::Relaxed);
+            heights
+        });
         let (word, bit) = (i >> 6, 1u64 << (i & 63));
         if map.stale[word].load(Ordering::Acquire) & bit != 0 {
             if map.packet {
@@ -1539,15 +1624,67 @@ impl Chunk {
             }
         }
     }
-    /// Biome table index at a block position (`ChunkAccess.getNoiseBiome` with
-    /// the quart y clamped to the column).
+    /// Biome table index at a block position, y clamped to the column: the block's own biome where
+    /// the column holds one per block (26.4's `ChunkAccess.getBiome`, a 26.4 server's), else its quart
+    /// cell's (`ChunkAccess.getNoiseBiome` through 26.3, which `BiomeManager`'s zoom reads).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
         biome_in_sections(self.min_y, &self.sections, x, y, z)
     }
+    /// The one biome of the section [`Self::biome`] reads at `y`, when its
+    /// palette says it holds just one; and that section's index.
+    #[inline]
+    pub fn section_single_biome(&self, y: i32) -> (usize, Option<u16>) {
+        let y = (y - self.min_y).clamp(0, self.sections.len() as i32 * 16 - 1);
+        let section = (y >> 4) as usize;
+        let single = self.sections[section].biomes.single_value();
+        (section, single.map(|biome| biome as u16))
+    }
+    /// If every Y quart corner that `BiomeZoom::quart_at_block` can choose for block `y`
+    /// (after `qy << 2` is clamped to `min_y..=max_y`) lands in section(s) of this chunk
+    /// that share a single uniform biome, returns that biome id without mixing.
+    ///
+    /// Callers must already know that the X and Z Voronoi corners stay inside this chunk
+    /// (`BiomeZoom::stays_in_column`).
+    #[inline]
+    pub fn uniform_zoomed_biome_y(&self, y: i32, min_y: i32, max_y: i32) -> Option<u16> {
+        let n = self.sections.len();
+        if n == 0 {
+            return None;
+        }
+        let max_rel = (n as i32) * 16 - 1;
+        let qy0 = y.wrapping_sub(2) >> 2;
+        let qy1 = qy0.wrapping_add(1);
+        let y0 = (qy0 << 2).clamp(min_y, max_y);
+        let y1 = (qy1 << 2).clamp(min_y, max_y);
+        let s0 = (y0.wrapping_sub(self.min_y).clamp(0, max_rel) >> 4) as usize;
+        let b0 = self.sections[s0].biomes.single_value()?;
+        let s1 = (y1.wrapping_sub(self.min_y).clamp(0, max_rel) >> 4) as usize;
+        if s0 != s1 && self.sections[s1].biomes.single_value() != Some(b0) {
+            return None;
+        }
+        Some(b0 as u16)
+    }
+    /// Whether the column holds a biome per block (from a 26.4 server) rather than per quart cell:
+    /// its biomes are read as they are, with no zoom.
+    pub fn block_biomes(&self) -> bool {
+        self.sections
+            .first()
+            .is_some_and(|s| s.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes)
+    }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
+    /// A column holding a biome per block takes it in each of the cell's 64 blocks.
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
         let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
+        if section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+            let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q * 4);
+            for i in 0..64 {
+                let (dx, dy, dz) = (i & 3, i >> 4, i >> 2 & 3);
+                let at = (y + dy) << 8 | (z + dz) << 4 | (x + dx);
+                section.biomes.set(at as usize, u32::from(biome));
+            }
+            return;
+        }
         section.biomes.set(
             ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize,
             u32::from(biome),
@@ -1564,10 +1701,14 @@ pub(crate) fn biome_in_sections(
     y: i32,
     z: i32,
 ) -> u16 {
-    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
-    sections[(qy >> 2) as usize]
-        .biomes
-        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+    let y = (y - min_y).clamp(0, sections.len() as i32 * 16 - 1);
+    let biomes = &sections[(y >> 4) as usize].biomes;
+    let index = if biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+        (y & 15) << 8 | (z & 15) << 4 | (x & 15)
+    } else {
+        ((y & 15) >> 2) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2
+    };
+    biomes.get(index as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a
@@ -1584,6 +1725,10 @@ pub struct SavedProto {
     pub block_entities: Vec<Tag>,
     /// Entities placed by structures, with absolute `Pos`.
     pub entities: Vec<Tag>,
+    /// Quart noise biomes retained while a proto chunk is below `features`.
+    pub noise_biomes: Option<Vec<PalettedContainer>>,
+    /// Below-zero retrogen metadata retained while the saved chunk resumes.
+    pub retrogen: Option<horizon_world::retrogen::BelowZeroRetrogen>,
 }
 
 /// Original metadata for a container whose loot has not been accessed.
@@ -1669,6 +1814,18 @@ pub struct ChunkExtras {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_built_in_level_goes_by_the_type_its_stem_names() {
+        let levels = super::LevelShapes::VANILLA;
+        let named = |id| levels.dimension_type_over(id, |_| "test:high");
+        assert_eq!(named("minecraft:overworld"), "test:high");
+        assert_eq!(named("test:pocket"), "test:pocket", "only built-in levels");
+        assert_eq!(
+            levels.dimension_type("minecraft:the_end"),
+            "minecraft:the_end"
+        );
+    }
+
     #[test]
     fn a_worlds_extra_levels_keep_their_shape_and_type() {
         let shape = super::LevelShape::new(-128, 448, 448, true, false).unwrap();
@@ -1846,6 +2003,24 @@ mod tests {
             Some(150)
         );
         assert_eq!(Chunk::empty(0, 0).highest(air, |_| unreachable!()), None);
+    }
+    /// A map of one height answers without its columns; writes must still show.
+    #[test]
+    fn one_height_maps_follow_writes() {
+        let air = |v: u32| v == 0;
+        let surface = |c: &Chunk| (c.world_surface(3, 5, air), c.world_surface(4, 5, air));
+        let mut chunk = Chunk::empty(0, 0);
+        assert_eq!(surface(&chunk), (MIN_Y, MIN_Y));
+        chunk.set(3, 10, 5, 1);
+        assert_eq!(surface(&chunk), (11, MIN_Y));
+        chunk.set(3, 10, 5, 0);
+        assert_eq!(surface(&chunk), (MIN_Y, MIN_Y));
+
+        chunk.install_packet_heightmaps(Some([20; 256]), None, MIN_Y);
+        let snapshot = chunk.clone();
+        chunk.set(3, 30, 5, 1);
+        assert_eq!(surface(&chunk), (31, 20));
+        assert_eq!(surface(&snapshot), (20, 20));
     }
     /// The kept WORLD_SURFACE heights match a scan of every column after
     /// each of a few thousand writes (air, cave air, stone, whole sections).
@@ -2221,11 +2396,11 @@ mod tests {
         };
         assert_eq!(
             uniform_key(&stale_section),
-            Some((stale_block, 3, 0xF0, stale_bits))
+            Some((stale_block, 3, 0xF0, stale_bits, false))
         );
         assert_eq!(
             uniform_key(&current_section),
-            Some((stale_block, 3, 0xF0, current_bits))
+            Some((stale_block, 3, 0xF0, current_bits, false))
         );
 
         // Stale palette width must never enter SHARED via share_uniform or from_sections.
@@ -2241,7 +2416,7 @@ mod tests {
         if let Ok(shared) = SHARED.read()
             && let Some(map) = shared.as_ref()
         {
-            assert!(!map.contains_key(&(stale_block, 3, 0xF0, stale_bits)));
+            assert!(!map.contains_key(&(stale_block, 3, 0xF0, stale_bits, false)));
         }
 
         // Current-width sections share with each other and never adopt the stale-width section.
@@ -2273,7 +2448,7 @@ mod tests {
         if let Ok(shared) = SHARED.read()
             && let Some(map) = shared.as_ref()
         {
-            assert!(!map.contains_key(&(gen_block, 5, 0xA0, current_bits)));
+            assert!(!map.contains_key(&(gen_block, 5, 0xA0, current_bits, false)));
         }
         let mut fresh_a = vec![gen_section.clone(); layout.sections()];
         let fresh_chunk_a =
@@ -2298,7 +2473,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_shared_uniform();
         let current_bits = block_state_bits();
-        let live_key = (0x7FFF_3001, 2, 0xF0, current_bits);
+        let live_key = (0x7FFF_3001, 2, 0xF0, current_bits, false);
         let live_section = Section {
             blocks: PalettedContainer::new(block_strategy(), live_key.0),
             biomes: PalettedContainer::new(BIOME_STRATEGY, live_key.1),
@@ -2336,7 +2511,7 @@ mod tests {
             assert!(Arc::ptr_eq(&map[&live_key], &live_holder[0]));
             for offset in 0..200u32 {
                 assert!(
-                    !map.contains_key(&(0x7FFF_4000 + offset, 1, 0xF0, current_bits)),
+                    !map.contains_key(&(0x7FFF_4000 + offset, 1, 0xF0, current_bits, false)),
                     "dead uniform section {offset} should have been pruned"
                 );
             }
@@ -2359,5 +2534,69 @@ mod tests {
                 .as_ref()
                 .is_none_or(|map| !map.contains_key(&live_key))
         );
+    }
+
+    #[test]
+    fn uniform_zoomed_biome_y_matches_full_zoom_across_sections() {
+        use horizon_core::{biome::BiomeZoom, position::BlockPos};
+
+        // Test both Overworld (-64..=319) and Nether (0..=255 in a -64..320 column).
+        let mut chunk = Chunk::empty(-3, 2);
+        // Make each section hold a distinct uniform biome, except section 6 (mixed)
+        // and sections 8..=9 (same uniform biome 42 to exercise cross-section fast path).
+        for (i, sec) in chunk.sections.iter_mut().enumerate() {
+            let s = Arc::make_mut(sec);
+            let biome = if i == 8 || i == 9 { 42 } else { i as u32 + 1 };
+            s.biomes = PalettedContainer::new(Strategy::biomes(64), biome);
+        }
+        Arc::make_mut(&mut chunk.sections[6]).biomes.set(0, 99);
+
+        let zoom = BiomeZoom::new(0x5eed_1234_i64);
+        for &(min_y, max_y) in &[(-64, 319), (0, 255)] {
+            for lx in 2..=13 {
+                for lz in 2..=13 {
+                    let x = chunk.x * 16 + lx;
+                    let z = chunk.z * 16 + lz;
+                    for y in (min_y - 4)..=(max_y + 4) {
+                        let block = BlockPos::new(x, y, z);
+                        assert!(BiomeZoom::stays_in_column(block));
+                        let [qx, qy, qz] = zoom.quart_at_block(block);
+                        let expected = chunk.biome(qx << 2, (qy << 2).clamp(min_y, max_y), qz << 2);
+                        if let Some(fast) = chunk.uniform_zoomed_biome_y(y, min_y, max_y) {
+                            assert_eq!(
+                                fast, expected,
+                                "mismatch at ({x},{y},{z}) range {min_y}..={max_y}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Cross-section seam between sections 8 and 9 (both biome 42) must hit fast path.
+            let seam_y = chunk.min_y() + 9 * 16;
+            for y in (seam_y - 2)..=(seam_y + 2) {
+                assert_eq!(chunk.uniform_zoomed_biome_y(y, min_y, max_y), Some(42));
+            }
+            // Mixed section 6 must return None inside section 6.
+            let mixed_y = chunk.min_y() + 6 * 16 + 8;
+            assert_eq!(chunk.uniform_zoomed_biome_y(mixed_y, min_y, max_y), None);
+            // Extreme y values must stay bit-exact with wrapped qy << 2 clamping.
+            let x = chunk.x * 16 + 8;
+            let z = chunk.z * 16 + 8;
+            for y in [i32::MIN, i32::MIN + 1, i32::MAX - 1, i32::MAX] {
+                let [qx, qy, qz] = zoom.quart_at_block(BlockPos::new(x, y, z));
+                let expected = chunk.biome(qx << 2, (qy << 2).clamp(min_y, max_y), qz << 2);
+                if let Some(fast) = chunk.uniform_zoomed_biome_y(y, min_y, max_y) {
+                    assert_eq!(fast, expected, "extreme y={y} range {min_y}..={max_y}");
+                }
+            }
+        }
+        // Single-entry Palette::List (from_wire) must hit single_value(); multi-entry must not.
+        let one_list =
+            PalettedContainer::from_wire(Strategy::biomes(64), 1, vec![19], vec![0]).unwrap();
+        assert_eq!(one_list.bits(), 1);
+        assert_eq!(one_list.single_value(), Some(19));
+        let two_list =
+            PalettedContainer::from_wire(Strategy::biomes(64), 1, vec![19, 20], vec![0]).unwrap();
+        assert_eq!(two_list.single_value(), None);
     }
 }

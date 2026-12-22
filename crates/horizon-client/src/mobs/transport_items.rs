@@ -370,6 +370,10 @@ fn open_or_close(cx: &mut Bx, p: [i32; 3], open: bool, mob: u32) {
 }
 
 impl Transport {
+    /// Whether the golem is actively targeting, queuing at, or interacting with a container.
+    pub(super) fn is_active(&self) -> bool {
+        self.running && (self.target.is_some() || self.state != State::Travelling)
+    }
     /// `Behavior.tryStart`: no transport cooldown, not panicking, not
     /// leashed; the duration draw, then `start`.
     pub(super) fn try_start(&mut self, m: &mut Mob, cx: &mut Bx) -> bool {
@@ -1066,6 +1070,7 @@ mod tests {
                         waterlogged: false,
                         random_offset: false,
                         outline_offset: false,
+                        spawn_terrain_particles: true,
                         legacy_solid: *solid,
                         sturdy_full: 0,
                         classes: Arc::from([]),
@@ -1318,8 +1323,24 @@ mod tests {
                 asks_baby_spawn: false,
                 asks_is_ladder: false,
                 border: None,
+                compact_tickets: None,
                 section_writer: None,
             }
+        }
+
+        fn start_interaction(&mut self, golem: &mut Mob, left: [i32; 3]) -> Transport {
+            let mut transport = Transport::default();
+
+            // Tick 1: find_target selects `left` (closer than `right`).
+            self.step(&mut transport, golem, 1);
+            assert_eq!(transport.target.as_ref().map(|t| t.pos), Some(left));
+
+            // Ticks 2..=31: reach `left` and run 30 interaction ticks.
+            for t in 2..=31 {
+                self.step(&mut transport, golem, t);
+            }
+            assert_eq!(transport.state, State::Interacting);
+            transport
         }
 
         fn step(&mut self, transport: &mut Transport, golem: &mut Mob, now: i64) -> Vec<MobEvent> {
@@ -1406,17 +1427,7 @@ mod tests {
         );
 
         let mut golem = copper_golem_at(Vec3::new(0.5, 64.0, 1.3));
-        let mut transport = Transport::default();
-
-        // Tick 1: find_target selects `left` (closer than `right`).
-        h.step(&mut transport, &mut golem, 1);
-        assert_eq!(transport.target.as_ref().map(|t| t.pos), Some(left));
-
-        // Ticks 2..=31: reach `left` and run 30 interaction ticks.
-        for t in 2..=31 {
-            h.step(&mut transport, &mut golem, t);
-        }
-        assert_eq!(transport.state, State::Interacting);
+        let mut transport = h.start_interaction(&mut golem, left);
         assert_eq!(transport.ticks, 30);
 
         // Break the right half mid-interaction.
@@ -1469,15 +1480,7 @@ mod tests {
 
         let mut golem = copper_golem_at(Vec3::new(0.5, 64.0, 1.3));
         set_held(&mut golem, Some(ItemStack::new("minecraft:diamond", 5)));
-        let mut transport = Transport::default();
-
-        h.step(&mut transport, &mut golem, 1);
-        assert_eq!(transport.target.as_ref().map(|t| t.pos), Some(left));
-
-        for t in 2..=31 {
-            h.step(&mut transport, &mut golem, t);
-        }
-        assert_eq!(transport.state, State::Interacting);
+        let mut transport = h.start_interaction(&mut golem, left);
         assert_eq!(transport.ticks, 30);
 
         // Break the right half mid-interaction.
@@ -1530,14 +1533,7 @@ mod tests {
             );
 
             let mut golem = copper_golem_at(Vec3::new(0.5, 64.0, 1.3));
-            let mut transport = Transport::default();
-
-            h.step(&mut transport, &mut golem, 1);
-            assert_eq!(transport.target.as_ref().map(|t| t.pos), Some(left));
-            for t in 2..=31 {
-                h.step(&mut transport, &mut golem, t);
-            }
-            assert_eq!(transport.state, State::Interacting);
+            let mut transport = h.start_interaction(&mut golem, left);
 
             // Replace right half with a barrel holding 10 emeralds.
             h.world.set(right[0], right[1], right[2], h.barrel).unwrap();
@@ -1590,14 +1586,7 @@ mod tests {
 
             let mut golem = copper_golem_at(Vec3::new(0.5, 64.0, 1.3));
             set_held(&mut golem, Some(ItemStack::new("minecraft:gold_ingot", 4)));
-            let mut transport = Transport::default();
-
-            h.step(&mut transport, &mut golem, 1);
-            assert_eq!(transport.target.as_ref().map(|t| t.pos), Some(left));
-            for t in 2..=31 {
-                h.step(&mut transport, &mut golem, t);
-            }
-            assert_eq!(transport.state, State::Interacting);
+            let mut transport = h.start_interaction(&mut golem, left);
 
             // Replace right half with an empty hopper.
             h.world.set(right[0], right[1], right[2], h.hopper).unwrap();

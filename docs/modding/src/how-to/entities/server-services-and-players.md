@@ -160,6 +160,8 @@ can still refuse the player.
 
 `entity.set_swimming(host, swimming)` (`entity_set_swimming`) sets the swimming flag of a server player or a guest, the one the next water update reads, as Paper's `Entity#setSwimming` does. It returns `false` for a mob, which keeps its own swim, and for a stale handle.
 
+`entity.refresh_dimensions(host)` (`entity_refresh_dimensions`) recalculates a mob's or a server player's size the way vanilla's `Entity.refreshDimensions` does, asking `entity_size` again even though the pose and vanilla size did not change: for a form change that resizes the entity while the cached answer would still hold. The new answer's width, height and eye height take effect at once. A mob whose box grew is moved to the nearest free spot where it fits, as `fudgePositionAfterSizeChange` does for a small mob past its first tick; a player is never fudged, so it keeps its feet. It resizes the server's copy, including a guest's, where collision and movement read it. A client is not sent an arbitrary answer: as with `entity_size`, each side computes its own, so a guest's own client takes the answer on its next pose or `minecraft:scale` change. It returns `false` for another kind, a stale handle, or on a client.
+
 `entity.detonate(host)` (`entity_detonate`) explodes an entity now: a primed TNT explodes where it stands with its power, as `PrimedTnt.explode` does, and a creeper is lit and explodes at once, as `Creeper.explodeCreeper` does. The entity is gone after its explosion. It returns `false`, changing nothing, for a stale handle, a kind that does not explode, or when the explosion itself fails.
 
 `entity.set_fall_distance(host, distance)` (`entity_set_fall_distance`) sets the blocks a server player, a guest or a mob has fallen, as Paper's `Entity#setFallDistance` does, so the next landing hurts by that much. It returns `false` for another kind, a client, a stale handle or a value that is not finite; `entity_reset_fall_distance` is the zero.
@@ -222,6 +224,13 @@ name again. The name is kept by UUID until a mod sets it again or the server sto
 across a leave and rejoin. The `player_tab_list_name_format` hook still has the last word,
 and chat, name tags and commands keep the real name. The call returns `false` for a stale
 handle, an unavailable server list or a player who is not online.
+
+To show a number under one player's name on one client only, use
+`player.set_display_score(host, slot, target, Some(score))`: `slot` 0 is in the Tab list next to
+the name (`DisplaySlot.LIST`) and `slot` 2 is under the name in the world (`BELOW_NAME`). `None`
+takes the target's number out of that slot. Only that viewer's client gets the scoreboard
+objective and display, so `/scoreboard` and the other players do not see it. It returns `false`
+for a stale or offline viewer or target, a fake viewer without a client, or any other slot.
 
 To hide one entity, a player included, from one player's client only, call
 `entity.set_visible_to(host, viewer, false)` (Paper's `Player.hideEntity`): the entity tracker
@@ -516,6 +525,17 @@ for the chests and signs it restores; then the same call with `false` lets them 
 restart in the middle leaves nothing held. Load a large area in batches: each forced chunk stays in memory until its
 ticket goes.
 
+A chunk loader can farm monsters with nobody near: register its controller with `TicketFootprint::Compact1x1` (the
+centre chunk) or `Compact3x3` and, on a dedicated server, hold the centre chunk with
+`chunk.set_transient_loader(host, controller, operation, ChunkLoader::at(block), true)`, where `block` is the loader's
+block in that chunk (a saved `set_mod_forced` ticket with natural spawning needs no extra call: its owner block is the
+loader). Monsters then spawn and despawn by their distance from that block as from a player there: none within 24
+blocks, none past 128, and they take no room in players' mob cap. Each centre holds at most 12, and no more than the
+monster limit (70) leaves after the hostile mobs within 128 blocks of its block. With several loaders in one chunk, one
+of them stands for it: one that spawns monsters, then the larger. Each chunk with room gets one attempt on every tick
+monsters spawn, chunks near a player spawn as usual, and cage spawners still need a player.
+`ChunkLoader::at(block).without_monsters()` spawns none but keeps the rest.
+
 Where Horizon differs from vanilla: vanilla sends and relights per edit and has no call that lights a set of chunks at once, so `relight_chunks` only queues the work (256 chunks a call, 4096 columns waiting) and never stalls the server thread; `show_block` and `place_block` check the position and the state before anything runs, where vanilla's packet and `setBlock` would wrap or ignore them.
 
 A command usage may also name `<pos:vec3>` (`Vec3Argument.vec3()`): the point typed, delivered as `CommandArgumentValue::Vec3([f64; 3])`. A whole x or z is the block's centre (`1` is `1.5`) and y is as typed; relative and local coordinates resolve against the command's source. Fewer than three numbers, or text, is a parse error and the command does not run.
@@ -581,6 +601,12 @@ members take the color in every client from the next tick's sync. A team handle 
 stale when its team is removed or the world is opened again. Server only: a refused call changes nothing.
 
 `host.team_set_see_friendly_invisibles(team, false)` is `/team modify <team> seeFriendlyInvisibles`: whether members see their invisible teammates (a new team does). It returns whether the value changed, so the same value again, a stale team and a client all read `false`.
+
+`host.scoreboard_score(holder, objective)` reads a holder's score on one objective of the world's
+scoreboard, the value `/scoreboard players get <holder> <objective>` shows. The holder is the
+scoreboard's key: a player's name, an entity's UUID as text, or a name as written. It returns
+`None` when the holder has no score on that objective, the objective does not exist, or on a
+client and a remote world (the server keeps the scoreboard).
 
 ## Spectator target
 

@@ -1,8 +1,8 @@
 //! The per-tick mob update in vanilla order (`Entity.baseTick`,
 //! `LivingEntity.baseTick/tick/aiStep`, `Mob.serverAiStep`) and the
 //! dispatch to each species family's goals and special behaviour.
-pub(crate) use freezing::in_powder_snow;
 pub use freezing::{can_freeze, wears_gaze_disguise};
+pub(crate) use freezing::{in_powder_snow, wears_freeze_immune};
 mod feeding;
 mod freezing;
 #[cfg(test)]
@@ -28,7 +28,7 @@ use crate::health::DamageLevel;
 use crate::powder_snow::particle_velocity as powder_snow_particle_velocity;
 use horizon_core::jmath::Floor;
 use horizon_core::{
-    geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
+    geometry::{Aabb, Vec3},
     random::RandomSource,
 };
 use horizon_world::native_load_context::LoopContext;
@@ -396,10 +396,8 @@ mod inside_walk_tests {
                     effects_from_blocks(&mut mob, w, &mut level.level(), &mut events);
                 });
                 let contacts = CONTACTS.lock().unwrap().clone();
-                let x_first: Vec<_> = contacts.iter().filter(|p| p[2] == 1).collect();
-                let z_last: Vec<_> = contacts.iter().filter(|p| p[2] == 2).collect();
                 assert_eq!(
-                    x_first.len(),
+                    contacts.iter().filter(|p| p[2] == 1).count(),
                     2,
                     "the x cells of the move come first: {contacts:?}"
                 );
@@ -408,7 +406,6 @@ mod inside_walk_tests {
                         > contacts.iter().rposition(|p| p[2] == 1),
                     "the z cell the box enters comes after the x cells: {contacts:?}"
                 );
-                let _ = z_last;
             },
         );
         assert!(ran, "the vanilla test resources must be available");
@@ -489,6 +486,9 @@ pub struct Ai {
     pub zza: f32,
     pub speed: f32,
     pub target: Option<Who>,
+    /// Last guest lent to this mob. Only used to reconnect the same combat
+    /// binding when a player returns on a new connection.
+    pub guest_identity: Option<(u32, [i32; 4])>,
     pub last_hurt_by: Option<Who>,
     pub last_hurt_by_time: i32,
     /// The bare UUID of an unresolved `lastHurtByMob` (see `hurt_by`).
@@ -505,6 +505,10 @@ pub struct Ai {
     pub no_action_time: i32,
     pub ai_paused: bool, // A mod paused serverAiStep (`MobRef::set_ai_paused`): mobs/ai_pause.rs.
     pub dab_turns: u32,
+    /// Ticks skipped by DAB since the previous AI turn (0 when DAB is off).
+    pub dab_skipped: u32,
+    /// Elapsed ticks represented by the current AI turn (0/1 when DAB is off).
+    pub dab_step: u32,
     pub aggressive: bool,
     pub panicking: bool,
     pub malus: [Option<f32>; PATH_TYPES],
@@ -665,6 +669,7 @@ pub fn family(s: Species) -> Family {
         S::Zombie
         | S::Husk
         | S::Drowned
+        | S::Frostbite
         | S::ZombieVillager
         | S::Skeleton
         | S::Stray
@@ -1053,6 +1058,7 @@ pub fn is_monster(s: Species) -> bool {
         S::Zombie
             | S::Husk
             | S::Drowned
+            | S::Frostbite
             | S::ZombieVillager
             | S::ZombifiedPiglin
             | S::Giant
@@ -1112,6 +1118,12 @@ pub fn hostile_species(s: Species) -> bool {
 /// invulnerable ability is off stays its target (the sweep goal keeps its own
 /// creative check in `canContinueToUse`).
 pub(super) fn drop_invalid_player_target(m: &mut Mob, w: &MobWorld) {
+    // A group alert can assign a target with no target goal running to
+    // release it. Leave persistent anger and kill credit to their own timers.
+    if m.ai.target == Some(Who::Player) && w.selected_player().is_none_or(|p| !p.alive) {
+        m.set_ai_target(w, None);
+        return;
+    }
     let phantom = m.species() == Species::Phantom;
     if m.ai.target == Some(Who::Player)
         && w.selected_player().is_some_and(|p| {
@@ -1219,6 +1231,9 @@ pub fn tick_until_consumption(
         m.ai.last_hurt_by_player_ref = None;
     }
     drop_invalid_player_target(m, w);
+    if m.species() == Species::ZombifiedPiglin {
+        super::undead::validate_piglin_anger(m, w);
+    }
     // Mob.tick pre-update hooks (Creeper.tick swells before super.tick).
     pre_tick(m, w, events);
     if m.removed {
@@ -1395,7 +1410,7 @@ fn ai_and_finish_tick(
         drop_tiny_motion(m);
         let ridden = m.alive() && !m.ai.ai_paused && super::equine::controlled(m);
         if ridden {
-            super::equine::ridden_step(m, w.loop_context);
+            super::equine::ridden_step(m, w.loop_context, Some(w));
         }
         // A mod asked this mob's navigation and move control to run on (`BehaviourFlags::
         // navigation_ticks`): what `serverAiStep` does after the decisions, then the jump and
@@ -1583,36 +1598,16 @@ pub fn finish_tick(
 
 /// `Entity.isInWall`: whether a suffocating block collision shape intersects the mob's eye box.
 fn mob_in_wall(m: &Mob, w: &MobWorld) -> bool {
-    let mut scene = crate::collisions::SceneCollisions {
-        world: w.world,
-        binding: w.collision,
-        subject: None,
-    };
     in_wall(
         m.width(),
         [m.position.x, m.eye_y(), m.position.z],
         |x, y, z, eye_bounds| {
-            let p = [x, y, z];
-            let state = w.world.block(x, y, z);
-            if !w
-                .suffocation
-                .is_suffocating(&mut scene, state, p)
-                .unwrap_or(false)
-            {
-                return false;
-            }
-            w.collision
-                .collision_shape(&mut scene, state, p)
-                .ok()
-                .is_some_and(|shape| {
-                    let Ok(eye_shape) = VoxelShape::from_box(*eye_bounds) else {
-                        return false;
-                    };
-                    shape
-                        .moved(Vec3::new(f64::from(x), f64::from(y), f64::from(z)))
-                        .join_is_not_empty(&eye_shape, ShapeOp::AND)
-                        .unwrap_or(false)
-                })
+            crate::mobs::suffocation::suffocating_shape_intersects(
+                w.world,
+                w.suffocation,
+                [x, y, z],
+                eye_bounds,
+            )
         },
     )
 }
@@ -2190,7 +2185,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                     self.m.position.z.floor_i32(),
                 ) == "minecraft:powder_snow" =>
             {
-                if self.m.species() != Species::Wither {
+                if !matches!(self.m.species(), Species::Wither | Species::Frostbite) {
                     self.m.fall_distance = 0.0;
                     self.m.stuck_multiplier =
                         Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
@@ -2527,27 +2522,7 @@ mod noai_refill_air_tests {
     }
 }
 
-/// `Entity.isInWall` (minus the noPhysics early-out, which the caller applies):
-/// visit every cell covered by the thin eye box and ask whether a suffocating
-/// collision shape actually intersects it. Width multiplication is a float.
-fn in_wall(
-    width: f32,
-    eye: [f64; 3],
-    mut intersects: impl FnMut(i32, i32, i32, &Aabb) -> bool,
-) -> bool {
-    let side = f64::from(width * 0.8_f32);
-    let half = [side / 2.0, 1.0e-6 / 2.0, side / 2.0];
-    let lo = [0, 1, 2].map(|i| eye[i] - half[i]);
-    let hi = [0, 1, 2].map(|i| eye[i] + half[i]);
-    let bounds = Aabb::new(
-        Vec3::new(lo[0], lo[1], lo[2]),
-        Vec3::new(hi[0], hi[1], hi[2]),
-    );
-    let c0 = lo.map(|v| v.floor_i32());
-    let c1 = hi.map(|v| v.floor_i32());
-    (c0[0]..=c1[0])
-        .any(|x| (c0[1]..=c1[1]).any(|y| (c0[2]..=c1[2]).any(|z| intersects(x, y, z, &bounds))))
-}
+use crate::mobs::suffocation::in_wall;
 fn extinguish_if_wet(m: &mut Mob, w: &MobWorld, was_on_fire: bool, events: &mut Vec<MobEvent>) {
     // Entity.applyEffectsFromBlocks snapshots burning before contact ignition.
     // Rain also clears newly ignited fire, but only a previously burning mob
@@ -2816,18 +2791,28 @@ fn finish_base_tick(
 /// flag set by the block walk.
 fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
     let in_snow = m.in_powder_snow;
-    if !in_snow && m.ticks_frozen == 0 {
+    let freezing = m.has_effect("minecraft:freezing");
+    if !in_snow && !freezing && m.ticks_frozen == 0 {
         return;
     }
     let can_freeze = can_freeze(m, w);
+    let cap = crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE;
+    // FreezingMobEffect.applyEffectTick: `freezeForTicks(1)` on every tick
+    // the effect has left, then PowderSnowBlock.entityInside's own tick.
+    if freezing && can_freeze {
+        m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
+    }
     if in_snow && can_freeze {
-        m.ticks_frozen =
-            (m.ticks_frozen + 1).min(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-    } else {
+        m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
+    } else if !can_freeze || (!in_snow && !freezing) {
         m.ticks_frozen = (m.ticks_frozen - 2).max(0);
     }
     if m.age.is_multiple_of(40) && m.is_fully_frozen() && can_freeze {
-        m.damage(level, 1.0, Damage::of(DamageKind::Freeze));
+        m.damage(
+            level,
+            if freezing { 1.5 } else { 1.0 },
+            Damage::of(DamageKind::Freeze),
+        );
         hurt_teleports(m, w, events);
     }
 }
@@ -2943,7 +2928,6 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
         Species::Zoglin if m.ai.target.is_some() => "entity.zoglin.angry",
         _ => super::entity_sounds::voices(m)[0],
     };
-    let _ = w;
     if !sound.is_empty() {
         m.voice(sound, events);
     }
@@ -3719,7 +3703,7 @@ pub(super) fn server_ai_step(
     }
     // A saddled mount follows its rider instead of its goals.
     if super::equine::controlled(m) {
-        super::equine::ridden_step(m, w.loop_context);
+        super::equine::ridden_step(m, w.loop_context, Some(w));
         return;
     }
     // React to hits and dead targets before the selectors can replace them,
@@ -3801,7 +3785,7 @@ pub(super) fn next_scute_time(m: &mut Mob) -> i32 {
 }
 /// `Armadillo.customServerAiStep`: the scute timer keeps counting down and is
 /// only reset once `shouldDropLoot` (not a baby, `mob_drops` on) lets it shed.
-fn armadillo_server_ai_step(m: &mut Mob, mob_drops: bool, events: &mut Vec<MobEvent>) {
+pub(super) fn armadillo_server_ai_step(m: &mut Mob, mob_drops: bool, events: &mut Vec<MobEvent>) {
     if !m.alive() {
         return;
     }
@@ -3832,6 +3816,7 @@ fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::Skeleton
         | Species::Stray
@@ -3954,9 +3939,22 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 }
 /// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
-    check_despawn_at(m, w.difficulty.effective == 0.0, w.nearest_player)
+    let mut distance = w.nearest_player.map(|p| m.distance_sqr(p));
+    // A loader block counts as a player for how far a monster is: for the idle roll as for the
+    // hard distance. AI still sees only real players.
+    if m.kind.category == "monster"
+        && let Some(loader) = w.loader_distance_sqr(m.position)
+    {
+        distance = Some(distance.map_or(loader, |d| d.min(loader)));
+    }
+    check_despawn_distance(m, w.difficulty.effective == 0.0, distance)
 }
+#[cfg(test)]
 pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Option<Vec3>) -> bool {
+    check_despawn_distance(m, peaceful, nearest_player.map(|p| m.distance_sqr(p)))
+}
+
+fn check_despawn_distance(m: &mut Mob, peaceful: bool, distance: Option<f64>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
@@ -3971,10 +3969,9 @@ pub(super) fn check_despawn_at(m: &mut Mob, peaceful: bool, nearest_player: Opti
     if peaceful && !m.kind.allowed_in_peaceful() {
         return false;
     }
-    let Some(p) = nearest_player else {
+    let Some(d) = distance else {
         return true;
     };
-    let d = m.distance_sqr(p);
     let persistent = m.persistent || requires_custom_persistence(m);
     // removeWhenFarAway: animals, villagers, golems, patrols and raiders,
     // zombie villagers being cured and ridden mobs stay, bar the two felines.
@@ -4564,6 +4561,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage) {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::ZombifiedPiglin => super::undead::after_hurt(m, source),
         // PiglinAi.wasHurtBy: drop what is being admired, no admiring for
@@ -5299,7 +5297,6 @@ mod poison_effect_tests {
     /// shield, and a weaker one still tops it up to its own level (#11386).
     #[test]
     fn absorption_refills_on_every_accepted_add() {
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5326,7 +5323,6 @@ mod poison_effect_tests {
     /// `<<` does (#11386).
     #[test]
     fn instant_effects_shift_like_java_on_mobs() {
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5356,7 +5352,6 @@ mod poison_effect_tests {
     fn mob_effects_heal_harm_resist_absorb_and_slow_the_fall() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        use std::sync::Arc;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5713,6 +5708,7 @@ mod hit_effect_tests {
         let cases = [
             ("minecraft:cave_spider", "minecraft:poison", 140),
             ("minecraft:husk", "minecraft:hunger", 140),
+            ("minecraft:frostbite", "minecraft:freezing", 60),
             ("minecraft:wither_skeleton", "minecraft:wither", 200),
         ];
         let mut carried: Vec<(&str, Option<(u32, &'static str, i32, i32)>)> = Vec::new();
@@ -7659,7 +7655,8 @@ mod age_up_tests {
 
 #[cfg(test)]
 mod in_wall_tests {
-    use super::{Aabb, ShapeOp, Vec3, VoxelShape, in_wall};
+    use super::{Aabb, Vec3, in_wall};
+    use horizon_core::geometry::{ShapeOp, VoxelShape};
 
     #[test]
     fn a_suffocating_partial_shape_must_reach_the_eye() {
@@ -7704,30 +7701,35 @@ mod in_wall_tests {
 }
 
 #[cfg(test)]
+fn build_with(
+    block: &'static str,
+) -> impl FnOnce(&mut crate::world::World, &horizon_world::registry::BlockRegistry) {
+    use std::sync::Arc;
+
+    move |world, registry| {
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let state = registry.default_state(block).unwrap();
+        for cx in -1..1 {
+            for cz in -1..1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        for x in -4..4 {
+            for z in -4..4 {
+                world.set(x, 63, z, stone).unwrap();
+            }
+        }
+        world.set(0, 64, 0, state).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod burn_and_rose_tests {
     use super::*;
     use horizon_world::registry::BlockRegistry;
     use std::sync::Arc;
-
-    fn build_with(block: &'static str) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
-        move |world, registry| {
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let state = registry.default_state(block).unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -4..4 {
-                for z in -4..4 {
-                    world.set(x, 63, z, stone).unwrap();
-                }
-            }
-            world.set(0, 64, 0, state).unwrap();
-        }
-    }
 
     fn golem(types: &crate::mobs::MobTypes) -> Mob {
         let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
@@ -7747,7 +7749,7 @@ mod burn_and_rose_tests {
     }
 
     /// `Mob.isSunBurnTick`: `isInWaterOrRain() || isInPowderSnow || wasInPowderSnow`
-    /// is not burnable, so a zombie standing in powder snow only freezes. The
+    /// is not burnable, so a zombie standing in powder snow does not burn. The
     /// draws are the mob's own, so the answer over a run of them is fixed.
     #[test]
     #[ignore = "daily"]
@@ -8226,28 +8228,7 @@ mod burn_and_rose_tests {
 mod wither_block_slowdown_tests {
     use super::*;
     use crate::mobs::world::with_built_test_world;
-    use horizon_world::registry::BlockRegistry;
     use std::sync::Arc;
-
-    fn build_with(block: &'static str) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
-        move |world, registry| {
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let state = registry.default_state(block).unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -4..4 {
-                for z in -4..4 {
-                    world.set(x, 63, z, stone).unwrap();
-                }
-            }
-            world.set(0, 64, 0, state).unwrap();
-        }
-    }
 
     fn mob(types: &crate::mobs::MobTypes, id: &str) -> Mob {
         let kind = Arc::new(types.types[id].clone());
@@ -8634,7 +8615,7 @@ mod allay_healing_tests {
                     mob.persistent = true;
                     mob.health = initial;
                     mob.extra.ints[2] = 37;
-                    mob.extra.allay.get_or_insert_with(Default::default);
+                    mob.extra.allay.get_or_insert_default();
                     super::super::allay::set_pickup_cooldown(&mut mob, Some(41));
                     mob.extra.egg_time = 30;
                     assert_eq!(mob.attrs.max_health, 20.0);
@@ -9043,11 +9024,15 @@ mod flight_effect_fall_tests {
                                 &mut Vec::new()
                             ));
                             // The pinned Java aiStep resets before travel. A
-                            // downward move then adds 0.2F of NEW fall distance;
+                            // downward move then adds NEW fall distance from the
+                            // recorded position delta: 26.4 `fallDistance` is a
+                            // double and `applyEffectsFromBlocks` sums
+                            // `to.y - from.y`, so from y=64 a -0.2 move adds
+                            // 0.20000000000000284 (not 26.3's float 0.2F).
                             // NoAI skips movement but must still erase the old fall.
                             let expected = match (effect.is_some(), no_ai, velocity_y < 0.0) {
-                                (false, false, true) => 12.200000002980232,
-                                (true, false, true) => 0.20000000298023224,
+                                (false, false, true) => 12.200000000000003,
+                                (true, false, true) => 0.20000000000000284,
                                 (false, _, _) => 12.0,
                                 (true, _, _) => 0.0,
                             };
@@ -9547,11 +9532,12 @@ mod freeze_tests {
     /// `LivingEntity.aiStep`'s freezing, through `freeze_tick`: powder snow
     /// builds a mob's frozen ticks towards the 140 that freeze it, and at 140 a
     /// tick that falls on the 40-tick damage interval hurts it by 1. A skeleton
-    /// answers `canFreeze` false, so it takes neither, and so does the stray (by
-    /// tag), while the bogged, parched, wither skeleton and a zombie freeze.
+    /// answers `canFreeze` false, and in 26.4 the `#immune_to_freezing` tag
+    /// holds every `#undead` mob (so the bogged, parched, wither skeleton,
+    /// stray and zombie take neither), while a sulfur cube freezes.
     #[test]
     #[ignore = "daily"]
-    fn a_skeleton_never_freezes() {
+    fn undead_mobs_never_freeze() {
         crate::mobs::world::with_built_test_world(
             &[],
             |world, registry| {
@@ -9597,20 +9583,40 @@ mod freeze_tests {
                     assert_eq!(frozen(skeleton, 0), (0, 0.0), "{skeleton}");
                     assert_eq!(frozen(skeleton, 140), (138, 0.0), "{skeleton} frozen");
                 }
-                // The bogged, parched and wither skeleton extend AbstractSkeleton,
-                // not Skeleton, and freeze like a zombie.
-                for sibling in [
+                // `#minecraft:undead` is in `#minecraft:immune_to_freezing` in
+                // 26.4, so the other skeletons and the zombies thaw instead.
+                for undead in [
                     "minecraft:bogged",
                     "minecraft:parched",
                     "minecraft:wither_skeleton",
+                    "minecraft:zombie",
                 ] {
-                    assert_eq!(frozen(sibling, 0), (1, 0.0), "{sibling}");
-                    assert_eq!(frozen(sibling, 139), (140, 1.0), "{sibling} frozen");
+                    assert_eq!(frozen(undead, 0), (0, 0.0), "{undead}");
+                    assert_eq!(frozen(undead, 139), (137, 0.0), "{undead} frozen");
                 }
-                // A zombie in the same block freezes, and at 140 takes the 1.
-                assert_eq!(frozen("minecraft:zombie", 139), (140, 1.0));
+                // FreezingMobEffect: out of powder snow it adds one frozen tick
+                // a tick, holds the thaw, and a fully frozen hit is 1.5.
+                let pig = |effect: bool| {
+                    let kind = Arc::new(types.types["minecraft:pig"].clone());
+                    let mut m = Mob::new(1, kind, Vec3::new(10.5, 64.0, 10.5), 0.0);
+                    m.ticks_frozen = 139;
+                    if effect {
+                        m.add_effect("minecraft:freezing", 100, 0);
+                    }
+                    m.age = 40;
+                    let start = m.health;
+                    freeze_tick(
+                        &mut m,
+                        w,
+                        &mut crate::health::TestLevel::new(0).level(),
+                        &mut Vec::new(),
+                    );
+                    (m.ticks_frozen, start - m.health)
+                };
+                assert_eq!(pig(false), (137, 0.0));
+                assert_eq!(pig(true), (140, 1.5));
                 // SulfurCube.canFreeze: a cube carrying a block in its body does
-                // not freeze; without one it freezes and takes the 1 like a zombie.
+                // not freeze; without one it freezes and takes the 1.
                 assert_eq!(
                     frozen_with("minecraft:sulfur_cube", 0, Some("minecraft:stone")),
                     (0, 0.0)

@@ -159,6 +159,16 @@ pub trait ClientSession {
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
+    /// The listed players' skins as the Tab overlay draws them: each player's skin texture path
+    /// and whether it uses the slim model. What this client has been sent; None outside a
+    /// logged-in client world. Sends nothing.
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_player_skins",
+            "client_player_skins",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
     /// Side: client.
     /// Side: client.
     /// The title, subtitle and action bar on screen now. Each is None once its timer has run
@@ -214,6 +224,22 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_dialog_view",
             "client_dialog_view",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The last multiplayer disconnect: the reason as shown to the player, the
+    /// last server address, and a coarse kind (`UserQuit`, `Kicked`,
+    /// `ServerClosed`, `NetworkError` or `Other`). Readable on the disconnected
+    /// screen, where no logged-in world exists; None before any disconnect and
+    /// once a new connection starts. Sends nothing. Reconnect timing and caps
+    /// are mod policy; a mod must not retry a kick or a ban, and reconnect
+    /// automation can violate some servers' rules, so it belongs behind a
+    /// user setting that defaults off.
+    fn client_last_disconnect(&self) -> Option<ClientDisconnect> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_last_disconnect",
+            "client_last_disconnect",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }

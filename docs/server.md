@@ -1,6 +1,6 @@
 # Hosting a Horizon server: design
 
-Horizon's dedicated server should be the easiest and lightest Minecraft 26.3 server to host. It should be one
+Horizon's dedicated server should be the easiest and lightest Minecraft 26.4.1 server to host. It should be one
 small native program with no Java and no Python, one command to install it, one config file, and a CLI, a web
 panel and a control API to manage it. At the same view and simulation distance and with the same players, it
 should beat vanilla, Paper and Fabric + Lithium on TPS/MSPT, RAM, CPU, chunk generation and start time.
@@ -459,7 +459,7 @@ downloaded on the owner's behalf. `horizon-server` looks for prepared resources 
 
 1. `[engine] resources` in `server.toml`;
 2. `resources/` in the server folder;
-3. `.local/horizon-client/26.3` beside the engine or up to four folders above it: a release folder, the
+3. `.local/horizon-client/26.4.1` beside the engine or up to four folders above it: a release folder, the
    installer's `game-files` (below), or a checkout.
 
 If none is found, `init` says where it looked. Today the owner runs `horizon-prepare --prepare --server-jar
@@ -470,11 +470,11 @@ prepared on their own computer to the server (`scp -r`). Planned wrappers:
   server jar plus their launcher install.
 - **Prepared elsewhere:** `horizon-server import-resources DIR` copies a folder prepared on the owner's own
   computer, for example by the launcher, to a headless machine. It first checks the folder: `horizon-resources.json`
-  is there and names Minecraft 26.3, the derived files match their checksums, and the font and texture folders
+  is there and names Minecraft 26.4.1, the derived files match their checksums, and the font and texture folders
   aren't empty; otherwise it lists what is wrong and changes nothing. It copies next to the destination and
   renames the copy in, so a failure partway keeps the old copy. The destination is the first place the server
   reads: `[engine] resources` when set, else `resources/` in the server folder when it exists or the server
-  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.3` (where the release's
+  wasn't installed by `install.sh`, else the installer's `game-files/horizon-client/26.4.1` (where the release's
   `.local/horizon-client` points). It ends by saying to start or restart the server.
 
 A server-only `prepare` (from `server.jar` alone, without the client jar or a JDK) is the follow-up that
@@ -509,7 +509,7 @@ comes out of the headless-engine work.
 **Docker** (`packaging/server/Dockerfile`, built the same way as the relay's image): a multi-stage build that
 ends on `debian:bookworm-slim` as user `horizon`, with the server build as `horizon-engine`, so the image needs
 no ALSA or udev. It uses volume `/data` for the server folder, takes the owner's prepared game files as a read-only
-mount on `/opt/horizon/.local/horizon-client/26.3`, exposes port `25565/tcp`, and keeps the control API and
+mount on `/opt/horizon/.local/horizon-client/26.4.1`, exposes port `25565/tcp`, and keeps the control API and
 the panel on 127.0.0.1 inside the container: `docker exec <name> horizon-server status|cmd|backup`.
 On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HORIZON_LEVEL_TYPE`,
 `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
@@ -920,9 +920,14 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **Auth.** Every call needs `Authorization: Bearer <token from .horizon/api.json>` (file mode 0600), and the
   `Host` header must name the address it listens on (as the panel's). `[api] bind` and `[api] token` fix the
   address and the token for a program that runs elsewhere (a moderation bot); `bind` takes loopback or a
-  tailnet address only — the API is plain HTTP, so no setting (`api.allow_public` is legacy and ignored)
-  opens it to a LAN or the internet, where the bearer token would travel in cleartext. The `Host` check
-  always applies.
+  tailnet address only while TLS is off (`api.allow_public` is legacy and ignored). That address check does
+  not encrypt traffic: HTTP stays plain, and `100.64.0.0/10` can belong to a network other than Tailscale, so
+  keep cleartext HTTP on loopback or a protected path such as a Tailscale or SSH tunnel. Setting
+  `[api] tls = true` serves HTTPS using the same PKCS12 setup as the
+  management protocol (`api.tls_keystore`, with password from `HORIZON_API_TLS_KEYSTORE_PASSWORD` else
+  `api.tls_keystore_password`, or a generated self-signed keystore in `.horizon/api-keystore.p12`), lets
+  `bind` use any address including `0.0.0.0`, and writes `tls: true` and the certificate's SHA-256
+  `fingerprint` to `.horizon/api.json`. The `Host` check always applies.
 - **MCP** (built, `mcp.rs`). `horizon-server mcp` is an MCP server on stdio, for Claude Code or any MCP client
   run as the same OS user. It reads the token itself, and its tools map one to one onto the API: `status`,
   `players`, `run_command`, `logs`, `events`, `kick`, `ban`, `pardon`, `ban_ip`, `pardon_ip`, `op`, `deop`,

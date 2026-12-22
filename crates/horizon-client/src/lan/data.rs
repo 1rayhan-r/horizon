@@ -30,10 +30,10 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:frog_variant",
     "minecraft:cat_variant",
     "minecraft:cat_sound_variant",
-    "minecraft:cow_sound_variant",
     "minecraft:cow_variant",
-    "minecraft:chicken_sound_variant",
+    "minecraft:cow_sound_variant",
     "minecraft:chicken_variant",
+    "minecraft:chicken_sound_variant",
     "minecraft:zombie_nautilus_variant",
     "minecraft:painting_variant",
     "minecraft:sulfur_cube_archetype",
@@ -51,6 +51,8 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:decorated_pot_pattern",
     "minecraft:block_transformer",
     "minecraft:worldgen/block_state_provider",
+    "minecraft:block_sound_set",
+    "minecraft:dispense_behavior",
 ];
 
 /// Append validated load declarations after vanilla, preserving its numeric IDs.
@@ -684,6 +686,39 @@ fn pack_entries(
             }
             None => entries.push((key, value, true)),
         }
+    }
+}
+
+/// A mod's level with a held time runs on a clock of its own, named after it (or by the type's
+/// `default_clock`): no client has that clock, so its empty data (`WorldClock.DIRECT_CODEC`)
+/// is always sent.
+fn mod_world_clocks(
+    mods: &[horizon_world::worldgen::overrides::ModDimension],
+    entries: &mut Vec<((String, String), Value, bool)>,
+) {
+    for dimension in mods {
+        let Ok(fields) = serde_json::from_str::<Value>(&dimension.dimension_type) else {
+            continue;
+        };
+        if fields["horizon"]["fixed_time"].as_i64().is_none() {
+            continue;
+        }
+        let named = match &fields["default_clock"] {
+            Value::String(id) => Some(id.as_str()),
+            Value::Object(o) => o.get("id").and_then(Value::as_str),
+            _ => None,
+        };
+        let Some((ns, path)) = named.unwrap_or(&dimension.id).split_once(':') else {
+            continue;
+        };
+        if entries.iter().any(|((n, p), ..)| n == ns && p == path) {
+            continue;
+        }
+        entries.push((
+            (ns.to_owned(), path.to_owned()),
+            Value::Object(Default::default()),
+            true,
+        ));
     }
 }
 
@@ -1383,7 +1418,10 @@ impl SyncData {
                     .zip(&e.from_pack)
                     .map(|((name, data), &from_pack)| {
                         let changed = (key == "minecraft:dimension_type")
-                            .then(|| changed_dimension_type(name, data, levels))
+                            .then(|| {
+                                let own = written_out_type(name, levels);
+                                changed_dimension_type(name, data, levels, own)
+                            })
                             .flatten();
                         RegistryEntry {
                             id: name.clone(),
@@ -1539,13 +1577,12 @@ impl SyncData {
                 overlay,
                 conventions,
             );
-            if definitions.definitions().is_empty() {
-                continue;
-            }
             let Some(names) = Self::registry_names(builtin, dynamic, key) else {
                 continue;
             };
             let tags = definitions.build_resources(|id| names.get(id).copied());
+            // `TagNetworkSerialization.serializeTagsToNetwork` leaves out a registry
+            // without tags, also on a reload that removed its last one.
             if !tags.is_empty() {
                 registries.push(RegistryTags {
                     registry: key.clone(),
@@ -1582,9 +1619,28 @@ impl SyncData {
     }
 }
 
-/// The vanilla dimension type `name` (its NBT `data`) with the shape the
-/// world gives the level of that name, if its data packs changed it.
-fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Option<Tag> {
+/// The type the stem of the built-in level `name` writes out, which has no id of its own to be sent
+/// under and goes by the level's. None when the stem names a type.
+fn written_out_type(name: &str, levels: &LevelShapes) -> Option<&'static Value> {
+    if levels.dimension_type(name) != name {
+        return None;
+    }
+    let types = crate::environment::Environment::level_types();
+    types
+        .into_iter()
+        .find(|(level, _)| level == name)
+        .map(|(_, json)| json)
+}
+
+/// The vanilla dimension type `name` (its NBT `data`) as the level of that
+/// name has it, if the world's data packs changed it: its own type `own`
+/// (`written_out_type`) and the level's shape.
+fn changed_dimension_type(
+    name: &str,
+    data: &Tag,
+    levels: &LevelShapes,
+    own: Option<&Value>,
+) -> Option<Tag> {
     if !matches!(
         name,
         "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
@@ -1592,10 +1648,11 @@ fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Optio
         return None;
     }
     let shape = levels.get(name);
-    if shape == LevelShapes::VANILLA.get(name) {
+    let own = own.map(json_to_nbt).filter(|own| own != data);
+    if own.is_none() && shape == LevelShapes::VANILLA.get(name) {
         return None;
     }
-    let mut data = data.clone();
+    let mut data = own.unwrap_or_else(|| data.clone());
     let Tag::Compound(fields) = &mut data else {
         return None;
     };
@@ -1875,6 +1932,39 @@ mod tests {
         };
         assert_eq!(sent("minecraft:mineable/pickaxe"), None);
         assert_eq!(sent("minecraft:climbable"), Some(vec![1]));
+    }
+
+    /// A registry with no tags is not in the packet, as in vanilla's
+    /// `TagNetworkSerialization.serializeTagsToNetwork`.
+    #[test]
+    fn a_registry_without_tags_is_not_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let entity = root.path().join("data/minecraft/tags/entity_type");
+        std::fs::create_dir_all(&entity).unwrap();
+        std::fs::write(
+            entity.join("undead.json"),
+            br#"{"values":["minecraft:zombie"]}"#,
+        )
+        .unwrap();
+        let ids = |name: &str| horizon_protocol::registry::Ids::from_names(vec![name.into()]);
+        let builtin = Builtin {
+            registries: HashMap::from([
+                ("minecraft:menu".to_owned(), ids("minecraft:furnace")),
+                ("minecraft:entity_type".to_owned(), ids("minecraft:zombie")),
+            ]),
+        };
+        let tags = SyncData::load_tags(
+            root.path(),
+            &builtin,
+            &Dynamic::default(),
+            &horizon_world::loot::PackOverlay::NONE,
+        );
+        let sent: Vec<&str> = tags
+            .registries
+            .iter()
+            .map(|r| r.registry.as_str())
+            .collect();
+        assert_eq!(sent, ["minecraft:entity_type"]);
     }
 
     #[test]
@@ -2584,6 +2674,36 @@ mod tests {
     }
 
     #[test]
+    fn a_held_time_levels_clock_is_sent() {
+        use horizon_world::worldgen::overrides::ModDimension;
+        let dimension = |id: &str, ty: &str| ModDimension {
+            id: id.into(),
+            stem: String::new(),
+            dimension_type: ty.into(),
+            sea_level: None,
+        };
+        let mut entries = vec![(
+            ("minecraft".to_owned(), "overworld".to_owned()),
+            Value::Object(Default::default()),
+            false,
+        )];
+        mod_world_clocks(
+            &[
+                dimension(
+                    "test:noon",
+                    r#"{"horizon":{"fixed_time":6000},"default_clock":"test:noon"}"#,
+                ),
+                dimension("test:plain", r#"{"has_fixed_time":true}"#),
+            ],
+            &mut entries,
+        );
+        assert_eq!(entries.len(), 2);
+        let (_, clock, sent) = entries.iter().find(|((_, p), ..)| p == "noon").unwrap();
+        assert!(*sent, "no client knows a mod's clock");
+        assert_eq!(*clock, Value::Object(Default::default()));
+    }
+
+    #[test]
     fn a_changed_dimension_type_is_sent_with_its_shape() {
         let vanilla: Value =
             serde_json::from_str(r#"{"min_y":-64,"height":384,"logical_height":384,"has_skylight":true,"ultrawarm":false}"#)
@@ -2591,11 +2711,11 @@ mod tests {
         let vanilla = json_to_nbt(&vanilla);
         let mut levels = LevelShapes::VANILLA;
         assert_eq!(
-            changed_dimension_type("minecraft:overworld", &vanilla, &levels),
+            changed_dimension_type("minecraft:overworld", &vanilla, &levels, None),
             None
         );
         levels.overworld = crate::chunk::LevelShape::new(-64, 2096, 2096, true, true).unwrap();
-        let sent = changed_dimension_type("minecraft:overworld", &vanilla, &levels).unwrap();
+        let sent = changed_dimension_type("minecraft:overworld", &vanilla, &levels, None).unwrap();
         assert_eq!(
             (sent.get("min_y"), sent.get("height")),
             (Some(&Tag::Int(-64)), Some(&Tag::Int(2096)))
@@ -2607,13 +2727,36 @@ mod tests {
             "the rest of the type is kept"
         );
         assert_eq!(
-            changed_dimension_type("minecraft:the_nether", &vanilla, &levels),
+            changed_dimension_type("minecraft:the_nether", &vanilla, &levels, None),
             None
         );
         assert_eq!(
-            changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels),
+            changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels, None),
             None
         );
+    }
+
+    /// A built-in level whose stem writes its type out: the client gets that type's attributes under
+    /// the level's name.
+    #[test]
+    fn a_built_in_levels_written_out_type_is_sent() {
+        let json = |height: f32| serde_json::json!({"attributes": {"minecraft:visual/cloud_height": height}});
+        let vanilla = json_to_nbt(&json(192.33));
+        let sent = |own: &Value| {
+            changed_dimension_type(
+                "minecraft:overworld",
+                &vanilla,
+                &LevelShapes::VANILLA,
+                Some(own),
+            )
+        };
+        assert_eq!(sent(&json(192.33)), None, "the type every client has");
+        let sent = sent(&json(480.0)).unwrap();
+        assert_eq!(
+            sent.get("attributes"),
+            json_to_nbt(&json(480.0)).get("attributes")
+        );
+        assert_eq!(sent.get("min_y"), Some(&Tag::Int(-64)));
     }
 
     #[test]

@@ -237,18 +237,21 @@ pub const ARCHETYPES: [Archetype; 12] = [
 /// `SulfurCubeArchetype.DEFAULT_*`: no block swallowed.
 const DEFAULT_PUSH: (&str, f32, f32) = ("entity.sulfur_cube.regular.push", 0.5, 0.2);
 static ITEMS: OnceLock<Vec<HashSet<String>>> = OnceLock::new();
-/// The items of each archetype's `#sulfur_cube_archetype/<name>` tag.
+/// The items of each archetype's `#sulfur_cube_archetype/<name>` tag. Tags that name no
+/// archetype item leave the table unset, which reads the same: the first call that sets it
+/// wins, and a test's small resource root would empty it for every later test.
 pub fn load_archetype_items(tags: &HashMap<String, HashSet<String>>) {
-    let _ = ITEMS.set(
-        ARCHETYPES
-            .iter()
-            .map(|a| {
-                tags.get(&format!("minecraft:sulfur_cube_archetype/{}", a.name))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect(),
-    );
+    let items: Vec<HashSet<String>> = ARCHETYPES
+        .iter()
+        .map(|a| {
+            tags.get(&format!("minecraft:sulfur_cube_archetype/{}", a.name))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    if items.iter().any(|set| !set.is_empty()) {
+        let _ = ITEMS.set(items);
+    }
 }
 // These unit fixtures share a process-wide item lookup. Whichever initializes
 // it first must include both the explosive and hot bodies exercised below.
@@ -1464,7 +1467,6 @@ pub fn seed_saved_attributes(
 /// archetype's `powers` (horizontal, vertical) turned by where the blow came from (`from`, the
 /// direct entity: the direction of the knock) and, with the causing entity's `aim` (eye, view
 /// direction), by where it points; the rotation by height uses its feet (`attacker_feet`).
-#[allow(clippy::too_many_arguments)]
 fn launch(
     powers: (f32, f32),
     resistance: f32,
@@ -2225,8 +2227,9 @@ mod fuse_load_tests {
 mod launch_tests {
     use super::launch;
 
-    /// What vanilla 26.3's `SulfurCube.knockback` adds to the movement, computed by running its
-    /// three private helpers' bodies on the real `Vec2`, `Vec3` and `Mth` classes: four blows
+    /// What vanilla 26.4's `SulfurCube.knockback` adds to the movement, computed by running its
+    /// three private helpers' bodies on the real `Vec2`, `Vec3` and `Mth` classes (26.4's
+    /// nearest-entry `Mth` table moves cases 1, 2, 4 and 5): four blows
     /// with the attacker at the blow's position (a melee hit), one with no aim (an attacker that
     /// gives none) and two from an arrow, whose position is where the knock comes from while
     /// the owner's feet give the rotation by height.
@@ -2267,7 +2270,7 @@ mod launch_tests {
                 attacker_feet: [0.5, 64.0, 0.5],
                 position: [3.5, 64.0, 1.5],
                 aim: Some(([0.5, 65.62, 0.5], [0.95, -0.3, 0.2])),
-                expected: [0.7428210177564502, 0.5091168880462646, 0.41014247554144134],
+                expected: [0.7427817078874951, 0.5091168880462646, 0.41021366273166254],
             },
             Case {
                 powers: (2.0, 1.0),
@@ -2278,7 +2281,7 @@ mod launch_tests {
                 attacker_feet: [10.5, 70.0, -3.5],
                 position: [7.5, 64.0, -2.0],
                 aim: Some(([10.5, 71.62, -3.5], [-0.5, -0.7, 0.4])),
-                expected: [-1.1930282398964365, -2.939387798309326, 0.15109800367878837],
+                expected: [-1.1929407727201526, -2.939387798309326, 0.15097074302876648],
             },
             Case {
                 powers: (1.5, 0.8),
@@ -2300,7 +2303,7 @@ mod launch_tests {
                 attacker_feet: [-6.5, 64.0, 0.5],
                 position: [3.5, 64.0, 0.5],
                 aim: Some(([-6.5, 65.62, 0.5], [1.0, -0.05, 0.1])),
-                expected: [0.9786302987781631, 0.5878775954246521, -0.04777874198383045],
+                expected: [0.9786304145400577, 0.5878775954246521, -0.04777637082647719],
             },
             Case {
                 powers: (2.0, 1.0),
@@ -2311,7 +2314,7 @@ mod launch_tests {
                 attacker_feet: [-9.5, 64.0, 6.5],
                 position: [1.5, 64.0, -0.5],
                 aim: Some(([-9.5, 65.62, 6.5], [0.8, -0.2, -0.5])),
-                expected: [-0.38538593044563885, 2.012461280822754, 0.22688699055044273],
+                expected: [-0.38536417208735313, 2.012461280822754, 0.22692394483155873],
             },
         ];
         for (i, c) in cases.into_iter().enumerate() {

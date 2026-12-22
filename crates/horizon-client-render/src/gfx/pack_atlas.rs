@@ -201,7 +201,6 @@ impl PackAtlas {
     /// Every layer of `arrays` at its own size (`native`, its side before the arrays scaled it up
     /// to `sprite`), placed as vanilla's `Stitcher` places them with the padding of the Mipmap
     /// Levels option and the anisotropy bit; `None` when they don't fit the device.
-    #[allow(clippy::too_many_arguments)]
     pub fn stitched(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -273,7 +272,6 @@ impl PackAtlas {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn with_rects(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -767,9 +765,7 @@ pub fn game_terrain(
     let solid = solid(lava, state_layers);
     let part = |terrain: &horizon_shaders::GbuffersInputs, part: bool| {
         let mut inputs = terrain.clone();
-        inputs.after.push_str(&format!(
-            "    if (({solid}) != {part}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
-        ));
+        inputs.part_clip = Some((solid.clone(), part));
         inputs
     };
     horizon_shaders::GameInputs {
@@ -955,6 +951,8 @@ impl PackAtlas {
             paged_maps: false,
             water_mask: false,
             water_patches: false,
+            part_clip: None,
+            const_draw_stage: None,
         }
     }
 }

@@ -114,6 +114,36 @@ impl Game<'_> {
         self.dialogs.open_dialog().map(dialog_view)
     }
 
+    /// The last multiplayer disconnect, kept for the disconnected screen.
+    /// No session gate: that screen is where the read is for. The address goes
+    /// through the same redaction as `client_server`.
+    pub(super) fn native_client_last_disconnect(&self) -> Option<mod_api::ClientDisconnect> {
+        let last = self.last_server.last_disconnect()?;
+        Some(mod_api::ClientDisconnect::new(
+            last.reason.clone(),
+            last.address
+                .as_deref()
+                .map(horizon_client::net::shown_address),
+            match last.kind {
+                horizon_client::last_server::DisconnectKind::UserQuit => {
+                    mod_api::ClientDisconnectKind::UserQuit
+                }
+                horizon_client::last_server::DisconnectKind::Kicked => {
+                    mod_api::ClientDisconnectKind::Kicked
+                }
+                horizon_client::last_server::DisconnectKind::ServerClosed => {
+                    mod_api::ClientDisconnectKind::ServerClosed
+                }
+                horizon_client::last_server::DisconnectKind::NetworkError => {
+                    mod_api::ClientDisconnectKind::NetworkError
+                }
+                horizon_client::last_server::DisconnectKind::Other => {
+                    mod_api::ClientDisconnectKind::Other
+                }
+            },
+        ))
+    }
+
     /// The title, subtitle and action bar on screen now: a title or action bar whose time has
     /// run out reads as None, and a subtitle shows only with its title. None outside a
     /// logged-in client world.
@@ -153,6 +183,13 @@ impl Game<'_> {
                 .map(|bar| mod_api::ClientBossBarEntry::new(text(&bar.name), bar.progress))
                 .collect(),
         )
+    }
+
+    /// The listed players' skins as the Tab overlay draws them ([`player_skins`]); None outside
+    /// a logged-in client world.
+    pub(super) fn native_client_player_skins(&self) -> Option<mod_api::ClientPlayerSkins> {
+        let remote = self.native_session()?;
+        Some(player_skins(&remote.listed_player_skins()))
     }
 
     /// The local player's item use (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`,
@@ -727,6 +764,18 @@ fn waypoints(waypoints: &horizon_client::locator_bar::ClientWaypoints) -> mod_ap
     mod_api::ClientWaypoints::new(entries)
 }
 
+/// `Remote::listed_player_skins` as `ClientPlayerSkin`s, so the read cannot drift from what the
+/// tab list draws.
+fn player_skins(skins: &[(u128, String, bool, bool)]) -> mod_api::ClientPlayerSkins {
+    let entries = skins
+        .iter()
+        .map(|(uuid, skin, slim, show_hat)| {
+            mod_api::ClientPlayerSkin::new(*uuid, skin.clone(), *slim, *show_hat)
+        })
+        .collect();
+    mod_api::ClientPlayerSkins::new(entries)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::native_entity_refs::tests::with_client_game;
@@ -1159,6 +1208,29 @@ pub(super) mod tests {
         });
     }
 
+    /// The listed players' skins as `client_player_skins` reads them: the resolved path, the
+    /// slim flag, and hat visibility, joined on UUID.
+    #[test]
+    fn the_player_skins_read_as_the_tab_list_draws_them() {
+        let skins = player_skins(&[
+            (1, "skins/abc123".to_owned(), true, false),
+            (2, "entity/player/wide/steve".to_owned(), false, true),
+            (3, "entity/player/slim/alex".to_owned(), true, false),
+        ]);
+        assert_eq!(skins.entries.len(), 3, "every listed player's skin");
+        assert_eq!(skins.entries[0].uuid, 1);
+        assert_eq!(skins.entries[0].skin, "skins/abc123");
+        assert!(skins.entries[0].slim, "a downloaded slim skin stays slim");
+        assert!(!skins.entries[0].show_hat, "a hidden hat stays hidden");
+        assert_eq!(skins.entries[1].uuid, 2);
+        assert_eq!(skins.entries[1].skin, "entity/player/wide/steve");
+        assert!(!skins.entries[1].slim, "a wide default is not slim");
+        assert!(skins.entries[1].show_hat, "a shown hat stays shown");
+        assert_eq!(skins.entries[2].uuid, 3);
+        assert!(skins.entries[2].slim, "a slim default is slim");
+        assert!(!skins.entries[2].show_hat, "a default can hide its hat");
+    }
+
     /// A lectern read follows the block entity this client tracks.
     #[test]
     #[ignore = "daily"]
@@ -1452,20 +1524,8 @@ pub(super) mod tests {
         with_client_game(|game| {
             let _server = logged_client(game);
             // No container open: remote_menu() is (0, "inventory").
-            let armor = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
-            let hotbar0 = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:iron_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let armor = ItemStack::new("minecraft:diamond_chestplate", 1);
+            let hotbar0 = ItemStack::new("minecraft:iron_chestplate", 1);
             game.armor[1] = Some(armor.clone());
             game.inventory[0] = Some(hotbar0.clone());
             game.screen = Screen::Inventory;
@@ -1500,13 +1560,7 @@ pub(super) mod tests {
         use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
-            let stack = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
             game.armor[1] = Some(stack.clone());
             game.screen = Screen::Creative;
             game.station = None;
@@ -1531,13 +1585,7 @@ pub(super) mod tests {
         use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
-            let stack = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
             game.armor[1] = Some(stack.clone());
             if let Some(r) = game.remote.as_mut() {
                 r.menu.set(Some((1, "minecraft:chest".to_owned())));
@@ -1749,13 +1797,7 @@ pub(super) mod tests {
         with_client_game(|game| {
             let _server = logged_client(game);
             assert_eq!(game.local_chest_armor(), None, "empty chest armor slot");
-            let chest = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:iron_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let chest = ItemStack::new("minecraft:iron_chestplate", 1);
             game.armor[1] = Some(chest.clone());
             assert_eq!(
                 game.local_chest_armor().as_ref().map(|s| s.item.as_ref()),

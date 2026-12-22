@@ -547,6 +547,19 @@ impl Game<'_> {
             ));
         }
         let Some((_, id)) = self.player_lookup(uuid) else {
+            // Spawn-location listeners can hide the newcomer before the first roster packet.
+            // Keep them out of online enumeration and normal player-state lookups until placed.
+            if let Some(host) = &self.lan
+                && let Some(conn) = host.placing
+                && let Some(guest) = host.hub.guest(conn)
+                && guest.uuid == uuid
+                && guest.participates_online()
+            {
+                return Some(mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(epoch, guest.entity_id as u32),
+                    uuid,
+                ));
+            }
             // A player another region holds (native_far_players.rs).
             return self.far_player_ref(&self.far_player(uuid)?);
         };
@@ -946,7 +959,8 @@ impl Game<'_> {
         };
         // Construct from the online records, not the live-body resolver: outer
         // players remain connected while their bodies are displaced by a turn.
-        host.hub
+        let mut players: Vec<PlayerRef> = host
+            .hub
             .online_players()
             .map(|g| {
                 mod_api::__private::game::player_ref(
@@ -954,14 +968,15 @@ impl Game<'_> {
                     g.uuid,
                 )
             })
-            // The players other regions hold, and with regions on the server's own when this is a region.
-            .chain(host.hub.far_players().into_iter().map(|player| {
-                mod_api::__private::game::player_ref(
-                    mod_api::EntityRef::new(epoch, player.entity_id),
-                    player.uuid,
-                )
-            }))
-            .collect()
+            .collect();
+        // The players other regions hold, and with regions on the server's own when this is a region.
+        host.hub.for_each_far_player_id(|entity_id, uuid| {
+            players.push(mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(epoch, entity_id),
+                uuid,
+            ));
+        });
+        players
     }
 
     /// Find a connected player by their account name, case-insensitively.
@@ -2571,7 +2586,10 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
-        if host.hub.provenance_on() && line.split_whitespace().next() == Some("antidupe") {
+        let root = line.split_whitespace().next();
+        if (host.hub.provenance_on() && root == Some("antidupe"))
+            || (host.hub.anticheat_command_level().is_some() && root == Some("anticheat"))
+        {
             return false;
         }
         if self
@@ -2619,6 +2637,11 @@ impl Game<'_> {
         if self.lan.is_none()
             || self.native_commands.level(line).is_none()
             || (self.provenance_on() && line.split_whitespace().next() == Some("antidupe"))
+            || (self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.anticheat_command_level().is_some())
+                && line.split_whitespace().next() == Some("anticheat"))
         {
             return false;
         }
@@ -3214,13 +3237,7 @@ mod tests {
     }
 
     fn stack(item: &str, count: u32) -> Option<ItemStack> {
-        Some(ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: item.into(),
-            count,
-            damage: 0,
-            extra: None,
-        })
+        Some(ItemStack::new(item, count))
     }
 
     #[test]
@@ -6208,7 +6225,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_viewer_keeps_the_vehicle_menu_a_fake_player_used() {
-        use super::super::minecarts::{CART_KEY_Y, CartKind, Minecart};
         use horizon_client::containers::BlockEntity;
         use horizon_client::lan::menu::Slots;
         super::super::native_entity_refs::tests::with_game(|game| {

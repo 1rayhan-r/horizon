@@ -28,6 +28,8 @@ mod vegetation;
 use islands::EndIslands;
 use vegetation::Vegetation;
 const CACHE: usize = 1024;
+/// What `CACHE` shrinks to when the machine is short of memory (`horizon_threads::memory_budget`).
+const MIN_CACHE: usize = 128;
 /// Chunks waiting for decoration: enough batches to keep every thread busy.
 const REQUESTS: usize = 1024;
 /// Chunks a side a decoration batch emits. Each needs a two-chunk border of
@@ -55,6 +57,13 @@ impl Requests {
     /// while the columns ahead waited: flying at 40 blocks a second, two thirds
     /// of the far columns built had been left behind by the time they were.
     fn ask(&mut self, chunks: &[(i32, i32)], center: [i32; 2]) {
+        // Short of memory (`horizon_threads::memory_budget`) fewer wait: a batch of chunks at the least.
+        let limit =
+            horizon_threads::memory_budget::scaled(REQUESTS, BATCH as usize * BATCH as usize);
+        self.ask_up_to(chunks, center, limit);
+    }
+    /// `ask`, keeping the `limit` chunks nearest `center` at most.
+    fn ask_up_to(&mut self, chunks: &[(i32, i32)], center: [i32; 2], limit: usize) {
         self.center = center;
         self.chunks.clear();
         for &key in chunks {
@@ -62,10 +71,10 @@ impl Requests {
                 self.chunks.insert(key);
             }
         }
-        if self.chunks.len() > REQUESTS {
+        if self.chunks.len() > limit {
             let mut sorted: Vec<_> = self.chunks.iter().copied().collect();
             sorted.sort_unstable_by_key(|&key| (distance(key, center), key));
-            self.chunks = sorted.into_iter().take(REQUESTS).collect();
+            self.chunks = sorted.into_iter().take(limit).collect();
         }
     }
 }
@@ -96,7 +105,11 @@ impl Builder {
         // ticks and the frame leave, so more cores can share it: a third of
         // the threads, rounded up (a 4-thread machine's one thread left idle
         // time while the far trees and structures came in).
-        let count = horizon_threads::worker_count().div_ceil(3).clamp(1, 12);
+        let mut count = horizon_threads::worker_count().div_ceil(3).clamp(1, 12);
+        if let Some(cap) = horizon_threads::far_thread_cap() {
+            // Half the far cap: decoration is the heaviest far pool.
+            count = count.min(cap.div_ceil(2).max(1));
+        }
         let threads = (0..count)
             .map(|_| Self::spawn(terrain.clone(), shared.clone(), tx.clone(), background))
             .collect();
@@ -141,6 +154,10 @@ impl Builder {
                 };
                 let mut state = generator.worker();
                 loop {
+                    // The level's alias, taken again for each batch: it is given when the level
+                    // opens, after the builders may have started.
+                    let alias = terrain.alias();
+                    state.set_alias(alias.clone());
                     let key = {
                         let mut requests = worker.requests.lock().unwrap();
                         while requests.chunks.is_empty() && !worker.stop.load(Ordering::Relaxed) {
@@ -148,6 +165,14 @@ impl Builder {
                         }
                         if worker.stop.load(Ordering::Relaxed) {
                             break;
+                        }
+                        // The pressure may have risen since these were asked for: nothing
+                        // more is started, and the far terrain asks again later.
+                        if horizon_threads::memory_budget::pressure()
+                            == horizon_threads::memory_budget::Pressure::Critical
+                        {
+                            requests.chunks.clear();
+                            continue;
                         }
                         let key = *requests
                             .chunks
@@ -160,8 +185,14 @@ impl Builder {
                         origin
                     };
                     let shaper = generator.chunk_shaper().map(|s| &**s);
-                    let result =
-                        decorated_batch(&mut state, key, BATCH, shaper, &worker.stop, |chunk| {
+                    let result = decorated_batch(
+                        &mut state,
+                        &alias,
+                        key,
+                        BATCH,
+                        shaper,
+                        &worker.stop,
+                        |chunk| {
                             let pos = chunk.position();
                             let key = (pos.x, pos.z);
                             worker.requests.lock().unwrap().finished.insert(key);
@@ -169,7 +200,8 @@ impl Builder {
                             if tx.send((key, columns)).is_err() {
                                 worker.stop.store(true, Ordering::Relaxed);
                             }
-                        });
+                        },
+                    );
                     worker.requests.lock().unwrap().current.remove(&key);
                     match result {
                         Ok(_) => {}
@@ -189,6 +221,14 @@ impl Builder {
     }
     fn request(&self, chunks: &[(i32, i32)], center: [i32; 2]) {
         if self.shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if horizon_threads::memory_budget::pressure()
+            == horizon_threads::memory_budget::Pressure::Critical
+        {
+            // Out of memory: what the threads have not started is dropped, and nothing new waits
+            // for them. The chunks come back when the pressure eases and the far terrain asks again.
+            self.shared.requests.lock().unwrap().chunks.clear();
             return;
         }
         self.shared.requests.lock().unwrap().ask(chunks, center);
@@ -216,6 +256,7 @@ impl Drop for Builder {
 /// again before the chunk is drawn, over what features wrote.
 fn decorated_batch(
     worker: &mut GeneratorWorker,
+    alias: &horizon_core::chunk_alias::LevelAlias,
     origin: (i32, i32),
     size: i32,
     shaper: Option<&dyn horizon_core::chunk_shape::ChunkShaper>,
@@ -232,7 +273,8 @@ fn decorated_batch(
                 return Ok(FxHashMap::default());
             }
             let key = (origin.0 + dx, origin.1 + dz);
-            let mut chunk = worker.generate_proto(ChunkPos::new(key.0, key.1))?;
+            // As the level generates it: across an aliased edge a chunk is its stored one.
+            let mut chunk = super::proto_at(worker, alias, key)?;
             if let Some(shaper) = shaper {
                 chunk.shape(shaper);
             }
@@ -257,6 +299,9 @@ fn decorated_batch(
                 .remove(&(x + i as i32 % 3 - 1, z + i as i32 / 3 - 1))
                 .expect("generated neighborhood")
         });
+        if alias.is_some() {
+            super::place_across_edges(worker, &mut region, alias);
+        }
         worker.decorate(&mut region)?;
         for chunk in region {
             let pos = chunk.position();
@@ -291,7 +336,10 @@ fn decorated_region(
     center: (i32, i32),
     stop: &AtomicBool,
 ) -> Result<Option<ProtoChunk>, GeneratorError> {
-    Ok(decorated_batch(worker, center, 1, None, stop, |_| {})?.remove(&center))
+    Ok(
+        decorated_batch(worker, &Default::default(), center, 1, None, stop, |_| {})?
+            .remove(&center),
+    )
 }
 fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Column; 256]> {
     let states = chunk.data().block_states();
@@ -597,19 +645,22 @@ impl LodSampler for VanillaLodSampler {
                 self.order.push_back(key);
             }
             self.cache.insert(key, columns.clone());
-            while self.cache.len() > CACHE {
-                if let Some(old) = self.order.pop_front() {
-                    self.cache.remove(&old);
-                    builder
-                        .shared
-                        .requests
-                        .lock()
-                        .unwrap()
-                        .finished
-                        .remove(&old);
-                }
-            }
             self.details.push((key, columns));
+        }
+        // Also with nothing new: the limit shrinks when the machine runs short of memory.
+        let cache_limit = horizon_threads::memory_budget::scaled(CACHE, MIN_CACHE);
+        while self.cache.len() > cache_limit {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.cache.remove(&old);
+            builder
+                .shared
+                .requests
+                .lock()
+                .unwrap()
+                .finished
+                .remove(&old);
         }
         std::mem::take(&mut self.details)
     }
@@ -762,6 +813,21 @@ mod tests {
     }
 
     use super::*;
+    /// What waits for the decoration threads shrinks with the memory left, and what is kept is
+    /// what is nearest the player.
+    #[test]
+    fn far_detail_asked_for_in_short_memory_keeps_the_nearest() {
+        let mut requests = Requests::default();
+        let chunks: Vec<_> = (0..40).map(|x| (x, 0)).collect();
+        requests.ask_up_to(&chunks, [16 * 20, 0], 5);
+        let mut kept: Vec<_> = requests.chunks.iter().copied().collect();
+        kept.sort_unstable();
+        // Centres are at 16 x + 8, the player at 320: chunks 19 and 20 are 8 blocks away, 18 and 21
+        // 24, and 17 and 22 both 40, of which the lower key goes first.
+        assert_eq!(kept, [(17, 0), (18, 0), (19, 0), (20, 0), (21, 0)]);
+        requests.ask_up_to(&chunks, [0, 0], usize::MAX);
+        assert_eq!(requests.chunks.len(), 40);
+    }
     /// The far decoration threads build what the latest request asks for:
     /// the columns an earlier one asked for, left behind since, are not built.
     #[test]
@@ -1004,6 +1070,7 @@ mod tests {
         let mut emitted = FxHashMap::default();
         let region = decorated_batch(
             &mut worker,
+            &Default::default(),
             key,
             BATCH,
             None,
@@ -1049,6 +1116,7 @@ mod tests {
             let mut emitted = 0;
             let mut region = decorated_batch(
                 &mut generator.worker(),
+                &Default::default(),
                 center,
                 BATCH,
                 None,
@@ -1106,6 +1174,7 @@ mod tests {
         let mut shaped = None;
         decorated_batch(
             &mut terrain.generator.worker(),
+            &Default::default(),
             key,
             BATCH,
             Some(&Empty(key)),

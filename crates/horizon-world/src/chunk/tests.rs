@@ -396,6 +396,49 @@ fn assert_blocks(section: &BlockSection<'_>, reference: &BlockSection<'_>, what:
     }
 }
 
+#[test]
+fn section_growth_matches_scalar_blocks_and_saved_bytes() {
+    let registry = benchmark_registry(2049);
+    let mut section = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+    let mut reference = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+    let encode = |section: &BlockSection<'_>| {
+        horizon_core::nbt::write_named(
+            &NamedTag {
+                name: key(""),
+                tag: section.to_nbt().unwrap(),
+            },
+            horizon_core::nbt::Limits::saved(),
+        )
+        .unwrap()
+    };
+
+    for (states, bits) in [
+        (1, 4),
+        (16, 5),
+        (32, 6),
+        (64, 7),
+        (128, 8),
+        (256, 9),
+        (512, 10),
+        (1024, 11),
+        (2048, 12),
+    ] {
+        // Populate every word, including its last slot and the partial tail.
+        // Each old state occurs at least twice, so the new one must grow the palette.
+        for index in 0..4096 {
+            let state = BlockStateId((index * 1031 % states) as u32);
+            section.set(index, state).unwrap();
+            baseline_set(&mut reference, index, state).unwrap();
+        }
+        let next = BlockStateId(states as u32);
+        section.set(4095, next).unwrap();
+        baseline_set(&mut reference, 4095, next).unwrap();
+        assert_eq!(section.bits(), bits);
+        assert_blocks(&section, &reference, &format!("growth to {bits} bits"));
+        assert_eq!(encode(&section), encode(&reference), "{bits} bits");
+    }
+}
+
 /// `set` and `fill_run` against `main`'s implementations, over every width
 /// the palette can pick: 1 state, 2..4, 5..16, 17..32, 33..64, 65..128,
 /// 129..256 and the global ids past that (4 bits to 12). Runs cover whole
@@ -1041,4 +1084,136 @@ fn paletted_and_section_compact_match_baseline() {
     baseline_section_compact(&mut sec_base).unwrap();
     sec_fast.compact().unwrap();
     assert_fields(&sec_fast, &sec_base, "compact");
+}
+
+#[test]
+fn block_section_fill_states_widen_and_compact_match_baseline_for_4bit_and_8bit() {
+    let registry = benchmark_registry(300);
+
+    for &(distinct, drop_state) in &[
+        (4usize, Some(0usize)),
+        (16, Some(15)),
+        (16, None),
+        (200, Some(199)),
+    ] {
+        let mut base = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        let mut fast = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        for i in 0..4096 {
+            let s = BlockStateId((distinct - 1 - (i % distinct)) as u32);
+            base.set(i, s).unwrap();
+            fast.set(i, s).unwrap();
+        }
+        // Verify `fill_states` against per-cell `get()` before compacting.
+        let mut states = [0u32; 4096];
+        fast.fill_states(&mut states);
+        for (i, &st) in states.iter().enumerate() {
+            assert_eq!(
+                st,
+                fast.get(i).unwrap().0,
+                "fill_states mismatch distinct={distinct} i={i}"
+            );
+        }
+
+        if let Some(dead) = drop_state {
+            for i in 0..4096 {
+                if base.get(i).unwrap() == BlockStateId(dead as u32) {
+                    base.set(i, BlockStateId(1)).unwrap();
+                    fast.set(i, BlockStateId(1)).unwrap();
+                }
+            }
+        }
+        baseline_section_compact(&mut base).unwrap();
+        fast.compact().unwrap();
+        assert_fields(&fast, &base, "compact_4_8");
+
+        fast.fill_states(&mut states);
+        for (i, &st) in states.iter().enumerate() {
+            assert_eq!(
+                st,
+                base.get(i).unwrap().0,
+                "fill_states post-compact mismatch distinct={distinct} i={i}"
+            );
+        }
+    }
+
+    // Directly exercise the defensive `live_slots <= 1` 4-bit uniform-collapse branch in
+    // `BlockSection::compact` (normally `set()` collapses at count 4096 already).
+    let make_uniform_4bit = || BlockSection {
+        palette: vec![BlockStateId(3), BlockStateId(5)],
+        last: 0,
+        counts: vec![4096, 0],
+        free: Some(Box::new(vec![1])),
+        storage: Some(Box::new(PackedStorage::new(4, 4096).unwrap())),
+        registry: &registry,
+        extra: None,
+    };
+    let mut base = make_uniform_4bit();
+    let mut fast = make_uniform_4bit();
+    baseline_section_compact(&mut base).unwrap();
+    fast.compact().unwrap();
+    assert_fields(&fast, &base, "compact_4bit_uniform_collapse");
+}
+
+#[test]
+fn paletted_container_to_nbt_4bit_fast_paths_match_baseline() {
+    fn reference_to_nbt(section: &PalettedContainer) -> Tag {
+        let mut map = section.extra.clone();
+        let mut seen = HashMap::new();
+        let mut palette = Vec::new();
+        let mut ids = Vec::with_capacity(section.entries);
+        for cell in 0..section.entries {
+            let tag = section.get(cell).unwrap();
+            ids.push(*seen.entry(tag).or_insert_with(|| {
+                palette.push(tag.clone());
+                palette.len() as u32 - 1
+            }));
+        }
+        let bits = bits_for_palette(palette.len(), section.min_bits);
+        map.insert(key("palette"), Tag::List(palette));
+        if bits > 0 {
+            let mut storage = PackedStorage::new(bits, section.entries).unwrap();
+            for (cell, id) in ids.into_iter().enumerate() {
+                storage.set(cell, id).unwrap();
+            }
+            map.insert(
+                key("data"),
+                Tag::LongArray(storage.words().iter().map(|&w| w as i64).collect()),
+            );
+        }
+        Tag::Compound(map)
+    }
+
+    // 1. Identity-copy branch on 4096 entries (4-bit, already in first-use order).
+    let mut identity = PalettedContainer::uniform(Tag::Int(0), 4096, 4).unwrap();
+    for i in 0..4096 {
+        identity.set(i, Tag::Int((i % 8) as i32)).unwrap();
+    }
+    assert_eq!(identity.bits(), 4);
+    assert_eq!(identity.to_nbt(), reference_to_nbt(&identity));
+
+    // 2. Non-identity 4-bit remap with dead slots + odd entry count (padding tail zeroed).
+    let mut odd = PalettedContainer::uniform(Tag::Int(0), 37, 4).unwrap();
+    for i in 0..37 {
+        odd.set(i, Tag::Int((5 - (i % 5)) as i32)).unwrap();
+    }
+    for i in 0..37 {
+        if odd.get(i).unwrap() == &Tag::Int(5) {
+            odd.set(i, Tag::Int(2)).unwrap();
+        }
+    }
+    assert_eq!(odd.bits(), 4);
+    assert_eq!(odd.to_nbt(), reference_to_nbt(&odd));
+
+    // 3. Biome-style `min_bits < 4` container currently at 4 bits shrinking down to 2 bits.
+    let mut biome = PalettedContainer::uniform(Tag::Int(0), 64, 1).unwrap();
+    for i in 0..10 {
+        biome.set(i, Tag::Int(i as i32)).unwrap();
+    }
+    assert_eq!(biome.bits(), 4);
+    // Reduce back to 3 distinct values so `bits_for_palette(3, 1) == 2 != 4` falls through.
+    for i in 0..64 {
+        biome.set(i, Tag::Int((i % 3) as i32)).unwrap();
+    }
+    assert_eq!(biome.bits(), 4);
+    assert_eq!(biome.to_nbt(), reference_to_nbt(&biome));
 }

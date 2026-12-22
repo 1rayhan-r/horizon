@@ -422,17 +422,25 @@ pub fn set_texture_budget(mib: u32) {
     };
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
-/// Whether resource loads read the resource packs' LabPBR maps (`set_labpbr_maps`).
-static LABPBR_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether each split-screen seat's resource loads read the resource packs' LabPBR maps
+/// (`set_labpbr_maps`). The sprite loader is shared by all games, but each renderer has its own
+/// shader-pack material state, so this must not be a single process-wide flag.
+static LABPBR_MAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Whether resource loads from now on read the resource packs' LabPBR maps beside their block
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
 pub fn set_labpbr_maps(on: bool) {
-    LABPBR_MAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    if on {
+        LABPBR_MAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        LABPBR_MAPS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 /// Whether resource loads read the LabPBR maps (`set_labpbr_maps`).
 pub fn labpbr_maps() -> bool {
-    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed)
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }
 /// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
 /// textures' budget), for resources loaded from now on.
@@ -2037,7 +2045,6 @@ mod tests {
                 (SPRITE_SIZE, Arc::clone(&native), 1),
                 (8, Arc::clone(&smaller), 0),
             ],
-            pbr: BTreeMap::new(),
             animations: vec![
                 test_frames(0, pixels.clone(), metadata),
                 test_frames(1, smaller.as_ref().clone(), metadata),
@@ -2266,7 +2273,6 @@ mod tests {
     fn textures_without_labpbr_maps_keep_none() {
         let mut sprites = Sprites {
             native: vec![(SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0)],
-            pbr: BTreeMap::new(),
             ..Default::default()
         };
         sprites.finish();

@@ -462,13 +462,13 @@ fn splash_instance(e: &EffectInstance, duration: i32) -> EffectInstance {
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
-/// `LivingEntity.canBeAffected` with the mob overrides (`WitherBoss` and
-/// `WitherSkeleton` shrug off wither, `Spider` and `AbstractNautilus` poison,
-/// `Parched` weakness): the immune-to-infested and immune-to-oozing tags
-/// decide first, then the tag of mobs that ignore poison and regeneration.
-/// `WitherBoss.addEffect` refusing everything is `Mob::add_effect`'s: a cloud
-/// still takes the wither as a victim (`AreaEffectCloud` asks `canBeAffected`),
-/// so its instant effects land and it shrinks.
+/// `LivingEntity.canBeAffected`: each effect with an `immune_to_*` entity tag
+/// is refused to the kinds in that tag (infested, freezing, oozing,
+/// regeneration, poison, wither, weakness). The mobs' own overrides moved
+/// into these tags in 26.4. `WitherBoss.addEffect` refusing everything is
+/// `Mob::add_effect`'s: a cloud still takes the wither as a victim
+/// (`AreaEffectCloud` asks `canBeAffected`), so its instant effects land and
+/// it shrinks.
 pub(super) fn mob_can_be_affected(
     tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     kind: &str,
@@ -476,27 +476,14 @@ pub(super) fn mob_can_be_affected(
 ) -> bool {
     let effect = effect.trim_start_matches("minecraft:");
     let kind = kind.trim_start_matches("minecraft:");
-    let overridden = match kind {
-        "wither" | "wither_skeleton" => effect == "wither",
-        "spider" | "cave_spider" | "nautilus" | "zombie_nautilus" => effect == "poison",
-        "parched" => effect == "weakness",
-        _ => false,
+    let tag = match effect {
+        "infested" | "freezing" | "oozing" | "regeneration" | "poison" | "wither"
+        | "weakness" => format!("minecraft:immune_to_{effect}"),
+        _ => return true,
     };
-    if overridden {
-        return false;
-    }
-    let in_tag = |tag: &str| {
-        tags.get(tag)
-            .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
-    };
-    if in_tag("minecraft:immune_to_infested") {
-        effect != "infested"
-    } else if in_tag("minecraft:immune_to_oozing") {
-        effect != "oozing"
-    } else {
-        !in_tag("minecraft:ignores_poison_and_regen")
-            || (effect != "regeneration" && effect != "poison")
-    }
+    !tags
+        .get(&tag)
+        .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
 }
 impl Game<'_> {
     /// The dragon's breath (`AreaEffectCloud` with instant damage at
@@ -1328,7 +1315,14 @@ impl Game<'_> {
                                     return;
                                 };
                                 let new = !m.has_effect(name);
+                                let at = [m.position.x, m.position.y, m.position.z];
                                 m.add_effect_from(name, instance);
+                                if new
+                                    && m.has_effect(name)
+                                    && let Some(sound) = sound_on_added(name)
+                                {
+                                    self.audio.play(sound, Some(at), 1.0, 1.0);
+                                }
                                 self.mod_effect_added(name, Some(id as i32), amp, new);
                                 self.effect_added_detail(
                                     name,
@@ -1350,9 +1344,15 @@ impl Game<'_> {
             EffectAction::Heal(mut amount) => {
                 if let Some(player) = self.player.as_ref() {
                     let mut cancel = false;
+                    let view = horizon_client::health::LiveEntityView::player(
+                        player,
+                        // The effect tick holds the list while it heals: the status has it.
+                        Some(self.potions.effects.list.as_slice()).filter(|l| !l.is_empty()),
+                    );
                     horizon_client::hunger::native_living_heal(
                         &self.loop_context,
                         player.entity_id as u32,
+                        &view,
                         &mut amount,
                         &mut cancel,
                     );
@@ -1415,6 +1415,14 @@ impl Game<'_> {
                     )
                 {
                     shoulders_to_remove = o.shoulders_to_remove;
+                }
+            }
+            EffectAction::Freeze => {
+                // FreezingMobEffect.applyEffectTick -> Entity.freezeForTicks(1),
+                // which asks canFreeze (not on fire, no freeze-immune wearables).
+                if p.can_freeze() {
+                    p.ticks_frozen = (p.ticks_frozen + 1)
+                        .min(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
                 }
             }
             EffectAction::Exhaust(amount) => {
@@ -1796,7 +1804,7 @@ impl Game<'_> {
     /// `MobEffectInstance.tickServer` for a content mod's effect: its
     /// `shouldApplyEffectTickThisTick`, then its `applyEffectTick`, which
     /// may end it. Whether it stays.
-    fn mod_effect_tick(
+    pub(in crate::game) fn mod_effect_tick(
         &self,
         effect: mod_api::EffectKey,
         entity: Option<i32>,
@@ -1886,7 +1894,7 @@ impl Game<'_> {
         // on the held sword counts, and one held out of its slot does not.
         // Recomputed on an equipment change: a change of the enchantments,
         // not the wear every hit puts on the armor.
-        let equipment: Vec<Option<ItemStack>> = vec![
+        let equipment: [Option<ItemStack>; 6] = [
             self.inventory[self.selected].clone(),
             self.offhand.clone(),
             self.armor[3].clone(),
@@ -1955,7 +1963,7 @@ impl Game<'_> {
                     table.push((def.name.clone(), total));
                 }
             }
-            self.potions.protection_for = Some((self.damage_tag_generation, equipment));
+            self.potions.protection_for = Some((self.damage_tag_generation, equipment.to_vec()));
             if let Some(p) = self.player.as_mut() {
                 p.status.protection = table;
             }
@@ -2040,6 +2048,9 @@ impl Game<'_> {
                 return true;
             }
             t.age += 1;
+            if t.age == 1 {
+                self.thrown_first_tick_bubble_column(t);
+            }
             // Projectile.tick: whether it has left its thrower's vehicle tree,
             // before it moves.
             let owner = self.shooter_who(t.thrower, t.guest);
@@ -2286,8 +2297,10 @@ impl Game<'_> {
         first_mob: Option<JoinSeq>,
     ) -> bool {
         // `Entity.baseTick`: an `AreaEffectCloud` is fire-immune, so a positive
-        // loaded `Fire` is cleared on its first tick (a load keeps it as given).
+        // loaded `Fire` is cleared on its first tick (a load keeps it as given),
+        // and the loaded `PortalCooldown` counts down.
         if let Some(raw) = self.persist.raw.get_mut(&c.id) {
+            horizon_client::entity_nbt::count_down_portal_cooldown(raw);
             horizon_client::entity_nbt::clear_positive_fire(raw);
         }
         self.tick_potion_cloud_fluids(c);
@@ -2556,6 +2569,7 @@ impl Game<'_> {
                                     return;
                                 };
                                 let new = !m.has_effect(name);
+                                let at = [m.position.x, m.position.y, m.position.z];
                                 m.add_effect_with(
                                     name,
                                     scaled(*duration),
@@ -2563,6 +2577,13 @@ impl Game<'_> {
                                     ambient.contains(id),
                                     !hidden.contains(id),
                                 );
+                                // MobEffect.onEffectAdded, as for an arrow's effects.
+                                if new
+                                    && m.has_effect(name)
+                                    && let Some(sound) = sound_on_added(name)
+                                {
+                                    self.audio.play(sound, Some(at), 1.0, 1.0);
+                                }
                                 self.mod_effect_added(name, Some(mob as i32), *amp, new);
                                 self.effect_added_detail(
                                     name,
@@ -2577,6 +2598,43 @@ impl Game<'_> {
                     }
                 }
             }
+        }
+    }
+    /// `ThrowableProjectile.handleFirstTickBubbleColumn`: a potion that
+    /// spawns inside a bubble column is pushed by every column block in its
+    /// box (0.25 wide, 0.25 high) on its first tick, before gravity and
+    /// inertia and before the tick's left-owner check. A projectile's pushes
+    /// are not clamped (`Projectile.onInsideBubbleColumn` /
+    /// `onAboveBubbleColumn`).
+    fn thrown_first_tick_bubble_column(&mut self, t: &mut ThrownPotion) {
+        let at = t.position;
+        let mut surfaces = Vec::new();
+        for x in (at.x - 0.125).floor() as i32..=(at.x + 0.125).floor() as i32 {
+            for y in at.y.floor() as i32..=(at.y + 0.25).floor() as i32 {
+                for z in (at.z - 0.125).floor() as i32..=(at.z + 0.125).floor() as i32 {
+                    if let Some(column) = horizon_client::motion::bubble_column_at(
+                        &self.world,
+                        self.pack.assets.registry,
+                        self.res.facts(),
+                        self.collision,
+                        horizon_core::position::BlockPos::new(x, y, z),
+                    ) {
+                        if column.surface {
+                            // `Projectile.onAboveBubbleColumn` also sends
+                            // the column's splash/bubble particles.
+                            surfaces.push(horizon_core::position::BlockPos::new(x, y, z));
+                        }
+                        t.velocity.y += match (column.drag, column.surface) {
+                            (true, _) => -0.03,
+                            (false, true) => 0.1,
+                            (false, false) => 0.06,
+                        };
+                    }
+                }
+            }
+        }
+        for pos in surfaces {
+            self.bubble_column_particles(pos);
         }
     }
     /// `ThrowableProjectile.tick`'s `applyGravity` and `applyInertia`, which
@@ -2614,6 +2672,9 @@ impl Game<'_> {
         for t in &mut thrown {
             t.previous = t.position;
             t.age += 1;
+            if t.age == 1 {
+                self.thrown_first_tick_bubble_column(t);
+            }
             self.thrown_potion_motion(t);
             let next = Vec3::new(
                 t.position.x + t.velocity.x,
@@ -2962,6 +3023,14 @@ impl Game<'_> {
                             let mob = self.mobs[i].id;
                             let new = !self.mobs[i].has_effect(name);
                             self.mobs[i].add_effect_from(name, splash_instance(e, d));
+                            // MobEffect.onEffectAdded, as for an arrow's effects.
+                            if new
+                                && self.mobs[i].has_effect(name)
+                                && let Some(sound) = sound_on_added(name)
+                            {
+                                let p = self.mobs[i].position;
+                                self.audio.play(sound, Some([p.x, p.y, p.z]), 1.0, 1.0);
+                            }
                             self.mod_effect_added(name, Some(mob as i32), amp, new);
                             self.effect_added_detail(
                                 name,
@@ -3364,6 +3433,51 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [(next + 1, 0), (next + 2, 0), (first, 1), (second, 1)]
             );
+        });
+    }
+
+    /// `ThrowableProjectile.handleFirstTickBubbleColumn` on the bespoke
+    /// thrown-potion tick: a potion spawned inside an up column (more column
+    /// above it, so not the surface) gains its 0.06 before the first
+    /// gravity step, and rises where an unpushed potion would fall.
+    #[test]
+    #[ignore = "daily"]
+    fn a_thrown_potion_first_tick_is_pushed_by_its_bubble_column() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let mut lift = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            lift.properties.insert("drag".into(), "false".into());
+            let lift = registry.resolve(&lift).unwrap();
+            for y in 64..=66 {
+                game.world.set(1, y, 1, lift).unwrap();
+            }
+            let at = Vec3::new(1.5, 64.5, 1.5);
+            game.potions
+                .add_remote_thrown(77, "minecraft:splash_potion", at, Vec3::ZERO);
+            game.tick_thrown_potions();
+            let thrown = game.potions.thrown_entities();
+            assert_eq!(thrown.len(), 1, "still flying: {thrown:?}");
+            let risen = thrown[0].1.y - at.y;
+            assert!(
+                (0.005..0.02).contains(&risen),
+                "the column's first-tick push lifts it {risen}, gravity alone would sink it"
+            );
+            // The push is first-tick only. Take the column away so the
+            // next tick falls under gravity alone, without pinning the
+            // after-move column sweep this path does not run.
+            let air = registry.default_state("minecraft:air").unwrap();
+            for y in 64..=66 {
+                game.world.set(1, y, 1, air).unwrap();
+            }
+            game.tick_thrown_potions();
+            let fallen = game.potions.thrown_entities()[0].1.y;
+            assert!(fallen < thrown[0].1.y, "no second push: {fallen}");
         });
     }
 
@@ -3808,12 +3922,15 @@ mod tests {
         );
     }
 
-    /// `WitherBoss.canBeAffected` refuses only the wither effect: its `addEffect`
+    /// `immune_to_wither` refuses the boss only the wither effect: its `addEffect`
     /// refuses the rest, but a cloud of strength or healing still counts the boss
     /// as a victim (`AreaEffectCloud.serverTick` asks `canBeAffected`).
     #[test]
     fn a_cloud_still_counts_the_wither_as_a_victim() {
-        let tags = std::collections::HashMap::new();
+        let tags = std::collections::HashMap::from([(
+            "minecraft:immune_to_wither".to_owned(),
+            std::collections::HashSet::from(["minecraft:wither".to_owned()]),
+        )]);
         for effect in ["strength", "instant_health"] {
             assert!(
                 mob_can_be_affected(&tags, "minecraft:wither", effect),
@@ -4439,6 +4556,7 @@ pub(super) fn sound_on_added(effect: &str) -> Option<&'static str> {
         "bad_omen" => Some("minecraft:event.mob_effect.bad_omen"),
         "trial_omen" => Some("minecraft:event.mob_effect.trial_omen"),
         "raid_omen" => Some("minecraft:event.mob_effect.raid_omen"),
+        "freezing" => Some("minecraft:event.mob_effect.freezing"),
         _ => None,
     }
 }
@@ -4448,8 +4566,8 @@ mod sound_on_added_tests {
     use horizon_client::effects::EffectInstance;
 
     /// `LivingEntity.addEffect` → `MobEffect.onEffectAdded`: Bad Omen, Trial
-    /// Omen and Raid Omen sound once when they are new on the player, at its
-    /// feet; a renewal and any other effect are silent (#11373).
+    /// Omen, Raid Omen and Freezing sound once when they are new on the
+    /// player, at its feet; a renewal and any other effect are silent (#11373).
     #[test]
     #[ignore = "daily"]
     fn a_new_omen_sounds_once_at_the_feet() {
@@ -4468,6 +4586,7 @@ mod sound_on_added_tests {
                 ("speed", 0),
                 ("trial_omen", 0),
                 ("raid_omen", 0),
+                ("freezing", 0),
             ] {
                 game.add_player_effect(EffectInstance::new(id, 2400, amplifier));
             }
@@ -4486,6 +4605,7 @@ mod sound_on_added_tests {
                     ("minecraft:event.mob_effect.bad_omen".to_owned(), feet),
                     ("minecraft:event.mob_effect.trial_omen".to_owned(), feet),
                     ("minecraft:event.mob_effect.raid_omen".to_owned(), feet),
+                    ("minecraft:event.mob_effect.freezing".to_owned(), feet),
                 ]
             );
         });
@@ -4850,12 +4970,11 @@ mod mob_health_boost_tests {
             for (_, n, h, _) in cases {
                 assert_eq!(health(game, n), h, "UUID {n}: no heal on the add");
             }
-            for (name, n, _, _) in cases {
+            for (name, ..) in cases {
                 let level = if name == "heal" { 0 } else { 1 };
                 assert!(game.run_command(&format!(
                     "effect give @e[tag=h205_{name},limit=1] minecraft:instant_health 1 {level}"
                 )));
-                let _ = n;
             }
             game.tick_world(true).unwrap();
             // The one tick: the boosts counted down once.
@@ -5360,7 +5479,7 @@ mod arrow_contents {
             .default_state("minecraft:stone")
             .unwrap();
         game.world.set(0, 64, 0, stone).unwrap();
-        assert_eq!(rows.len(), 5, "all five arrow cases must execute");
+        assert_eq!(rows.len(), 7, "all seven arrow cases must execute");
         let mut results = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let id = row["id"].clone();

@@ -23,7 +23,7 @@ pub(super) struct Preview {
     pub(super) left_out: Vec<nm::LeftOut>,
 }
 
-// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt]`, `mod-update-<all-fit|some|world|worlds>`,
+// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt|-startup]`, `mod-update-<all-fit|some|world|worlds>`,
 // `mod-fit`, `mod-left-out`, `mod-trust[-generic|-registry]`, `mod-log[-failed]` (keys: see `step` and `error`).
 
 /// Builds as `sdk_cache::shown` names them to players: as the Versions page does, no commit.
@@ -87,6 +87,7 @@ fn stake(worlds: &[&str], unbuilt: bool) -> nm::AtStake {
         } else {
             Vec::new()
         },
+        agreed: nm::BackUp::Ask,
         backups: backend::data_dir().join("backups-preview"),
         stay: "nightly-2026-11-10".into(),
         base: "nightly-2026-11-13".into(),
@@ -136,6 +137,11 @@ fn error(key: &str) -> Option<String> {
         .to_string(),
         "features" => nm::Refusal::Features {
             mod_id: "fast-ore".into(),
+        }
+        .to_string(),
+        "section" => nm::Refusal::Section {
+            mod_id: "fast-ore".into(),
+            section: "workspace",
         }
         .to_string(),
         "state-layout" => trf(
@@ -265,7 +271,7 @@ impl Launcher {
                         &instances::selected(),
                         None,
                         needs.clone(),
-                        false,
+                        nm::BackUp::Ask,
                         true,
                     ),
                     needs,
@@ -302,6 +308,11 @@ impl Launcher {
                 let stake = stake(worlds, unbuilt);
                 self.native_error = Some(stake.text.clone());
                 self.keep_stop(&stake);
+                // `mod-worlds-startup`: on the tab Home starts on, as right after startup, rather
+                // than on Installed mods (#25695).
+                if key == "startup" {
+                    self.home_tab = home_tabs::HomeTab::Overview;
+                }
             }
             ("update", key) => {
                 let to = "nightly-2026-11-13".to_owned();
@@ -311,21 +322,22 @@ impl Launcher {
                     why: nm::Why::Unfit("it changes the game's own code".into()),
                 }];
                 let (summary, worlds) = match key {
-                    "some" => (fit::update_summary(BUILD, 3, &off), Vec::new()),
+                    "some" => (fit::update_summary(BUILD, 3, &off, &[]), Vec::new()),
                     "world" => (
-                        fit::update_summary(BUILD, 3, &off),
+                        fit::update_summary(BUILD, 3, &off, &[]),
                         vec!["Survival 1".to_owned()],
                     ),
                     "worlds" => (
-                        fit::update_summary(BUILD, 3, &off),
+                        fit::update_summary(BUILD, 3, &off, &[]),
                         vec!["Survival 1".to_owned(), "Creative test".to_owned()],
                     ),
-                    _ => (fit::update_summary(BUILD, 3, &[]), Vec::new()),
+                    _ => (fit::update_summary(BUILD, 3, &[], &[]), Vec::new()),
                 };
                 self.mod_preview.update = Some(nm::UpdateCheck {
                     to,
                     summary,
                     worlds,
+                    agreed: nm::BackUp::Ask,
                 });
                 self.mod_preview.state = Some(native_status::State::UpToDate);
             }

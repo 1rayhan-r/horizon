@@ -462,12 +462,24 @@ impl Game<'_> {
     }
     /// ChatScreen.handleChatInput fires the client event for chat, not commands.
     pub(super) fn send_chat_from_screen_body(&mut self, message: &str) {
-        if message.starts_with('/') || !mod_api::__private::listened(mod_api::HookId::ClientChat) {
+        if message.starts_with('/')
+            || (!mod_api::__private::listened(mod_api::HookId::ClientChat)
+                && !mod_api::__private::listened(mod_api::HookId::ClientChatSend))
+        {
             self.send_signed_chat_input(message);
         } else if let Some(uuid) = self.remote.as_ref().map(|r| r.profile) {
             let id = self.own_entity_id();
             let sent = chat_after_event(message, |outgoing, cancel| {
-                self.native_client_chat(id, uuid, message, outgoing, cancel);
+                if mod_api::__private::listened(mod_api::HookId::ClientChat) {
+                    self.native_client_chat(id, uuid, message, outgoing, cancel);
+                }
+                if !*cancel && mod_api::__private::listened(mod_api::HookId::ClientChatSend) {
+                    self.native_client_chat_send(mod_api::__private::ClientChatSendCall {
+                        original_message: message,
+                        message: outgoing,
+                        cancel,
+                    });
+                }
             });
             if let Some(outgoing) = sent {
                 self.send_signed_chat(&outgoing);
@@ -500,7 +512,7 @@ impl Game<'_> {
     /// (ServerboundPlayerActionPacket SWAP_ITEM_WITH_OFFHAND at BlockPos.ZERO, facing down) and
     /// sends both slots back; nothing is predicted.
     pub(super) fn remote_swap_hands_body(&mut self) {
-        self.send_action(7);
+        self.send_action(8);
         // Equal stacks swap with no slot update to wait for.
         let (main, off) = (self.stack_in(self.selected), self.offhand.as_ref());
         let moves = !super::super::hand::matches_for_swap(main, off);

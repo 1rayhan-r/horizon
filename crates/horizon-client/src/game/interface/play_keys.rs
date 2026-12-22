@@ -50,7 +50,7 @@ impl Game<'_> {
     pub(super) fn dispatch_key_press(&mut self, key: KeyCode, raw: KeyCode) -> Result<bool> {
         self.direct_craft_stop();
         if self.screen == Screen::Playing && self.replay.playing() {
-            self.studio_key(key);
+            self.replay_key(key);
             return Ok(false);
         }
         // `CreativeModeInventoryScreen.keyPressed` clears `ignoreTextInput` on
@@ -130,7 +130,6 @@ impl Game<'_> {
                 Screen::Win => self.close_win_screen()?,
                 Screen::DebugOptions => self.close_debug_options(),
                 Screen::Mod => self.close_mod_screen(),
-                Screen::Studio => self.close_studio_screen(),
                 Screen::HudEditor => self.close_hud_editor(),
             },
             // `checkHotbarKeyPressed`: the keys the controls bind to the off
@@ -172,7 +171,19 @@ impl Game<'_> {
             _ if self.screen == Screen::Creative
                 && self.creative_screen.tab().search
                 && self.search_tab_hotbar_key(key) => {}
-            KeyCode::KeyT if self.screen == Screen::Inventory => self.recipe_focus_search(),
+            KeyCode::KeyT if self.screen == Screen::Inventory => {
+                self.recipe_focus_search();
+                // The search box is the keyboard's field target too: Tab
+                // goes on from it, and Space or Enter type into it instead
+                // of pressing the recipe the focus was left on.
+                if let Some(field) = self
+                    .recipe_book_targets()
+                    .into_iter()
+                    .find(|t| t.kind == horizon_client::widgets::Kind::Field)
+                {
+                    self.pad.menu.focus = Some(field);
+                }
+            }
             KeyCode::KeyT if self.screen == Screen::Playing => self.open_chat_method(""),
             // CreativeModeInventoryScreen.keyPressed: the chat key opens the
             // search tab from another tab, and `ignoreTextInput` drops the
@@ -498,7 +509,7 @@ mod swap_hands_tests {
             // in the last inventory the client was sent.
             let press = |game: &mut crate::game::Game<'_>| {
                 let swap = S::PlayerAction(play::PlayerAction {
-                    action: 7,
+                    action: 8,
                     pos: [0; 3],
                     direction: 0,
                     sequence: 0,

@@ -458,11 +458,11 @@ pub const COMMANDS: &[Cmd] = &[
         ["horizon-ctl turn 45 0", "horizon-ctl turn -90 10 --over 0.5"],
         &[p("dyaw", Ty::Num, "yaw change in degrees"), p("dpitch", Ty::Num, "pitch change in degrees"), OVER], mcp: true, local: false),
     cmd!("camera", Move, "camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera off | camera status", "draw the world from a view-only camera pose",
-        "Only the rendered picture, sound listener, camera-facing billboards and optionally roll/field of view use the pose. The player entity, input, movement packets and the chunks the server streams stay unchanged; camera off returns to normal. On a server this is the camera primitive to use where tp would be corrected as invalid movement. Values must be finite; pitch clamps to -90..90 and FOV to 1..179. Studio freecam keeps its existing precedence while it is flying.",
+        "Only the rendered picture, sound listener, camera-facing billboards and optionally roll/field of view use the pose. The player entity, input, movement packets and the chunks the server streams stay unchanged; camera off returns to normal. On a server this is the camera primitive to use where tp would be corrected as invalid movement. Values must be finite; pitch clamps to -90..90 and FOV to 1..179.",
         ["horizon-ctl camera pose 12 70 -8 42 -12", "horizon-ctl camera pose 12 70 -8 42 -12 --roll 15 --fov 80", "horizon-ctl camera pose 12 70 -8 42 -12 --fov 80", "horizon-ctl camera status", "horizon-ctl camera off"],
         &[p("action", Ty::Enum(&["pose", "off", "status"]), "pose, off or status"), opt("x", Ty::Num, "camera X for pose"), opt("y", Ty::Num, "camera Y for pose"), opt("z", Ty::Num, "camera Z for pose"), opt("yaw", Ty::Num, "camera yaw for pose"), opt("pitch", Ty::Num, "camera pitch for pose"), flag("roll", Ty::Num, "camera roll for pose"), flag("fov", Ty::Num, "camera field of view for pose")], mcp: true, local: false),
     cmd!("camera-path", Move, "camera-path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV] | camera-path play | camera-path clear", "build and play a view-only spline camera path",
-        "Times are milliseconds after play starts. Positions interpolate through Studio's Catmull-Rom spline and rotations through quaternion slerp; play replies when the path ends and leaves the camera at its final pose. Before the first keyframe time the camera holds its first pose. Add needs at least two keyframes before play. An omitted roll or FOV repeats the path's last keyframe; the first defaults to roll 0 and the current FOV. This moves only the rendered view: the player entity, input, movement packets and server chunk streaming stay unchanged.",
+        "Times are milliseconds after play starts. Positions interpolate through a Catmull-Rom spline and rotations through quaternion slerp; play replies when the path ends and leaves the camera at its final pose. Before the first keyframe time the camera holds its first pose. Add needs at least two keyframes before play. An omitted roll or FOV repeats the path's last keyframe; the first defaults to roll 0 and the current FOV. This moves only the rendered view: the player entity, input, movement packets and server chunk streaming stay unchanged.",
         ["horizon-ctl camera-path add 0 12 70 -8 42 -12 --roll 0 --fov 70", "horizon-ctl camera-path add 3000 20 74 -8 42 -12 --roll 15 --fov 80", "horizon-ctl camera-path play", "horizon-ctl camera-path clear"],
         &[p("action", Ty::Enum(&["add", "play", "clear"]), "add a keyframe, play the path, or clear it"), opt("time_ms", Ty::Int, "keyframe time in milliseconds after play starts"), opt("x", Ty::Num, "camera X"), opt("y", Ty::Num, "camera Y"), opt("z", Ty::Num, "camera Z"), opt("yaw", Ty::Num, "camera yaw"), opt("pitch", Ty::Num, "camera pitch"), flag("roll", Ty::Num, "camera roll"), flag("fov", Ty::Num, "camera field of view")], mcp: true, local: false, wire: "camera path"),
     cmd!("mouse-move", Move, "mouse-move DX DY", "move the mouse: relative motion that turns the view like a player's mouse",
@@ -555,8 +555,8 @@ pub const COMMANDS: &[Cmd] = &[
         "Case-insensitive; a unique part of the label is enough. screen lists the buttons.",
         ["horizon-ctl click-button Singleplayer", "horizon-ctl click-button \"Create New World\"", "horizon-ctl click-button respawn"],
         &[p("label", Ty::Rest, "button label")], mcp: true, local: false),
-    cmd!("click-at", Screens, "click-at X Y [right]", "click at GUI pixel X Y of the window (screen gives button rectangles)", "",
-        ["horizon-ctl click-at 200 120"], &[p("x", Ty::Num, "GUI x"), p("y", Ty::Num, "GUI y"), opt("right", Ty::Bool, "right-click")], mcp: true, local: false),
+    cmd!("click-at", Screens, "click-at X Y [right|middle]", "click at GUI pixel X Y of the window (screen gives button rectangles)", "",
+        ["horizon-ctl click-at 200 120", "horizon-ctl click-at 200 120 middle"], &[p("x", Ty::Num, "GUI x"), p("y", Ty::Num, "GUI y"), opt("right", Ty::Bool, "right-click"), opt("middle", Ty::Bool, "middle-click (a creative clone, a mod's sort key)")], mcp: true, local: false),
     cmd!("drag-at", Screens, "drag-at [right] X Y X Y...", "press at the first GUI point, move through the others, release at the last", "",
         ["horizon-ctl drag-at 130 100 148 100 166 100", "horizon-ctl drag-at right 130 100 148 100"], &[p("points", Ty::Rest, "right, then GUI x y pairs")], mcp: true, local: false),
     cmd!("scroll-at", Screens, "scroll-at X Y STEPS", "turn the mouse wheel at GUI pixel X Y (positive scrolls up)", "",
@@ -984,6 +984,9 @@ pub fn line_for(c: &Cmd, args: &Value) -> Result<Vec<String>, String> {
             }
         };
         match p.ty {
+            // A boolean word is sent only for `true` (above): `"middle": "right"` must not
+            // send `right`.
+            Ty::Bool => return Err(format!("{} must be a boolean, not {text}", p.name)),
             Ty::Int if text.parse::<i64>().is_err() => {
                 return Err(format!("{} must be an integer, not {text}", p.name));
             }
@@ -1220,6 +1223,16 @@ mod tests {
         assert_eq!(
             line_for(slot, &json!({ "slot": 200, "shift": true })).unwrap(),
             ["click-slot", "200", "shift"]
+        );
+        let at = find("click-at").unwrap();
+        assert_eq!(
+            line_for(at, &json!({ "x": 200, "y": 120, "middle": true })).unwrap(),
+            ["click-at", "200", "120", "middle"]
+        );
+        assert!(
+            line_for(at, &json!({ "x": 200, "y": 120, "middle": "right" }))
+                .unwrap_err()
+                .contains("boolean")
         );
         let open = find("open").unwrap();
         assert!(

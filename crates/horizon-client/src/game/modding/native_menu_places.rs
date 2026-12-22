@@ -460,6 +460,31 @@ impl Game<'_> {
         }
     }
 
+    /// The stack in the mod place `(provider, key)` left it. A look-alike put there later has
+    /// the same identity (contents aside), so menus bound to the old stack close now.
+    pub(super) fn close_menus_bound_to_mod_place(&mut self, provider: &'static str, key: u64) {
+        let Some(lan) = self.lan.as_ref() else {
+            return;
+        };
+        let stale: Vec<(u32, u128)> = lan
+            .menus
+            .iter()
+            .filter(|(_, menus)| {
+                menus.slot_places.as_ref().is_some_and(|backed| {
+                    backed
+                        .mod_bound
+                        .iter()
+                        .any(|(p, k, _)| (*p, *k) == (provider, key))
+                })
+            })
+            .filter_map(|(&conn, _)| Some((conn, lan.hub.guest(conn)?.uuid)))
+            .collect();
+        for (conn, uuid) in stale {
+            self.forget_menu_places(conn);
+            self.close_menu(uuid);
+        }
+    }
+
     /// Whether the stacks `conn`'s held places were bound to are still where they were: the same
     /// inventory slot (the same hotbar slot selected) holding the same stack, its contents aside.
     fn held_places_bound(&self, conn: u32, player: mod_api::PlayerRef) -> bool {
@@ -711,6 +736,21 @@ impl Game<'_> {
         true
     }
 
+    /// Defers a `ModItem` place-change notice from a direct provider/nested write until the root
+    /// transaction commits so rolled-back writes never notify open backed menus.
+    pub(super) fn notice_place_write(&mut self, place: &ItemPlace, tx: &mod_api::Transaction) {
+        if !self.transaction_holds(tx) || !self.is_logical_server() {
+            return;
+        }
+        let mut root = place;
+        while let ItemPlace::Nested { parent, .. } = root {
+            root = &**parent;
+        }
+        if let ItemPlace::Mod { provider, key } = *root {
+            self.after_commit(super::transactions::After::ModPlaceWrite { provider, key });
+        }
+    }
+
     /// The storage-change notice: an `ItemPlace` write to `place`, if it affects an open backed
     /// menu's storage (a player's hand, inventory, or menu slots, an entity's inventory or
     /// equipment backing an `EntityItems` slot, or a mod place backing a `ModItem` slot), queues
@@ -749,7 +789,10 @@ impl Game<'_> {
                     .iter()
                     .filter_map(|(&conn, state)| {
                         let backed = state.slot_places.as_ref()?;
-                        if backed.noticed || !place_matches_backing(root, &backed.places) {
+                        if backed.noticed
+                            || !(place_matches_backing(root, &backed.places)
+                                || mod_bound_matches(root, backed))
+                        {
                             return None;
                         }
                         let guest = lan.hub.guest(conn)?;
@@ -846,6 +889,15 @@ impl Game<'_> {
         };
         let size = open.size;
         let hidden = usize::try_from(slot).is_ok_and(|at| at < size && open.hidden.contains(&at));
+        // A spectator moves no items: its click is only told to the mods (`native_menu_clicked`).
+        if self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.hub.guest(conn))
+            .is_some_and(|guest| guest.spectator())
+        {
+            return hidden;
+        }
         let Some((backed_window, count, locked)) = self.menu_places_of(conn) else {
             return hidden;
         };
@@ -939,6 +991,16 @@ pub(super) fn place_matches_backing(root: &ItemPlace, places: &[MenuSlotPlace]) 
         }),
         _ => false,
     }
+}
+
+/// Whether `root` is a mod place whose stack a backed menu's held container was bound to
+/// (`mod_bound`): a write there may swap in a look-alike, so the menu must look again.
+fn mod_bound_matches(root: &ItemPlace, backed: &MenuSlotPlaces) -> bool {
+    matches!(
+        root,
+        ItemPlace::Mod { provider, key }
+            if backed.mod_bound.iter().any(|(p, k, _)| (*p, *k) == (*provider, *key))
+    )
 }
 
 /// Diffs `before` and `after` backed slots, skipping take-only result slots, in ascending slot
@@ -1170,6 +1232,37 @@ pub(super) mod tests {
             }),
             slot: n,
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_spectators_shift_click_on_a_backed_menu_moves_nothing() {
+        with_game(|game| {
+            let window = backpack_menu(game);
+            let host: &mut dyn ServerHost = game;
+            let menu = host.menu(123, window).unwrap();
+            let player = menu.fields().player;
+            let places: Vec<_> = (0..27)
+                .map(|slot| MenuSlotPlace::HeldItem {
+                    hand: Hand::Main,
+                    slot,
+                })
+                .collect();
+            assert_eq!(
+                game.player_back_mod_menu_slots(player, window, places),
+                Ok(())
+            );
+            let lan = game.lan.as_mut().unwrap();
+            let at = lan.hub.guests.iter().position(|g| g.uuid == 123).unwrap();
+            lan.hub.guests.update(at, |guest| {
+                guest.game_mode = horizon_client::lan::guest::SPECTATOR;
+            });
+            // Inventory slot 9 is menu slot 27: told to the mods, not moved into the box.
+            assert!(!game.place_menu_click(123, window, 27, 0, 1));
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(held_slot(0).amount(host), 0);
+            assert_eq!(ItemPlace::MenuSlot { menu, slot: 27 }.amount(host), 64);
+        });
     }
 
     #[test]

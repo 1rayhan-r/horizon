@@ -412,6 +412,10 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
             .and_then(|t| crate::save::number(t.get("Invulnerable")))
             .is_some_and(|v| v != 0),
         invulnerable_time: short("invulnerable_time", 0),
+        // Entity.load: `getByteOr("NoGravity", 0) != 0`; absent when unset.
+        no_gravity: extra
+            .and_then(|t| crate::save::number(t.get("NoGravity")))
+            .is_some_and(|v| v != 0),
         impulse: crate::save::saved_impulse(extra),
         // ServerPlayer.readAdditionalSaveData:
         // `getBooleanOr("spawn_extra_particles_on_fall", false)` (byte value).
@@ -748,6 +752,16 @@ impl Autosaves {
         !self.unsaved.is_empty() || self.lost || self.pending > 0
     }
 
+    /// Whether any of `uuids` is unsaved: their latest write failed and none of theirs
+    /// landed since, or writes are still queued. Judges one save by the players it
+    /// covered, so a player who has since left does not fail every later save. `lost`
+    /// is deliberately excluded: a writer stop surfaces once, as the error of the batch
+    /// it happened in (`writes_finished`), while [`Self::unsaved_players`] keeps it for
+    /// the anti-dupe ledger.
+    pub fn unsaved_among(&self, uuids: impl IntoIterator<Item = u128>) -> bool {
+        self.pending > 0 || uuids.into_iter().any(|uuid| self.unsaved.contains(&uuid))
+    }
+
     pub fn writes_finished(&mut self) -> crate::Result<bool> {
         match self.error.take() {
             Some(error) => Err(error.into()),
@@ -911,6 +925,12 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
                 );
             } else {
                 map.remove(&"invulnerable_time".into());
+            }
+            // Entity.saveWithoutId writes NoGravity only while set (as TicksFrozen).
+            if body.no_gravity {
+                map.insert("NoGravity".into(), horizon_core::nbt::Tag::Byte(1));
+            } else {
+                map.remove(&"NoGravity".into());
             }
         }
     }

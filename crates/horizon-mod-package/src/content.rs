@@ -101,6 +101,20 @@ pub(crate) fn check_namespace(name: &str, manifest: &Manifest) -> Result<(), Str
     // tags and atlases, and to the convention tags mods share.
     let shared = matches!(namespace, "minecraft" | "c");
     let atlas = top == "assets" && namespace == "minecraft" && rest.starts_with("atlases/");
+    // A vanilla item's model definition (`assets/minecraft/items/<item>.json`, one flat file per item): the
+    // way to change how a vanilla item is drawn (use and eating animations, per-state models). The models
+    // and textures it names may be the mod's own or vanilla's; the check does not restrict them.
+    let item_definition = top == "assets"
+        && namespace == "minecraft"
+        && rest
+            .strip_prefix("items/")
+            .and_then(|file| file.strip_suffix(".json"))
+            .is_some_and(|item| {
+                !item.is_empty()
+                    && item
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
     // The blocks each job's villagers also work at, which the villager brain reads: one
     // `<job>.json` per job, nothing deeper; the rest of the `horizon` namespace stays the game's.
     let villager_poi = top == "data"
@@ -119,11 +133,12 @@ pub(crate) fn check_namespace(name: &str, manifest: &Manifest) -> Result<(), Str
     let allowed = owned
         || (top == "data" && shared && rest.starts_with("tags/"))
         || atlas
+        || item_definition
         || villager_poi
         || golem_heads;
     if !allowed {
         return Err(format!(
-            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, to the villagers' work-block tags (data/horizon/tags/block/villager_secondary_poi/<job>.json, <job> of [a-z0-9_]), to the golem-head tag (data/horizon/tags/block/golem_heads.json), or to vanilla's atlases"
+            "{name}: a mod adds files in its own namespaces ({top}/{id}/ and those listed in namespaces), to vanilla and convention (c) tags, to the villagers' work-block tags (data/horizon/tags/block/villager_secondary_poi/<job>.json, <job> of [a-z0-9_]), to the golem-head tag (data/horizon/tags/block/golem_heads.json), to vanilla's atlases, or to a vanilla item's model definition (assets/minecraft/items/<item>.json)"
         ));
     }
 
@@ -197,6 +212,9 @@ pub struct BlockProperties {
     /// `true`: hide faces against another state of the same block (`same_block`); `false`:
     /// disable same-block face skipping (`never`); unset inherits the template's render rule.
     pub skip_same_block_faces: Option<bool>,
+    /// Whether this block conducts redstone power (`BlockBehaviour.Properties.isRedstoneConductor`);
+    /// unset inherits the template.
+    pub redstone_conductor: Option<bool>,
 }
 
 /// Vanilla's `NoteBlockInstrument`, by its constant's name.
@@ -779,6 +797,14 @@ pub struct Block {
     pub suspicious_stew_effects: Vec<SuspiciousStewEffect>,
 }
 
+impl Block {
+    /// Whether the block collides as scaffolding: declared so, or copied from vanilla's
+    /// scaffolding, whose collision depends on who touches it and so has no other rule.
+    pub fn collides_as_scaffolding(&self) -> bool {
+        self.scaffolding_collision || self.template == "minecraft:scaffolding"
+    }
+}
+
 /// The paired blocks and vertical direction of a content growing plant.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1062,6 +1088,7 @@ struct ItemFile {
     crafting_remainder: Option<String>,
     block: Option<String>,
     arm_pose: Option<ArmPose>,
+    shrink_after_ticks: Option<std::num::NonZeroU16>,
 }
 
 /// An item the mod adds: a vanilla template item's components under a new
@@ -1083,6 +1110,8 @@ pub struct Item {
     pub block: Option<String>,
     /// The arm pose a humanoid takes holding it, in place of vanilla's (`ArmPose`).
     pub arm_pose: Option<ArmPose>,
+    /// Shrink by one on the logical server after this many uninterrupted use ticks.
+    pub shrink_after_ticks: Option<std::num::NonZeroU16>,
 }
 
 /// `MobEffectCategory`.
@@ -1881,6 +1910,7 @@ impl Content {
                 crafting_remainder: file.crafting_remainder,
                 block: file.block,
                 arm_pose: file.arm_pose,
+                shrink_after_ticks: file.shrink_after_ticks,
             };
             check_item(&item).map_err(|e| format!("{name}: {e}"))?;
             if !ids.insert(item.id.clone()) {
@@ -2342,6 +2372,17 @@ fn check_item(item: &Item) -> Result<(), String> {
     {
         return Err("block is a vanilla block or a block in this item's namespace".into());
     }
+    // Carry emits the action on an inert template. Inheriting a consumable
+    // or adding another use component would give the item two finish paths.
+    if item.shrink_after_ticks.is_some()
+        && (item.template != "minecraft:stick"
+            || item.block.is_some()
+            || !item.components.is_empty())
+    {
+        return Err(
+            "shrink_after_ticks requires minecraft:stick without a block or component patch".into(),
+        );
+    }
     check_components(&item.components, &["max_stack_size", "rarity"])
 }
 
@@ -2688,10 +2729,8 @@ fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
         };
         let form = if primary.template.ends_with("_hanging_sign") {
             Some("_wall_hanging_sign")
-        } else if primary.template.ends_with("_sign") {
-            Some("_wall_sign")
         } else {
-            None
+            primary.template.ends_with("_sign").then_some("_wall_sign")
         };
         if let Some(form) = form
             && !block.template.ends_with(form)
@@ -3181,9 +3220,10 @@ capabilities = ["registries"]
             ("data/c/tags/item/gems/ruby.json", b"{}"),
             ("assets/ruby/textures/block/ruby_block.png", b"png"),
             ("assets/minecraft/atlases/blocks.json", b"{}"),
+            ("assets/minecraft/items/apple.json", b"{}"),
         ];
         let content = hmod("ok", MANIFEST_TEXT, files).unwrap();
-        assert_eq!(content.files.len(), 7);
+        assert_eq!(content.files.len(), 8);
         assert_eq!(
             content.blocks,
             [Block {
@@ -3279,6 +3319,23 @@ capabilities = ["registries"]
             .map(|i| i.crafting_remainder.as_deref())
             .collect();
         assert_eq!(rests, [Some("minecraft:bowl"), Some("ruby:c_flask"), None]);
+    }
+
+    #[test]
+    fn timed_shrink_has_one_use_path() {
+        let item = |text: &str| {
+            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/item/a.json", text.as_bytes())];
+            hmod("timed-shrink", MANIFEST_TEXT, files)
+        };
+        let plain = item(r#"{"template":"minecraft:stick","shrink_after_ticks":20}"#).unwrap();
+        assert_eq!(plain.items[0].shrink_after_ticks.unwrap().get(), 20);
+        for bad in [
+            r#"{"template":"minecraft:apple","shrink_after_ticks":20}"#,
+            r#"{"template":"minecraft:stick","shrink_after_ticks":20,"components":{"minecraft:consumable":{}}}"#,
+            r#"{"template":"minecraft:stick","shrink_after_ticks":0}"#,
+        ] {
+            assert!(item(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -4028,7 +4085,7 @@ capabilities = ["registries"]
         for expected in NoteInstrument::ALL {
             let name = expected.name();
             let text = format!(
-                r#"{{"template":"minecraft:stone","properties":{{"instrument":"{name}","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true}}}}"#
+                r#"{{"template":"minecraft:stone","properties":{{"instrument":"{name}","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true,"redstone_conductor":false}}}}"#
             );
             let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/tone.json", text.as_bytes())];
             let content = hmod("instrument", MANIFEST_TEXT, files).unwrap();
@@ -4038,6 +4095,7 @@ capabilities = ["registries"]
             assert_eq!(props.ignited_by_lava, Some(true));
             assert_eq!(props.replaceable, Some(true));
             assert_eq!(props.skip_same_block_faces, Some(true));
+            assert_eq!(props.redstone_conductor, Some(false));
         }
     }
 
@@ -5116,6 +5174,18 @@ capabilities = ["registries"]
         refused(
             "vanilla-asset",
             &[("assets/minecraft/textures/block/stone.png", b"x")],
+        );
+        refused(
+            "nested-item-definition",
+            &[("assets/minecraft/items/sub/apple.json", b"{}")],
+        );
+        refused(
+            "item-definition-wrong-ext",
+            &[("assets/minecraft/items/apple.png", b"x")],
+        );
+        refused(
+            "item-definition-uppercase",
+            &[("assets/minecraft/items/Apple.json", b"{}")],
         );
         refused(
             "vanilla-recipe",

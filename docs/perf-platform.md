@@ -479,7 +479,7 @@ Notes on fields:
     of `span_blocks`, `spans` and a slow tick's `top`, so span sums stay consistent with the tick's wall time.
   - `HorizonOptions.max_view_distance` is 0 when the far ring was not created, even if `server.toml` sets a distance.
   - `Overhead.mob_timing_ms_per_tick` and `mob_timing_share` price the mob tick sampling next to `spans_*`.
-  - `memory` snapshots are `horizon-ctl memory` flattened (`game/memory.rs`, described in `docs/memory.md`), at the start, every 10 s and at the stop. A dedicated server names its columns `columns` (single player keeps `client_columns` and `server_columns`) and adds `entities`, `players`, `chunk_send`, `light_queue`, `generation_queue` and `allocator`. Every side has `named_mb` and `unattributed_mb`: `unattributed_mb = process.resident_mb - named_mb`, where `named_mb` adds the byte totals of the columns (a section the window and its server thread both hold once), `server_generation`, `entities`, `players`, `chunk_send`, the two queues, `renderer.cpu` (client) and the far tiles' `kept_mb`. All are estimates from capacities, so a negative `unattributed_mb` means overlap.
+  - `memory` snapshots are `horizon-ctl memory` flattened (`game/runtime/memory.rs`, described in `docs/memory.md`), at the start, every 10 s and at the stop. A dedicated server names its columns `columns` (single player keeps `client_columns` and `server_columns`) and adds `entities`, `players`, `chunk_send`, `light_queue`, `generation_queue` and `allocator`. Every side has `named_mb` and `unattributed_mb`: `unattributed_mb = process.resident_mb - named_mb`, where `named_mb` adds the byte totals of the columns (a section the window and its server thread both hold once), `server_generation`, `entities`, `players`, `chunk_send`, the two queues, `renderer.cpu` (client) and the far tiles' `kept_mb`. All are estimates from capacities, so a negative `unattributed_mb` means overlap.
 - `horizon-perf query` rounds numbers to 3 decimals. `spans --slow` averages over the slow ticks; `ticks` and `tick`
   prefer a unit's whole tree from `spans.worst` over the 8 largest spans of `slow` and `slow_history`.
 
@@ -545,7 +545,7 @@ horizon-ctl profile mark NAME
 ```
 
 - **No side given:** both sides, as separate sections (`side`) of one capture. In single player the server thread is
-  the window's own `serving` Game, so it needs no permission (`game/integrated.rs`). On a remote server, §4.2 applies;
+  the window's own `serving` Game, so it needs no permission (`game/world/integrated.rs`). On a remote server, §4.2 applies;
   if that is refused, the capture holds the client side and a warning says why.
 - **`client`:** the window only. **`server`:** the server only. In single player that is the integrated server
   thread; when connected to a server, it is that server, through §4.2.
@@ -554,7 +554,7 @@ horizon-ctl profile mark NAME
 - **`/profiler start|stop [client|server]`** in chat runs `profile start` / `profile stop`. **`HORIZON_PROFILE=DIR`** captures the whole run and
   writes it into DIR at exit.
 - **As built:** in single player a bare `profile` writes both sides into the window's file. The server thread
-  (`game/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
+  (`game/world/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
   instant, so both sides' `t` count from the same zero; it writes `Start` (kind `INTEGRATED`), its ticks, spans,
   mob costs and `tick` thread samples, and its own `Stop`, and the window finishes the file once both are in. A bare
   `profile start` before a world opens, `HORIZON_PROFILE` and `/profiler` are joined by the server when it comes up (once per
@@ -563,7 +563,7 @@ horizon-ctl profile mark NAME
   the sides that run, and `mark` goes to every running side or the one `--side` names. Replies list `sides`, server first; on `start` they are the sides asked for, and `status` and `stop` confirm which wrote. A `mark` reply's `t` is the window's game clock for every side, while the file stores it from the capture's start. With `--threads all`
   the window's sampler claims every opted-in thread, the server thread included, so the server side has no samples of its own.
 - **As built:** `crates/horizon-client/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
-  `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/perf_remote.rs` the server's half. A request
+  `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/interface/perf_remote.rs` the server's half. A request
   is checked where it arrives: the guest must be a Horizon client (brand `horizon`) and at operator level 4, else
   `Denied`; the guest's switches are held to `profile start`'s limits on decode and never carry a file or a GPU switch. A
   `Start` is carried out between two ticks by the server thread (`Target::Own`, trigger `REMOTE`) or by a dedicated
@@ -628,6 +628,36 @@ horizon-ctl profile mark NAME
    two sides' `t` to within one round trip.
 9. **Failure.** If the client disconnects mid-transfer, its own side is closed with warning `SERVER_PART_INCOMPLETE`.
    The server's copy remains on the server.
+
+#### Resident regions
+
+A player in a resident region can use `/profiler start server` and `/profiler stop server` as usual. The
+region forwards the request to the server thread, which owns the recording and checks who can stop it.
+The same worker measurements are available in console and integrated-server captures.
+
+When workers complete ticks, `horizon-perf summary` includes a **Region workers** phase table.
+The ordinary server table measures the main thread. A unit in the worker table is one completed region
+tick across all resident workers. Parallel wall times overlap, so adding them to server MSPT would
+overstate tick latency. Each worker tick has its own `region_tick` tree. It includes inbox work, global
+state, tasks and references, hooks, streaming, tickets, postprocessing, inbound packets, simulation,
+outbound traffic, handoffs, saves, topology and reporting. Nested spans retain the detail of mob spawning
+and AI. CPU is measured on the executing thread where supported.
+
+```sh
+horizon-perf query spans FILE --side server --thread "Region workers"
+horizon-perf query ticks FILE --side server --thread "Region workers" --worst 5
+horizon-perf query tick k:42 FILE --side server --thread "Region workers"
+```
+
+Worker tick IDs count completions in the capture. They are independent of server tick IDs. Times refer
+to the server tick that collected each batch. Use `--timeline` for individual thread timing. The main
+thread owns the slow ring. The worker queue is capped at 262,144 spans between drains. If it fills, the
+`region_profile.dropped_ticks` counter records skipped ticks. An in-flight tick that crosses a capture
+boundary does not enter the next recording.
+
+To exercise the request and read the saved file without a display, run
+`python3 tools/server_profile_e2e.py --regions-only --bin-dir target/fast` with the prepared resources
+and the Horizon client, bots and perf binaries.
 
 ### 4.3 Privacy: what never goes into a capture
 

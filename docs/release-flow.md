@@ -264,7 +264,10 @@ flowchart LR
 The mod SDK of a Nightly is built inside `nightly build`, for the exact main commit `pick` chose:
 
 1. `sdk` builds the commit's prebuilt SDK on hosted runners (`prebuilt-game-build.yml`), next to the game's build.
-   All four legs must pass: Linux client and server, Windows GNU client and macOS ARM64 client. Each builds two
+   Linux client and server, Windows GNU client and macOS ARM64 client are required. Builds declaring Windows GNU
+   server or macOS x64 client also require their corresponding hosted legs. The builder and signed-index checks
+   read the selected commit's literal `SDK_LEGS` without executing it. Older four- and five-leg commits keep their
+   exact contracts on a rebuild; missing files never downgrade a six-leg build. Each leg builds two
    native starter mods against the SDK alone, starts their installed executable, and checks Windows export capacity.
    A live run can reuse an existing SDK only after its complete inventory and signed index are authenticated.
    Each leg logs its runner's cores and memory. On a dry run only (`dry_run`, which sets `HORIZON_SDK_TIMINGS`), it
@@ -286,7 +289,7 @@ The mod SDK of a Nightly is built inside `nightly build`, for the exact main com
    checks `require-sdk` again before rotation and before creating the Nightly.
 
 `prebuilt-game.yml` is the same SDK build/publication route by hand. It defaults to a full dry run; branch runs are
-always dry. Dry runs rebuild all four legs, use a throwaway signing key, and publish no SDK tag or release. Nightly
+always dry. Dry runs rebuild all legs declared by that commit, use a throwaway signing key, and publish no SDK tag or release. Nightly
 dry runs consume that run's validated index without requiring a published SDK, and run beside a real Nightly in a
 concurrency group of their own ([When it releases](#when-it-releases)).
 
@@ -341,7 +344,7 @@ FNR_SIDE=client FNR_TARGET=aarch64-apple-darwin FNR_MIXINS_FROM_SOURCE=1 \
   tools/ci/fn_replace_check.sh "$LAUNCHER" "$SDK_BASE" "$SCRATCH/macos-client"
 ```
 
-The SDK producer's four hosted legs must also complete `prebuilt_game.py build`, `smoke`, `start`, `exports`
+Each hosted SDK leg must complete `prebuilt_game.py build`, `smoke`, `start`, `exports`
 and `pack` on their real hosts. A local source check does not substitute for these platform results.
 
 ### Tests outside the checks
@@ -614,8 +617,9 @@ The [Nightly workflow](../.github/workflows/nightly-build.yml) builds the SDK of
 ([`tools/ci/nightly.py`](../tools/ci/nightly.py)) before rotation and again before publication. A complete SDK means a
 published, non-draft `sdk-<40 lowercase hex SHA>` release holding every asset
 `nightly.py sdk-assets` names: `sdk.json`, `SHA256SUMS` signed for `sdk-<sha>` (`SHA256SUMS.sig`), `surface.json`,
-`api-source.tar.xz`, `build-data.tar.xz` and the `runtime`, `api` and `engine` slices of the four packages (Linux client, Linux server,
-Windows GNU and macOS ARM64); its `sdk.json` must match those sums and name that build and this package format. The
+`calls.json`, `api-source.tar.xz`, `build-data.tar.xz` and the `runtime`, `api` and `engine` slices of the six packages
+(Linux client and server, Windows GNU client and server, macOS ARM64 and macOS x64); its `sdk.json` must match those
+sums and name that build and this package format. The
 Nightly carries that `sdk.json` in its own signed sums. The SDK signature's message names `sdk-<sha>`, so it never
 passes for a game release, nor a game release's for an SDK (`horizon-release-sign`: `signed_digest`, `sdk_digest`).
 One publish step ([sdk-publish.yml](../.github/workflows/sdk-publish.yml)), called by the Nightly workflow and by the
@@ -775,7 +779,7 @@ release.
   so `--version`, the window, the User-Agent and the self-update comparison all use them. Each build checks
   `--version` says it.
 - Linux on GitHub `ubuntu-22.04`, Windows x64 on `windows-latest`, Windows ARM64 on `windows-11-vs2026-arm`, and
-  macOS on the Mac mini's runner; each runs the launcher's tests and checks its libraries. The smoke test installs
+  macOS on GitHub's `macos-15` (the Mac mini is gone; only `-f hosted_macos=false` waits for one); each runs the launcher's tests and checks its libraries. The smoke test installs
   the newest game build for that platform; Intel macOS skips only the install step while no matching build is
   available yet, and Windows ARM64 installs the x64 build (under emulation) from a Nightly without an ARM64 one.
 - Published with `--latest=false`: the repository's latest release stays a game release. Notes list the pull

@@ -601,6 +601,9 @@ impl Game<'_> {
             None => game_of.iter().position(|x| *x == Some(g)),
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
+        menu.prepare_result_hook = kind == Kind::Smithing
+            && self.remote.is_none()
+            && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
         let total = menu.slot_count();
         let before: Vec<Option<ItemStack>> = game_of
             .iter()
@@ -791,9 +794,6 @@ impl Game<'_> {
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
-            if !predicting {
-                self.award_stat("crafted", &stack.item, stack.count as i32);
-            }
             self.tutorial_get_item(Some(stack));
         }
         for (i, stack) in after.into_iter().enumerate() {

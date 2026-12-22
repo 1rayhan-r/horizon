@@ -71,7 +71,7 @@ impl Launcher {
         let items: Vec<_> = KINDS
             .into_iter()
             .map(|(kind, label, _)| {
-                small_tab(format!("mods-tab-{label}").into(), kind == open, &t)
+                small_tab(format!("mods-tab-{label}").into(), label, kind == open, &t)
                     .child(tr(label).to_string())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mods_set_kind(kind);
@@ -259,7 +259,7 @@ impl Launcher {
             }));
         let mut wrap = div().relative().flex_none().child(button);
         if open {
-            let mut menu = ui::popover(220.)
+            let mut menu = ui::drop_in("mods-sort-menu", ui::popover(220.))
                 .id("mods-sort-menu")
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -351,8 +351,6 @@ impl Launcher {
                 .px(px(14.))
                 .py(px(12.))
                 .rounded(px(radius::ROW))
-                .border_1()
-                .border_color(ui::warn())
                 .child(ui::dot(ui::Tone::Warn).mt(px(6.)))
                 .child(
                     div()
@@ -410,15 +408,24 @@ impl Launcher {
         let total = shown.len();
         let row = |i: usize| {
             let p = self.mods.results[shown[i]].clone();
-            let icon = self.mods_icon(&p, 40.);
+            let icon = self.mods_icon(&p, 40., 8.);
             let m = &self.mods;
             let installed = m.entry(&p).is_some();
             let busy = m.busy.as_ref().is_some_and(|b| b.0 == p.id);
             let checking = m.checking(&p);
             let can_install =
                 !installed && !checking && m.busy.is_none() && m.support(&p).installable();
+            // Installed comes in where the button was: a fade and a slide from the right.
+            let arrived = motion::became(
+                &format!("mods-row-installed-{}", p.id),
+                installed,
+                motion::SPRING,
+            );
             let action: AnyElement = if installed {
                 div()
+                    .relative()
+                    .left(px(10. * (1. - arrived)))
+                    .opacity(arrived.clamp(0., 1.))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -431,6 +438,15 @@ impl Launcher {
                             .child(tr("Installed")),
                     )
                     .into_any_element()
+            } else if busy && !checking {
+                let fraction = m.busy.as_ref().map(|b| b.2);
+                ui::progress_button(
+                    format!("mods-row-install-{}", p.id),
+                    tr("Installing…"),
+                    fraction,
+                    32.,
+                )
+                .into_any_element()
             } else if busy || checking || m.support(&p).installable() {
                 let label = if installed {
                     tr("Installed")
@@ -461,7 +477,10 @@ impl Launcher {
                 })
                 .into_any_element()
             } else {
-                div().flex_none().w(px(20.)).into_any_element()
+                ui::text(13., FontWeight::MEDIUM, 0.6)
+                    .flex_none()
+                    .child(m.fit_label(&p).unwrap_or_default())
+                    .into_any_element()
             };
             // The registry's rows end with downloads, the others' with how they run (`compat`).
             let right = if p.source == SourceId::Horizon {
@@ -504,14 +523,7 @@ impl Launcher {
             )
             .px(px(12.))
             .py(px(10.))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(40.))
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .child(icon),
-            )
+            .child(div().flex_none().size(px(40.)).child(icon))
             .child(
                 div()
                     .flex()
@@ -680,11 +692,12 @@ impl Launcher {
                 .map(|d| d.dependencies.clone())
                 .unwrap_or_default()
         };
-        let icon = self.mods_icon(&p, 64.);
+        let icon = self.mods_icon(&p, 64., 12.);
         let m = &self.mods;
         let support = m.support(&p);
         let entry = m.entry(&p).cloned();
         let busy = m.busy.as_ref().map(|b| b.0.clone());
+        let fraction = m.busy.as_ref().map(|b| b.2);
         let checking = m.checking(&p);
         let mut by = Vec::new();
         if !p.author.is_empty() {
@@ -701,11 +714,7 @@ impl Launcher {
             Support::Partial(_) => (ui::warn(), support.reason()),
             Support::No(_) => (white(0.55), support.reason()),
         };
-        let about = m
-            .about
-            .get(&p.id)
-            .filter(|_| p.source == SourceId::Horizon)
-            .map(|lines| lines.join(" · "));
+        let about = m.about(&p).map(|about| about.lines.join(" · "));
         let registry = about.is_some();
 
         let remove_warning = entry.as_ref().and_then(|e| {
@@ -778,20 +787,15 @@ impl Launcher {
                 cx.notify();
             }))
             .into_any_element()
-        } else if busy.as_deref() == Some(p.id.as_str()) || checking {
-            ui::quiet(
-                "mods-detail-wait",
-                if checking {
-                    tr("Checking…")
-                } else {
-                    tr("Installing…")
-                },
-                44.,
-                &t,
-            )
-            .w_full()
-            .opacity(0.6)
-            .into_any_element()
+        } else if checking {
+            ui::quiet("mods-detail-wait", tr("Checking…"), 44., &t)
+                .w_full()
+                .opacity(0.6)
+                .into_any_element()
+        } else if busy.as_deref() == Some(p.id.as_str()) {
+            ui::progress_button("mods-detail-wait", tr("Installing…"), fraction, 44.)
+                .w_full()
+                .into_any_element()
         } else if support.installable() {
             let label = if p.kind == PackKind::Modpack {
                 tr("Import as an instance").to_string()
@@ -816,10 +820,15 @@ impl Launcher {
             })
             .into_any_element()
         } else {
-            ui::quiet("mods-detail-cannot", tr(support.label()), 44., &t)
-                .w_full()
-                .opacity(0.5)
-                .into_any_element()
+            ui::quiet(
+                "mods-detail-cannot",
+                m.fit_label(&p).unwrap_or_else(|| tr(support.label())),
+                44.,
+                &t,
+            )
+            .w_full()
+            .opacity(0.5)
+            .into_any_element()
         };
         let part_of = (p.source == SourceId::Horizon)
             .then(|| browser::horizon::primary_title(&p.id))
@@ -874,13 +883,7 @@ impl Launcher {
                 .flex()
                 .flex_col()
                 .p(px(24.))
-                .child(
-                    div()
-                        .size(px(64.))
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .child(icon),
-                )
+                .child(div().size(px(64.)).child(icon))
                 .child(
                     div()
                         .mt(px(20.))
@@ -926,10 +929,9 @@ impl Launcher {
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tone)
-                        .child(trf(
-                            "{support} in Horizon",
-                            &[("support", tr(support.label()))],
-                        )),
+                        .child(m.fit_label(&p).map(str::to_owned).unwrap_or_else(|| {
+                            trf("{support} in Horizon", &[("support", tr(support.label()))])
+                        })),
                 )
                 .children(reason.map(|r| {
                     ui::text(13., FontWeight::NORMAL, 0.55)
@@ -1031,6 +1033,11 @@ impl Launcher {
                     .items_center()
                     .gap(px(6.))
                     .child(ui::text(13., FontWeight::NORMAL, 0.85).child(label))
+                    .children(dep.version_req.as_ref().map(|ver| {
+                        ui::text(11., FontWeight::NORMAL, 0.55)
+                            .font_family(theme::MONO)
+                            .child(ver.clone())
+                    }))
                     .child(pill(kind.label(), color));
                 if is_installed {
                     let (status_label, status_color) = if kind == DependencyKind::Incompatible {
@@ -1049,8 +1056,8 @@ impl Launcher {
 
 /// The mockup's `Tabs` at size `sm`: 32 px, 13 px, white at 12 % on the open one.
 /// A tab of the Mods page's small strips: a [`ui::pill_tab`] 32 tall at 13 px.
-fn small_tab(id: SharedString, open: bool, t: &theme::Theme) -> Stateful<Div> {
-    ui::pill_tab(id, open, 32., t)
+fn small_tab(id: SharedString, label: &'static str, open: bool, t: &theme::Theme) -> Stateful<Div> {
+    ui::pill_tab(id, tr(label), open, 32., t)
         .flex_none()
         .gap(px(6.))
         .text_size(px(13.))

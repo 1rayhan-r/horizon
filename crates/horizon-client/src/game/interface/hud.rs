@@ -181,6 +181,7 @@ impl Game<'_> {
             return;
         }
         self.settle_title_toasts();
+        self.answer_graphics_api();
         if let Some(title) = &mut self.title {
             title.mods = self.settings.mods.installed.len();
             if std::mem::take(&mut title.onboarding_finished) {
@@ -221,6 +222,13 @@ impl Game<'_> {
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             self.draw_screen_with_post_hook(batch);
+            if self.title_replacement_up() {
+                // The not-affiliated notice is force-drawn over a title
+                // replacement, after the mod screen's own drawing.
+                if let Some(title) = &self.title {
+                    title.draw_notice_text(&self.gui.atlas, batch);
+                }
+            }
             self.draw_toasts(batch, false);
             self.draw_tutorial_toasts(batch, false);
             self.draw_pack_toasts(batch, false);
@@ -259,7 +267,7 @@ impl Game<'_> {
                     .then_some(
                         &mut decorate as &mut horizon_client::multiplayer::DecorateServerRow<'_>,
                     );
-                title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
+                title.set_title_banner_mode(self.settings.extras.title_banner_mode);
                 title.draw_with_items(
                     &self.gui.atlas,
                     Some(&self.pack.item_renderer),
@@ -709,10 +717,6 @@ impl Game<'_> {
             Screen::BlockEditor => self.draw_block_editor(batch),
             Screen::DebugOptions => self.draw_debug_options(batch),
             Screen::HudEditor => self.draw_hud_editor(batch),
-            Screen::Studio => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
-            }
             Screen::Inventory => {
                 let from = batch.vertices.len();
                 self.draw_inventory(batch);
@@ -739,7 +743,6 @@ impl Game<'_> {
             self.remote_hud(batch);
             self.draw_editor_overlays(batch);
         }
-        self.draw_studio_bars(batch);
         if show_hud {
             self.draw_pad_guide(batch, guide_from);
         }

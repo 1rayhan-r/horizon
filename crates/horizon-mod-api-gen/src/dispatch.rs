@@ -15,6 +15,8 @@ pub(super) struct HookSources {
     /// `(HookId::X, "x"),` for each client-side hook: what a `side = "server"` mod may not hear.
     pub client_hooks: String,
     pub hook_count: usize,
+    /// Each hook's native function path, in `HookId` order.
+    pub hook_targets: String,
 }
 
 /// The most parameters a `native_*` target takes, receiver included (clippy's limit): a hook
@@ -66,6 +68,7 @@ pub(super) fn emit<'a>(
     let mut cancel_hooks = String::new();
     let mut client_hooks = String::new();
     let mut hook_count = 0;
+    let mut hook_targets = String::new();
     let mut traits = String::new();
     let mut dispatch = String::new();
     let mut render_dispatch = String::new();
@@ -362,6 +365,7 @@ pub(super) fn emit<'a>(
                 "pub const {name}: Option<super::HookId> = Some(super::HookId::{hook_id});\n"
             ));
             hook_count += 1;
+            hook_targets.push_str(&format!("{:?},\n", hook.target));
             if hook.side == Side::Client {
                 client_hooks.push_str(&format!("(HookId::{hook_id}, \"{name}\"),\n"));
             }
@@ -1135,6 +1139,7 @@ pub(super) fn emit<'a>(
         cancel_hooks,
         client_hooks,
         hook_count,
+        hook_targets,
     })
 }
 
@@ -2110,6 +2115,25 @@ fn generic_of<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
 mod tests {
     use super::*;
 
+    fn compile_probe(dir: &Path, name: &str, program: &str) -> std::path::PathBuf {
+        let source = dir.join(format!("{name}.rs"));
+        let binary = dir.join(name);
+        std::fs::write(&source, program).unwrap();
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        binary
+    }
+
     #[test]
     #[ignore = "daily"]
     fn setting_changes_notify_only_the_owner() {
@@ -2163,21 +2187,7 @@ pub struct SettingChangedEvent<'a> {{ pub mod_id: &'a str, pub key: &'a str }}
 fn main() {{ generated::dispatch_setting_changed(&mut (), "a", "toggle"); assert_eq!(A.load(Ordering::Relaxed), 1); assert_eq!(B.load(Ordering::Relaxed), 0); }}
 "#
             );
-            let source = dir.join(format!("{name}.rs"));
-            let binary = dir.join(name);
-            std::fs::write(&source, program).unwrap();
-            let output = std::process::Command::new("rustc")
-                .arg("--edition=2024")
-                .arg(&source)
-                .arg("-o")
-                .arg(&binary)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let binary = compile_probe(&dir, name, &program);
             assert_eq!(
                 std::process::Command::new(binary)
                     .status()
@@ -2313,21 +2323,7 @@ pub fn run(root: PathBuf) {{
 fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 "#
         );
-        let source = dir.join("boundary.rs");
-        let binary = dir.join("boundary");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "boundary", &program);
         let data = dir.join("data");
         if data.exists() {
             std::fs::remove_dir_all(&data).unwrap();
@@ -2391,21 +2387,7 @@ fn main() {{
         );
         let dir = root.join("target/answered-collect-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        let binary = dir.join("main");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "main", &program);
         let run = std::process::Command::new(binary).output().unwrap();
         assert!(
             run.status.success(),
@@ -2479,21 +2461,7 @@ fn main() {{
         );
         let dir = root.join("target/answered-owner-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        let binary = dir.join("main");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "main", &program);
         let run = std::process::Command::new(binary).output().unwrap();
         assert!(
             run.status.success(),

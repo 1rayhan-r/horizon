@@ -38,6 +38,10 @@ impl crate::LevelHost for ServerLevelView<'_> {
     fn block_entity_data(&self, entity: crate::BlockEntityRef) -> Option<crate::Compound> {
         crate::backend_of(self.host)?.block_entity_data(entity)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<crate::Compound> {
+        let entity = self.host.block_entity(self.level, pos)?;
+        crate::backend_of(self.host)?.block_entity_data(entity)
+    }
     fn block_state(&self, pos: [i32; 3]) -> Option<crate::BlockState> {
         self.level.block_state(self.host, pos)
     }
@@ -229,6 +233,9 @@ pub(crate) fn resolved_block_entity_types()
 /// no cached set to refresh. The game asks per block entity per frame, so a block with no part
 /// for the hook skips the work that leads to it.
 pub fn block_entity_listens(hook: HookId, block: &str) -> bool {
+    if crate::runtime::patched(hook) {
+        return true;
+    }
     if !has_part_hook(hook) {
         return false;
     }

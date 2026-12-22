@@ -893,7 +893,7 @@ impl Game<'_> {
                 .chain(super::pad::HELP)
                 .chain(super::input_trace::HELP)
                 .chain(super::repro::HELP)
-                .chain(super::studio::HELP)
+                .chain(super::replay::HELP)
                 .collect::<Vec<_>>() }))),
             "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words, reply),
             "benchmark-fixture"
@@ -903,18 +903,6 @@ impl Game<'_> {
                 ) =>
             {
                 match words.get(1).copied() {
-                    Some("pack") => {
-                        use horizon_client::benchmark::{
-                            AUTOTUNE_PACK_BLOCK, autotune_pack_loaded,
-                        };
-                        let pack_loaded = self
-                            .pack
-                            .assets
-                            .registry
-                            .default_state(AUTOTUNE_PACK_BLOCK)
-                            .is_some_and(|state| autotune_pack_loaded(&self.pack.render, state));
-                        Ok(Some(json!({ "pack_loaded": pack_loaded })))
-                    }
                     Some("weather") => Ok(Some(
                         json!({ "rain_level": self.world.weather.rain_level.1 }),
                     )),
@@ -934,7 +922,7 @@ impl Game<'_> {
                         Ok(Some(json!({ "queued": made(self) - before })))
                     }
                     _ => {
-                        Err("benchmark-fixture pack|weather|particle campfire_signal_smoke".into())
+                        Err("benchmark-fixture weather|particle campfire_signal_smoke".into())
                     }
                 }
             }
@@ -1500,13 +1488,7 @@ impl Game<'_> {
                 while given < count {
                     let n = (count - given).min(max);
                     let rest = self
-                        .add_stack_to_inventory(ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: item.as_str().into(),
-                            count: n,
-                            damage: 0,
-                            extra: None,
-                        })
+                        .add_stack_to_inventory(ItemStack::new(item.as_str(), n))
                         .map_or(0, |r| r.count);
                     given += n - rest;
                     if rest > 0 {
@@ -2043,7 +2025,6 @@ impl Game<'_> {
             Screen::DebugOptions => "debug-options",
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
-            Screen::Studio => "studio",
             Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
         }
     }
@@ -2184,6 +2165,10 @@ impl Game<'_> {
             "levels": self.renderer.as_ref().map_or_else(Vec::new, |r| r.lod_levels()),
             "pending_observations": self.lod_observe.len(),
             "refined_samples": self.lod.as_ref().map_or(0, |lod| lod.refined_samples()),
+            "tile_samples_done": self.lod.as_ref().map_or(0, |lod| lod.counters().tile_samples),
+            "detail_chunks_done": self.lod.as_ref().map_or(0, |lod| lod.counters().detail_chunks),
+            "mesh_digest": self.lod.as_ref().and_then(|lod| lod.mesh_digest()),
+            "mesh_jobs_queued": self.lod.as_ref().map_or(0, |lod| lod.counters().mesh_jobs),
         });
         // The other players' cracks this client draws (LevelRenderer.destroyingBlocks).
         let destroying: Vec<_> = self

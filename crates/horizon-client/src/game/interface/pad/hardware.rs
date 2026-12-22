@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 mod face_buttons;
 mod hid_layout;
+mod joycon_pair;
 mod sdl_row;
 mod trigger_effects;
 mod triggers;
@@ -400,10 +401,7 @@ fn xbox_steps(
         let all = xbox::Motors::levels(p.strong, p.weak, triggers(p));
         let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
         if p.millis > lead {
-            steps.push((
-                all,
-                Duration::from_millis(u64::from(p.millis - lead)),
-            ));
+            steps.push((all, Duration::from_millis(u64::from(p.millis - lead))));
         }
         return steps;
     }
@@ -492,8 +490,12 @@ impl Pads {
             use gilrs::EventType as E;
             // The furthest each stick of the active pad leant between the events, which a read
             // after them all misses (`Pads::peaks`).
-            if matches!(event, E::AxisChanged(..)) && self.devices.active == Some(id) {
-                keep_peaks(&mut self.peaks, sticks_of(&gilrs.gamepad(id)));
+            if matches!(event, E::AxisChanged(..))
+                && let Some(cur) = self.devices.active
+                && joycon_pair::same_pair(cur, id, gilrs)
+            {
+                let state = state_for_id(gilrs, cur);
+                keep_peaks(&mut self.peaks, [state.left, state.right]);
             }
             match event {
                 E::Connected => {
@@ -519,13 +521,20 @@ impl Pads {
                     self.devices.known.retain(|known| *known != id);
                     self.played.gone(id);
                     self.devices.heard.retain(|heard| *heard != id);
+                    let was_active_pair = self
+                        .devices
+                        .active
+                        .is_some_and(|cur| joycon_pair::same_pair(cur, id, gilrs));
                     self.connections.push(Connection::Disconnected {
-                        active: self.devices.active == Some(id),
+                        active: was_active_pair,
                     });
-                    if self.devices.active == Some(id) {
+                    if was_active_pair {
                         self.devices.active = None;
                         // It may be back under its id before this read ends.
                         self.seen = gamepad::Seen::broken();
+                        self.menu.armed = None;
+                        self.radial.cancel();
+                        self.menu.stop_craft();
                     }
                     if let Some(output) = &self.devices.output {
                         output.scan();
@@ -539,18 +548,27 @@ impl Pads {
                 _ => {}
             }
             if touched(&event, &gilrs.gamepad(id)) {
-                self.devices.active = Some(id);
+                let same_logical = self
+                    .devices
+                    .active
+                    .is_some_and(|cur| joycon_pair::same_pair(cur, id, gilrs));
+                if !same_logical {
+                    self.devices.active = Some(id);
+                }
                 log_first_input(&mut self.devices.heard, id, &gilrs.gamepad(id));
             }
-            if self.devices.active != Some(id) {
+            let Some(cur) = self.devices.active else {
+                continue;
+            };
+            if !joycon_pair::same_pair(cur, id, gilrs) {
                 continue;
             }
-            if active != Some(id) {
+            if active != Some(cur) {
                 // It took over from another pad.
                 self.seen = gamepad::Seen::broken();
             }
             if moves(&event) {
-                self.seen.see(&state_of(&gilrs.gamepad(id)));
+                self.seen.see(&state_for_id(gilrs, cur));
             }
         }
         // A pad gilrs lists but never feeds events to is read through the registered
@@ -577,8 +595,7 @@ impl Pads {
                     if !self.devices.gamecontroller {
                         self.devices.gamecontroller = true;
                         fallback.log_adopted(name.as_deref());
-                        if let Some(name) = name.as_deref()
-                        {
+                        if let Some(name) = name.as_deref() {
                             if !self.devices.gc_heard.contains(&name.to_owned()) {
                                 self.devices.gc_heard.push(name.to_owned());
                             }
@@ -612,9 +629,8 @@ impl Pads {
         }
         // Another pad, or none: its A going away isn't a release.
         if self.devices.active != active {
-            self.menu.armed = None;
+            self.menu.drop_held();
             self.radial.cancel();
-            self.menu.stop_craft();
             // The output follows the pad in use: a new one must not keep writing to the old.
             self.devices.xbox_output = None;
             self.devices.shown_light = None;
@@ -647,7 +663,9 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
-        state_of(&pad)
+        self.devices
+            .active
+            .map_or_else(PadState::default, |id| state_for_id(gilrs, id))
     }
 }
 
@@ -740,6 +758,21 @@ fn device_of(pad: &gilrs::Gamepad) -> Device {
         vendor: pad.vendor_id(),
         product: pad.product_id(),
     }
+}
+
+/// The state for `id`, merging both halves when `id` is part of a split Joy-Con pair.
+fn state_for_id(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
+    if let Some((left_id, right_id)) = joycon_pair::pair_ids(id, gilrs) {
+        let left = gilrs.gamepad(left_id);
+        let right = gilrs.gamepad(right_id);
+        return joycon_pair::merge(
+            &state_of(&left),
+            &state_of(&right),
+            sdl_row::uses_sideways_joycon_row(&left),
+            sdl_row::uses_sideways_joycon_row(&right),
+        );
+    }
+    state_of(&gilrs.gamepad(id))
 }
 
 /// A pad's buttons, sticks and triggers now.
@@ -890,25 +923,20 @@ impl PadRouter {
         }
         let open = self.xbox[index].1.open().is_some();
         for pulse in &pulses {
-            self.xbox[index]
-                .1
-                .rumble({
-                    let lead = pulse.millis.min(150);
-                    let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
-                    let all = xbox::Motors::levels(
-                        pulse.strong,
-                        pulse.weak,
-                        if impulse { pulse.triggers } else { [0.0; 2] },
-                    );
-                    let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
-                    if pulse.millis > lead {
-                        steps.push((
-                            all,
-                            Duration::from_millis(u64::from(pulse.millis - lead)),
-                        ));
-                    }
-                    steps
-                });
+            self.xbox[index].1.rumble({
+                let lead = pulse.millis.min(150);
+                let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
+                let all = xbox::Motors::levels(
+                    pulse.strong,
+                    pulse.weak,
+                    if impulse { pulse.triggers } else { [0.0; 2] },
+                );
+                let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
+                if pulse.millis > lead {
+                    steps.push((all, Duration::from_millis(u64::from(pulse.millis - lead))));
+                }
+                steps
+            });
         }
         // A link still looking for the pad can't buzz this pulse yet: gilrs' force feedback
         // carries its grips now, and the link plays it too if the pad answers in time.
@@ -1078,8 +1106,8 @@ impl PadRouter {
     pub(in crate::game) fn state(&self, id: PadId) -> PadState {
         self.gilrs
             .as_ref()
-            .and_then(|g| g.connected_gamepad(id))
-            .map_or_else(PadState::default, |pad| state_of(&pad))
+            .filter(|g| g.connected_gamepad(id).is_some())
+            .map_or_else(PadState::default, |g| state_for_id(g, id))
     }
 
     /// Its glyphs (Xbox, PlayStation, Nintendo), as `read` finds them for the active pad.
@@ -1225,10 +1253,11 @@ impl Game<'_> {
     fn trigger_feels(&self) -> (TriggerFeel, TriggerFeel) {
         let using = match self.using {
             Some((slot, ticks)) => match self.stack_in(slot) {
-                Some(s) if self
-                    .items()
-                    .get(&s.item)
-                    .is_some_and(|i| i.is("minecraft:bow")) =>
+                Some(s)
+                    if self
+                        .items()
+                        .get(&s.item)
+                        .is_some_and(|i| i.is("minecraft:bow")) =>
                 {
                     TriggerFeel::Draw(gamepad::bow_power(ticks))
                 }
@@ -1375,15 +1404,12 @@ impl Game<'_> {
             output.rumble(steps.collect());
             return;
         }
-        if let Some(output) = self
-            .pad_xbox_output()
-            .filter(|_| {
-                self.settings.controller.impulse_triggers
+        if let Some(output) = self.pad_xbox_output().filter(|_| {
+            self.settings.controller.impulse_triggers
                     // macOS (and other non-Windows platforms) has no gilrs force-feedback
                     // backend, so keep the HID grip path even when trigger motors are off.
                     || cfg!(not(windows))
-            })
-        {
+        }) {
             // All four motors go through the pad's own output. The trigger motors have no other
             // path, and the handles ride along so the same pulse can't be cut: gilrs' force
             // feedback may overwrite its state, so one four-channel path owns a pulse while
@@ -1505,120 +1531,9 @@ mod one_reader_tests {
 }
 
 #[cfg(test)]
-mod takeover_tests {
-    use super::*;
-    use gilrs::Axis as A;
-
-    #[test]
-    fn an_idle_pads_resting_trigger_doesnt_take_over() {
-        for axis in [A::LeftZ, A::RightZ, A::Unknown] {
-            assert!(!axis_takes_over(axis, -0.99, false), "{axis:?}");
-            assert!(axis_takes_over(axis, 0.9, false), "{axis:?}");
-        }
-    }
-
-    #[test]
-    fn a_stick_takes_over_in_either_direction() {
-        for axis in [A::LeftStickX, A::LeftStickY, A::RightStickX, A::RightStickY] {
-            assert!(axis_takes_over(axis, -0.9, false), "{axis:?}");
-            assert!(axis_takes_over(axis, 0.9, false), "{axis:?}");
-            assert!(!axis_takes_over(axis, 0.2, false), "{axis:?}");
-        }
-    }
-
-    #[test]
-    fn a_right_stick_on_z_takes_over_in_either_direction() {
-        // An Xbox pad over Bluetooth pushed left, or up.
-        assert!(axis_takes_over(A::LeftZ, -0.9, true));
-        assert!(axis_takes_over(A::RightZ, -0.9, true));
-        assert!(
-            !axis_takes_over(A::Unknown, -0.99, true),
-            "its triggers rest here"
-        );
-    }
-}
+#[path = "hardware/takeover_tests.rs"]
+mod takeover_tests;
 
 #[cfg(test)]
-mod direct_output_tests {
-    use super::*;
-
-    #[test]
-    fn a_handles_only_pulse_rides_the_pads_own_output_too() {
-        // A radial tick moves no trigger. If it stayed on gilrs, its force feedback (triggers
-        // always zero) could stop a trigger motor mid-vibration.
-        let steps = xbox_steps(Rumble::RadialSlot, true, 1.0, 1.0);
-        assert!(!steps.is_empty());
-        let motors = steps[0].0;
-        assert!(motors.strong > 0 || motors.weak > 0);
-        assert_eq!([motors.left_trigger, motors.right_trigger], [0, 0]);
-    }
-
-    #[test]
-    fn the_trigger_motors_follow_the_pulse_unless_turned_off() {
-        let on = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
-        assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [0, 0]);
-        assert_eq!([on[0].0.strong, on[0].0.weak], [179, 166]);
-        assert_eq!([on[1].0.left_trigger, on[1].0.right_trigger], [115, 115]);
-        assert_eq!([on[1].0.strong, on[1].0.weak], [179, 166]);
-        let off = xbox_steps(Rumble::BlockBroken, false, 1.0, 1.0);
-        assert!(off.iter().all(|(motors, _)| {
-            [motors.left_trigger, motors.right_trigger] == [0, 0]
-        }));
-        assert_eq!([off[0].0.strong, off[0].0.weak], [255, 255]);
-    }
-
-    #[test]
-    fn the_strengths_scale_the_grips_and_the_triggers_apart() {
-        let full = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
-        // Half the handles, a quarter of the triggers, each squared (Pulse::scaled).
-        let half = xbox_steps(Rumble::BlockBroken, true, 0.5, 0.25);
-        assert_eq!([half[0].0.strong, half[0].0.weak], [45, 41]);
-        assert_eq!([half[1].0.left_trigger, half[1].0.right_trigger], [7, 7]);
-        // The pulse's length is its own, whatever the strengths.
-        assert_eq!(
-            half.iter().map(|step| step.1).sum::<Duration>(),
-            full.iter().map(|step| step.1).sum::<Duration>()
-        );
-        // Zero on a strength stops that pair of motors.
-        let quiet = xbox_steps(Rumble::BlockBroken, true, 0.0, 0.0);
-        assert!(quiet.iter().all(|(motors, _)| *motors == xbox::Motors::STOP));
-    }
-
-    #[test]
-    fn a_hit_drives_all_four_motors_hard() {
-        let steps = xbox_steps(Rumble::Hurt(4.0), true, 1.0, 1.0);
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].1, Duration::from_millis(220));
-        assert_eq!(steps[1].1, Duration::from_millis(210));
-        assert_eq!([steps[0].0.left_trigger, steps[0].0.right_trigger], [0, 0]);
-        assert_eq!([steps[1].0.strong, steps[1].0.weak], [255, 255]);
-        assert_eq!(
-            [steps[1].0.left_trigger, steps[1].0.right_trigger],
-            [166, 166]
-        );
-    }
-
-    /// The log's line for a pad carries what `pad status` lists (the ids, where the layout came
-    /// from, the id a mapping row starts with), and the system's own name when a row renamed it.
-    #[test]
-    fn the_log_names_a_pad_as_pad_status_does() {
-        let uuid = [
-            0x03, 0, 0, 0, 0x4c, 0x05, 0, 0, 0xe6, 0x0c, 0, 0, 0x11, 0x81, 0, 0,
-        ];
-        assert_eq!(
-            pad_line(
-                "PS5 Controller",
-                "DualSense Wireless Controller",
-                Some((0x054c, 0x0ce6)),
-                "sdl",
-                uuid
-            ),
-            "PS5 Controller (054c:0ce6, mapping sdl, uuid 030000004c050000e60c000011810000, \
-             listed as DualSense Wireless Controller)"
-        );
-        assert_eq!(
-            pad_line("Some Pad", "Some Pad", None, "none", [0; 16]),
-            "Some Pad (no ids, mapping none, uuid 00000000000000000000000000000000)"
-        );
-    }
-}
+#[path = "hardware/direct_output_tests.rs"]
+mod direct_output_tests;

@@ -944,6 +944,23 @@ fn empty_manifest_entries_and_local_tombstones_compact_while_foreign_tombstones_
 }
 
 #[test]
+fn a_failed_checkpoint_does_not_report_the_previous_rounds_cost() {
+    let scratch = Scratch::new();
+    let config = crate::parse_section(&format!("{ENABLED}\ncheckpoint_mb = 0")).unwrap();
+    let ledger = Ledger::open(config, &scratch.world()).unwrap();
+    assert_eq!(ledger.save_held().1, Some(false));
+    ledger.wait_writer();
+    assert!(ledger.last_checkpoint().is_some());
+
+    let block_wal = scratch.storage().join("wal.log.tmp");
+    fs::create_dir(&block_wal).unwrap();
+    assert_eq!(ledger.save_held().1, Some(false));
+    ledger.wait_writer();
+    assert!(ledger.last_checkpoint().is_none());
+    fs::remove_dir(block_wal).unwrap();
+}
+
+#[test]
 fn checkpoint_reports_failure_once_and_recovers_authoritative_state_and_wal() {
     let scratch = Scratch::new();
     let ledger = scratch.configured(&format!("{ENABLED}\ncheckpoint_mb = 0"));
@@ -4048,11 +4065,10 @@ fn aged_missing_ids_are_retired_at_a_save() {
             .clone()
     };
     let chunk = |cx| Place::EntityChunk { dim: 0, cx, cz: 0 };
-    let (gone, kept, late, own);
-    {
+    let gone = {
         let ledger = scratch.ledger();
-        let id = ledger.reserve(4).start;
-        (gone, kept, late, own) = (id, id + 1, id + 2, id + 3);
+        let gone = ledger.reserve(4).start;
+        let (kept, late, own) = (gone + 1, gone + 2, gone + 3);
         let gear = |id, uuid| totem(id, Location::Entity { uuid, slot: 0 });
         let census = |tick, cx, held: &[Held]| {
             ledger.census(&Census {
@@ -4095,7 +4111,8 @@ fn aged_missing_ids_are_retired_at_a_save() {
             status(&*ledger)
         );
         assert!(drain(&*ledger).is_empty());
-    }
+        gone
+    };
     let ledger = scratch.ledger();
     let mine = ledger
         .query(0, &horizon_core::provenance::Query::Status)
@@ -4110,7 +4127,6 @@ fn aged_missing_ids_are_retired_at_a_save() {
         held: &[totem(gone, Location::Entity { uuid: 12, slot: 0 })],
     });
     assert_alert(&*ledger, gone, AlertKind::Resurrection);
-    let _ = (kept, late, own);
 }
 
 #[test]

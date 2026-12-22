@@ -20,7 +20,7 @@ pub use loot_tags::LootTags;
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::Path,
     sync::{Arc, Mutex, Weak},
@@ -452,8 +452,10 @@ pub struct LootData {
     enchantments: Vec<Enchantment>,
     support_answers: crate::enchantment_answers::EnchantmentAnswerTable,
     primary_answers: crate::enchantment_answers::EnchantmentAnswerTable,
-    /// Tag files' layers by (registry, tag id).
-    tags: HashMap<(String, String), crate::tag_layers::TagLayers>,
+    /// Bound members in insertion order, by registry and tag id.
+    tags: loot_tags::Bound,
+    /// The registries whose export bound their tags' members.
+    frozen_tag_registries: HashSet<&'static str>,
     /// Frozen registry and resolved tag membership for this load.
     damage_types: Option<crate::damage_source::Catalog>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
@@ -486,6 +488,13 @@ pub struct LootEntity {
     pub frog_variant: Option<String>,
     /// A chicken's variant id (`minecraft:warm`).
     pub chicken_variant: Option<String>,
+    /// `Entity.get(CUSTOM_DATA)`: the entity's `data` compound. `None` is an
+    /// unprojected capture (the predicate fails closed there); an empty
+    /// compound is real absence.
+    pub custom_data: Option<Tag>,
+    /// `Entity.get(VILLAGER_VARIANT)` for a villager or zombie villager, as
+    /// the registry id a `minecraft:villager/variant` predicate tests.
+    pub villager_variant: Option<String>,
     /// A charged creeper (`Creeper.isPowered`).
     pub powered: bool,
     /// `Entity.position()` (`Entity.getX/getY/getZ`): the origin
@@ -905,6 +914,8 @@ pub const VANILLA_POTIONS: &[&str] = &[
     "minecraft:weaving",
     "minecraft:oozing",
     "minecraft:infested",
+    "minecraft:freezing",
+    "minecraft:long_freezing",
 ];
 
 /// One `set_attributes` modifier row `(modifier id, attribute id,
@@ -1866,43 +1877,8 @@ impl LootData {
                 }
             })
             .collect();
-        let mut tags = HashMap::new();
-        for registry in [
-            "item",
-            "block",
-            "fluid",
-            "enchantment",
-            "instrument",
-            "entity_type",
-            "damage_type",
-            // What `location_check`'s `biomes` names.
-            "worldgen/biome",
-            // What `location_check`'s `structures` names.
-            "worldgen/structure",
-            // What a `minecraft:loot_table` entry's `#tag` value names.
-            "loot_table",
-            // What `set_random_potion`'s `options` names.
-            "potion",
-        ] {
-            let mut raw = HashMap::new();
-            load_kind(&all, &format!("tags/{registry}"), &mut raw, overlay)?;
-            for (name, value) in raw {
-                let layers = crate::tag_layers::TagLayers::from_file(&value);
-                tags.insert((registry.to_owned(), name), layers);
-            }
-            // The packs' entries join the game's own, in pack order; a
-            // `replace` file drops what the lower sources put in and `remove`
-            // takes entries out (`TagLoader.load` walks the stack the same way).
-            for (id, files) in overlay.tag_kind(registry) {
-                for bytes in files {
-                    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                        continue;
-                    };
-                    let slot = tags.entry((registry.to_owned(), id.clone())).or_default();
-                    slot.push(&v);
-                }
-            }
-        }
+        let binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
+        let (tags, frozen_tag_registries) = loot_tags::bind(root, overlay, &binding)?;
         let mut recipes = HashMap::new();
         load_kind(&all, "recipe", &mut recipes, overlay)?;
         overlay_map(overlay, "recipe", &mut recipes);
@@ -1918,7 +1894,6 @@ impl LootData {
                 Some((canonical_ingredient(&r["ingredient"]), result, count))
             })
             .collect();
-        let binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
         let mut loaded = Self {
             holder_sets: Default::default(),
             tables,
@@ -1930,6 +1905,7 @@ impl LootData {
             support_answers: Default::default(),
             primary_answers: Default::default(),
             tags,
+            frozen_tag_registries,
             damage_types,
             smelting,
         };
@@ -1993,7 +1969,7 @@ impl LootData {
     }
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
     pub fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
-        self.tag(registry, tag).iter().any(|m| m == id)
+        loot_tags::members(&self.tags, registry, tag).any(|m| m == id)
     }
     /// Whether `damage_type` is in the damage type tag `tag`. `None` for an unknown damage type
     /// or when no damage types were loaded.
@@ -2071,15 +2047,15 @@ impl LootData {
     /// dropped).
     fn tag(&self, registry: &str, name: &str) -> Vec<String> {
         loot_tags::members(&self.tags, registry, name)
+            .cloned()
+            .collect()
     }
-    /// The tag names of `registry` the tag files declare, sorted.
+    /// The successfully bound tag names of `registry`, sorted.
     fn tag_names_of(&self, registry: &str) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .tags
-            .keys()
-            .filter(|(r, _)| r == registry)
-            .map(|(_, name)| name.clone())
-            .collect();
+        let Some(tags) = self.tags.get(registry) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = tags.keys().cloned().collect();
         names.sort_unstable();
         names
     }
@@ -4395,18 +4371,18 @@ mod namespace_tests {
         assert!(present.contains_key("demo:replaced"));
         assert!(!present.contains_key("demo:unknown"));
         assert!(Arc::ptr_eq(&absent, &shared_tables(&root, &off).unwrap()));
-        fs::write(root.join("items.json"), "{}").unwrap();
+        fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:bread":{},"minecraft:stone":{}}"#,
+        )
+        .unwrap();
         let defaults = crate::item_defaults::read(&root).unwrap();
         let loot = LootData::load(&root, &off, &defaults).unwrap();
-        assert_eq!(
-            loot.tags[&("item".into(), "demo:food".into())],
-            crate::tag_layers::TagLayers::from_file(
-                &serde_json::json!({"values": ["minecraft:stone"]})
-            )
-        );
+        assert_eq!(loot.tag("item", "demo:food"), ["minecraft:stone"]);
         assert!(
-            loot.tags
-                .contains_key(&("item".into(), "demo:absent".into()))
+            loot.tag_names_of("item")
+                .iter()
+                .any(|name| name == "demo:absent")
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -4533,6 +4509,48 @@ mod namespace_tests {
         fs::write(dir.join("dirt.json"), r#"{"pools": [}"#).unwrap();
         assert!(shared_tables(&root, &PackOverlay::NONE).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_registries_reject_required_members_but_keep_optional_tags_empty() {
+        let root = std::env::temp_dir().join(format!("loot-empty-tags-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data/minecraft");
+        fs::create_dir_all(data.join("enchantment")).unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        fs::write(data.join("enchantment/sharpness.json"), "{}").unwrap();
+        for (kind, member) in [("enchantment", "sharpness"), ("item", "stone")] {
+            let tags = data.join("tags").join(kind);
+            fs::create_dir_all(&tags).unwrap();
+            fs::write(
+                tags.join("required.json"),
+                serde_json::json!({"values": [member]}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                tags.join("optional.json"),
+                serde_json::json!({"values": [{"id": member, "required": false}]}).to_string(),
+            )
+            .unwrap();
+        }
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let base = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        assert!(base.in_tag("enchantment", "minecraft:required", "minecraft:sharpness"));
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/no_enchantments",
+            &serde_json::json!({"filter":{"block":[{"path":"^enchantment/"}]}}),
+        )
+        .unwrap();
+        let overlay = PackOverlay {
+            hidden: &[filter],
+            ..PackOverlay::NONE
+        };
+        let filtered = LootData::load(&root, &overlay, &defaults).unwrap();
+        for kind in ["item", "enchantment"] {
+            assert_eq!(filtered.tag_names_of(kind), ["minecraft:optional"]);
+            assert!(filtered.members(kind, "minecraft:optional").is_empty());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A content mod's enchantments (`data/<ns>/enchantment/`) load beside
@@ -5160,7 +5178,11 @@ mod namespace_tests {
         let root = std::env::temp_dir().join(format!("horizon-loot-tag-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("data/minecraft/tags/item")).unwrap();
-        fs::write(root.join("items.json"), "{}").unwrap();
+        fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:bread":{},"minecraft:cookie":{},"minecraft:kelp":{},"minecraft:apple":{}}"#,
+        )
+        .unwrap();
         fs::write(
             root.join("data/minecraft/tags/item/food.json"),
             r#"{"values": ["minecraft:bread", "minecraft:cookie"]}"#,
@@ -5786,7 +5808,7 @@ mod native_kinds_tests {
                 {"type": "minecraft:generic.attack_damage", "id": "minecraft:default_damage", "amount": 3.0, "operation": "add_value", "slot": "mainhand"}]}}"#,
         )
         .unwrap();
-        let roll = |name: &str, replace: Option<bool>| {
+        let roll = |replace: Option<bool>| {
             let replace = match replace {
                 Some(replace) => format!(r#""replace":{replace},"#),
                 None => String::new(),
@@ -5808,7 +5830,6 @@ mod native_kinds_tests {
                 .find(|(k, _)| k == "minecraft:attribute_modifiers")
                 .and_then(|(_, v)| v.clone())
                 .expect("attribute_modifiers");
-            let _ = name;
             attribute_rows_from_tag(&tag)
                 .iter()
                 .map(|(id, attribute, _, amount, _)| (id.clone(), attribute.clone(), *amount))
@@ -5816,7 +5837,7 @@ mod native_kinds_tests {
         };
         // Omitted `replace` defaults to true: only the addition.
         assert_eq!(
-            roll("omitted", None),
+            roll(None),
             [(
                 "minecraft:default_step".to_string(),
                 "minecraft:generic.step_height".to_string(),
@@ -5826,7 +5847,7 @@ mod native_kinds_tests {
         // `replace: false` seeds from the type defaults: the other
         // default stays, the matching id is replaced by the addition.
         assert_eq!(
-            roll("seeded", Some(false)),
+            roll(Some(false)),
             [
                 (
                     "minecraft:default_damage".to_string(),
@@ -7569,6 +7590,46 @@ impl LootData {
             "minecraft:type_specific/player" => {
                 e.kind == "minecraft:player" && v.as_object().is_some_and(|o| o.is_empty())
             }
+            // `EntityPartialComponentsPredicate.matches`: every listed
+            // component predicate must hold against what `Entity.get`
+            // supplies — `CUSTOM_NAME`, `CUSTOM_DATA`, and
+            // `VILLAGER_VARIANT` on villagers. The rest name item
+            // components, which `Entity.get` answers null for, so they
+            // fail; an unprojected capture fails closed the same way.
+            "minecraft:predicates" => v.as_object().into_iter().flatten().all(|(c, want)| {
+                match c.as_str() {
+                    // No registered predicate type: `Type.CODEC` resolves
+                    // `custom_name` through its data-component-type arm to
+                    // an `AnyValueType` on `CUSTOM_NAME`, whose codec is
+                    // `MapCodec.unitCodec` — any map parses (contents
+                    // dropped), a non-map is a parse error — and
+                    // `AnyValue.matches` is presence only. So any map
+                    // matches a named entity; a non-map never does.
+                    "minecraft:custom_name" => {
+                        want.as_object().is_some() && e.custom_name.is_some()
+                    }
+                    "minecraft:custom_data" => {
+                        let data = match &e.custom_data {
+                            Some(Tag::Compound(c)) => Some(c),
+                            _ => None,
+                        };
+                        e.custom_data.is_some() && custom_data_matches(want, data)
+                    }
+                    "minecraft:villager/variant" => {
+                        e.villager_variant.as_ref().is_some_and(|variant| {
+                            // A bare id names the `minecraft` namespace.
+                            data.holder_set("villager_type", want).iter().any(|id| {
+                                if id.contains(':') {
+                                    id == variant
+                                } else {
+                                    format!("minecraft:{id}") == *variant
+                                }
+                            })
+                        })
+                    }
+                    _ => false,
+                }
+            }),
             "minecraft:vehicle" => self.entity_matches_at(v, e.vehicle.as_deref(), place),
             _ => false,
         })
@@ -7927,5 +7988,68 @@ mod entity_place_tests {
         far.fluid = Some("minecraft:empty".to_owned());
         assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&far)));
         assert!(!data.entity_matches_at(&wants_empty, Some(&player), None));
+    }
+
+    /// `EntityPartialComponentsPredicate.matches` in a loot entity
+    /// condition: `custom_name` is an `AnyValue` — the unit codec takes
+    /// any map (contents dropped) and rejects a non-map, and matching is
+    /// presence only; `custom_data` the typed subset, and
+    /// `villager/variant` the holder set; an unnamed entity, a non-map
+    /// name value, a mismatch, and an item component all fail.
+    #[test]
+    fn predicates_read_custom_name_custom_data_and_villager_variant() {
+        let data = data("partials");
+        let ask = |p: &Value, e: &LootEntity| data.entity_matches_at(p, Some(e), None);
+        let named = |inner: Value| serde_json::json!({"minecraft:predicates": inner});
+        let mut zombie = placed_entity("minecraft:zombie");
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_name": {}})),
+            &zombie
+        ));
+        zombie.custom_name = Some(Tag::String("Bob".into()));
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_name": {}})),
+            &zombie
+        ));
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_name": {"text": "Alice"}})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_name": "Bob"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_name": ["Bob"]})),
+            &zombie
+        ));
+        zombie.custom_data = Some(horizon_core::nbt::parse_snbt("{h:1b}").unwrap().0);
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:custom_data": "{h:1b}"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:custom_data": "{h:2b}"})),
+            &zombie
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:damage": {"damage": {"min": 0}}})),
+            &zombie
+        ));
+        let mut villager = placed_entity("minecraft:villager");
+        villager.villager_variant = Some("minecraft:taiga".to_owned());
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "minecraft:taiga"})),
+            &villager
+        ));
+        // A bare variant id names the `minecraft` namespace.
+        assert!(ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "taiga"})),
+            &villager
+        ));
+        assert!(!ask(
+            &named(serde_json::json!({"minecraft:villager/variant": "minecraft:desert"})),
+            &villager
+        ));
     }
 }

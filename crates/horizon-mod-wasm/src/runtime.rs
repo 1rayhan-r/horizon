@@ -173,6 +173,8 @@ pub(crate) struct State {
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
     epoch_budget: u64,
+    call_cpu_start: Option<std::time::Duration>,
+    call_wall_start: Option<std::time::Instant>,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -195,6 +197,8 @@ impl State {
             path: Vec::with_capacity(64),
             refusals: Default::default(),
             epoch_budget: 0,
+            call_cpu_start: None,
+            call_wall_start: None,
             group: 0,
             lending: Arc::default(),
         }
@@ -495,6 +499,44 @@ thread_local! {
 /// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
 /// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WALL_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(5);
+fn thread_cpu() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(std::time::Duration::new(
+            ts.tv_sec.max(0) as u64,
+            ts.tv_nsec.max(0) as u32,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        horizon_threads::thread_cpu()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+/// Whether a call past its epoch deadline may continue: hook budgets count
+/// thread CPU time, so a descheduled thread does not spend its budget, with a
+/// wall-clock backstop that interrupts at the next guest epoch check after a
+/// host call returns; it cannot end a synchronous host call while it is blocked.
+/// Load budgets and platforms without a thread CPU clock keep wall-time semantics.
+fn deadline_continue(
+    budget: u64,
+    cpu: Option<std::time::Duration>,
+    wall: std::time::Duration,
+) -> bool {
+    let budget_ms = std::time::Duration::from_millis(budget);
+    if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+        return wall < budget_ms;
+    }
+    match cpu {
+        Some(cpu) => cpu < budget_ms && wall < budget_ms.max(WALL_BACKSTOP),
+        None => wall < budget_ms,
+    }
+}
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
 }
@@ -508,9 +550,15 @@ pub(crate) fn take_refusal() -> String {
 fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => {
-            format!(
-                "epoch deadline: the call ran past its budget of {budget} ticks (about {budget} ms)"
-            )
+            if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+                format!(
+                    "epoch deadline: the call ran past its load budget of {budget} ms of wall time"
+                )
+            } else {
+                format!(
+                    "epoch deadline: the call ran past its budget of {budget} ms of thread CPU time or the wall-clock backstop"
+                )
+            }
         }
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
@@ -634,6 +682,14 @@ pub struct WasmMod {
     /// The game's exports added after the mod was built, sorted: a call of one is answered
     /// as the mod not having it. Read only once the mod refused a call.
     missing: Arc<[u32]>,
+    /// The mod's exports the game has since changed: never called.
+    changed: Arc<ChangedExports>,
+}
+/// The exports of a mod built against an earlier API that the game has since changed.
+#[derive(Default)]
+struct ChangedExports {
+    ids: Vec<u32>,
+    keys: std::collections::BTreeSet<String>,
 }
 /// A guest object never owns the store that may itself retain that object.
 #[derive(Clone)]
@@ -650,6 +706,7 @@ pub(crate) struct WeakWasmMod {
     prepared_entries: Arc<std::collections::HashMap<u32, TypedFunc<(), u64>>>,
     subscriptions: Arc<Mutex<std::collections::HashMap<(Id, u32), &'static [Option<HookId>]>>>,
     missing: Arc<[u32]>,
+    changed: Arc<ChangedExports>,
 }
 impl WeakWasmMod {
     pub(crate) fn equip_instance(&self) -> usize {
@@ -818,6 +875,7 @@ impl WeakWasmMod {
             prepared_entries: self.prepared_entries.clone(),
             subscriptions: self.subscriptions.clone(),
             missing: self.missing.clone(),
+            changed: self.changed.clone(),
         })
     }
 }
@@ -853,7 +911,7 @@ impl WasmHandler {
         {
             return value;
         }
-        let Some(names) = self.module.call(
+        let Some(names): Option<mod_api::wire::SubscriptionAnswer> = self.module.call(
             CallClass::Callback,
             Frame::default(),
             export_id,
@@ -863,6 +921,14 @@ impl WasmHandler {
         ) else {
             return &[];
         };
+        if let Some(call) = self
+            .module
+            .upgrade()
+            .and_then(|module| module.refuse_changed(owner, &names))
+        {
+            note(call);
+            return &[];
+        }
         let value = crate::boundary::subscriptions_of(owner, names);
         self.module
             .subscriptions
@@ -1057,6 +1123,12 @@ fn host(
     caller.data_mut().replies[depth] = reply;
     Ok(size)
 }
+/// Why a call the game changed since the mod was built stops the mod.
+fn stale_call(call: &str) -> wasmtime::Error {
+    wasmtime::Error::msg(format!(
+        "it calls `{call}`, which this game changed since the mod was built: rebuild it"
+    ))
+}
 fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
     let state = caller.data();
     let memory = state
@@ -1077,6 +1149,13 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 
 impl WasmMod {
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
+        // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
+        if self.is_stopped() {
+            return Err(format!(
+                "wasm mod {} has stopped: its log line says why",
+                self.id
+            ));
+        }
         for (hook, entries) in crate::boundary::PREPARED_EXPORTS {
             if !hooks.iter().flatten().any(|id| {
                 crate::boundary::hook_id(hook).is_some_and(|wanted| wanted as usize == *id as usize)
@@ -1107,7 +1186,45 @@ impl WasmMod {
             prepared_entries: self.prepared_entries.clone(),
             subscriptions: self.subscriptions.clone(),
             missing: self.missing.clone(),
+            changed: self.changed.clone(),
         }
+    }
+    /// Why the game does not call export `id`, which it changed since the mod was built. A trait
+    /// that lists what it subscribes to was asked before ([`Self::refuse_changed`]), which a mod
+    /// always answers ([`crate::calls::check`]), so the mod has no such callback. Any other trait's
+    /// callback is one the mod gave: it stops the mod.
+    fn changed_export(&self, id: u32) -> String {
+        let name = EXPORT_NAMES.get(&id).unwrap_or(&OUTSIDE_GUEST.export);
+        let why = format!(
+            "{}: `{name}` was built against another version of the mod API: rebuild it",
+            self.id
+        );
+        let owner = name.split("::").next().unwrap_or(name);
+        if !crate::boundary::SUBSCRIBING.contains(&owner) {
+            log::error!("wasm mod {why}");
+            self.disable();
+        }
+        note(why.clone());
+        why
+    }
+    /// The first of `names`, the methods an `owner` of this mod subscribes to, that the game has
+    /// changed since the mod was built.
+    pub(crate) fn changed_subscription(&self, owner: &str, names: &[String]) -> Option<String> {
+        names
+            .iter()
+            .map(|name| format!("{owner}::{name}"))
+            .find(|key| self.changed.keys.contains(key))
+    }
+    /// Stops the mod when a handler of its subscribes to a method the game has changed, and says
+    /// which: skipping the method instead would run the rest of the handler without it.
+    fn refuse_changed(&self, owner: &str, names: &[String]) -> Option<String> {
+        let call = self.changed_subscription(owner, names)?;
+        log::error!(
+            "wasm mod {}: it answers `{call}`, which this game changed since the mod was built: rebuild it",
+            self.id
+        );
+        self.disable();
+        Some(call)
     }
     pub(crate) fn mod_id(&self) -> &str {
         &self.id
@@ -1128,11 +1245,24 @@ impl WasmMod {
             drop(std::mem::take(&mut group.store.data_mut().cx.held));
         }
     }
+    #[cfg(any(test, feature = "runtime-fixture"))]
     pub(crate) fn instantiate(
         engine: &Engine,
         memory_mib: u32,
         members: &[Member<'_>],
         cache: Option<&crate::module_cache::ModuleCache>,
+    ) -> Result<Vec<Self>, Refusal> {
+        Self::instantiate_using(engine, memory_mib, members, cache, None)
+    }
+
+    /// Links `members` into one group. `uses` names every call their sources use
+    /// ([`crate::calls::check`]); without it any changed call refuses them.
+    pub(crate) fn instantiate_using(
+        engine: &Engine,
+        memory_mib: u32,
+        members: &[Member<'_>],
+        cache: Option<&crate::module_cache::ModuleCache>,
+        uses: Option<&horizon_mod_package::manifest::UsedCalls>,
     ) -> Result<Vec<Self>, Refusal> {
         horizon_guest_stack::check_current().map_err(|error| Refusal::Runtime(error.into()))?;
         std::sync::LazyLock::force(&EXPORT_NAMES);
@@ -1149,15 +1279,39 @@ impl WasmMod {
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+        store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+        store.data_mut().call_cpu_start = thread_cpu();
+        store.data_mut().call_wall_start = Some(std::time::Instant::now());
+        store.epoch_deadline_callback(|state| {
+            let budget = state.data().epoch_budget;
+            let Some(wall_start) = state.data().call_wall_start else {
+                return Ok(wasmtime::UpdateDeadline::Interrupt);
+            };
+            let cpu = match (state.data().call_cpu_start, thread_cpu()) {
+                (Some(start), Some(now)) => Some(now.saturating_sub(start)),
+                _ => None,
+            };
+            let in_budget = deadline_continue(budget, cpu, wall_start.elapsed());
+            Ok(if in_budget {
+                wasmtime::UpdateDeadline::Continue(1)
+            } else {
+                wasmtime::UpdateDeadline::Interrupt
+            })
+        });
         let mut epoch_guard = None;
-        // Each API call is its own import, linked by name: what the group imports, and the
-        // first import this game changed or doesn't have.
-        let mut imported = std::collections::BTreeSet::new();
-        let mut unlinked = None;
+        // Each API call is its own import, linked by name: what the group imports, the imports
+        // this game changed or doesn't have, and the first one wasm mods may not make. Each
+        // import has a switch, set below once the mod's table shows that its layout changed.
+        let mut imported = std::collections::BTreeMap::<String, Arc<AtomicBool>>::new();
+        let mut unlinked = std::collections::BTreeMap::new();
+        let mut denied = None;
         let compiled = |store: &mut Store<State>| {
             // Compilation is not guest execution. Arm before instantiation so even
             // an import-less group's constructors run under the load deadline.
             store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+            store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+            store.data_mut().call_cpu_start = thread_cpu();
+            store.data_mut().call_wall_start = Some(std::time::Instant::now());
             epoch_guard = Some(EPOCH_TICKER.enter());
         };
         let resolve = |store: &mut Store<State>, module: &str, name: &str| {
@@ -1169,44 +1323,61 @@ impl WasmMod {
                 "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
                 name => {
                     let key = crate::calls::key(name);
-                    if matches!(
-                        key,
-                        "ClientHost::clipboard_text" | "ClientHost::set_clipboard_text"
-                    ) {
-                        // Refuse Wasm binaries that import the clipboard calls (older SDK widgets'
-                        // Cut ignores `set_clipboard_text`'s result and deletes the selection).
-                        // The current SDK has neither call on wasm, so a rebuild drops them.
-                        unlinked.get_or_insert(Refusal::Denied {
-                            call: key.to_owned(),
-                        });
-                        return None;
+                    if horizon_mod_package::manifest::WASM_DENIED_CALLS.contains(&key) {
+                        // No wasm mod reaches the clipboard. Older SDKs link these calls into
+                        // every mod, so one that never names them loads, and using them through an
+                        // old widget stops it: answering "denied" instead would let that widget's
+                        // Cut, which ignores the answer, delete the selection.
+                        if !crate::calls::unused(key, uses) {
+                            denied.get_or_insert(Refusal::Denied {
+                                call: key.to_owned(),
+                            });
+                            return None;
+                        }
+                        let call: Arc<str> = key.into();
+                        return Some(Extern::Func(Func::wrap(
+                            store,
+                            move |_: u32, _: u32, _: u32, _: u32| -> wasmtime::Result<u32> {
+                                Err(wasmtime::Error::msg(format!(
+                                    "it calls `{call}`, which wasm mods may not use"
+                                )))
+                            },
+                        )));
                     }
                     match crate::boundary::import_by_name(name) {
                         Ok(id) => {
-                            imported.insert(key.to_owned());
+                            let stale = imported.entry(key.to_owned()).or_default().clone();
+                            let call: Arc<str> = key.into();
                             Some(Extern::Func(Func::wrap(
                                 store,
                                 move |caller: Caller<'_, State>, ptr, len, out, cap| {
+                                    if stale.load(Ordering::Relaxed) {
+                                        return Err(stale_call(&call));
+                                    }
                                     host(caller, id, ptr, len, out, cap)
                                 },
                             )))
                         }
                         Err(changed) => {
-                            unlinked.get_or_insert(Refusal::Call {
-                                call: key.to_owned(),
-                                changed,
-                            });
-                            None
+                            unlinked.insert(key.to_owned(), changed);
+                            let call: Arc<str> = key.into();
+                            Some(Extern::Func(Func::wrap(
+                                store,
+                                move |_: u32, _: u32, _: u32, _: u32| -> wasmtime::Result<u32> {
+                                    Err(stale_call(&call))
+                                },
+                            )))
                         }
                     }
                 }
             }
         };
         let mut group = Group::link_cached_with(store, members, cache, compiled, resolve)
-            .map_err(|error| unlinked.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+            .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
         let _epoch_guard = epoch_guard;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();
+        let calls = imported.keys().cloned().collect();
         // Every mod of a group shares its memory and std: they must agree exactly.
         let mut first: Option<(String, crate::calls::Table)> = None;
         for (name, instance) in group.members.clone() {
@@ -1223,12 +1394,10 @@ impl WasmMod {
                 .map_err(load)?
                 .call(&mut group.store, ())
                 .map_err(load)?;
-            if layout != *mod_api::wire::LAYOUT {
-                return Err(Refusal::Layout {
-                    built: layout,
-                    game: *mod_api::wire::LAYOUT,
-                });
-            }
+            let game = crate::calls::of_core(layout).ok_or(Refusal::Layout {
+                built: layout,
+                game: *mod_api::wire::LAYOUT,
+            })?;
             let input = instance
                 .get_typed_func(&mut group.store, "horizon_in")
                 .map_err(load)?;
@@ -1238,7 +1407,10 @@ impl WasmMod {
             let mut table = calls_of(&mut group.store, group.memory, &input, &hook)
                 .map_err(|e| Refusal::Runtime(format!("{name}: its calls: {e:#}")))?;
             table.sort();
-            let missing = crate::calls::check(&table, &imported)?;
+            let older = crate::calls::check(game, &table, &calls, &unlinked, uses)?;
+            for call in &older.stale {
+                imported[call].store(true, Ordering::Relaxed);
+            }
             match &first {
                 Some((other, calls)) if *calls != table => {
                     return Err(Refusal::MixedGroup {
@@ -1257,7 +1429,7 @@ impl WasmMod {
                     }
                 }
             }
-            exports.push((name, input, hook, Arc::new(prepared_entries), missing));
+            exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
@@ -1275,7 +1447,7 @@ impl WasmMod {
             .group = Arc::as_ptr(&running) as usize;
         Ok(exports
             .into_iter()
-            .map(|(name, input, hook, prepared_entries, missing)| Self {
+            .map(|(name, input, hook, prepared_entries, older)| Self {
                 id: name.into(),
                 running: running.clone(),
                 input,
@@ -1287,7 +1459,11 @@ impl WasmMod {
                 prepared: Arc::default(),
                 prepared_entries,
                 subscriptions: Arc::default(),
-                missing: missing.into(),
+                missing: older.missing.into(),
+                changed: Arc::new(ChangedExports {
+                    ids: older.changed,
+                    keys: older.changed_keys,
+                }),
             })
             .collect())
     }
@@ -1365,6 +1541,9 @@ impl WasmMod {
             let why = "its group has stopped after an earlier fault".to_owned();
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
+        }
+        if self.changed.ids.binary_search(&id).is_ok() {
+            return Ok(CallOutcome::Failed(self.changed_export(id)));
         }
         let key = Arc::as_ptr(&self.running) as usize;
         // A synchronous import can call any provider/handler, not just a named
@@ -1451,6 +1630,10 @@ impl WasmMod {
                 };
                 store.set_epoch_deadline(budget);
                 store.data_mut().epoch_budget = budget;
+                if top {
+                    store.data_mut().call_cpu_start = thread_cpu();
+                    store.data_mut().call_wall_start = Some(Instant::now());
+                }
                 store.as_context_mut()
             }
         };

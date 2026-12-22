@@ -1,6 +1,6 @@
 //! LevelLoadingScreen: "Loading terrain..." over the chunk status map and
 //! the server's load progress while a world opens or a portal is crossed.
-use mod_api::{LoadingOverlayLogo, LoadingOverlayStyle};
+use mod_api::{LevelLoadingStyle, LoadingOverlayLogo, LoadingOverlayStyle};
 
 use crate::{
     hud::{Blend, HudAtlas, HudBatch},
@@ -395,7 +395,18 @@ pub fn draw(
     atlas: &HudAtlas,
     status: Option<&dyn Fn(i32, i32) -> Option<Status>>,
     progress: Option<f32>,
+    style: &LevelLoadingStyle,
 ) {
+    if let Some(background) = style.background {
+        batch.fill(
+            atlas,
+            0.0,
+            0.0,
+            batch.width,
+            batch.height,
+            swap_red_blue(background),
+        );
+    }
     let (x_center, y_center) = ((batch.width as i32) / 2, (batch.height as i32) / 2);
     let text_top = match status {
         Some(status) => {
@@ -426,9 +437,16 @@ pub fn draw(
     if let Some(progress) = progress {
         // drawProgressBar(xCenter - 100, textTop + 12, 200, 2).
         let (left, top) = ((x_center - 100) as f32, (text_top + 9 + 3) as f32);
-        batch.fill(atlas, left, top, 200.0, 2.0, opaque(0));
+        batch.fill(
+            atlas,
+            left,
+            top,
+            200.0,
+            2.0,
+            swap_red_blue(style.bar_background),
+        );
         let done = (progress * 200.0).round();
-        batch.fill(atlas, left, top, done, 2.0, opaque(0x00FF00));
+        batch.fill(atlas, left, top, done, 2.0, swap_red_blue(style.bar_fill));
     }
 }
 
@@ -529,9 +547,11 @@ impl ReloadOverlay {
             .is_some_and(|end| now.duration_since(end) >= Duration::from_secs(2))
     }
 
-    /// `LoadingOverlay.extractRenderState`: ease once per draw. After completion the
-    /// bar fades for one second, then the background and logo for another.
-    pub fn frame(&mut self, now: Instant, actual: f32) -> ReloadFrame {
+    /// `LoadingOverlay.update` and `extractRenderState`, once per draw. The bar eases by
+    /// `1 - 0.85^delta_ticks` of the way to the actual progress, `delta_ticks` being the
+    /// real time since the previous frame in 50 ms ticks (`DeltaTracker.getRealtimeDeltaTicks`).
+    /// After completion the bar fades for one second, then the background and logo for another.
+    pub fn frame(&mut self, now: Instant, actual: f32, delta_ticks: f32) -> ReloadFrame {
         let start = *self.started.get_or_insert(now);
         let elapsed = |at| now.duration_since(at).as_millis() as f32;
         let fade_out = self.finished.map_or(0.0, |end| elapsed(end) / 1000.0);
@@ -542,7 +562,12 @@ impl ReloadOverlay {
             let alpha = (elapsed(start) / 500.0).min(1.0);
             ((f64::from(alpha).max(0.15) * 255.0).ceil() as u8, alpha)
         };
-        self.progress = (self.progress * 0.95 + actual * (1.0 - 0.95)).clamp(0.0, 1.0);
+        // `DeltaTracker.Timer.getRealtimeDeltaTicks` reads a gap over 7 ticks (a hitch) as half a tick.
+        let delta_ticks = if delta_ticks > 7.0 { 0.5 } else { delta_ticks };
+        // The float 0.85F, widened as the double `Math.pow` takes.
+        let ease =
+            1.0 - horizon_core::jmath::pow(f64::from(0.85_f32), f64::from(delta_ticks)) as f32;
+        self.progress = (self.progress + ease * (actual - self.progress)).clamp(0.0, 1.0);
         ReloadFrame {
             progress: self.progress,
             background_alpha,
@@ -757,7 +782,8 @@ fn styled_loading_overlay_blends_the_logo_fills_on_gpu() {
     let mut reload = HudBatch::scratch(size);
     reload.fill(&atlas, 0.0, 0.0, 320.0, 240.0, 0xff00_0000);
     overlay
-        .frame(start, 1.0)
+        // A frame of 0.3156 ticks (about 63 fps) eases 1 - 0.85^t = 5%.
+        .frame(start, 1.0, 0.31561)
         .draw(&mut reload, &atlas, &style, &logo);
     let pixels = render_hud(&reload, &atlas, size).expect("reload over the previous screen");
     // First frame: 39/255 background, no logo, opaque bar eased to 5%.
@@ -1058,6 +1084,24 @@ mod tests {
     fn file_fixer_cancel_sits_below_the_centre() {
         assert_eq!(file_fixer_cancel(427.0, 240.0), (113.0, 220.0));
         assert_eq!(file_fixer_cancel(426.0, 241.0), (113.0, 220.0));
+    }
+
+    #[test]
+    fn level_loading_style_colours_the_background_and_bar() {
+        let atlas = HudAtlas::build(&crate::resource_source::ResourceSource::directory(
+            "/nonexistent/horizon-test-assets".into(),
+        ))
+        .unwrap();
+        let mut batch = HudBatch::scratch([320, 240]);
+        let mut style = LevelLoadingStyle::new();
+        style.background = Some(0xFF11_2233);
+        style.bar_background = 0xFF44_5566;
+        style.bar_fill = 0xFF77_8899;
+        draw(&mut batch, &atlas, None, Some(0.5), &style);
+        let colors: Vec<u32> = batch.vertices.iter().map(|v| v.color).collect();
+        assert!(colors.contains(&crate::hud::rgba(0x11, 0x22, 0x33, 0xFF)));
+        assert!(colors.contains(&crate::hud::rgba(0x44, 0x55, 0x66, 0xFF)));
+        assert!(colors.contains(&crate::hud::rgba(0x77, 0x88, 0x99, 0xFF)));
     }
 
     #[test]

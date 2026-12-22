@@ -454,6 +454,21 @@ pub(super) fn generate(
         }
     }
     code.push_str("_ => None } }\n");
+    let subscribing: Vec<&str> = super::SUBSCRIBED.iter().map(|(owner, _)| *owner).collect();
+    writeln!(
+        code,
+        "/// The exported traits that list what they subscribe to.\npub const SUBSCRIBING: &[&str] = &{subscribing:?};"
+    )
+    .unwrap();
+    writeln!(
+        code,
+        "/// The parts among them, each with the export that lists it. A mod's own `Hooks::subscribed` is asked at load, which refuses a mod that doesn't answer.\npub const SUBSCRIPTION_QUERIES: &[(&str, &str)] = &{:?};",
+        (super::SUBSCRIBED.iter())
+            .filter(|(owner, _)| super::mod_receiver(owner).is_none())
+            .map(|(owner, name)| (*owner, format!("{owner}::{name}")))
+            .collect::<Vec<_>>()
+    )
+    .unwrap();
     code.push_str("pub const EXPORT_NAMES: &[(u32, &str)] = &[\n");
     for m in surface
         .methods
@@ -1178,6 +1193,16 @@ fn host_and_coverage(root: &std::path::Path) -> Result<(String, String), String>
     writeln!(report, "\nRequired gap total: {gaps}.").unwrap();
     report.push_str(include_str!("../../coverage-notes.md"));
     writeln!(code, "pub const SUBSCRIBED: u32 = {count};").unwrap();
+    let mut denied_keys: Vec<String> = super::WASM_DENIED
+        .iter()
+        .map(|(owner, name, _)| format!("{owner}::{name}"))
+        .collect();
+    denied_keys.sort();
+    writeln!(
+        code,
+        "pub const WASM_DENIED_KEYS: &[&str] = &{denied_keys:?};"
+    )
+    .unwrap();
     code.push_str("pub fn hook_id(name: &str) -> Option<mod_api::HookId> { match name {\n");
     for (variant, name) in &surface.hooks {
         writeln!(code, "{:?} => Some(mod_api::HookId::{}),", name, variant).unwrap();

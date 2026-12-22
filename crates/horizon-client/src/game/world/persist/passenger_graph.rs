@@ -89,6 +89,22 @@ impl Game<'_> {
             .flatten()
     }
 
+    /// The vehicle whose saved passenger slots hold `id`, with none of
+    /// `passenger_vehicle`'s residency gates: the slot is the link
+    /// `link_loaded_passenger` made, so a slot-linked boat, cart or primed
+    /// TNT rides that vehicle even before residency publishes it.
+    pub(in crate::game) fn slot_passenger_vehicle(&self, id: u32) -> Option<u32> {
+        self.persist
+            .passenger_slots
+            .iter()
+            .find_map(|(&vehicle, slots)| {
+                slots
+                    .iter()
+                    .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
+                    .then_some(vehicle)
+            })
+    }
+
     /// Merge fresh riders by boarding order only on mixed vehicles. The
     /// normal mob-only save keeps its indexed object walk.
     fn linked_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
@@ -128,6 +144,41 @@ impl Game<'_> {
             }
         }
         slots
+    }
+
+    /// `put_mob_passengers` for a projectile whose hit lands after it has left
+    /// the level's list (`Projectile.onHit` runs before the discard). Its
+    /// vehicle no longer counts as present, so its riders are walked from the
+    /// saved slots in boarding order, then the ones only the mount indexes
+    /// know follow; each rider is written once.
+    pub(in crate::game) fn put_landed_projectile_passengers(&mut self, tag: &mut Tag, id: u32) {
+        if self.level_entity(id as i32).is_some() {
+            self.put_mob_passengers(tag, id);
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut slots = Vec::new();
+        for slot in self.persist.passenger_slots.get(&id).cloned().unwrap_or_default() {
+            match slot {
+                PassengerSlot::Live(rider) => {
+                    let aboard = self
+                        .passenger_object_vehicle(rider)
+                        .is_none_or(|vehicle| vehicle == id);
+                    if aboard && seen.insert(rider) {
+                        slots.push(PassengerSlot::Live(rider));
+                    }
+                }
+                saved => slots.push(saved),
+            }
+        }
+        for slot in self.ordered_passenger_slots(id) {
+            if let PassengerSlot::Live(rider) = slot
+                && seen.insert(rider)
+            {
+                slots.push(PassengerSlot::Live(rider));
+            }
+        }
+        self.put_passenger_slots(tag, slots);
     }
 
     pub(in crate::game) fn ordered_live_passengers(&self, vehicle: u32) -> Vec<u32> {
@@ -243,7 +294,7 @@ impl Game<'_> {
                 take_passengers(&mut tag)
             };
             let before = self.next_entity;
-            let key = super::chunk_of(at);
+            let key = self.world.chunks.canonical(super::chunk_of(at));
             let uuid = entity_nbt::uuid(&tag);
             let unknown_before = self.persist.unknown.get(&key).map_or(0, Vec::len);
             if is_mob {

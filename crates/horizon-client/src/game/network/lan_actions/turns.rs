@@ -379,7 +379,7 @@ impl Game<'_> {
         // A player frozen for a hand-over must keep its saved record unchanged.
         motion.invulnerable = abilities.invulnerable || g.handover.is_some();
         // `ServerPlayer.isInvulnerableTo`'s connection term, as of now.
-        motion.client_loaded = g.client_loaded();
+        motion.client_loaded = g.client_loaded() && !g.restart_protected();
         // The mods' collision exclusions are the guest's (arismoko/horizon#3717).
         motion
             .collision_exclusions
@@ -727,7 +727,7 @@ impl Game<'_> {
         let turn_events = self
             .player
             .as_mut()
-            .map(|p| std::mem::take(&mut p.events))
+            .map(|p| std::mem::replace(&mut p.events, TURN_EVENT_POOL.take()))
             .unwrap_or_default();
         // A turn opened inside this one is still open (see below): the state in place is that
         // turn's player's, so the callbacks would tell it as this player's.
@@ -791,11 +791,11 @@ impl Game<'_> {
         // here (`unplace_displaced`), before anything below can reach them, not at the server's
         // stop; `enter_guest_at` refuses their turns. A panic in the restore below leaves this
         // turn in `lan_guest_swaps`.
-        let mut interrupted = Vec::new();
+        let mut thrower = Some(swap.conn);
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
-            interrupted = self.lan_guest_swaps.split_off(at + 1);
-            if !interrupted.is_empty() {
-                let mut left_play = interrupted.clone();
+            let mut left_play = self.lan_guest_swaps.split_off(at + 1);
+            if let Some((&first, rest)) = left_play.split_first() {
+                thrower = rest.is_empty().then_some(first);
                 left_play.push(swap.conn);
                 self.unplace_displaced(&left_play);
                 self.lan_interrupted_turns.extend(left_play);
@@ -886,16 +886,9 @@ impl Game<'_> {
         play.modifiers = std::mem::replace(&mut self.applied_modifiers, modifiers);
         play.equipment_applied =
             std::mem::replace(&mut self.equipment_modifiers_applied, equipment_applied);
-        // What the guest shot is theirs (Projectile.setOwner). While displaced, what is still
-        // unclaimed was shot in the interrupted turns, whose restores never claimed it: it is the
-        // one interrupted turn's player's, or, with several, no one's rather than the host's (a
-        // player-owned projectile without a guest). Their launches are not told: those players
-        // have left play, and this one shot nothing of it.
-        let thrower = match interrupted.as_slice() {
-            [] => Some(conn),
-            [inner] => Some(*inner),
-            _ => None,
-        };
+        // Projectile.setOwner: only a single interrupted guest can claim the displaced
+        // shots. Several leave them ownerless, never the host's. Those guests have left
+        // play, so their launches are not reported.
         for i in projectiles..self.creatures.projectiles.len() {
             self.creatures.projectiles.update(i, |p| {
                 if p.owner == Some(horizon_client::mobs::Who::Player) && p.guest.is_none() {
@@ -1266,11 +1259,36 @@ impl Game<'_> {
         // LivingEntity.checkTotemDeathProtection's entity event, to every
         // client tracking the guest and its own; this window draws it too.
         if let Some(body) = totem {
-            let id = host.hub.guests[i].entity_id;
+            let g = &host.hub.guests[i];
+            let id = g.entity_id;
+            let pos = g.position;
+            let client_tick = g.record.as_ref().map_or(0, |r| r.ended());
+            let hand = body.hand;
             host.hub.entity_event(id, crate::game::totem::TOTEM_EVENT);
+            host.hub.record_combat_event(
+                conn,
+                horizon_client::lan::prediction::window::CombatEventKind::TotemPop {
+                    pos,
+                    hand,
+                    client_tick,
+                },
+                Some([
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ]),
+                None,
+            );
+            host.hub.record_guest_equip(
+                conn,
+                horizon_client::lan::prediction::window::EquipSwapCause::TotemConsume,
+            );
             if self.player.is_some() {
                 self.totem_event(horizon_client::particles::TrackingTarget::Entity(id), body);
             }
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.record_guest_vitals(conn);
         }
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
@@ -1311,7 +1329,8 @@ impl Game<'_> {
                 self.provenance_finished_guests.push(conn);
             }
         }
-        for event in turn_events {
+        let mut turn_events = turn_events;
+        for event in turn_events.drain(..) {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
@@ -1320,6 +1339,9 @@ impl Game<'_> {
                 MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
+        }
+        if turn_events.capacity() <= 64 {
+            TURN_EVENT_POOL.set(turn_events);
         }
         self.stat_criteria_changed(&name, stat_events);
         self.finish_ender_request(conn);
@@ -1381,20 +1403,12 @@ impl Game<'_> {
         host.hub.damage_event(id, kind, None, None, at);
     }
 
-    /// `LivingEntity.playHurtSound` for a guest: the server's `Entity.playSound`
-    /// reaches every player around but the hurt one, whose own client plays it
-    /// from `handleDamageEvent` (arismoko/horizon#4149).
+    /// `Player.playSound` excludes the guest; its client plays its own sound.
+    /// The copy the others hear is `LivingEntity.makeSound`'s, at
+    /// `getSoundVolume` and `getVoicePitch`.
     pub(super) fn guest_hurt_sound(&mut self, conn: u32, sound: &str) {
-        let Some(at) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-            .map(|g| g.position)
-        else {
-            return;
-        };
-        self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
-        self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
+        let pitch = crate::game::remote::player_voice_pitch();
+        self.own_sound(conn, sound, 1.0, pitch);
     }
 
     /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
@@ -1493,6 +1507,12 @@ impl Game<'_> {
         self.mode = crate::game::game_mode::mode_from_id(id);
         self.creative = self.mode == GameMode::Creative;
     }
+}
+
+thread_local! {
+    /// The empty event list the next turn's body starts with: the last turn's, emptied, so its
+    /// events (a move records one each) do not grow a list afresh every tick.
+    static TURN_EVENT_POOL: std::cell::Cell<Vec<MotionEvent>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[cfg(test)]
